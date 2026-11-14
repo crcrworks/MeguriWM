@@ -5,6 +5,7 @@
 //! deterministic and covered by plain unit tests.
 
 pub mod animation;
+pub mod border;
 pub mod event;
 pub mod geometry;
 pub mod layout;
@@ -12,6 +13,7 @@ pub mod tiling;
 pub mod world;
 
 pub use animation::{Animation, Bezier, Motion};
+pub use border::{Color, Fade, Style};
 pub use event::{
     ActivationPolicy, AppInfo, Display, DisplayId, Event, Pid, ServerNotice, ServerWindow, SpaceId,
     WindowId, WindowTags,

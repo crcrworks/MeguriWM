@@ -100,7 +100,22 @@ unsafe extern "C" {
     fn SLSManagedDisplayGetCurrentSpace(cid: ConnectionId, display_uuid: &CFString) -> u64;
     fn SLSGetWindowTransform(cid: ConnectionId, wid: u32, transform: *mut CGAffineTransform)
     -> i32;
+    fn SLSCopySpacesForWindows(
+        cid: ConnectionId,
+        selector: i32,
+        windows: &CFArray,
+    ) -> Option<NonNull<CFArray>>;
 }
+
+unsafe extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+}
+
+/// `RTLD_DEFAULT`: every image loaded.
+const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+
+/// An iterator getter that returns a new CFArray (+1) or NULL.
+type IteratorArray = unsafe extern "C" fn(iterator: &CFType) -> Option<NonNull<CFArray>>;
 
 /// SkyLight refuses window lists longer than this (glide 98d73b3).
 pub const MAX_NOTIFICATION_WINDOWS: usize = 1024;
@@ -290,6 +305,69 @@ pub fn list_windows(cid: ConnectionId, spaces: &[u64]) -> Option<Vec<u32>> {
 /// which never prompts.
 pub fn titles_available() -> bool {
     objc2_core_graphics::CGPreflightScreenCaptureAccess()
+}
+
+/// The radius of `wid`'s corners in points, as WindowServer rounds them (16 for a
+/// standard window on macOS 26.2). `None` if it cannot be read.
+///
+/// `SLSWindowIteratorGetResolvedCornerRadii` and `…GetCornerRadii` are exported by
+/// SkyLight but missing from the SDK's link stub, so they are looked up at run time
+/// (JankyBorders reads them this way). Each call returns a new array of the four
+/// corners, which the caller releases (macOS 26.2: a second call returns another
+/// array, each with one reference).
+pub fn corner_radius(cid: ConnectionId, wid: u32) -> Option<f64> {
+    static GETTERS: std::sync::OnceLock<[Option<IteratorArray>; 2]> = std::sync::OnceLock::new();
+    let getters = GETTERS.get_or_init(|| {
+        [
+            c"SLSWindowIteratorGetResolvedCornerRadii",
+            c"SLSWindowIteratorGetCornerRadii",
+        ]
+        .map(|name| {
+            // SAFETY: a symbol lookup.
+            let f = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
+            // SAFETY: SkyLight's getter of this signature, when found.
+            (!f.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, IteratorArray>(f) })
+        })
+    });
+    if getters.iter().all(Option::is_none) {
+        return None;
+    }
+    let array = CFArray::from_retained_objects(&[CFNumber::new_i32(wid as i32)]);
+    // SAFETY: the array outlives the call; results are owned (+1).
+    unsafe {
+        let query = CFRetained::from_raw(SLSWindowQueryWindows(cid, array.as_opaque(), 0)?);
+        let iterator = CFRetained::from_raw(SLSWindowQueryResultCopyWindows(&query)?);
+        if SLSWindowIteratorGetCount(&iterator) != 1 || !SLSWindowIteratorAdvance(&iterator) {
+            return None;
+        }
+        getters.iter().flatten().find_map(|get| {
+            let radii = CFRetained::from_raw(get(&iterator)?);
+            let radii = radii.cast_unchecked::<CFType>();
+            radii
+                .iter()
+                .find_map(|r| r.downcast_ref::<CFNumber>()?.as_f64())
+                .filter(|r| r.is_finite() && *r >= 0.0)
+        })
+    }
+}
+
+/// The Spaces `wid` is on: one for most windows, several for a window on every
+/// Space, none for a background tab.
+pub fn window_spaces(cid: ConnectionId, wid: u32) -> Vec<u64> {
+    let windows = CFArray::from_retained_objects(&[CFNumber::new_i32(wid as i32)]);
+    // SAFETY: the array outlives the call; the result is owned (+1). Selector 7: the
+    // Spaces of every kind (JankyBorders).
+    let Some(spaces) = (unsafe { SLSCopySpacesForWindows(cid, 7, windows.as_opaque()) }) else {
+        return Vec::new();
+    };
+    // SAFETY: owned (+1); its items are type-checked below.
+    let spaces = unsafe { CFRetained::from_raw(spaces) };
+    // SAFETY: as above.
+    unsafe { spaces.cast_unchecked::<CFType>() }
+        .iter()
+        .filter_map(|s| s.downcast_ref::<CFNumber>()?.as_i64())
+        .filter_map(|s| u64::try_from(s).ok().filter(|s| *s != 0))
+        .collect()
 }
 
 /// The current managed space of the display with the given UUID string.

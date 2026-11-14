@@ -1,10 +1,12 @@
 //! The core thread: owns the [`World`], applies observations in batches, lists the
 //! windows on the current Spaces and re-reads the windows that changed from
 //! WindowServer. When tiling is on, it then runs commands, lays out and places the
-//! windows ([`Tiler`]), and while windows move, shows a frame of them for every
-//! display frame ([`clock`]). It never calls AX, so no app can stall it.
+//! windows ([`Tiler`]), draws their borders ([`crate::border`]), and while windows
+//! move or borders fade, shows a frame of them for every display frame ([`clock`]).
+//! It never calls AX, so no app can stall it.
 
 use crate::{
+    border::{self, Borders},
     bridge,
     clock::{Clock, Screen},
     observe::{
@@ -14,8 +16,8 @@ use crate::{
     place::{Placed, Placer},
 };
 use meguri_core::{
-    Change, Command, Effect, Event, Manage, Observation, Pid, Point, Reads, Rect, ServerWindow,
-    Tiling, WindowId, WindowTags, World,
+    Change, Command, Effect, Event, Manage, Observation, Pid, Point, Reads, Rect, ServerNotice,
+    ServerWindow, Style, Tiling, WindowId, WindowTags, World,
 };
 use meguri_sys::{
     display, input, process,
@@ -69,6 +71,8 @@ enum Input {
     },
     /// The Dock bridge thread answered.
     Bridge(bridge::Reply),
+    /// The border thread answered.
+    Border(border::Reply),
 }
 
 struct Stamped {
@@ -118,6 +122,15 @@ impl Inbox {
             at: Instant::now(),
             source: Source::Platform,
             input: Input::Bridge(reply),
+        });
+    }
+
+    /// An answer of the border thread.
+    pub fn border(&self, reply: border::Reply) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::Border(reply),
         });
     }
 
@@ -222,6 +235,9 @@ pub struct Tiler {
     early: Vec<(Command, Option<WindowId>)>,
     /// The screen whose display link the frame clock becomes, when windows animate.
     screen: Option<Screen>,
+    /// How the windows in scope are bordered; `None` for no borders. The borders
+    /// themselves are made on the core thread (their windows stay there).
+    border: Option<Style>,
 }
 
 impl Tiler {
@@ -231,6 +247,7 @@ impl Tiler {
         placer: Placer,
         keys_active: Arc<AtomicBool>,
         screen: Option<Screen>,
+        border: Option<Style>,
     ) -> Self {
         Self {
             tiling,
@@ -238,16 +255,22 @@ impl Tiler {
             keys_active,
             early: Vec::new(),
             screen,
+            border,
         }
     }
 
     /// Pids of the running apps in scope: the only ones whose windows are placed.
-    fn pids(&self, world: &World) -> Vec<i32> {
+    /// With borders, this process too: the bridge shows the borders along with
+    /// their windows.
+    fn pids(&self, world: &World, borders: bool) -> Vec<i32> {
         let mut pids: Vec<i32> = world
             .apps()
             .filter(|a| self.tiling.scope().contains(&a.info))
             .map(|a| a.info.pid.0)
             .collect();
+        if borders {
+            pids.push(std::process::id() as i32);
+        }
         pids.sort_unstable();
         pids
     }
@@ -315,7 +338,8 @@ struct Core {
     subscription: Subscription,
     spaces_warned: bool,
     tiler: Option<Tiler>,
-    /// Runs while windows animate.
+    borders: Option<Borders>,
+    /// Runs while windows animate or borders fade.
     clock: Option<Clock>,
     output: Box<dyn Output>,
 }
@@ -357,6 +381,7 @@ fn run(
         subscription: Subscription::default(),
         spaces_warned: false,
         tiler,
+        borders: None,
         clock: None,
         output,
     }));
@@ -395,6 +420,18 @@ fn run(
                     }
                 }
             }
+            if let Some(style) = tiler.border {
+                match Borders::spawn(cid, style, inbox.clone()) {
+                    Ok(mut borders) => {
+                        // Without frames, colours change at once.
+                        if (*core).clock.is_none() {
+                            borders.stop_fading();
+                        }
+                        (*core).borders = Some(borders);
+                    }
+                    Err(e) => eprintln!("meguriwm: no borders: {e}"),
+                }
+            }
         }
     }
     if ready.send(inbox).is_ok() {
@@ -426,6 +463,7 @@ impl Core {
         let mut changes = Vec::new();
         let mut commands = Vec::new();
         let mut actions = Vec::new();
+        let mut restack = Vec::new();
         for Stamped { source, input, .. } in inputs.drain(..) {
             if !self.is_current(source) {
                 stale += 1;
@@ -434,6 +472,18 @@ impl Core {
             match input {
                 Input::Event(event) => {
                     self.route(&event, &inbox);
+                    // A window raised, shown again or moved to another Space needs its
+                    // border put back above it; the world only re-reads it.
+                    if let Event::Server {
+                        notice:
+                            ServerNotice::Reordered
+                            | ServerNotice::OrderedIn
+                            | ServerNotice::AddedToSpace,
+                        id,
+                    } = event
+                    {
+                        restack.push(id);
+                    }
                     changes.extend(self.world.apply(event));
                 }
                 Input::Command { command, subject } => commands.push((command, subject)),
@@ -449,6 +499,16 @@ impl Core {
                             .placer
                             .reply(reply, &self.apps, Instant::now(), &mut placed);
                         actions.extend(placed.into_iter().map(Action::Placed));
+                    }
+                }
+                Input::Border(border::Reply::Settled { id }) => {
+                    if let Some(tiler) = self.tiler.as_mut() {
+                        tiler.placer.companion_settled(id);
+                    }
+                }
+                Input::Border(reply) => {
+                    if let Some(borders) = &mut self.borders {
+                        borders.answer(reply);
                     }
                 }
             }
@@ -490,6 +550,7 @@ impl Core {
         if self.tiler.as_ref().is_some_and(|t| t.placer.frame_due(now)) {
             self.show_frame(now);
         }
+        self.update_borders(&restack, now);
         self.sync_clock();
         if let Some(tiler) = &self.tiler {
             let active = self.world.is_synced()
@@ -566,7 +627,7 @@ impl Core {
                 Effect::None => {}
             }
         }
-        let pids = tiler.pids(&self.world);
+        let pids = tiler.pids(&self.world, self.borders.is_some());
         let targets = if relayout {
             tiler.tiling.update(&self.world)
         } else {
@@ -596,12 +657,20 @@ impl Core {
             || self.subscription.failed
             || self.placement_due(now)
             || self.tiler.as_ref().is_some_and(|t| t.placer.frame_due(now))
+            || self
+                .borders
+                .as_ref()
+                .and_then(Borders::tick_deadline)
+                .is_some_and(|at| at <= now)
     }
 
     /// A display frame: shows the moving windows where they are at `at`, when the
     /// display shows the frame.
     fn frame(&mut self, at: Instant) {
         self.show_frame(at);
+        if let Some(borders) = &mut self.borders {
+            borders.tick(at);
+        }
         self.sync_clock();
         self.arm_retry(Instant::now());
     }
@@ -612,15 +681,38 @@ impl Core {
         };
         let press = input::left_button_press().map(|p| Point { x: p.x, y: p.y });
         let world = &self.world;
-        tiler
-            .placer
-            .frame(at, press, |id| world.window(id).map(|w| w.frame));
+        let frame = |id| world.window(id).map(|w: &meguri_core::Window| w.frame);
+        match &mut self.borders {
+            Some(borders) => tiler.placer.frame(at, press, frame, borders),
+            None => tiler.placer.frame(at, press, frame, &mut ()),
+        }
+    }
+
+    /// Borders the windows in scope once the world is synced, and draws their fades.
+    fn update_borders(&mut self, restack: &[WindowId], now: Instant) {
+        let (Some(borders), Some(tiler)) = (&mut self.borders, &self.tiler) else {
+            return;
+        };
+        if !self.world.is_synced() {
+            borders.tick(now);
+            return;
+        }
+        let world = &self.world;
+        borders.update(
+            world,
+            |pid| tiler.tiling.in_scope(world, pid),
+            |id| tiler.placer.shown_elsewhere(id),
+            restack,
+            now,
+        );
     }
 
     /// Runs the frame clock exactly while frames are owed.
     fn sync_clock(&self) {
         if let (Some(clock), Some(tiler)) = (&self.clock, &self.tiler) {
-            clock.run(tiler.placer.animating());
+            clock.run(
+                tiler.placer.animating() || self.borders.as_ref().is_some_and(Borders::fading),
+            );
         }
     }
 
@@ -644,6 +736,9 @@ impl Core {
             .tiler
             .as_ref()
             .and_then(|t| t.placer.frame_deadline())
+            .into_iter()
+            .chain(self.borders.as_ref().and_then(Borders::tick_deadline))
+            .min()
             .map(|at| at.saturating_duration_since(now));
         if let Some(wait) = owed
             .iter()

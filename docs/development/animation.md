@@ -1,6 +1,6 @@
 # アニメーション（M3）
 
-`meguriwm run` は、タイルのウィンドウを動かすとき、見た目だけを WindowServer の transform で動かす。ウィンドウの実際の位置とサイズ（WindowServer の bounds、AX の frame）は、最初に 1 回で目標に変わり、アニメーションの間はそのままである。アニメーションを無効にするには `--no-animations` を付ける。ボーダーはまだない。
+`meguriwm run` は、タイルのウィンドウを動かすとき、見た目だけを WindowServer の transform で動かす。ウィンドウの実際の位置とサイズ（WindowServer の bounds、AX の frame）は、最初に 1 回で目標に変わり、アニメーションの間はそのままである。アニメーションを無効にするには `--no-animations` を付ける。ボーダーは、Dock が同じ transaction でウィンドウと一緒に見せる（[border.md](border.md#アニメーション中)）。
 
 配置の規則（いつ送るか、サイズ変更の順序、再送）は M2 と同じで、[tiling.md](tiling.md) にある。
 
@@ -25,7 +25,7 @@ Hyprland の組み込みの既定値を使う。`windowsMove` は `windows` を�
 |---|---|
 | `meguri-core/src/animation.rs` | `Bezier`、`Animation`（長さと曲線。既定は上の値）、`Motion`（位置とサイズの 2 つの値）。macOS を呼ばない |
 | `meguri-dock/native/payload.m` | `UPDATE`。移動と transform を 1 つの transaction にする。接続が閉じたら、その接続が別の場所に見せたウィンドウを元に戻す（[dock-injection.md](dock-injection.md#ipc)） |
-| `meguriwm/src/place.rs` | `Placer`: ウィンドウごとの `Motion`、開始の `UPDATE`、フレームごとの `UPDATE`、終わったときの `RESET` |
+| `meguriwm/src/place.rs` | `Placer`: ウィンドウごとの `Motion`、開始の `UPDATE`、フレームごとの `UPDATE`、終わったときの `RESET`。ウィンドウに付いて動くウィンドウ（ボーダー）も、同じ `UPDATE` で見せる |
 | `meguriwm/src/clock.rs` | フレームの時計。`CADisplayLink` をコアスレッドの run loop で動かす |
 | `meguriwm/src/bridge.rs` | `UPDATE` の IPC（ブリッジ専用のスレッド） |
 | `meguriwm/src/core.rs` | 表示フレームごとに `Placer::frame` を呼ぶ。時計の開始と停止、時計が止まったときの代わり |
@@ -58,7 +58,7 @@ Hyprland の組み込みの既定値を使う。`windowsMove` は `windows` を�
 | RESET が適用できなかった、または失敗した | 次のフレームで送り直す。3 回で諦める。拒否された（この接続が見せておらず、管理範囲にもない）なら送り直さない。Dock は、2 回の読み取りのどちらにも現れなかったウィンドウだけを、消えたとみなして忘れる。まだあるウィンドウなら、接続が閉じたときにも戻す |
 | ブリッジとの通信が切れた | `Motion` をすべて捨てる。Dock は、接続が閉じたとき、その接続が見せたウィンドウをすべて元に戻す |
 | 時計が止まった（ディスプレイのスリープなど） | 最後のフレームから 50ms たつと、コアのタイマーが代わりにフレームを送る |
-| 別の場所に見せているウィンドウが 256 枚（Dock の上限）に達した | それ以上のウィンドウは、`Motion` なしで配置する |
+| 別の場所に見せているウィンドウが 256 枚（Dock の上限。一緒に見せるボーダーも数える）に達した | それ以上のウィンドウは、`Motion` なしで配置する |
 
 途中で終えたときは、`anim` の行の最後に ` cut` が付く。なお、左ボタンが押されている間は、M2 と同じく新しい目標を送らない（[tiling.md](tiling.md#再送)）。
 

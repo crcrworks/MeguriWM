@@ -15,6 +15,13 @@ pub struct Size {
     pub height: f64,
 }
 
+impl Size {
+    /// Equality within `epsilon` points on each side.
+    pub fn approx_eq(&self, other: &Size, epsilon: f64) -> bool {
+        (self.width - other.width).abs() <= epsilon && (self.height - other.height).abs() <= epsilon
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
     pub origin: Point,

@@ -1,13 +1,13 @@
 # MeguriWM
 
-macOS 26 / Apple silicon 向けの Rust 製ウィンドウマネージャ。現在は実機 PoC、Dock 内で動作するペイロードの注入・IPC 基盤、観測パイプライン（M1。M1.5 でウィンドウの発見・状態・種別を SkyLight に移行）、タイル配置（M2）と、見た目だけを transform で動かすアニメーション（M3）を実装している。
+macOS 26 / Apple silicon 向けの Rust 製ウィンドウマネージャ。現在は実機 PoC、Dock 内で動作するペイロードの注入・IPC 基盤、観測パイプライン（M1。M1.5 でウィンドウの発見・状態・種別を SkyLight に移行）、タイル配置（M2）、見た目だけを transform で動かすアニメーション（M3）と、ウィンドウのボーダーを実装している。
 
 | クレート | 内容 |
 |---|---|
-| `crates/meguri-core` | macOS に依存しない状態モデル（`Event` → `World` → `Change`）、WindowServer の tags などによるウィンドウ分類、dwindle レイアウトとタイル配置の状態 |
-| `crates/meguri-sys` | AX・SkyLight（in-process）・ディスプレイ・イベントタップ・フォーカスの FFI |
+| `crates/meguri-core` | macOS に依存しない状態モデル（`Event` → `World` → `Change`）、WindowServer の tags などによるウィンドウ分類、dwindle レイアウトとタイル配置の状態、アニメーションの曲線、ボーダーの色と形 |
+| `crates/meguri-sys` | AX・SkyLight（in-process）・ディスプレイ・イベントタップ・フォーカスの FFI、自前で描くウィンドウ（ボーダー） |
 | `crates/meguri-dock` | Dock 注入ヘルパー・ペイロード・IPC（ウィンドウの移動と transform を含む） |
-| `crates/meguriwm` | CLI、観測スレッド、コアスレッド、配置、アニメーションのフレームの時計、キー入力 |
+| `crates/meguriwm` | CLI、観測スレッド、コアスレッド、配置、アニメーションのフレームの時計、ボーダーの描画スレッド、キー入力 |
 
 ## ビルドと実行
 
@@ -32,7 +32,7 @@ cargo run -- dock stop
 
 `debug windows` / `debug watch` はアプリ・ウィンドウ・ディスプレイを観測して表示するだけで、ウィンドウを操作しない。実行するターミナルにアクセシビリティの許可が必要。タイトルの取得には画面収録の許可も要る（ない場合はタイトルなしで動く）。`--redact` はタイトルを文字数に置き換える。詳細は [観測パイプライン](docs/development/observation.md) を参照。
 
-`run` は、`--manage` で指定したアプリのウィンドウだけを、現在の Space でタイル配置する（開発中の安全策で、指定は必須）。位置は Dock ブリッジ経由で WindowServer が動かし、サイズはアプリごとの AX スレッドで変える。先に `dock inject` でこのビルドのブリッジを入れておく必要がある。ウィンドウは、Hyprland の既定値（800ms、曲線 `default`）のアニメーションで目標へ向かう。動くのは見た目（WindowServer の transform）だけで、実際の位置は最初に目標へ変わる。`--no-animations` で無効にできる。キーバインドは Option + h/j/k/l（フォーカス）、Option + Shift + h/j/k/l（入れ替え）、Option + Shift + Space（浮動化の切り替え）で、指定したアプリが前面にあるときだけ働く。詳細は [タイル配置](docs/development/tiling.md) を参照。
+`run` は、`--manage` で指定したアプリのウィンドウだけを、現在の Space でタイル配置する（開発中の安全策で、指定は必須）。位置は Dock ブリッジ経由で WindowServer が動かし、サイズはアプリごとの AX スレッドで変える。先に `dock inject` でこのビルドのブリッジを入れておく必要がある。ウィンドウは、Hyprland の既定値（800ms、曲線 `default`）のアニメーションで目標へ向かう。動くのは見た目（WindowServer の transform）だけで、実際の位置は最初に目標へ変わる。`--no-animations` で無効にできる。ウィンドウの周りには、Hyprland の既定値（1pt、フォーカスのあるウィンドウは白、ほかは灰色）のボーダーを描く。`--no-borders` で無効にできる（[ボーダー](docs/development/border.md)）。キーバインドは Option + h/j/k/l（フォーカス）、Option + Shift + h/j/k/l（入れ替え）、Option + Shift + Space（浮動化の切り替え）で、指定したアプリが前面にあるときだけ働く。詳細は [タイル配置](docs/development/tiling.md) を参照。
 
 ペイロードは、診断用の `HELLO` と `STOP` に加えて、移動してよいプロセスを登録する `MANAGE`、そのプロセスのウィンドウを動かす `MOVE`、移動と transform を 1 つの transaction にする `UPDATE` を提供する。接続が閉じると、その接続が変えた transform を元に戻す。alpha はまだ本体に移植していない（[PoC 1](docs/research/probes/poc1/README.md)）。
 
@@ -52,6 +52,7 @@ cargo fmt --check
 - [観測パイプラインの構成・検証結果](docs/development/observation.md)
 - [タイル配置（M2）の構成・使い方・検証結果](docs/development/tiling.md)
 - [アニメーション（M3）の構成・使い方・検証結果](docs/development/animation.md)
+- [ボーダーの構成・使い方・検証結果](docs/development/border.md)
 - [注入の構成・API・復旧手順](docs/development/dock-injection.md)
 - [SkyLight による観測の検証（M1.5）](docs/research/skylight-observation.md)
 - [PoC 検証結果](docs/research/poc-results.md)

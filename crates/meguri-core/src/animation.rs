@@ -113,8 +113,9 @@ impl Default for Animation {
 }
 
 impl Animation {
-    /// Progress of a value that started at `start`, eased.
-    fn progress(&self, start: Instant, now: Instant) -> f64 {
+    /// Progress of a value that started at `start`, eased: 0 then, 1 once the
+    /// duration has passed.
+    pub fn progress(&self, start: Instant, now: Instant) -> f64 {
         if self.duration.is_zero() {
             return 1.0;
         }

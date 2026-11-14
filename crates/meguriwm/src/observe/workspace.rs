@@ -224,12 +224,16 @@ fn displays(mtm: MainThreadMarker, cid: ConnectionId) -> Vec<Display> {
     let screens = NSScreen::screens(mtm);
     let primary_height = screens.firstObject().map_or(0.0, |s| s.frame().size.height);
     let key = ns_string!("NSScreenNumber");
-    let visible: Vec<(u32, NSRect)> = screens
+    let visible: Vec<(u32, NSRect, f64)> = screens
         .iter()
         .filter_map(|screen| {
             let number = screen.deviceDescription().objectForKey(key)?;
             let number = number.downcast::<NSNumber>().ok()?;
-            Some((number.unsignedIntValue(), screen.visibleFrame()))
+            Some((
+                number.unsignedIntValue(),
+                screen.visibleFrame(),
+                screen.backingScaleFactor(),
+            ))
         })
         .collect();
     display::active_displays(cid)
@@ -241,22 +245,21 @@ fn displays(mtm: MainThreadMarker, cid: ConnectionId) -> Vec<Display> {
                 d.bounds.size.width,
                 d.bounds.size.height,
             );
-            let visible = visible
-                .iter()
-                .find(|(id, _)| *id == d.id)
-                .map_or(bounds, |(_, f)| {
-                    Rect::new(
-                        f.origin.x,
-                        primary_height - (f.origin.y + f.size.height),
-                        f.size.width,
-                        f.size.height,
-                    )
-                });
+            let screen = visible.iter().find(|(id, _, _)| *id == d.id);
+            let visible = screen.map_or(bounds, |(_, f, _)| {
+                Rect::new(
+                    f.origin.x,
+                    primary_height - (f.origin.y + f.size.height),
+                    f.size.width,
+                    f.size.height,
+                )
+            });
             Display {
                 id: DisplayId(d.id),
                 bounds,
                 visible,
                 current_space: d.current_space.map(SpaceId),
+                scale: screen.map_or(1.0, |(_, _, scale)| *scale),
             }
         })
         .collect()

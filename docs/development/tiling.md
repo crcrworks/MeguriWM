@@ -61,6 +61,7 @@ Hyprland の dwindle（`preserve_split = false`）と同じ規則にする。
 - 分割は、領域の長い辺の方向に行う。新しいウィンドウは後ろ側（右か下）に入る。
 - 新しいウィンドウは、その木で最後に入れたウィンドウと、最後にフォーカスしたウィンドウのうち、後の方の隣に入る。そのウィンドウが木から外れていたら、配置の順で最後のウィンドウの隣に入る。
 - 隙間は内側 8pt、外側 8pt。前半の長さは `round((長さ - 内側の隙間) × 比率)` で丸める。比率は今は 0.5 で固定。
+- ウィンドウの frame は、割り当てからボーダーの幅（既定 1pt）を各辺で引いたものにする。ボーダーは割り当ての内側に収まる（Hyprland と同じ。[border.md](border.md#見た目)）。`--no-borders` では割り当てどおりにする。
 - 1 つの Space に 1 つの木を持つ。ウィンドウの Space は、frame の中心を含むディスプレイの現在の Space で決める。中心がどのディスプレイにもなければ、重なりが最も大きいディスプレイにする。どのディスプレイとも重ならないウィンドウは配置しない。
 - 「ディスプレイごとに個別の操作スペース」が OFF だと、複数のディスプレイが同じ Space を返しうる。その場合、その Space の木は最初のディスプレイだけに配置する（1 つのウィンドウに、ディスプレイごとの目標ができないようにする）。
 - 配置するのは、`World` で tile に分類されたウィンドウ（標準でサイズ可変）だけである。サイズ固定やパネルは float のまま動かさない。どちらも、浮動化の切り替えで逆にできる。切り替えは、ウィンドウが閉じるまで覚えておく。
@@ -70,7 +71,7 @@ Hyprland の dwindle（`preserve_split = false`）と同じ規則にする。
 
 ```sh
 cargo run -- dock inject                         # このビルドのブリッジが必要（sudo はヘルパーだけ）
-cargo run -- run --manage <bundle-id> [--manage <bundle-id> …] [--area x,y,w,h] [--no-keys] [--commands-stdin] [--no-animations] [--redact]
+cargo run -- run --manage <bundle-id> [--manage <bundle-id> …] [--area x,y,w,h] [--no-keys] [--commands-stdin] [--no-animations] [--no-borders] [--redact]
 ```
 
 | オプション | 内容 |
@@ -80,6 +81,7 @@ cargo run -- run --manage <bundle-id> [--manage <bundle-id> …] [--area x,y,w,h
 | `--no-keys` | キーバインドを使わない |
 | `--commands-stdin` | 標準入力からコマンドを読む。`focus <left\|right\|up\|down> [wid]`、`swap <方向> [wid]`、`float [wid]`。wid を省くとフォーカスのあるウィンドウが対象 |
 | `--no-animations` | アニメーションなしで、すぐに配置する |
+| `--no-borders` | ボーダーを描かない（[border.md](border.md)） |
 | `--redact` | タイトルを文字数に置き換える |
 
 出力は `debug watch` と同じ形式に、次の行が加わる。
@@ -131,9 +133,9 @@ cargo run -- run --manage <bundle-id> [--manage <bundle-id> …] [--area x,y,w,h
 
 - 主ディスプレイの可視領域の右下に、700×500 の矩形（余白 20）を取り、`run --manage dev.meguri.fixture --area <矩形> --no-keys --commands-stdin --redact` を起動する。
 - fixture の `tile` は、A・B・C（サイズ可変）と F（サイズ固定）を生成し、B を最小化して戻し、C を破棄する。
-- 各手順の 0.6 秒後に、fixture に SIGUSR1 を送る。fixture は、AppKit が持っている frame を出力する。それを期待する dwindle の配置と比べる（誤差 1pt）。
+- 各手順の 0.6 秒後に、fixture に SIGUSR1 を送る。fixture は、AppKit が持っている frame を出力する。それを期待する dwindle の配置（ボーダーの幅だけ内側）と比べる（誤差 1pt）。
 - その後、標準入力から `swap left`、`float` を 2 回、`swap up`（その方向に相手がいない）を送る。`swap up` は `-> none` と出て、その後に `place` が出ないことも確かめる。最後に `swap right` と、その 0.2 秒後の `swap left` を送り、元の配置に戻ることを確かめる。
-- アニメーションの確認（途中の見た目、終わった後の transform、途中で向きを変えること）は [animation.md](animation.md#e2e) にある。`--no-animations` を付けると、アニメーションなしで同じ手順を確かめる。
+- アニメーションの確認（途中の見た目、終わった後の transform、途中で向きを変えること）は [animation.md](animation.md#e2e)、ボーダーの確認は [border.md](border.md#e2e) にある。`--no-animations` を付けると、アニメーションなしで、`--no-borders` を付けると、ボーダーなしで、同じ手順を確かめる。
 - 次も確かめる。
   - **ほかのウィンドウの frame が変わっていないこと。** 開始前と、meguriwm と fixture が終わった後に `debug windows --redact` で読み、fixture 以外のすべてのウィンドウを比べる。meguriwm 自身のログに頼らない確認である。一覧はメモリにだけ置き、アプリ名は表示しない。試験中にユーザーがウィンドウを動かすと失敗するので、そのときは再実行する。
   - F（サイズ固定）の frame が、作ったときのまま変わらないこと（手順の最後と、コマンドの後）。基準は fixture が作成時に出力する frame で、meguriwm が触る前のものである。F が `place` の行に出ないことも確かめる。
@@ -147,7 +149,7 @@ cargo run -- run --manage <bundle-id> [--manage <bundle-id> …] [--area x,y,w,h
 ```sh
 cargo build && tools/fixture/build.sh
 cargo run -- dock inject
-tools/fixture/tile_e2e.py [--no-animations] [--focus] [--log PATH]
+tools/fixture/tile_e2e.py [--no-animations] [--no-borders] [--focus] [--log PATH]
 ```
 
 fixture は、SIGUSR2 を受けると、メインスレッドを 200ms 止める（プローブ用）。

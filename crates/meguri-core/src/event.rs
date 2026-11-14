@@ -110,6 +110,8 @@ pub struct Display {
     /// Bounds minus menu bar and Dock.
     pub visible: Rect,
     pub current_space: Option<SpaceId>,
+    /// Pixels per point (2 on Retina displays).
+    pub scale: f64,
 }
 
 /// Kind of a WindowServer connection notification (`SLSRegisterConnectionNotifyProc`).

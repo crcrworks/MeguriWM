@@ -315,7 +315,7 @@
 
 | 機能 | 判定 | 手段・備考 |
 |---|---|---|
-| ボーダー（グラデーションと角度、active / inactive / group / locked の色） | ◎ | 自前のオーバーレイ。Tahoe ではウィンドウの角丸が大きく、種類ごとに半径も違う。各ウィンドウの角丸半径は `SLSWindowIteratorGetCornerRadii` / `GetResolvedCornerRadii` で取得できる見込み（[PoC 1b](poc-results.md) で記録、未検証）ので、ボーダーの角半径をそれに合わせる |
+| ボーダー（グラデーションと角度、active / inactive / group / locked の色） | ◎ | 自前のオーバーレイ。Tahoe ではウィンドウの角丸が大きく、種類ごとに半径も違う。各ウィンドウの角丸半径は `SLSWindowIteratorGetCornerRadii` / `GetResolvedCornerRadii` で取得できる（[PoC 1b](poc-results.md) で記録、[ボーダーの実装](../development/border.md#見た目)で確認）ので、ボーダーの角半径をそれに合わせる |
 | `active_opacity` / `inactive_opacity` / `fullscreen_opacity` | ○ | T2a |
 | `dim_inactive` / `dim_special` / `dim_modal` / `dim_around` | ◎ / ○ | オーバーレイなら ◎。[PoC 1](poc-results.md) で `SetWindowBrightness` が他プロセスに効いたので brightness 経路も ○ |
 | 影のオン・オフ | ○ | T2a のタグ bit 3（[PoC 1](poc-results.md) で確認） |

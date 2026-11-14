@@ -1,0 +1,383 @@
+//! Windows of this process, drawn with CoreGraphics and placed through SkyLight:
+//! the borders around managed windows.
+//!
+//! They live on a SkyLight connection of their own ([`Overlays`]), so that holding
+//! back its screen updates while a window is reshaped and redrawn
+//! ([`Overlays::hold_updates`]) holds back nothing else. They take no events: a click
+//! on one goes to the window below it. Their pixels are transparent except what is
+//! drawn. When the process exits, WindowServer destroys them with the connection.
+
+use crate::skylight::ConnectionId;
+use objc2_core_foundation::{
+    CFArray, CFNumber, CFRetained, CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
+};
+use objc2_core_graphics::{CGContext, CGPath};
+use std::{ffi::c_void, ptr::NonNull};
+
+/// Window tags (`SLSSetWindowTags`). Bit 1 floats it above normal windows' handling
+/// (as JankyBorders sets), bit 3 drops its shadow, bit 9 lets events through.
+const TAGS: u64 = (1 << 1) | (1 << 3) | (1 << 9);
+/// `kCGBackingStoreBuffered`.
+const BUFFERED: i32 = 2;
+
+#[link(name = "SkyLight", kind = "framework")]
+unsafe extern "C" {
+    fn SLSNewConnection(zero: i32, cid: *mut ConnectionId) -> i32;
+    fn SLSReleaseConnection(cid: ConnectionId) -> i32;
+    fn SLSNewWindow(
+        cid: ConnectionId,
+        kind: i32,
+        x: f32,
+        y: f32,
+        region: *const c_void,
+        wid: *mut u32,
+    ) -> i32;
+    fn SLSReleaseWindow(cid: ConnectionId, wid: u32) -> i32;
+    fn CGSNewRegionWithRect(rect: *const CGRect, region: *mut *const c_void) -> i32;
+    fn CGSNewRegionWithRectList(
+        rects: *const CGRect,
+        count: u32,
+        region: *mut *const c_void,
+    ) -> i32;
+    fn SLSSetWindowShape(cid: ConnectionId, wid: u32, x: f32, y: f32, region: *const c_void)
+    -> i32;
+    fn SLSSetWindowResolution(cid: ConnectionId, wid: u32, resolution: f64) -> i32;
+    fn SLSSetWindowOpacity(cid: ConnectionId, wid: u32, opaque: bool) -> i32;
+    fn SLSSetWindowTags(cid: ConnectionId, wid: u32, tags: *const u64, size: i32) -> i32;
+    fn SLWindowContextCreate(
+        cid: ConnectionId,
+        wid: u32,
+        options: *const c_void,
+    ) -> Option<NonNull<CGContext>>;
+    fn SLSFlushWindowContentRegion(cid: ConnectionId, wid: u32, dirty: *const c_void) -> i32;
+    fn SLSWindowFreezeWithOptions(cid: ConnectionId, wid: u32, options: *const c_void) -> i32;
+    fn SLSWindowThaw(cid: ConnectionId, wid: u32) -> i32;
+    fn SLSDisableUpdate(cid: ConnectionId) -> i32;
+    fn SLSReenableUpdate(cid: ConnectionId) -> i32;
+    fn SLSTransactionCreate(cid: ConnectionId) -> Option<NonNull<CFType>>;
+    fn SLSTransactionOrderWindow(tx: &CFType, wid: u32, order: i32, relative: u32) -> i32;
+    fn SLSTransactionSetWindowLevel(tx: &CFType, wid: u32, level: i32) -> i32;
+    fn SLSTransactionMoveWindowWithGroup(tx: &CFType, wid: u32, point: CGPoint) -> i32;
+    fn SLSTransactionSetWindowTransform(
+        tx: &CFType,
+        wid: u32,
+        zero: i32,
+        also_zero: i32,
+        transform: CGAffineTransform,
+    ) -> i32;
+    fn SLSTransactionCommit(tx: &CFType, synchronous: i32) -> i32;
+    fn SLSMoveWindowsToManagedSpace(cid: ConnectionId, windows: &CFArray, space: u64) -> i32;
+}
+
+/// A region of one rectangle, released when dropped.
+struct Region(*const c_void);
+
+impl Region {
+    fn new(rect: CGRect) -> Option<Self> {
+        let mut region = std::ptr::null();
+        // SAFETY: valid pointers; the region is owned (+1) and released in Drop.
+        (unsafe { CGSNewRegionWithRect(&rect, &mut region) } == 0 && !region.is_null())
+            .then_some(Self(region))
+    }
+
+    fn of(rects: &[CGRect]) -> Option<Self> {
+        let mut region = std::ptr::null();
+        // SAFETY: as above, with `rects.len()` rectangles.
+        (unsafe { CGSNewRegionWithRectList(rects.as_ptr(), rects.len() as u32, &mut region) } == 0
+            && !region.is_null())
+        .then_some(Self(region))
+    }
+}
+
+impl Drop for Region {
+    fn drop(&mut self) {
+        // SAFETY: a CF object created (+1) by `CGSNewRegionWithRect`.
+        unsafe { CFRetained::<CFType>::from_raw(NonNull::new_unchecked(self.0.cast_mut().cast())) };
+    }
+}
+
+/// The SkyLight connection the overlays are created on.
+pub struct Overlays {
+    cid: ConnectionId,
+}
+
+impl Overlays {
+    pub fn new() -> Option<Self> {
+        let mut cid = 0;
+        // SAFETY: valid out-pointer.
+        (unsafe { SLSNewConnection(0, &mut cid) } == 0 && cid != 0).then_some(Self { cid })
+    }
+
+    pub fn connection(&self) -> ConnectionId {
+        self.cid
+    }
+
+    /// A new overlay at `frame` (global top-left points), ordered out and blank.
+    /// `scale` is the backing scale of the display it is on.
+    pub fn create(&self, frame: CGRect, scale: f64) -> Option<Overlay> {
+        let region = Region::new(CGRect::new(CGPoint::ZERO, frame.size))?;
+        let mut wid = 0;
+        // SAFETY: a window of our own connection; valid pointers.
+        let created = unsafe {
+            SLSNewWindow(
+                self.cid,
+                BUFFERED,
+                frame.origin.x as f32,
+                frame.origin.y as f32,
+                region.0,
+                &mut wid,
+            )
+        };
+        if created != 0 || wid == 0 {
+            return None;
+        }
+        // SAFETY: as above; the context is owned (+1).
+        let context = unsafe {
+            SLSSetWindowResolution(self.cid, wid, scale);
+            SLSSetWindowOpacity(self.cid, wid, false);
+            SLSSetWindowTags(self.cid, wid, &TAGS, 64);
+            SLWindowContextCreate(self.cid, wid, std::ptr::null())
+        };
+        let Some(context) = context else {
+            // SAFETY: our own window.
+            unsafe { SLSReleaseWindow(self.cid, wid) };
+            return None;
+        };
+        Some(Overlay {
+            cid: self.cid,
+            wid,
+            // SAFETY: owned (+1) by the create call.
+            context: unsafe { CFRetained::from_raw(context) },
+            frame,
+        })
+    }
+
+    pub fn transaction(&self) -> Option<Transaction> {
+        // SAFETY: owned (+1) by the create call.
+        unsafe { SLSTransactionCreate(self.cid).map(|t| Transaction(CFRetained::from_raw(t))) }
+    }
+
+    /// Puts the overlay `wid` on the Space `space` (a window's Space, from
+    /// [`crate::skylight::window_spaces`]): a new window joins the current Space,
+    /// which need not be the one of the window it borders.
+    pub fn move_to_space(&self, wid: u32, space: u64) -> bool {
+        let windows = CFArray::from_retained_objects(&[CFNumber::new_i32(wid as i32)]);
+        // SAFETY: our own window; the array outlives the call.
+        unsafe { SLSMoveWindowsToManagedSpace(self.cid, windows.as_opaque(), space) == 0 }
+    }
+
+    /// Holds back the screen updates of every overlay until the guard is dropped,
+    /// so that a reshape, its redraw and its placement appear together. While any
+    /// overlay is on screen, releasing the hold waits for a display refresh (8 to
+    /// 9 ms at 144 Hz in `examples/border.rs`), so hold once for many changes.
+    pub fn hold_updates(&self) -> UpdateHold {
+        // SAFETY: plain call on our own connection.
+        unsafe { SLSDisableUpdate(self.cid) };
+        UpdateHold(self.cid)
+    }
+}
+
+impl Drop for Overlays {
+    fn drop(&mut self) {
+        // SAFETY: our own connection; its windows go with it.
+        unsafe { SLSReleaseConnection(self.cid) };
+    }
+}
+
+/// See [`Overlays::hold_updates`].
+pub struct UpdateHold(ConnectionId);
+
+impl Drop for UpdateHold {
+    fn drop(&mut self) {
+        // SAFETY: matches the `SLSDisableUpdate` of `hold_updates`.
+        unsafe { SLSReenableUpdate(self.0) };
+    }
+}
+
+/// One overlay window.
+pub struct Overlay {
+    cid: ConnectionId,
+    wid: u32,
+    context: CFRetained<CGContext>,
+    frame: CGRect,
+}
+
+/// A solid ring: a rounded rectangle stroked along its edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ring {
+    /// The rectangle the stroke is centred on, in the overlay's own points.
+    pub rect: CGRect,
+    /// The horizontal and vertical radii of its corners.
+    pub radius: CGSize,
+    pub width: f64,
+    /// Red, green, blue and alpha, each 0..=1 (sRGB).
+    pub color: [f64; 4],
+}
+
+impl Overlay {
+    pub fn id(&self) -> u32 {
+        self.wid
+    }
+
+    /// Where the overlay is, as last set here (global top-left points).
+    pub fn frame(&self) -> CGRect {
+        self.frame
+    }
+
+    /// Moves and resizes the overlay. Its pixels are undefined, and what it shows
+    /// stays frozen, until it is drawn again (as JankyBorders does).
+    pub fn reshape(&mut self, frame: CGRect) -> bool {
+        let Some(region) = Region::new(CGRect::new(CGPoint::ZERO, frame.size)) else {
+            return false;
+        };
+        // SAFETY: our own window; the region outlives the call. `paint` thaws it.
+        let ok = unsafe {
+            SLSWindowFreezeWithOptions(self.cid, self.wid, std::ptr::null());
+            SLSSetWindowShape(
+                self.cid,
+                self.wid,
+                frame.origin.x as f32,
+                frame.origin.y as f32,
+                region.0,
+            )
+        } == 0;
+        if ok {
+            self.frame = frame;
+        }
+        ok
+    }
+
+    /// Clears the overlay and draws `ring`.
+    pub fn draw(&self, ring: Ring) {
+        let all = CGRect::new(CGPoint::ZERO, self.frame.size);
+        self.paint(ring, &[all], None);
+    }
+
+    /// Draws `ring` over `last`, the ring drawn last, from which it differs only in
+    /// colour and corners: clears and flushes only the band the two cover, which
+    /// costs far less than [`Overlay::draw`] on a large overlay.
+    pub fn redraw(&self, ring: Ring, last: Ring) {
+        let band = band(ring, ring.radius.height.max(last.radius.height));
+        let region = Region::of(&band);
+        self.paint(ring, &band, region.as_ref());
+    }
+
+    fn paint(&self, ring: Ring, clear: &[CGRect], dirty: Option<&Region>) {
+        let c = Some(&*self.context);
+        CGContext::save_g_state(c);
+        for r in clear {
+            CGContext::clear_rect(c, *r);
+        }
+        let [r, g, b, a] = ring.color;
+        CGContext::set_rgb_stroke_color(c, r, g, b, a);
+        CGContext::set_line_width(c, ring.width);
+        let size = ring.rect.size;
+        let rx = ring.radius.width.clamp(0.0, size.width / 2.0);
+        let ry = ring.radius.height.clamp(0.0, size.height / 2.0);
+        // SAFETY: a valid rectangle and radii within half its sides.
+        let path = unsafe { CGPath::with_rounded_rect(ring.rect, rx, ry, std::ptr::null()) };
+        CGContext::add_path(c, Some(&path));
+        CGContext::stroke_path(c);
+        CGContext::flush(c);
+        CGContext::restore_g_state(c);
+        let dirty = dirty.map_or(std::ptr::null(), |d| d.0);
+        // SAFETY: our own window; NULL flushes all of it. Thawing a window that is not
+        // frozen does nothing.
+        unsafe {
+            SLSFlushWindowContentRegion(self.cid, self.wid, dirty);
+            SLSWindowThaw(self.cid, self.wid);
+        }
+    }
+}
+
+/// Four rectangles that cover every pixel `ring` touches, and those of a ring like it
+/// with corners `radius` tall: strips along its edges, the top and bottom ones as deep
+/// as the corners.
+fn band(ring: Ring, radius: f64) -> [CGRect; 4] {
+    // A pixel of slack for antialiasing.
+    let half = ring.width / 2.0 + 1.0;
+    let deep = radius + half;
+    let r = ring.rect;
+    let (x0, y0) = (r.origin.x - half, r.origin.y - half);
+    let (w, h) = (r.size.width + 2.0 * half, r.size.height + 2.0 * half);
+    let side_h = (h - 2.0 * (deep + half)).max(0.0);
+    [
+        CGRect::new(CGPoint::new(x0, y0), CGSize::new(w, deep + half)),
+        CGRect::new(
+            CGPoint::new(x0, y0 + h - deep - half),
+            CGSize::new(w, deep + half),
+        ),
+        CGRect::new(
+            CGPoint::new(x0, y0 + deep + half),
+            CGSize::new(2.0 * half, side_h),
+        ),
+        CGRect::new(
+            CGPoint::new(x0 + w - 2.0 * half, y0 + deep + half),
+            CGSize::new(2.0 * half, side_h),
+        ),
+    ]
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        // SAFETY: our own window (an error if the connection is already gone).
+        unsafe { SLSReleaseWindow(self.cid, self.wid) };
+    }
+}
+
+/// Where [`Transaction::order`] puts a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Above = 1,
+    Below = -1,
+    Out = 0,
+}
+
+/// Changes to overlays that WindowServer applies together on commit.
+pub struct Transaction(CFRetained<CFType>);
+
+impl Transaction {
+    /// Orders `wid` right above or below `relative` (0: all windows of its level),
+    /// or out.
+    pub fn order(&self, wid: u32, order: Order, relative: u32) {
+        // SAFETY: a live transaction.
+        unsafe { SLSTransactionOrderWindow(&self.0, wid, order as i32, relative) };
+    }
+
+    pub fn set_level(&self, wid: u32, level: i32) {
+        // SAFETY: a live transaction.
+        unsafe { SLSTransactionSetWindowLevel(&self.0, wid, level) };
+    }
+
+    pub fn move_to(&self, wid: u32, origin: CGPoint) {
+        // SAFETY: a live transaction.
+        unsafe { SLSTransactionMoveWindowWithGroup(&self.0, wid, origin) };
+    }
+
+    /// The transform of a window shown at its own frame `frame`.
+    pub fn reset_transform(&self, wid: u32, frame: CGRect) {
+        let t = CGAffineTransform {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 1.0,
+            tx: -frame.origin.x,
+            ty: -frame.origin.y,
+        };
+        // SAFETY: a live transaction.
+        unsafe { SLSTransactionSetWindowTransform(&self.0, wid, 0, 0, t) };
+    }
+
+    pub fn commit(self) {
+        // SAFETY: a live transaction; asynchronous commit.
+        unsafe { SLSTransactionCommit(&self.0, 0) };
+    }
+}
+
+/// A size grown by `by` on every side.
+pub fn outset(r: CGRect, by: f64) -> CGRect {
+    CGRect::new(
+        CGPoint::new(r.origin.x - by, r.origin.y - by),
+        CGSize::new(r.size.width + 2.0 * by, r.size.height + 2.0 * by),
+    )
+}

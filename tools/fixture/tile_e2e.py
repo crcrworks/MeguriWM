@@ -14,8 +14,16 @@ move, which it checks on its own: the frames of every other window (read through
 No window is focused unless --focus is given (focusing activates the fixture, which
 takes focus from the app you are using).
 
+Tiles keep their border inside their share of the layout. After each step, every
+fixture window on screen must have exactly one border window of meguriwm's around
+it (its frame grown by the border width), stacked right above it; while a window
+moves, a border window must be shown around its look; once meguriwm exits, its border
+windows must be gone. Other windows are read for their ids and owners only.
+--no-borders runs without borders (and checks there are none).
+
 Needs the Dock bridge of this build: `meguriwm dock inject`.
-Usage: tools/fixture/tile_e2e.py [--step-ms N] [--no-animations] [--focus] [--log PATH]
+Usage: tools/fixture/tile_e2e.py [--step-ms N] [--no-animations] [--no-borders] [--focus]
+                                 [--log PATH]
 Build first: cargo build && tools/fixture/build.sh
 """
 
@@ -34,9 +42,11 @@ ROOT = Path(__file__).resolve().parents[2]
 MEGURIWM = ROOT / "target/debug/meguriwm"
 FIXTURE = ROOT / "target/fixture/MeguriFixture.app/Contents/MacOS/MeguriFixture"
 BUNDLE = "dev.meguri.fixture"
-# The layout rectangle, and gaps as in meguri_core::Gaps::default().
+# The layout rectangle, gaps as in meguri_core::Gaps::default(), and the border width
+# of meguri_core::Style::default().
 AREA_W, AREA_H, MARGIN = 700, 500, 20
 OUTER, INNER = 8, 8
+BORDER = 1
 # Time for a placement to land and the fixture to report it.
 SETTLE_S = 0.6
 # Animations take 800 ms from the send; time after SETTLE_S for them to end.
@@ -54,6 +64,19 @@ SKY.SLSGetWindowTransform.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.POIN
 SKY.SLSGetWindowTransform.restype = ctypes.c_int
 SKY.SLSGetWindowBounds.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(ctypes.c_double * 4)]
 SKY.SLSGetWindowBounds.restype = ctypes.c_int
+SKY.SLSGetWindowOwner.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(ctypes.c_int)]
+SKY.SLSGetWindowOwner.restype = ctypes.c_int
+SKY.SLSConnectionGetPID.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+SKY.SLSConnectionGetPID.restype = ctypes.c_int
+CF = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+CF.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+CF.CFArrayGetCount.restype = ctypes.c_long
+CF.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
+CF.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+CF.CFRelease.argtypes = [ctypes.c_void_p]
+CG = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+CG.CGWindowListCreate.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+CG.CGWindowListCreate.restype = ctypes.c_void_p
 
 
 def transform(wid):
@@ -81,6 +104,41 @@ def shown_elsewhere(wid):
     if before is None or t is None or before != after:
         return False
     return not natural(t, before)
+
+
+def on_screen():
+    """Ids of the windows on screen, front to back (ids only)."""
+    array = CG.CGWindowListCreate(1, 0)  # kCGWindowListOptionOnScreenOnly
+    if not array:
+        return []
+    ids = [CF.CFArrayGetValueAtIndex(array, i) or 0 for i in range(CF.CFArrayGetCount(array))]
+    CF.CFRelease(array)
+    return ids
+
+
+def owner(wid):
+    """The pid of the process whose connection owns `wid`, or None."""
+    cid, pid = ctypes.c_int(), ctypes.c_int()
+    if SKY.SLSGetWindowOwner(SKY.SLSMainConnectionID(), wid, ctypes.byref(cid)):
+        return None
+    if SKY.SLSConnectionGetPID(cid, ctypes.byref(pid)):
+        return None
+    return pid.value
+
+
+def shrink(rect, by=BORDER):
+    x, y, w, h = rect
+    return (x + by, y + by, w - 2 * by, h - 2 * by)
+
+
+def look(wid):
+    """Where `wid` is shown and the size of its buffer: its bounds mapped through
+    its transform, as (x, y, w, h) and (w, h); or None."""
+    b, t = bounds(wid), transform(wid)
+    if b is None or t is None or t[0] <= 0 or t[3] <= 0:
+        return None
+    a, _, _, d, tx, ty = t
+    return (-tx / a, -ty / d, b[2] / a, b[3] / d), (b[2], b[3])
 
 
 def natural(t, frame):
@@ -192,7 +250,7 @@ class Fixture:
         return found
 
     def wid_alive(self):
-        gone = set(re.findall(r" destroy (\w)$", "\n".join(self.out.lines)))
+        gone = set(re.findall(r" destroy (\w)$", "\n".join(self.out.lines), re.M))
         return {n: w for n, w in self.wid.items() if n not in gone}
 
 
@@ -204,6 +262,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--step-ms", type=int, default=1500)
     parser.add_argument("--no-animations", action="store_true", help="run meguriwm without them")
+    parser.add_argument("--no-borders", action="store_true", help="run meguriwm without them")
     parser.add_argument("--focus", action="store_true", help="also check focus commands")
     parser.add_argument("--log", type=Path)
     args = parser.parse_args()
@@ -218,11 +277,16 @@ def main():
     inset = (area[0] + OUTER, area[1] + OUTER, area[2] - 2 * OUTER, area[3] - 2 * OUTER)
     left, right = split(inset)
     top_right, bottom_right = split(right)
+    # What the tiles get: their share less the border.
+    border = 0 if args.no_borders else BORDER
+    inset, left, right, top_right, bottom_right = (
+        shrink(r, border) for r in (inset, left, right, top_right, bottom_right))
 
     wm = subprocess.Popen(
         [MEGURIWM, "run", "--manage", BUNDLE, "--area", ",".join(map(str, area)),
          "--no-keys", "--commands-stdin", "--redact"]
-        + (["--no-animations"] if args.no_animations else []),
+        + (["--no-animations"] if args.no_animations else [])
+        + (["--no-borders"] if args.no_borders else []),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -241,6 +305,77 @@ def main():
     # Steps that move a tile, and the steps where a window was seen shown away from
     # its bounds (on its way).
     moving, away = [], []
+    # Every border window of meguriwm seen.
+    overlays = set()
+    # Per step and moving window: samples of its border while it was shown elsewhere,
+    # by what they found (see `follow`).
+    following = {}
+    mine = []
+
+    def follow(name, n):
+        """Samples the border of fixture window `n` once while it is shown elsewhere:
+        a border window of meguriwm must be shown around its look. Counts the samples
+        where the window's buffer had another size than the border was drawn for: the
+        app resized it on the way, and meguriwm draws the ring's corners for that size
+        (which only the eye can check). Reads only."""
+        wid = fx.wid[n]
+        t = transform(wid)
+        seen = look(wid)
+        if seen is None or natural(t, bounds(wid)):
+            return False
+        (sx, sy, sw, sh), size = seen
+        found = None
+        for refresh in (False, True):
+            if refresh:
+                mine[:] = [w for w in on_screen() if owner(w) == wm.pid]
+                overlays.update(mine)
+            for o in mine:
+                got = look(o)
+                if got is None:
+                    continue
+                (ox, oy, ow, oh), (bw, bh) = got
+                # The window it frames: the border reaches BORDER of its own points out.
+                fx_, fy = ox + BORDER * ow / bw, oy + BORDER * oh / bh
+                fw, fh = ow * (bw - 2 * BORDER) / bw, oh * (bh - 2 * BORDER) / bh
+                if max(abs(fx_ - sx), abs(fy - sy), abs(fw - sw), abs(fh - sh)) <= 1:
+                    found = (bw - 2 * BORDER, bh - 2 * BORDER)
+                    break
+            if found:
+                break
+        # A frame landing between the reads compares two frames: skip the sample.
+        if transform(wid) != t:
+            return True
+        kind = ("missing" if found is None
+                else "around" if max(abs(found[0] - size[0]), abs(found[1] - size[1])) <= 0.5
+                else "around, resized")
+        counts = following.setdefault((name, n), {})
+        counts[kind] = counts.get(kind, 0) + 1
+        return True
+
+    def borders(name, shown):
+        """Within 0.5 s: each fixture window named in `shown` has one border window of
+        meguriwm around it, right above it on screen, and meguriwm shows no other."""
+        deadline = time.monotonic() + 0.5
+        while True:
+            order = on_screen()
+            mine = [w for w in order if owner(w) == wm.pid]
+            overlays.update(mine)
+            problems = []
+            for n in shown:
+                wid = fx.wid[n]
+                frame = bounds(wid)
+                around = [o for o in mine
+                          if frame and same(bounds(o), shrink(frame, -border))]
+                if len(around) != 1:
+                    problems.append(f"{n}: {len(around)} borders around {frame}")
+                elif wid not in order or order.index(around[0]) != order.index(wid) - 1:
+                    problems.append(f"{n}: border not right above it")
+            if len(mine) != len(shown):
+                problems.append(f"{len(mine)} border windows on screen for {len(shown)} windows")
+            if not problems or time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
+        check(f"{name}: borders", not problems, "; ".join(problems))
 
     def layout(name, expected, moves=True):
         """After SETTLE_S, every named window is at its expected frame (None: any).
@@ -250,8 +385,14 @@ def main():
         if moves:
             moving.append(name)
         end = time.monotonic() + SETTLE_S
+        sample = not args.no_borders and not args.no_animations
         while time.monotonic() < end:
-            if any(want is not None and shown_elsewhere(fx.wid[n]) for n, want in expected.items()):
+            if sample:
+                seen = [follow(name, n) for n, want in expected.items() if want is not None]
+                if any(seen) and name not in away:
+                    away.append(name)
+            elif any(want is not None and shown_elsewhere(fx.wid[n])
+                     for n, want in expected.items()):
                 away.append(name)
                 time.sleep(max(0, end - time.monotonic()))
                 break
@@ -272,10 +413,14 @@ def main():
             time.sleep(0.02)
         check(f"{name}: shown at their own frames", not off,
               "; ".join(f"{n} {transform(fx.wid[n])}" for n in off))
+        bordered = [] if args.no_borders else [n for n in fx.wid_alive() if n not in hidden]
+        borders(name, bordered)
         return got
 
     fx = None
     teardown = None
+    # Fixture windows not on screen (minimized).
+    hidden = set()
     try:
         if not out.wait_for(r"^synced after", 15):
             sys.exit("run did not sync within 15 s: " + " | ".join(err.lines))
@@ -295,8 +440,10 @@ def main():
         m = fx.out.wait_for(r" create F wid=\d+ (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+)$", 1)
         f_frame = tuple(float(m[i]) for i in range(1, 5)) if m else None
         fx.step("minimize B", step_timeout)
+        hidden.add("B")
         layout("minimized window leaves the layout", {"A": left, "C": right})
         fx.step("restore B", step_timeout)
+        hidden.discard("B")
         # B comes back next to the window inserted last (nothing is focused).
         layout("restored window rejoins", {"A": left, "C": top_right, "B": bottom_right})
         fx.step("destroy C", step_timeout)
@@ -343,6 +490,17 @@ def main():
             out.wait_for(r"app- \d+ MeguriFixture", 3)
         wm.terminate()
         wm.wait(timeout=5)
+
+    # meguriwm's border windows went with it.
+    left_over = sorted(o for o in overlays if bounds(o) is not None and owner(o) == wm.pid)
+    check("border windows are gone once meguriwm exits", not left_over, f"wids {left_over}")
+    if not args.no_borders:
+        check("border windows were seen", overlays)
+    if following:
+        # The bridge shows a border with its window in the same transaction.
+        worst = {k: c for k, c in following.items() if c.get("missing", 0) > 2}
+        check("moving borders stay around their windows",
+              not worst, "; ".join(f"{s} {n}: {c}" for (s, n), c in worst.items()))
 
     # Every other window, read again after meguriwm and the fixture are gone.
     others_after = window_frames(debug_windows())
@@ -414,6 +572,16 @@ def main():
         print(summary("animation run (first motion to last reset)", [float(a[5]) for a in anims]))
         print(summary("slowest frame round trip per run", [float(a[4]) for a in anims]))
         print(f"steps where a window was seen on its way: {len(away)} of {len(moving)} moving")
+    if following:
+        totals = {}
+        for c in following.values():
+            for k, v in c.items():
+                totals[k] = totals.get(k, 0) + v
+        print("border samples while moving: "
+              + ", ".join(f"{k} {v}" for k, v in sorted(totals.items())))
+        for (step, n), c in following.items():
+            if c.get("missing"):
+                print(f"  {step} {n}: {c}")
     if layouts and max(layouts) > FRAME_BUDGET_MS:
         print(f"note: a layout pass exceeded the {FRAME_BUDGET_MS:.2f} ms frame budget")
     sys.exit(1 if failed else 0)

@@ -5,6 +5,7 @@
 //! Only windows of apps in the [`Scope`] are ever placed. During development the
 //! scope names a few apps explicitly, so MeguriWM cannot move anyone else's windows.
 
+use crate::border::outset;
 use crate::event::{AppInfo, Pid, SpaceId, WindowId};
 use crate::geometry::Rect;
 use crate::layout::{Direction, Dwindle, Gaps, neighbor};
@@ -34,6 +35,9 @@ impl Scope {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub gaps: Gaps,
+    /// Points kept around every tiled window for its border: a window's frame is
+    /// its share of the layout less this on every side ([`crate::border`]).
+    pub border: f64,
     /// Lay out only in this rectangle, on the display that contains its centre;
     /// windows on other displays are left alone. For development and tests, so a run
     /// stays in a corner of one screen.
@@ -236,7 +240,7 @@ impl Tiling {
                     self.targets.push(Target {
                         id,
                         pid: w.pid,
-                        frame,
+                        frame: outset(frame, -self.settings.border),
                     });
                 }
             }
@@ -375,6 +379,7 @@ mod tests {
             bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
             visible: VISIBLE,
             current_space: Some(SpaceId(7)),
+            scale: 1.0,
         }]));
         for (pid, bundle) in [(10, "dev.meguri.fixture"), (20, "com.example.other")] {
             world.apply(Event::AppLaunched {
@@ -415,12 +420,36 @@ mod tests {
             Settings {
                 gaps: GAPS,
                 area: None,
+                border: 0.0,
             },
         )
     }
 
     fn frames(t: &mut Tiling, world: &World) -> Vec<(u32, Rect)> {
         t.update(world).iter().map(|t| (t.id.0, t.frame)).collect()
+    }
+
+    #[test]
+    fn tiled_windows_keep_their_border_inside_their_share() {
+        let mut world = world();
+        let mut t = Tiling::new(
+            Scope::bundles(["dev.meguri.fixture".to_owned()]),
+            Settings {
+                gaps: GAPS,
+                border: 2.0,
+                area: None,
+            },
+        );
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        // Shares of 495 + 10 + 495; the borders' outer edges keep the gap.
+        assert_eq!(
+            frames(&mut t, &world),
+            [
+                (1, Rect::new(2.0, 32.0, 491.0, 596.0)),
+                (2, Rect::new(507.0, 32.0, 491.0, 596.0)),
+            ]
+        );
     }
 
     #[test]
@@ -462,6 +491,7 @@ mod tests {
             Settings {
                 gaps: GAPS,
                 area: Some(area),
+                border: 0.0,
             },
         );
         open(&mut world, 1, 10, STANDARD);
@@ -473,12 +503,14 @@ mod tests {
             bounds: Rect::new(2000.0, 0.0, 1000.0, 630.0),
             visible: Rect::new(2000.0, 30.0, 1000.0, 600.0),
             current_space: Some(SpaceId(8)),
+            scale: 1.0,
         }]));
         let mut t = Tiling::new(
             Scope::bundles(["dev.meguri.fixture".to_owned()]),
             Settings {
                 gaps: GAPS,
                 area: Some(area),
+                border: 0.0,
             },
         );
         launch_fixture(&mut world2);
@@ -544,12 +576,14 @@ mod tests {
                 bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
                 visible: visible(0.0),
                 current_space: Some(SpaceId(7)),
+                scale: 1.0,
             },
             Display {
                 id: DisplayId(2),
                 bounds: Rect::new(1000.0, 0.0, 1000.0, 630.0),
                 visible: visible(1000.0),
                 current_space: Some(SpaceId(7)),
+                scale: 1.0,
             },
         ]));
         launch_fixture(&mut world);
@@ -613,6 +647,7 @@ mod tests {
             Settings {
                 gaps: GAPS,
                 area: Some(Rect::new(0.0, 30.0, 500.0, 600.0)),
+                border: 0.0,
             },
         );
         open(&mut world, 1, 10, STANDARD);

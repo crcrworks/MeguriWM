@@ -1,0 +1,814 @@
+//! Borders around the windows of the apps in scope, as Hyprland draws them
+//! ([`meguri_core::border`]). Each window gets an overlay of this process
+//! ([`meguri_sys::overlay`]): a transparent window its frame grown by the width,
+//! holding the ring, on the window's Space, ordered right above it at its level.
+//! Clicks pass through it. Tiled and floating windows have one; windows that are
+//! minimized, hidden, in native fullscreen or off screen have theirs ordered out.
+//!
+//! The core keeps what each border should be ([`Borders`]) and a thread of its own
+//! draws and places them (the painter). Its WindowServer calls block for several
+//! milliseconds while WindowServer is busy, as when a window opens (making an
+//! overlay took up to 13 ms, reading a corner radius up to 7.5 ms, drawing up to
+//! 6.7 ms in `tools/fixture/tile_e2e.py`), and the core must not miss frames.
+//!
+//! At rest, an overlay follows its window's frame as WindowServer reports it: a
+//! move moves it, a resize reshapes it at its new origin, which also moves its
+//! transform, and redraws it; what it shows stays frozen until then. That trails the
+//! window by the round trip of the notice (a frame or two during a drag). While the
+//! placer shows a window elsewhere ([`crate::place`]), the bridge shows the overlay
+//! with it in the same transaction instead ([`Companions`]), and the overlay keeps
+//! the frame it had; its ring is then scaled as the window is.
+//!
+//! The app resizes its window on the way (the placer asks for the target frame as
+//! the motion starts), and from then on WindowServer scales the window from its new
+//! size and the overlay from its old one, so their corners would part. The painter
+//! then draws the ring's corners again for the window's new size, within the
+//! overlay's frame ([`meguri_core::border::ring`]): elliptical where the window is
+//! scaled unevenly, as the window's own corners are then. Only the pixels change,
+//! a frame or two after the resize. Reshaping an overlay or making one instead gives
+//! it new pixels, and WindowServer took up to 500 ms for that while apps resized
+//! their windows, holding back the painter and, at times, the app's resize itself
+//! (`tools/fixture/tile_e2e.py`).
+//!
+//! When the window is reset, the painter puts the overlay around the window's frame
+//! again ([`Companions::settle`]). The bridge's scaling is still on it then, so if
+//! that reshapes it, the painter holds back its screen updates until the overlay is
+//! placed: on screen, that waits for a display refresh (8 ms at 144 Hz, against
+//! 1.2 to 1.6 ms without, `examples/border.rs`), once for everything sent together.
+//!
+//! A change of focus fades the colours; an overlay is redrawn only when a component
+//! changes by a step of 8 bits. Large overlays are recoloured, and their corners
+//! redrawn, by redrawing only the band of the ring.
+
+use crate::{
+    core::Inbox,
+    place::{Companion, Companions},
+};
+use meguri_core::{
+    Color, Fade, Manage, Pid, Rect, Size, Style, WindowId, World,
+    border::{outset, ring},
+};
+use meguri_sys::{
+    overlay::{Order, Overlay, Overlays, Ring},
+    skylight::{self, ConnectionId},
+    thread::{Qos, set_current_qos},
+};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// The corner radius used when WindowServer does not give one (JankyBorders' 9).
+const FALLBACK_RADIUS: f64 = 9.0;
+/// Fractional frames from WindowServer count as the same within this.
+const EPSILON: f64 = 0.5;
+/// Overlays with more pixels than this are recoloured by their band only, which
+/// is cheaper there (a full redraw costs less below; `examples/border.rs`).
+const RECOLOR_PIXELS: f64 = 2.0e6;
+/// How long fades may stop before the core ticks them itself (the display link
+/// stops while its display sleeps).
+const TICK_SLACK: Duration = Duration::from_millis(50);
+
+/// What the painter does to the border of a window, in the order sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Op {
+    /// Makes the overlay around `frame` in `color`, ordered out, with the window's
+    /// corner radius. Answered with [`Reply::Made`] or [`Reply::Failed`].
+    Make {
+        id: WindowId,
+        frame: Rect,
+        scale: f64,
+        color: Color,
+    },
+    /// Orders it right above the window at `level`, first moving it to the window's
+    /// Space if `space`.
+    Raise {
+        id: WindowId,
+        level: i32,
+        space: bool,
+    },
+    Hide {
+        id: WindowId,
+    },
+    /// Puts it around `frame` at its own frame, whatever the bridge last showed it
+    /// as; redrawn in `color` if that or the size changed. With `settle`, answered
+    /// with [`Reply::Settled`] (also when there is no overlay).
+    Place {
+        id: WindowId,
+        frame: Rect,
+        color: Color,
+        settle: bool,
+    },
+    Recolor {
+        id: WindowId,
+        color: Color,
+    },
+    /// Draws its corners again for a window whose buffer is `window`, keeping its
+    /// frame: the bridge shows it scaled from that frame, and the window from
+    /// `window`.
+    Curve {
+        id: WindowId,
+        window: Size,
+    },
+    Release {
+        id: WindowId,
+    },
+}
+
+/// What the painter tells the core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reply {
+    Made {
+        id: WindowId,
+        window: u32,
+    },
+    Failed {
+        id: WindowId,
+    },
+    /// The overlay is back around its window ([`Op::Place`] with `settle`).
+    Settled {
+        id: WindowId,
+    },
+}
+
+/// The borders as the core wants them; the painter makes them so.
+pub struct Borders {
+    painter: Option<mpsc::Sender<Vec<Op>>>,
+    /// Ops of this pass, sent together.
+    ops: Vec<Op>,
+    style: Style,
+    borders: HashMap<WindowId, Border>,
+    /// Windows whose overlay could not be made; tried again once they come back.
+    failed: HashSet<WindowId>,
+    warned: bool,
+    /// When fades were last drawn.
+    last_tick: Instant,
+}
+
+struct Border {
+    /// The overlay, once the painter made it.
+    window: Option<u32>,
+    /// The window frame it was last put around.
+    around: Rect,
+    /// The window size its corners are drawn for: `around`'s, unless the window was
+    /// resized while the placer showed it elsewhere.
+    curved: Size,
+    scale: f64,
+    level: i32,
+    shown: bool,
+    fade: Fade,
+    /// The colour last sent.
+    sent: [u8; 4],
+}
+
+impl Borders {
+    /// Starts the painter, which answers through `inbox`. Fails if the thread or
+    /// its WindowServer connection cannot be had.
+    pub fn spawn(cid: ConnectionId, style: Style, inbox: Arc<Inbox>) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let width = style.width;
+        thread::Builder::new()
+            .name("meguri-borders".into())
+            .spawn(move || {
+                // Overlays stay on the thread that made them.
+                let Some(overlays) = Overlays::new() else {
+                    let _ = ready_tx.send(false);
+                    return;
+                };
+                let _ = ready_tx.send(true);
+                Painter {
+                    overlays,
+                    cid,
+                    width,
+                    painted: HashMap::new(),
+                    inbox,
+                }
+                .run(rx);
+            })?;
+        if !ready_rx.recv().unwrap_or(false) {
+            return Err(std::io::Error::other(
+                "no WindowServer connection for the border windows",
+            ));
+        }
+        Ok(Self {
+            painter: Some(tx),
+            ops: Vec::new(),
+            style,
+            borders: HashMap::new(),
+            failed: HashSet::new(),
+            warned: false,
+            last_tick: Instant::now(),
+        })
+    }
+
+    /// Changes colours at once from now on (no frame clock).
+    pub fn stop_fading(&mut self) {
+        self.style.fade.duration = Duration::ZERO;
+    }
+
+    /// Brings the borders in line with the world. `in_scope` tells the apps whose
+    /// windows have one; `away` the windows the placer shows elsewhere, whose
+    /// border must not follow their frame; `restack` the windows that were
+    /// reordered, shown again or moved to another Space, whose border is put back
+    /// above them.
+    pub fn update(
+        &mut self,
+        world: &World,
+        in_scope: impl Fn(Pid) -> bool,
+        away: impl Fn(WindowId) -> bool,
+        restack: &[WindowId],
+        now: Instant,
+    ) {
+        let ops = &mut self.ops;
+        self.borders.retain(|&id, _| {
+            let alive = world.window(id).is_some();
+            if !alive {
+                ops.push(Op::Release { id });
+            }
+            alive
+        });
+        self.failed.retain(|id| world.window(*id).is_some());
+        let focused = world.focused_window();
+        for w in world.windows() {
+            let id = w.id;
+            let wanted = in_scope(w.pid)
+                && matches!(world.manage(id), Some(Manage::Tile | Manage::Float(_)));
+            if !wanted {
+                self.failed.remove(&id);
+                if let Some(b) = self.borders.get_mut(&id)
+                    && b.shown
+                {
+                    self.ops.push(Op::Hide { id });
+                    b.shown = false;
+                }
+                continue;
+            }
+            let goal = if focused == Some(id) {
+                self.style.active
+            } else {
+                self.style.inactive
+            };
+            let scale = scale_at(world, w.frame);
+            let away = away(id);
+            // A window that moved to a display of another scale gets a new overlay.
+            if !away && self.borders.get(&id).is_some_and(|b| b.scale != scale) {
+                self.borders.remove(&id);
+                self.ops.push(Op::Release { id });
+            }
+            if !self.borders.contains_key(&id) {
+                if self.failed.contains(&id) {
+                    continue;
+                }
+                // Like a new Hyprland border, it fades in from transparent.
+                let fade = Fade::new(Color::TRANSPARENT, goal, now);
+                let color = fade.at(&self.style.fade, now);
+                self.ops.push(Op::Make {
+                    id,
+                    frame: w.frame,
+                    scale,
+                    color,
+                });
+                self.borders.insert(
+                    id,
+                    Border {
+                        window: None,
+                        around: w.frame,
+                        curved: w.frame.size,
+                        scale,
+                        level: 0,
+                        shown: false,
+                        fade,
+                        sent: color.quantized(),
+                    },
+                );
+            }
+            let Some(b) = self.borders.get_mut(&id) else {
+                continue;
+            };
+            b.fade.set(&self.style.fade, goal, now);
+            if !away && !b.around.approx_eq(&w.frame, EPSILON) {
+                b.around = w.frame;
+                b.curved = w.frame.size;
+                let color = b.fade.at(&self.style.fade, now);
+                b.sent = color.quantized();
+                self.ops.push(Op::Place {
+                    id,
+                    frame: w.frame,
+                    color,
+                    settle: false,
+                });
+            }
+            if away && !b.curved.approx_eq(&w.frame.size, EPSILON) {
+                b.curved = w.frame.size;
+                self.ops.push(Op::Curve {
+                    id,
+                    window: w.frame.size,
+                });
+            }
+            let restacked = restack.contains(&id);
+            if !b.shown || b.level != w.level || restacked {
+                // A new overlay is on the current Space, which need not be the
+                // window's; a window can also change Spaces.
+                self.ops.push(Op::Raise {
+                    id,
+                    level: w.level,
+                    space: !b.shown || restacked,
+                });
+                b.shown = true;
+                b.level = w.level;
+            }
+        }
+        self.tick(now);
+    }
+
+    /// Recolours the fades at `now`, and sends what this pass asked for.
+    pub fn tick(&mut self, now: Instant) {
+        for (&id, b) in &mut self.borders {
+            let color = b.fade.at(&self.style.fade, now);
+            let q = color.quantized();
+            if q != b.sent {
+                b.sent = q;
+                self.ops.push(Op::Recolor { id, color });
+            }
+        }
+        self.last_tick = now;
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if self.ops.is_empty() {
+            return;
+        }
+        let ops = std::mem::take(&mut self.ops);
+        if let Some(painter) = &self.painter
+            && painter.send(ops).is_err()
+        {
+            eprintln!(
+                "meguriwm: the border thread is gone; borders no longer follow their windows"
+            );
+            self.painter = None;
+        }
+    }
+
+    /// Takes an answer of the painter (other than [`Reply::Settled`], which is
+    /// the placer's).
+    pub fn answer(&mut self, reply: Reply) {
+        match reply {
+            Reply::Made { id, window } => {
+                // A border released meanwhile is already gone on the painter too.
+                if let Some(b) = self.borders.get_mut(&id) {
+                    b.window = Some(window);
+                }
+            }
+            Reply::Failed { id } => {
+                self.borders.remove(&id);
+                self.failed.insert(id);
+                if !std::mem::replace(&mut self.warned, true) {
+                    eprintln!("meguriwm: could not create a border window; some windows have none");
+                }
+            }
+            Reply::Settled { .. } => {}
+        }
+    }
+
+    /// Whether a colour is still on its way: frames are owed.
+    pub fn fading(&self) -> bool {
+        self.borders
+            .values()
+            .any(|b| b.sent != b.fade.goal().quantized())
+    }
+
+    /// When fades are owed without the display link.
+    pub fn tick_deadline(&self) -> Option<Instant> {
+        self.fading().then(|| self.last_tick + TICK_SLACK)
+    }
+}
+
+impl Companions for Borders {
+    fn companion(&self, id: WindowId) -> Option<Companion> {
+        let b = self.borders.get(&id).filter(|b| b.shown)?;
+        let window = b.window?;
+        (b.around.size.width > 0.0 && b.around.size.height > 0.0).then_some(Companion {
+            window,
+            drawn: b.around.size,
+            by: self.style.width,
+        })
+    }
+
+    fn settle(&mut self, id: WindowId, frame: Rect) -> bool {
+        let Some(b) = self.borders.get_mut(&id) else {
+            return false;
+        };
+        b.around = frame;
+        b.curved = frame.size;
+        let color = b.fade.at(&self.style.fade, Instant::now());
+        b.sent = color.quantized();
+        self.ops.push(Op::Place {
+            id,
+            frame,
+            color,
+            settle: true,
+        });
+        true
+    }
+}
+
+/// The scale of the display that holds the centre of `frame` (the first display's
+/// if none does).
+fn scale_at(world: &World, frame: Rect) -> f64 {
+    let displays = world.displays();
+    displays
+        .iter()
+        .find(|d| d.bounds.contains(frame.center()))
+        .or(displays.first())
+        .map_or(1.0, |d| d.scale)
+}
+
+/// The border thread: makes, draws and places the overlays.
+struct Painter {
+    overlays: Overlays,
+    /// The connection windows are read with.
+    cid: ConnectionId,
+    width: f64,
+    painted: HashMap<WindowId, Painted>,
+    inbox: Arc<Inbox>,
+}
+
+struct Painted {
+    overlay: Overlay,
+    /// The window frame it is shaped for.
+    around: Rect,
+    /// The window size its corners are drawn for.
+    curved: Size,
+    radius: f64,
+    scale: f64,
+    /// The colour drawn.
+    color: Color,
+}
+
+impl Painter {
+    fn run(mut self, rx: mpsc::Receiver<Vec<Op>>) {
+        // Borders move along with the windows the core animates.
+        set_current_qos(Qos::UserInteractive);
+        let mut ops = Vec::new();
+        while let Ok(first) = rx.recv() {
+            ops.clear();
+            ops.extend(first);
+            ops.extend(rx.try_iter().flatten());
+            let reshapes_shown = ops.iter().any(|op| match op {
+                Op::Place {
+                    id,
+                    frame,
+                    settle: true,
+                    ..
+                } => self
+                    .painted
+                    .get(id)
+                    .is_some_and(|p| !p.around.size.approx_eq(&frame.size, EPSILON)),
+                _ => false,
+            });
+            let _hold = reshapes_shown.then(|| self.overlays.hold_updates());
+            for (i, op) in ops.iter().enumerate() {
+                if !superseded(op, &ops[i + 1..]) {
+                    self.apply(*op);
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, op: Op) {
+        match op {
+            Op::Make {
+                id,
+                frame,
+                scale,
+                color,
+            } => {
+                let made = self
+                    .overlays
+                    .create(cg(outset(frame, self.width)), scale)
+                    .map(|overlay| Painted {
+                        overlay,
+                        around: frame,
+                        curved: frame.size,
+                        radius: skylight::corner_radius(self.cid, id.0).unwrap_or(FALLBACK_RADIUS),
+                        scale,
+                        color,
+                    });
+                let reply = match made {
+                    Some(p) => {
+                        p.overlay.draw(p.ring(self.width));
+                        let window = p.overlay.id();
+                        self.painted.insert(id, p);
+                        Reply::Made { id, window }
+                    }
+                    None => Reply::Failed { id },
+                };
+                self.inbox.border(reply);
+            }
+            Op::Raise { id, level, space } => {
+                let Some(p) = self.painted.get(&id) else {
+                    return;
+                };
+                if space && let Some(&s) = skylight::window_spaces(self.cid, id.0).first() {
+                    self.overlays.move_to_space(p.overlay.id(), s);
+                }
+                if let Some(tx) = self.overlays.transaction() {
+                    tx.set_level(p.overlay.id(), level);
+                    tx.order(p.overlay.id(), Order::Above, id.0);
+                    tx.commit();
+                }
+            }
+            Op::Hide { id } => {
+                if let Some(p) = self.painted.get(&id)
+                    && let Some(tx) = self.overlays.transaction()
+                {
+                    tx.order(p.overlay.id(), Order::Out, 0);
+                    tx.commit();
+                }
+            }
+            Op::Place {
+                id,
+                frame,
+                color,
+                settle,
+            } => {
+                if let Some(p) = self.painted.get_mut(&id) {
+                    place(&self.overlays, p, self.width, frame, color);
+                }
+                if settle {
+                    self.inbox.border(Reply::Settled { id });
+                }
+            }
+            Op::Recolor { id, color } => {
+                if let Some(p) = self.painted.get_mut(&id) {
+                    p.redraw(self.width, color, p.curved);
+                }
+            }
+            Op::Curve { id, window } => {
+                if let Some(p) = self.painted.get_mut(&id) {
+                    p.redraw(self.width, p.color, window);
+                }
+            }
+            Op::Release { id } => {
+                self.painted.remove(&id);
+            }
+        }
+    }
+}
+
+impl Painted {
+    /// The ring as it is to be drawn.
+    fn ring(&self, width: f64) -> Ring {
+        let (rect, radius) = ring(self.around.size, width, self.radius, self.curved);
+        Ring {
+            rect: cg(rect),
+            radius: CGSize::new(radius.width, radius.height),
+            width,
+            color: self.color.components(),
+        }
+    }
+
+    /// Draws the ring again in `color` with its corners for a window whose buffer is
+    /// `window`, if either changed.
+    fn redraw(&mut self, width: f64, color: Color, window: Size) {
+        if color.quantized() == self.color.quantized() && window.approx_eq(&self.curved, EPSILON) {
+            return;
+        }
+        let last = self.ring(width);
+        self.color = color;
+        self.curved = window;
+        let ring = self.ring(width);
+        let size = self.overlay.frame().size;
+        if size.width * size.height * self.scale * self.scale > RECOLOR_PIXELS {
+            self.overlay.redraw(ring, last);
+        } else {
+            self.overlay.draw(ring);
+        }
+    }
+}
+
+/// Whether `op` draws what an op of `later` draws over: the painter fell behind, and
+/// skips it. A recolour is drawn over by a later recolour or placement of the same
+/// border; corners, by later corners or a placement (which draws its own).
+fn superseded(op: &Op, later: &[Op]) -> bool {
+    match op {
+        Op::Recolor { id, .. } => later
+            .iter()
+            .any(|l| matches!(l, Op::Recolor { id: l, .. } | Op::Place { id: l, .. } if l == id)),
+        Op::Curve { id, .. } => later
+            .iter()
+            .any(|l| matches!(l, Op::Curve { id: l, .. } | Op::Place { id: l, .. } if l == id)),
+        _ => false,
+    }
+}
+
+/// Puts the overlay around `frame`, reshaped and redrawn if the size changed, and
+/// shown at its own frame.
+fn place(overlays: &Overlays, p: &mut Painted, width: f64, frame: Rect, color: Color) {
+    let to = cg(outset(frame, width));
+    if !p.around.size.approx_eq(&frame.size, EPSILON) {
+        if !p.overlay.reshape(to) {
+            return;
+        }
+        p.around = frame;
+        p.curved = frame.size;
+        p.color = color;
+        p.overlay.draw(p.ring(width));
+    } else {
+        p.around = frame;
+        p.redraw(width, color, frame.size);
+    }
+    if let Some(tx) = overlays.transaction() {
+        tx.move_to(p.overlay.id(), to.origin);
+        tx.reset_transform(p.overlay.id(), to);
+        tx.commit();
+    }
+}
+
+fn cg(r: Rect) -> CGRect {
+    CGRect::new(
+        CGPoint::new(r.origin.x, r.origin.y),
+        CGSize::new(r.size.width, r.size.height),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meguri_core::{
+        ActivationPolicy, AppInfo, Display, DisplayId, Event, ServerWindow, SpaceId, WindowTags,
+    };
+
+    const ID: WindowId = WindowId(7);
+    const PID: Pid = Pid(10);
+    const OLD: Rect = Rect::new(0.0, 30.0, 600.0, 400.0);
+    /// Where the window is headed: the app resizes it as the motion starts.
+    const NEW: Rect = Rect::new(300.0, 30.0, 300.0, 400.0);
+
+    fn world() -> World {
+        let mut world = World::new();
+        world.apply(Event::DisplaysChanged(vec![Display {
+            id: DisplayId(1),
+            bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
+            visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
+            current_space: Some(SpaceId(3)),
+            scale: 2.0,
+        }]));
+        world.apply(Event::AppLaunched {
+            app: AppInfo {
+                pid: PID,
+                bundle_id: Some("dev.meguri.fixture".into()),
+                name: "fixture".into(),
+                policy: ActivationPolicy::Regular,
+                hidden: false,
+            },
+            initial: true,
+        });
+        world.apply(Event::InitialAppsListed);
+        at(&mut world, OLD);
+        world
+    }
+
+    /// WindowServer reports the window at `frame`.
+    fn at(world: &mut World, frame: Rect) {
+        world.apply(Event::ServerWindows {
+            windows: vec![ServerWindow {
+                id: ID,
+                pid: PID,
+                bounds: frame,
+                level: 0,
+                alpha: 1.0,
+                parent: None,
+                tags: WindowTags(WindowTags::DOCUMENT | WindowTags::TILE_CAPABLE),
+                on_screen: true,
+                title: None,
+            }],
+            titles: false,
+        });
+    }
+
+    /// Borders whose painter is the receiver, without fades.
+    fn borders() -> (Borders, mpsc::Receiver<Vec<Op>>) {
+        let (tx, rx) = mpsc::channel();
+        let mut borders = Borders {
+            painter: Some(tx),
+            ops: Vec::new(),
+            style: Style::default(),
+            borders: HashMap::new(),
+            failed: HashSet::new(),
+            warned: false,
+            last_tick: Instant::now(),
+        };
+        borders.stop_fading();
+        (borders, rx)
+    }
+
+    /// What one pass sends, with the window shown elsewhere or not.
+    fn pass(b: &mut Borders, rx: &mpsc::Receiver<Vec<Op>>, world: &World, away: bool) -> Vec<Op> {
+        b.update(world, |_| true, |_| away, &[], Instant::now());
+        rx.try_iter().flatten().collect()
+    }
+
+    fn curves(ops: &[Op]) -> Vec<Size> {
+        ops.iter()
+            .filter_map(|op| match op {
+                Op::Curve { window, .. } => Some(*window),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn places(ops: &[Op]) -> Vec<(Rect, bool)> {
+        ops.iter()
+            .filter_map(|op| match op {
+                Op::Place { frame, settle, .. } => Some((*frame, *settle)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_window_resized_on_its_way_gets_its_corners_drawn_for_its_new_size() {
+        let mut world = world();
+        let (mut b, rx) = borders();
+        let made = pass(&mut b, &rx, &world, false);
+        assert!(matches!(made[0], Op::Make { frame: OLD, .. }));
+        b.answer(Reply::Made {
+            id: ID,
+            window: 100,
+        });
+
+        // The motion starts: the border keeps its frame, scaled with the window.
+        assert!(pass(&mut b, &rx, &world, true).is_empty());
+        let shown = b.companion(ID).expect("shown with the window");
+        assert_eq!(shown.drawn, OLD.size);
+
+        // The app resized the window: only the corners are drawn again, once.
+        at(&mut world, NEW);
+        let ops = pass(&mut b, &rx, &world, true);
+        assert_eq!(curves(&ops), [NEW.size]);
+        assert!(places(&ops).is_empty());
+        assert!(pass(&mut b, &rx, &world, true).is_empty());
+        assert_eq!(b.companion(ID).map(|c| c.drawn), Some(OLD.size));
+
+        // Reset: put around the window's frame again, and nothing more after.
+        assert!(b.settle(ID, NEW));
+        b.flush();
+        assert_eq!(
+            places(&rx.try_iter().flatten().collect::<Vec<_>>()),
+            [(NEW, true)]
+        );
+        assert!(pass(&mut b, &rx, &world, false).is_empty());
+    }
+
+    #[test]
+    fn a_window_that_only_moves_on_its_way_keeps_its_corners() {
+        let mut world = world();
+        let (mut b, rx) = borders();
+        pass(&mut b, &rx, &world, false);
+        at(&mut world, Rect::new(50.0, 30.0, 600.0, 400.0));
+        assert!(curves(&pass(&mut b, &rx, &world, true)).is_empty());
+    }
+
+    #[test]
+    fn a_window_resized_back_on_its_way_gets_its_corners_back() {
+        let mut world = world();
+        let (mut b, rx) = borders();
+        pass(&mut b, &rx, &world, false);
+        at(&mut world, NEW);
+        assert_eq!(curves(&pass(&mut b, &rx, &world, true)), [NEW.size]);
+        // Sent on its way back before it got there: the app takes the old size again.
+        at(&mut world, OLD);
+        assert_eq!(curves(&pass(&mut b, &rx, &world, true)), [OLD.size]);
+    }
+
+    #[test]
+    fn a_redraw_drawn_over_later_in_the_same_batch_is_skipped() {
+        let id = ID;
+        let window = NEW.size;
+        let color = Color::TRANSPARENT;
+        let ops = [
+            Op::Curve { id, window },
+            Op::Recolor { id, color },
+            Op::Curve { id, window },
+            Op::Place {
+                id,
+                frame: NEW,
+                color,
+                settle: true,
+            },
+        ];
+        let kept: Vec<_> = ops
+            .iter()
+            .enumerate()
+            .filter(|(i, op)| !superseded(op, &ops[i + 1..]))
+            .map(|(_, op)| *op)
+            .collect();
+        assert_eq!(kept, [ops[3]]);
+    }
+}

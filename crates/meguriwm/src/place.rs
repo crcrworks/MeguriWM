@@ -21,6 +21,15 @@
 //! and the retries below are the same as without animations; a retry itself starts
 //! no motion, and is placed as without them.
 //!
+//! A window can have a companion: a window of this process drawn around it (its
+//! border, [`crate::border`]). Every frame shows the companion with its window, in
+//! the same update, scaled as the window is so that it keeps to the window's edge.
+//! When a window is reset, its companion is put back around the window's own frame
+//! on the companion's own connection ([`Companions::settle`]); once that is done
+//! ([`Placer::companion_settled`]), the next frame resets the companion too, which
+//! changes nothing on screen but has the bridge forget it as shown. Resetting it
+//! before would show it at its old frame for a moment.
+//!
 //! When to send is decided by [`Schedule`], which does no I/O:
 //! - Each target is sent once. The frame changes the window reports right after are
 //!   taken as ours for [`SETTLE`], counted from the AX thread finishing the resize
@@ -36,7 +45,7 @@ use crate::{
     core::Inbox,
     observe::app::AppHandle,
 };
-use meguri_core::{Animation, Motion, Pid, Point, Rect, Target, WindowId, World};
+use meguri_core::{Animation, Motion, Pid, Point, Rect, Size, Target, WindowId, World, border};
 use meguri_dock::{DockClient, MAX_SHOWN, Move, MoveStatus, Show, WindowUpdate};
 use meguri_sys::input;
 use std::{
@@ -65,6 +74,37 @@ const CLOCK_SLACK: Duration = Duration::from_millis(50);
 /// Resets of one window the bridge could not apply (one query can miss a window
 /// that is still there) before it is left as it is.
 const RESET_ATTEMPTS: u32 = 3;
+
+/// A window of this process that goes along with a placed window (its border).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Companion {
+    pub window: u32,
+    /// The size of the window it was last drawn around, and how far it reaches out
+    /// on every side.
+    pub drawn: Size,
+    pub by: f64,
+}
+
+/// The companions of placed windows.
+pub trait Companions {
+    /// The companion of `id`, if it has one that is shown.
+    fn companion(&self, id: WindowId) -> Option<Companion>;
+    /// `id` is being shown at its own frame `frame` again: put its companion back
+    /// around that frame. Returns whether that is reported later
+    /// ([`Placer::companion_settled`]); if not, the companion is reset at once.
+    fn settle(&mut self, id: WindowId, frame: Rect) -> bool;
+}
+
+/// No companions.
+impl Companions for () {
+    fn companion(&self, _: WindowId) -> Option<Companion> {
+        None
+    }
+
+    fn settle(&mut self, _: WindowId, _: Rect) -> bool {
+        false
+    }
+}
 
 /// What a placement pass did, for the output.
 #[derive(Clone, Debug, PartialEq)]
@@ -330,8 +370,12 @@ pub struct Placer {
     motions: HashMap<WindowId, Motion>,
     /// Windows shown elsewhere whose motion ended; the next frame resets them.
     resets: Vec<WindowId>,
-    /// Resets the bridge could not apply yet, per window.
+    /// Resets the bridge could not apply yet, per window (or companion).
     reset_failures: HashMap<WindowId, u32>,
+    /// Companions the bridge shows elsewhere, per window: reset once the window is.
+    companions: HashMap<WindowId, u32>,
+    /// Companions of windows that were reset, until they are back around them.
+    settling: HashMap<WindowId, u32>,
     /// The frame with the bridge thread: its batch and when it was sent.
     frame: Option<(u64, Instant)>,
     /// When a frame was last sent or a motion last started.
@@ -373,6 +417,8 @@ impl Placer {
             motions: HashMap::new(),
             resets: Vec::new(),
             reset_failures: HashMap::new(),
+            companions: HashMap::new(),
+            settling: HashMap::new(),
             frame: None,
             last_frame: Instant::now(),
             stats: Animations::default(),
@@ -617,7 +663,11 @@ impl Placer {
         updates.clear();
         orders.clear();
         for s in sends {
-            let room = self.motions.len() + self.resets.len() < MAX_SHOWN;
+            let room = self.motions.len()
+                + self.resets.len()
+                + self.companions.len()
+                + self.settling.len()
+                < MAX_SHOWN;
             let from = match self.motions.get_mut(&s.id) {
                 Some(motion) => {
                     let from = motion.at(animation, now);
@@ -676,15 +726,16 @@ impl Placer {
     }
 
     /// Shows every moving window where its motion has it at `at` (when the display
-    /// shows the frame), and resets the windows whose motion ended, in one update. A
-    /// tick while the last frame is still with the bridge is skipped; the next one
-    /// shows where the windows are by then. `press` and `frame` are as for
-    /// [`Placer::release`].
+    /// shows the frame), with its companion, and resets the windows whose motion
+    /// ended, in one update. A tick while the last frame is still with the bridge is
+    /// skipped; the next one shows where the windows are by then. `press` and
+    /// `frame` are as for [`Placer::release`].
     pub fn frame(
         &mut self,
         at: Instant,
         press: Option<Point>,
         frame: impl Fn(WindowId) -> Option<Rect>,
+        companions: &mut impl Companions,
     ) {
         let Some(animation) = self.animation else {
             return;
@@ -697,28 +748,51 @@ impl Placer {
             return;
         }
         if let Some(press) = press {
-            self.release(press, &animation, at, frame);
+            self.release(press, &animation, at, &frame);
         }
         let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
         updates.clear();
-        let resets = &mut self.resets;
+        let (resets, shown) = (&mut self.resets, &mut self.companions);
         self.motions.retain(|id, motion| {
             if motion.done(&animation, at) {
                 resets.push(*id);
                 return false;
             }
+            let r = motion.at(&animation, at);
             updates.push(WindowUpdate {
                 window: id.0,
                 move_to: None,
-                show: show_at(motion.at(&animation, at)),
+                show: show_at(r),
             });
+            if let Some(c) = companions.companion(*id) {
+                updates.push(WindowUpdate {
+                    window: c.window,
+                    move_to: None,
+                    show: show_at(border::around(r, c.drawn, c.by)),
+                });
+                shown.insert(*id, c.window);
+            }
             true
         });
-        updates.extend(self.resets.drain(..).map(|id| WindowUpdate {
-            window: id.0,
-            move_to: None,
-            show: Show::Reset,
-        }));
+        for id in self.resets.drain(..) {
+            let later = frame(id).is_some_and(|f| companions.settle(id, f));
+            updates.push(WindowUpdate {
+                window: id.0,
+                move_to: None,
+                show: Show::Reset,
+            });
+            if let Some(c) = self.companions.remove(&id) {
+                if later {
+                    self.settling.insert(id, c);
+                } else {
+                    updates.push(WindowUpdate {
+                        window: c,
+                        move_to: None,
+                        show: Show::Reset,
+                    });
+                }
+            }
+        }
         let batch = self.batch();
         let sent = Instant::now();
         if self.send(Request::Update {
@@ -736,6 +810,24 @@ impl Placer {
     /// Whether frames are owed: a window moves or waits for its reset.
     pub fn animating(&self) -> bool {
         !self.motions.is_empty() || !self.resets.is_empty()
+    }
+
+    /// Whether `id` is shown elsewhere than its frame, or will be until its reset
+    /// goes out: its companion must not follow its frame meanwhile.
+    pub fn shown_elsewhere(&self, id: WindowId) -> bool {
+        self.motions.contains_key(&id) || self.resets.contains(&id)
+    }
+
+    /// The companion of `id` is back around it ([`Companions::settle`]): the next
+    /// frame resets it, unless `id` moves again, whose frames show it again.
+    pub fn companion_settled(&mut self, id: WindowId) {
+        if let Some(c) = self.settling.remove(&id) {
+            if self.motions.contains_key(&id) {
+                self.companions.insert(id, c);
+            } else {
+                self.resets.push(WindowId(c));
+            }
+        }
     }
 
     /// When frames are owed without the display link, which stops when its display
@@ -765,6 +857,8 @@ impl Placer {
         self.motions.clear();
         self.resets.clear();
         self.reset_failures.clear();
+        self.companions.clear();
+        self.settling.clear();
         self.frame = None;
     }
 
@@ -1343,7 +1437,7 @@ mod tests {
         ));
 
         // Half way in time, the curve is well past half way.
-        p.frame(t0 + Duration::from_millis(400), None, |_| None);
+        p.frame(t0 + Duration::from_millis(400), None, |_| None, &mut ());
         let (batch, updates, verify) = update(&rx);
         assert!(!verify);
         let mid = shown(&updates[0]);
@@ -1353,7 +1447,7 @@ mod tests {
         assert!(answer(&mut p, batch, updates, moved(1), t0).is_empty());
 
         // At the end, the window is shown at its own frame again.
-        p.frame(t0 + Duration::from_millis(800), None, |_| None);
+        p.frame(t0 + Duration::from_millis(800), None, |_| None, &mut ());
         let (batch, updates, _) = update(&rx);
         assert_eq!(updates[0].show, Show::Reset);
         assert!(!p.animating());
@@ -1373,6 +1467,163 @@ mod tests {
         );
         assert_eq!(a.took, Duration::from_millis(801));
         assert_eq!(p.frame_deadline(), None);
+    }
+
+    /// Companions that record what the placer asked of them.
+    #[derive(Default)]
+    struct Rings {
+        settled: Vec<(WindowId, Rect)>,
+    }
+
+    const RING: u32 = 900;
+
+    impl Companions for Rings {
+        fn companion(&self, id: WindowId) -> Option<Companion> {
+            (id == A).then_some(Companion {
+                window: RING,
+                drawn: FULL.size,
+                by: 2.0,
+            })
+        }
+
+        fn settle(&mut self, id: WindowId, frame: Rect) -> bool {
+            self.settled.push((id, frame));
+            id == A
+        }
+    }
+
+    #[test]
+    fn a_companion_is_shown_with_its_window_and_reset_with_it_after_settling() {
+        let (mut p, rx) = animated();
+        let w = world(&[(A, FULL)]);
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        p.apply_at(
+            &w,
+            &[target(A, RIGHT)],
+            &[10],
+            &HashMap::new(),
+            t0,
+            None,
+            &mut out,
+        );
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(
+            updates.len(),
+            1,
+            "the start leaves the companion where it is"
+        );
+        answer(&mut p, batch, updates, moved(1), t0);
+
+        let mut rings = Rings::default();
+        let at = t0 + Duration::from_millis(400);
+        p.frame(at, None, |_| Some(RIGHT), &mut rings);
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[1].window, RING);
+        assert_eq!(updates[1].move_to, None);
+        let window = shown(&updates[0]);
+        assert_eq!(shown(&updates[1]), border::around(window, FULL.size, 2.0));
+        assert!(p.shown_elsewhere(A) && rings.settled.is_empty());
+        // A companion the bridge could not show changes nothing for its window.
+        let statuses = vec![MoveStatus::Moved, MoveStatus::Refused];
+        assert!(answer(&mut p, batch, updates, statuses, at).is_empty());
+        assert!(p.shown_elsewhere(A));
+
+        // The last frame resets the window and has its companion settle around the
+        // window's frame; the companion is reset once it has.
+        let end = t0 + Duration::from_millis(800);
+        p.frame(end, None, |_| Some(RIGHT), &mut rings);
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(rings.settled, [(A, RIGHT)]);
+        assert_eq!(
+            updates
+                .iter()
+                .map(|u| (u.window, u.show))
+                .collect::<Vec<_>>(),
+            [(A.0, Show::Reset)]
+        );
+        assert!(!p.shown_elsewhere(A));
+        answer(&mut p, batch, updates, moved(1), end);
+        assert!(!p.animating(), "nothing owed until the companion settled");
+        p.companion_settled(A);
+        assert!(p.animating());
+        let next = end + Duration::from_millis(7);
+        // Frames are those of windows the world knows; a companion is none.
+        p.frame(next, None, |id| (id == A).then_some(RIGHT), &mut rings);
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(
+            updates
+                .iter()
+                .map(|u| (u.window, u.show))
+                .collect::<Vec<_>>(),
+            [(RING, Show::Reset)]
+        );
+        answer(&mut p, batch, updates, moved(1), next);
+        assert!(!p.animating());
+        assert!(p.companions.is_empty() && p.settling.is_empty());
+        assert_eq!(
+            rings.settled.len(),
+            1,
+            "a companion's reset settles nothing"
+        );
+    }
+
+    #[test]
+    fn a_companion_settled_while_its_window_moves_again_is_left_to_the_motion() {
+        let (mut p, _rx) = animated();
+        let t0 = Instant::now();
+        p.settling.insert(A, RING);
+        p.motions.insert(A, Motion::new(FULL, RIGHT, t0));
+        p.companion_settled(A);
+        assert!(p.resets.is_empty());
+        assert_eq!(p.companions.get(&A), Some(&RING));
+        // A window without a companion that settles later has it reset at once.
+        p.motions.clear();
+        p.companions.insert(B, RING + 1);
+        p.resets.push(B);
+        let mut rings = Rings::default();
+        p.frame(t0, None, |_| Some(LEFT), &mut rings);
+        assert!(!p.companions.contains_key(&B) && p.settling.is_empty());
+    }
+
+    #[test]
+    fn a_companion_reset_the_bridge_could_not_apply_goes_out_again() {
+        let (mut p, rx) = animated();
+        let mut rings = Rings::default();
+        let t0 = Instant::now();
+        p.companions.insert(A, RING);
+        p.resets.push(A);
+        p.frame(t0, None, |_| Some(RIGHT), &mut rings);
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(updates.len(), 1, "the companion waits for its settling");
+        answer(&mut p, batch, updates, moved(1), t0);
+        p.companion_settled(A);
+        p.frame(t0 + Duration::from_millis(7), None, |_| None, &mut rings);
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, vec![MoveStatus::NotApplied], t0);
+        assert_eq!(p.resets, [WindowId(RING)]);
+        p.frame(t0 + Duration::from_millis(14), None, |_| None, &mut rings);
+        let (_, updates, _) = update(&rx);
+        assert_eq!(
+            updates
+                .iter()
+                .map(|u| (u.window, u.show))
+                .collect::<Vec<_>>(),
+            [(RING, Show::Reset)]
+        );
+        assert_eq!(rings.settled, [(A, RIGHT)], "only windows are settled");
+    }
+
+    #[test]
+    fn the_bridge_going_down_forgets_the_companions_it_showed() {
+        let (mut p, _rx) = animated();
+        p.companions.insert(A, RING);
+        p.settling.insert(B, RING + 1);
+        p.motions
+            .insert(A, Motion::new(FULL, RIGHT, Instant::now()));
+        p.went_down();
+        assert!(p.companions.is_empty() && p.settling.is_empty() && !p.shown_elsewhere(A));
     }
 
     #[test]
@@ -1428,10 +1679,10 @@ mod tests {
         );
         update(&rx);
         assert_eq!(p.frame_deadline(), Some(t0 + CLOCK_SLACK));
-        p.frame(t0 + Duration::from_millis(7), None, |_| None);
+        p.frame(t0 + Duration::from_millis(7), None, |_| None, &mut ());
         let (batch, updates, _) = update(&rx);
         assert_eq!(p.frame_deadline(), None, "the reply wakes the core");
-        p.frame(t0 + Duration::from_millis(14), None, |_| None);
+        p.frame(t0 + Duration::from_millis(14), None, |_| None, &mut ());
         assert!(rx.try_recv().is_err());
         assert_eq!(p.stats.skipped, 1);
         answer(&mut p, batch, updates, moved(1), t0);
@@ -1451,7 +1702,7 @@ mod tests {
         // B leaves the layout: reset by the next frame; A goes on.
         p.apply_at(&w, &both[..1], &[10], &HashMap::new(), t0, None, &mut out);
         assert!(rx.try_recv().is_err(), "A has its target already");
-        p.frame(t0 + Duration::from_millis(7), None, |_| None);
+        p.frame(t0 + Duration::from_millis(7), None, |_| None, &mut ());
         let (batch, updates, _) = update(&rx);
         assert_eq!(updates.len(), 2);
         assert!(
@@ -1472,7 +1723,7 @@ mod tests {
             x: 2000.0,
             y: 2000.0,
         };
-        p.frame(t, Some(away), |_| Some(LEFT));
+        p.frame(t, Some(away), |_| Some(LEFT), &mut ());
         let (batch, updates, _) = update(&rx);
         assert!(matches!(
             updates[..],
@@ -1484,7 +1735,7 @@ mod tests {
         assert!(!p.stats.cut);
         answer(&mut p, batch, updates, moved(1), t);
         let on = Point { x: 10.0, y: 10.0 };
-        p.frame(t, Some(on), |_| None);
+        p.frame(t, Some(on), |_| None, &mut ());
         let (_, updates, _) = update(&rx);
         assert_eq!(updates.len(), 1);
         assert_eq!((updates[0].window, updates[0].show), (A.0, Show::Reset));
@@ -1509,7 +1760,7 @@ mod tests {
             status: MoveStatus::NotApplied
         }));
         assert_eq!(p.resets, [B]);
-        p.frame(t0 + Duration::from_millis(7), None, |_| None);
+        p.frame(t0 + Duration::from_millis(7), None, |_| None, &mut ());
         let (batch, updates, _) = update(&rx);
         let a = updates.iter().position(|u| u.window == A.0).unwrap();
         let mut statuses = moved(2);
@@ -1536,7 +1787,7 @@ mod tests {
         );
         let (batch, updates, _) = update(&rx);
         answer(&mut p, batch, updates, moved(2), t0);
-        p.frame(t0 + Duration::from_millis(7), None, |_| None);
+        p.frame(t0 + Duration::from_millis(7), None, |_| None, &mut ());
         let (batch, updates, _) = update(&rx);
         // Only the first window was shown before the connection broke.
         let done = answer(&mut p, batch, updates, moved(1), t0);
@@ -1584,7 +1835,7 @@ mod tests {
         let (batch, updates, _) = update(&rx);
         answer(&mut p, batch, updates, moved(1), t0);
         let end = t0 + Duration::from_millis(800);
-        p.frame(end, None, |_| None);
+        p.frame(end, None, |_| None, &mut ());
         let (batch, updates, _) = update(&rx);
         answer(&mut p, batch, updates, moved(1), end);
         assert!(!p.animating());
@@ -1674,14 +1925,14 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            p.frame(at, None, |_| None);
+            p.frame(at, None, |_| None, &mut ());
             let (batch, updates, _) = update(&rx);
             assert_eq!((updates[0].window, updates[0].show), (A.0, Show::Reset));
             assert!(answer(&mut p, batch, updates, vec![status], at).is_empty());
             assert_eq!(p.resets, [A], "try {}", i + 1);
             at += Duration::from_millis(7);
         }
-        p.frame(at, None, |_| None);
+        p.frame(at, None, |_| None, &mut ());
         let (batch, updates, _) = update(&rx);
         assert_eq!(updates[0].show, Show::Reset);
         let done = answer(&mut p, batch, updates, vec![MoveStatus::NotApplied], at);
@@ -1690,7 +1941,7 @@ mod tests {
 
         // A reset the bridge refused (it did not show the window) is not retried.
         p.resets.push(B);
-        p.frame(at, None, |_| None);
+        p.frame(at, None, |_| None, &mut ());
         let (batch, updates, _) = update(&rx);
         answer(&mut p, batch, updates, vec![MoveStatus::Refused], at);
         assert!(!p.animating() && p.reset_failures.is_empty());

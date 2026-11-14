@@ -4,7 +4,8 @@
 //! Windows move through the Dock bridge, which must already run this build
 //! (`meguriwm dock inject`); `run` itself never asks for privileges. They animate
 //! as Hyprland's `windowsMove` does by default (800 ms along its `default` curve),
-//! by their look only ([`crate::place`]), unless `--no-animations` is given.
+//! by their look only ([`crate::place`]), unless `--no-animations` is given, and
+//! have Hyprland's default borders ([`crate::border`]) unless `--no-borders` is.
 
 use crate::{
     bridge,
@@ -15,7 +16,7 @@ use crate::{
     observe::{server, workspace},
     place::Placer,
 };
-use meguri_core::{Animation, Rect, Scope, Settings, Tiling};
+use meguri_core::{Animation, Rect, Scope, Settings, Style, Tiling};
 use meguri_dock::{DockClient, Error, Preflight, Result};
 use meguri_sys::{ax, skylight};
 use objc2::MainThreadMarker;
@@ -31,6 +32,7 @@ pub struct Options {
     pub redact: bool,
     /// Place windows at once.
     pub no_animations: bool,
+    pub no_borders: bool,
 }
 
 pub fn run(options: Options) -> Result<()> {
@@ -76,18 +78,21 @@ pub fn run(options: Options) -> Result<()> {
         }
         screen.as_ref().map(|_| Animation::default())
     };
+    let border = (!options.no_borders).then(Style::default);
     let keys_active = Arc::new(AtomicBool::new(false));
     let tiler = Tiler::new(
         Tiling::new(
             Scope::bundles(options.manage),
             Settings {
                 area: options.area,
+                border: border.map_or(0.0, |b| b.width),
                 ..Settings::default()
             },
         ),
         Placer::new(dock, animation),
         keys_active.clone(),
         screen,
+        border,
     );
     let cid = skylight::main_connection();
     let printer = Printer::new(

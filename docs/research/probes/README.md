@@ -106,6 +106,17 @@ tools/fixture/build.sh
 cargo run --example transform -- target/fixture/MeguriFixture.app/Contents/MacOS/MeguriFixture [frames]
 ```
 
+## ボーダー — 自前のウィンドウをウィンドウの直上に重ねる（fixture）
+
+`crates/meguriwm/examples/border.rs`。fixture のウィンドウ 1 枚と、このプロセスが作るオーバーレイだけを使う。ウィンドウの角丸の半径を読み、オーバーレイに輪を描いてウィンドウの直上に重ね、Dock ブリッジの `UPDATE` 1 回で両方を動かし、別の矩形に見せ、RESET する。オーバーレイの作成・描画・変形のコストを、画面外と画面上で測る。hit test と ordering group は参考として出力する。fixture のウィンドウは、最後に開始時の位置に戻る。
+
+このビルドの Dock ブリッジ（`meguriwm dock inject`）が必要。結果は [border.md](../../development/border.md#実機検証) にある。
+
+```sh
+tools/fixture/build.sh
+cargo run --example border -- target/fixture/MeguriFixture.app/Contents/MacOS/MeguriFixture
+```
+
 ## PoC 1 — Dock 注入・操作・20枚144Hz測定
 
 [poc1/README.md](poc1/README.md) にビルド・実行・測定定義・復旧手順がある。こちらは **能動的な検証**で、SIP 無効と root の loader 実行を前提とし、専用のテストウィンドウを変更する。yabai / skhd は起動せず、システム設定も変更しない。

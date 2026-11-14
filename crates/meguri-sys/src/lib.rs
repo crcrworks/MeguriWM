@@ -7,6 +7,7 @@
 pub mod ax;
 pub mod display;
 pub mod input;
+pub mod overlay;
 pub mod process;
 pub mod skylight;
 pub mod thread;

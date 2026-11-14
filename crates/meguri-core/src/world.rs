@@ -635,6 +635,7 @@ mod tests {
             bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
             visible: Rect::new(0.0, 0.0, 100.0, 100.0),
             current_space: Some(crate::event::SpaceId(space)),
+            scale: 1.0,
         }
     }
 
