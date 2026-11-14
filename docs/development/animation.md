@@ -76,7 +76,7 @@ Hyprland の組み込みの既定値を使う。`windowsMove` は `windows` を�
 
 ```sh
 cargo run -- dock inject           # このビルドのブリッジが必要（capabilities bit 2）
-cargo run -- run --manage <bundle-id> [--no-animations] …
+cargo run -- run [--manage <bundle-id>] [--no-animations] …
 ```
 
 - ブリッジが transform の関数を解決できていなければ（capabilities bit 2 がない）、警告を出し、アニメーションなしで配置する。

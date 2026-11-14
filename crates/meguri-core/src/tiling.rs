@@ -6,34 +6,54 @@
 //! window of the other workspaces of those Spaces parked in a corner
 //! ([`workspace::park`]).
 //!
-//! Only windows of apps in the [`Scope`] are ever placed. During development the
-//! scope names a few apps explicitly, so MeguriWM cannot move anyone else's windows.
+//! Only windows of apps in the [`Scope`] are ever placed: by default every regular
+//! app but the excluded ones, or only the apps named explicitly.
 
 use crate::border::outset;
-use crate::event::{AppInfo, Display, Pid, SpaceId, WindowId};
+use crate::event::{ActivationPolicy, AppInfo, Display, Pid, SpaceId, WindowId};
 use crate::geometry::Rect;
 use crate::layout::{Direction, Dwindle, Gaps, neighbor};
 use crate::workspace::{self, hidden, park};
 use crate::world::{Manage, World};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Apps whose windows may be laid out, by bundle id.
+/// Apps whose windows may be laid out.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Scope {
-    bundles: Vec<String>,
+pub enum Scope {
+    /// Only these apps, by bundle id.
+    Bundles(Vec<String>),
+    /// Every regular app (one with a Dock icon) except these bundle ids and the
+    /// process `own` (MeguriWM itself, whose border windows are never tiled).
+    All { exclude: Vec<String>, own: Pid },
 }
 
 impl Scope {
     pub fn bundles(bundles: impl IntoIterator<Item = String>) -> Self {
-        Self {
-            bundles: bundles.into_iter().collect(),
+        Self::Bundles(bundles.into_iter().collect())
+    }
+
+    pub fn all(exclude: impl IntoIterator<Item = String>, own: Pid) -> Self {
+        Self::All {
+            exclude: exclude.into_iter().collect(),
+            own,
         }
     }
 
     pub fn contains(&self, app: &AppInfo) -> bool {
-        app.bundle_id
-            .as_ref()
-            .is_some_and(|b| self.bundles.iter().any(|s| s == b))
+        match self {
+            Self::Bundles(bundles) => app
+                .bundle_id
+                .as_ref()
+                .is_some_and(|b| bundles.iter().any(|s| s == b)),
+            Self::All { exclude, own } => {
+                app.pid != *own
+                    && app.policy == ActivationPolicy::Regular
+                    && !app
+                        .bundle_id
+                        .as_ref()
+                        .is_some_and(|b| exclude.iter().any(|s| s == b))
+            }
+        }
     }
 }
 
@@ -770,6 +790,28 @@ mod tests {
         inner: 10.0,
         outer: 0.0,
     };
+
+    #[test]
+    fn the_whole_scope_takes_regular_apps_but_the_excluded_ones_and_its_own() {
+        let app = |pid, bundle: Option<&str>, policy| AppInfo {
+            pid: Pid(pid),
+            bundle_id: bundle.map(Into::into),
+            name: String::new(),
+            policy,
+            hidden: false,
+        };
+        let scope = Scope::all(["com.example.excluded".to_owned()], Pid(99));
+        let regular = ActivationPolicy::Regular;
+        assert!(scope.contains(&app(1, Some("com.example.app"), regular)));
+        assert!(scope.contains(&app(2, None, regular)));
+        assert!(!scope.contains(&app(3, Some("com.example.excluded"), regular)));
+        assert!(!scope.contains(&app(99, None, regular)));
+        assert!(!scope.contains(&app(
+            4,
+            Some("com.example.agent"),
+            ActivationPolicy::Accessory
+        )));
+    }
 
     fn world() -> World {
         let mut world = World::new();

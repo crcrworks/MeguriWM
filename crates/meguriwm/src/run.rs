@@ -1,8 +1,10 @@
-//! `meguriwm run`: tiles the windows of the apps named with `--manage`, and only
-//! those. Prints what the core sees and does, like `debug watch`.
+//! `meguriwm run`: tiles the windows of every regular app but the ones named with
+//! `--exclude`, or only of the apps named with `--manage`. Prints what the core sees
+//! and does, like `debug watch`.
 //!
-//! Windows move through the Dock bridge, which must already run this build
-//! (`meguriwm dock inject`); `run` itself never asks for privileges. They animate
+//! Windows move through the Dock bridge of this build. When Dock has none, `run`
+//! injects it first (the helper alone is elevated, through `sudo`); when Dock has
+//! another build's, it stops that one and injects this one. They animate
 //! as Hyprland's `windowsMove` does by default (800 ms along its `default` curve),
 //! by their look only ([`crate::place`]), unless `--no-animations` is given, and
 //! have Hyprland's default borders ([`crate::border`]) unless `--no-borders` is.
@@ -20,8 +22,8 @@ use crate::{
     observe::{server, workspace},
     place::Placer,
 };
-use meguri_core::{Animation, Rect, Scope, Settings, Style, Tiling};
-use meguri_dock::{DockClient, Error, Preflight, Result};
+use meguri_core::{Animation, Pid, Rect, Scope, Settings, Style, Tiling};
+use meguri_dock::{BUILD_ID, DockBridge, DockClient, Error, Preflight, Result, SudoMode};
 use meguri_sys::{ax, signal::Termination, skylight};
 use objc2::MainThreadMarker;
 use std::{
@@ -59,8 +61,10 @@ pub fn warn(message: std::fmt::Arguments) {
 
 #[derive(Debug, Default)]
 pub struct Options {
-    /// Bundle ids of the apps to tile. Required while MeguriWM is in development.
+    /// Bundle ids of the apps to tile; none for every regular app.
     pub manage: Vec<String>,
+    /// Bundle ids of the apps not to tile, when `manage` is empty.
+    pub exclude: Vec<String>,
     pub area: Option<Rect>,
     pub keys: bool,
     pub commands_stdin: bool,
@@ -73,13 +77,6 @@ pub struct Options {
 pub fn run(options: Options) -> Result<()> {
     let mtm = MainThreadMarker::new()
         .ok_or_else(|| Error::Precondition("run must start on the main thread".into()))?;
-    if options.manage.is_empty() {
-        return Err(Error::Precondition(
-            "name the apps to tile with --manage <bundle-id>; during development MeguriWM \
-             only places windows of apps named this way"
-                .into(),
-        ));
-    }
     Preflight::inspect()?.validate()?;
     if !ax::is_trusted() {
         return Err(Error::Precondition(
@@ -89,12 +86,7 @@ pub fn run(options: Options) -> Result<()> {
                 .into(),
         ));
     }
-    let dock = DockClient::connect().map_err(|e| {
-        Error::Precondition(format!(
-            "the Dock bridge is not reachable ({e}); run `meguriwm dock inject` first"
-        ))
-    })?;
-    let dock = bridge::check(dock)?;
+    let dock = bridge::check(connect_dock()?)?;
     let mut screen = None;
     let animation = if options.no_animations {
         None
@@ -117,7 +109,11 @@ pub fn run(options: Options) -> Result<()> {
     let keys_active = Arc::new(AtomicBool::new(false));
     let tiler = Tiler::new(
         Tiling::new(
-            Scope::bundles(options.manage),
+            if options.manage.is_empty() {
+                Scope::all(options.exclude, Pid(std::process::id() as i32))
+            } else {
+                Scope::bundles(options.manage)
+            },
             Settings {
                 area: options.area,
                 border: border.map_or(0.0, |b| b.width),
@@ -170,6 +166,24 @@ pub fn run(options: Options) -> Result<()> {
             .map_err(|e| Error::Precondition(format!("command input: {e}")))?;
     }
     workspace::run(mtm, cid, inbox)
+}
+
+/// Connects to the Dock bridge of this build, injecting it first if Dock has none,
+/// and replacing it if Dock has another build's (the `run` using that one loses it).
+fn connect_dock() -> Result<DockClient> {
+    match DockClient::connect() {
+        Ok(client) if client.hello().build_id == BUILD_ID => return Ok(client),
+        Ok(client) => {
+            eprintln!(
+                "meguriwm: Dock runs the bridge of build {}; replacing it with {BUILD_ID}",
+                client.hello().build_id
+            );
+            drop(client);
+            DockBridge::stop()?;
+        }
+        Err(_) => eprintln!("meguriwm: injecting the Dock bridge (sudo asks for the password)"),
+    }
+    DockBridge::ensure_injected(SudoMode::Interactive)
 }
 
 /// Parses `x,y,w,h` (global top-left points).

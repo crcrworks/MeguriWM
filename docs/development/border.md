@@ -48,7 +48,7 @@ WindowServer の呼び出しは、WindowServer が忙しい間（ウィンドウ
 
 ### 作る・重ねる
 
-1. ボーダーを持つのは、`--manage` のアプリのウィンドウで、タイルか浮動に分類されたものだけである。最小化、非表示、ネイティブのフルスクリーン、画面外になったウィンドウと、ワークスペースで画面の隅に置いたウィンドウ（[workspace.md](workspace.md#切り替え)）のボーダーは、画面から外す（order out）。戻れば、また重ねる。
+1. ボーダーを持つのは、配置の対象のアプリのウィンドウで、タイルか浮動に分類されたものだけである。最小化、非表示、ネイティブのフルスクリーン、画面外になったウィンドウと、ワークスペースで画面の隅に置いたウィンドウ（[workspace.md](workspace.md#切り替え)）のボーダーは、画面から外す（order out）。戻れば、また重ねる。
 2. 新しいウィンドウには、オーバーレイを作る。frame はウィンドウの frame を幅だけ広げたもので、画面に出さない（order out の）まま作り、角丸の半径を読んで、輪を描く。
    - tags は、bit 1（JankyBorders と同じ）、bit 3（影なし）、bit 9（イベントを通す）。クリックは下のウィンドウに届く。輪以外の画素は透明である。
    - 作れなければ、警告を 1 回だけ出す。そのウィンドウには、いったん対象から外れる（閉じる、最小化するなど）まで、作り直さない。
@@ -107,7 +107,7 @@ WindowServer の呼び出しは、WindowServer が忙しい間（ウィンドウ
 
 ```sh
 cargo run -- dock inject
-cargo run -- run --manage <bundle-id> [--no-borders] [--no-animations] …
+cargo run -- run [--manage <bundle-id>] [--no-borders] [--no-animations] …
 ```
 
 - `--no-borders` では、ボーダーを作らず、タイルも割り当てどおりの frame に置く。

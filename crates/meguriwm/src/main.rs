@@ -87,6 +87,7 @@ fn run() -> Result<()> {
             while let Some(flag) = flags.next() {
                 match *flag {
                     "--manage" => options.manage.push(value(flags.next(), flag)?.to_owned()),
+                    "--exclude" => options.exclude.push(value(flags.next(), flag)?.to_owned()),
                     "--area" => {
                         let area = value(flags.next(), flag)?;
                         options.area = Some(run::parse_area(area).ok_or_else(|| {
@@ -106,6 +107,11 @@ fn run() -> Result<()> {
                         )));
                     }
                 }
+            }
+            if !options.manage.is_empty() && !options.exclude.is_empty() {
+                return Err(meguri_dock::Error::Precondition(
+                    "--exclude applies to every app, so it cannot go with --manage".into(),
+                ));
             }
             run::run(options)?;
         }
@@ -140,8 +146,8 @@ fn help() {
         "MeguriWM
 
   meguriwm doctor
-  meguriwm run --manage <bundle-id>... [--area x,y,w,h] [--no-keys] [--commands-stdin]
-               [--no-animations] [--no-borders] [--redact]
+  meguriwm run [--manage <bundle-id>]... [--exclude <bundle-id>]... [--area x,y,w,h]
+               [--no-keys] [--commands-stdin] [--no-animations] [--no-borders] [--redact]
   meguriwm debug windows [--redact]
   meguriwm debug watch [--redact]
   meguriwm dock prepare
@@ -153,8 +159,10 @@ Run as the logged-in user. Only the injector helper is elevated.
 No security settings or scripting additions are installed.
 `debug` only observes: it never moves, resizes or focuses windows.
 
-`run` tiles the windows of the apps named with --manage, and no others. It needs the
-Dock bridge of this build (`dock inject`). --area lays out in that rectangle instead of
+`run` tiles the windows of every regular app but the ones named with --exclude, or, with
+--manage, of the apps named that way only. It needs the Dock bridge of this build, and
+injects it (asking sudo for the helper) when Dock has none or another build's. Key
+bindings act while an app in scope is frontmost. --area lays out in that rectangle instead of
 the display's visible frame. Windows animate into place (Hyprland's default, 800 ms)
 unless --no-animations is given, and have Hyprland's default borders (1 pt, white
 around the focused window, grey around the others) unless --no-borders is.

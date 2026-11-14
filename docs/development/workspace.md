@@ -84,7 +84,7 @@ WindowServer がウィンドウを右下隅へ動かすと、アプリ（AppKit�
 
 ```sh
 cargo run -- dock inject
-cargo run -- run --manage <bundle-id> [--commands-stdin] …
+cargo run -- run [--manage <bundle-id>] [--commands-stdin] …
 ```
 
 ### キーバインド
@@ -94,7 +94,7 @@ cargo run -- run --manage <bundle-id> [--commands-stdin] …
 | Option + 1〜9、0 | ワークスペース 1〜9、10 を表示する |
 | Option + Shift + 1〜9、0 | フォーカスのあるウィンドウを、ワークスペース 1〜9、10 へ移す |
 
-ほかのキーバインドと同じく、物理的なキーの位置で決まり、`--manage` で指定したアプリが前面にあるときだけ働く（[tiling.md](tiling.md#キーバインド)）。
+ほかのキーバインドと同じく、物理的なキーの位置で決まり、配置の対象のアプリが前面にあるときだけ働く（[tiling.md](tiling.md#キーバインド)）。
 
 ### コマンド
 
