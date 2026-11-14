@@ -12,7 +12,9 @@ SLSGetWindowTransform. --no-animations runs without them. Only the fixture's win
 move, which it checks on its own: the frames of every other window (read through
 `debug windows`, kept in memory, never printed) must be the same before and after.
 No window is focused unless --focus is given (focusing activates the fixture, which
-takes focus from the app you are using).
+takes focus from the app you are using). --focus also moves the pointer over the
+fixture's windows for a moment, to check that the window under it is the fixture's
+window and not its border (which would take the clicks).
 
 Then it switches workspaces: the windows of a hidden workspace must be parked with
 their top-left point in the bottom-right corner of the primary display (one point
@@ -87,6 +89,81 @@ CF.CFRelease.argtypes = [ctypes.c_void_p]
 CG = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
 CG.CGWindowListCreate.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
 CG.CGWindowListCreate.restype = ctypes.c_void_p
+
+
+class CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+TAP_CALLBACK = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+                                ctypes.c_void_p, ctypes.c_void_p)
+CG.CGEventTapCreate.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                                ctypes.c_uint64, TAP_CALLBACK, ctypes.c_void_p]
+CG.CGEventTapCreate.restype = ctypes.c_void_p
+CG.CGEventGetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+CG.CGEventGetIntegerValueField.restype = ctypes.c_int64
+CG.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
+CG.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+CG.CGEventCreate.argtypes = [ctypes.c_void_p]
+CG.CGEventCreate.restype = ctypes.c_void_p
+CG.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+CG.CGEventGetLocation.restype = CGPoint
+CG.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+CG.CGWarpMouseCursorPosition.argtypes = [CGPoint]
+CF.CFMachPortCreateRunLoopSource.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_long]
+CF.CFMachPortCreateRunLoopSource.restype = ctypes.c_void_p
+CF.CFRunLoopGetCurrent.restype = ctypes.c_void_p
+CF.CFRunLoopAddSource.argtypes = [ctypes.c_void_p] * 3
+CF.CFRunLoopRemoveSource.argtypes = [ctypes.c_void_p] * 3
+CF.CFMachPortInvalidate.argtypes = [ctypes.c_void_p]
+CF.CFRunLoopRunInMode.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_bool]
+MOUSE_MOVED = 5
+# kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent is 92; this is the
+# window under the pointer, which is what a click lands on.
+WINDOW_UNDER_POINTER = 91
+
+
+def windows_under(points):
+    """The window WindowServer finds under each point, read from the mouse-moved events
+    it annotates (a listen-only tap) while the pointer is moved there; the pointer goes
+    back where it was. Nothing is clicked. None where no event came."""
+    seen = []
+
+    @TAP_CALLBACK
+    def on_event(_proxy, kind, event, _info):
+        if kind == MOUSE_MOVED:
+            seen.append(CG.CGEventGetIntegerValueField(event, WINDOW_UNDER_POINTER))
+        return event
+
+    # Annotated session tap, head, listen-only.
+    tap = CG.CGEventTapCreate(2, 0, 1, 1 << MOUSE_MOVED, on_event, None)
+    if not tap:
+        return [None] * len(points)
+    mode = ctypes.c_void_p.in_dll(CF, "kCFRunLoopDefaultMode")
+    source = CF.CFMachPortCreateRunLoopSource(None, tap, 0)
+    loop = CF.CFRunLoopGetCurrent()
+    CF.CFRunLoopAddSource(loop, source, mode)
+    here = CG.CGEventCreate(None)
+    origin = CG.CGEventGetLocation(here)
+    CF.CFRelease(here)
+    found = []
+    try:
+        for x, y in points:
+            seen.clear()
+            event = CG.CGEventCreateMouseEvent(None, MOUSE_MOVED, CGPoint(x, y), 0)
+            CG.CGEventPost(0, event)
+            CF.CFRelease(event)
+            deadline = time.monotonic() + 0.3
+            while not seen and time.monotonic() < deadline:
+                CF.CFRunLoopRunInMode(mode, 0.02, False)
+            found.append(seen[-1] if seen else None)
+    finally:
+        CG.CGWarpMouseCursorPosition(origin)
+        CF.CFRunLoopRemoveSource(loop, source, mode)
+        CF.CFMachPortInvalidate(tap)
+        CF.CFRelease(source)
+        CF.CFRelease(tap)
+    return found
 
 
 def transform(wid):
@@ -615,6 +692,20 @@ def main():
             command(f"focus left {fx.wid['A']}")
             m = out.wait_for(rf"command focus-left {fx.wid['A']} -> focus (\d+)", 2)
             check("focus left picks the left tile", m and int(m[1]) == fx.wid["B"])
+            if not args.no_borders:
+                # Clicks go through the borders to the windows under them.
+                points = []
+                for n in "AB":
+                    x, y, w, h = bounds(fx.wid[n])
+                    points += [(x + w / 2, y + h / 2), (x + 1, y + h / 2)]
+                under = windows_under(points)
+                centres = [under[i] for i in (0, 2)]
+                theirs = [w for w in under if w is None or owner(w) == wm.pid]
+                check("the pointer over a bordered window is over that window, and never "
+                      "over a border",
+                      centres == [fx.wid["A"], fx.wid["B"]] and not theirs,
+                      f"under {under}, A {fx.wid['A']}, B {fx.wid['B']}, "
+                      f"F {fx.wid.get('F')}, meguriwm's {theirs}")
 
         # Stopping with every window parked puts them back.
         command("workspace 2")

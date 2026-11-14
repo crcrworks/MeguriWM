@@ -9,14 +9,20 @@
 
 use crate::skylight::ConnectionId;
 use objc2_core_foundation::{
-    CFArray, CFNumber, CFRetained, CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
+    CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGPoint,
+    CGRect, CGSize,
 };
 use objc2_core_graphics::{CGContext, CGPath};
 use std::{ffi::c_void, ptr::NonNull};
 
-/// Window tags (`SLSSetWindowTags`). Bit 1 floats it above normal windows' handling
-/// (as JankyBorders sets), bit 3 drops its shadow, bit 9 lets events through.
-const TAGS: u64 = (1 << 1) | (1 << 3) | (1 << 9);
+/// Window tags (`SLSSetWindowTags`), as JankyBorders sets them: bit 1 floats it above
+/// normal windows' handling, bit 9 lets events through. Bit 3 must stay clear: with
+/// it, the window takes the clicks over it, even with bit 9 (checked by clicking a
+/// window under a border of `meguriwm run`, macOS 26.2). The shadow goes through
+/// [`SHADOW_DENSITY`] instead.
+const TAGS: u64 = (1 << 1) | (1 << 9);
+/// The shadow property JankyBorders sets to 0 so that its borders have no shadow.
+const SHADOW_DENSITY: &str = "com.apple.WindowShadowDensity";
 /// `kCGBackingStoreBuffered`.
 const BUFFERED: i32 = 2;
 
@@ -44,6 +50,7 @@ unsafe extern "C" {
     fn SLSSetWindowResolution(cid: ConnectionId, wid: u32, resolution: f64) -> i32;
     fn SLSSetWindowOpacity(cid: ConnectionId, wid: u32, opaque: bool) -> i32;
     fn SLSSetWindowTags(cid: ConnectionId, wid: u32, tags: *const u64, size: i32) -> i32;
+    fn SLSWindowSetShadowProperties(wid: u32, properties: &CFDictionary) -> i32;
     fn SLWindowContextCreate(
         cid: ConnectionId,
         wid: u32,
@@ -67,6 +74,13 @@ unsafe extern "C" {
     ) -> i32;
     fn SLSTransactionCommit(tx: &CFType, synchronous: i32) -> i32;
     fn SLSMoveWindowsToManagedSpace(cid: ConnectionId, windows: &CFArray, space: u64) -> i32;
+}
+
+/// The shadow properties of a window without a shadow.
+fn no_shadow() -> CFRetained<CFDictionary<CFString, CFNumber>> {
+    let key = CFString::from_static_str(SHADOW_DENSITY);
+    let zero = CFNumber::new_i32(0);
+    CFDictionary::from_slices(&[&*key], &[&*zero])
 }
 
 /// A region of one rectangle, released when dropped.
@@ -136,6 +150,7 @@ impl Overlays {
             SLSSetWindowResolution(self.cid, wid, scale);
             SLSSetWindowOpacity(self.cid, wid, false);
             SLSSetWindowTags(self.cid, wid, &TAGS, 64);
+            SLSWindowSetShadowProperties(wid, no_shadow().as_opaque());
             SLWindowContextCreate(self.cid, wid, std::ptr::null())
         };
         let Some(context) = context else {
