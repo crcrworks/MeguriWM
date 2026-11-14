@@ -1,9 +1,12 @@
 //! The core thread: owns the [`World`], applies observations in batches, lists the
 //! windows on the current Spaces and re-reads the windows that changed from
 //! WindowServer. When tiling is on, it then runs commands, lays out and places the
-//! windows ([`Tiler`]). It never calls AX, so no app can stall it.
+//! windows ([`Tiler`]), and while windows move, shows a frame of them for every
+//! display frame ([`clock`]). It never calls AX, so no app can stall it.
 
 use crate::{
+    bridge,
+    clock::{Clock, Screen},
     observe::{
         app::AppHandle,
         runloop::{Mailbox, Timer, Waker},
@@ -11,11 +14,11 @@ use crate::{
     place::{Placed, Placer},
 };
 use meguri_core::{
-    Change, Command, Effect, Event, Manage, Observation, Pid, Reads, Rect, ServerWindow, Tiling,
-    WindowId, WindowTags, World,
+    Change, Command, Effect, Event, Manage, Observation, Pid, Point, Reads, Rect, ServerWindow,
+    Tiling, WindowId, WindowTags, World,
 };
 use meguri_sys::{
-    display, process,
+    display, input, process,
     skylight::{
         self, ATTRIBUTE_ON_SCREEN, ConnectionId, MAX_NOTIFICATION_WINDOWS, QUERY_TITLES, Query,
         WindowRecord,
@@ -64,6 +67,8 @@ enum Input {
         id: WindowId,
         frame: Rect,
     },
+    /// The Dock bridge thread answered.
+    Bridge(bridge::Reply),
 }
 
 struct Stamped {
@@ -104,6 +109,15 @@ impl Inbox {
             at: Instant::now(),
             source: Source::App { pid, generation },
             input: Input::Resized { id, frame },
+        });
+    }
+
+    /// An answer of the Dock bridge thread.
+    pub fn bridge(&self, reply: bridge::Reply) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::Bridge(reply),
         });
     }
 
@@ -160,7 +174,8 @@ pub struct BatchStats {
     pub listing: Option<Call>,
     /// The batched read of windows.
     pub query: Option<Call>,
-    /// Running commands, laying out and placing windows, including the Dock IPC.
+    /// Running commands, laying out and handing the placements to the Dock bridge
+    /// and AX threads (their work is not included).
     pub layout: Option<Duration>,
     /// From the batch starting until changes were ready for the output.
     pub processing: Duration,
@@ -205,15 +220,24 @@ pub struct Tiler {
     pub keys_active: Arc<AtomicBool>,
     /// Commands that came before the initial sync; they run right after it.
     early: Vec<(Command, Option<WindowId>)>,
+    /// The screen whose display link the frame clock becomes, when windows animate.
+    screen: Option<Screen>,
 }
 
 impl Tiler {
-    pub fn new(tiling: Tiling, placer: Placer, keys_active: Arc<AtomicBool>) -> Self {
+    /// `screen` is needed if `placer` animates.
+    pub fn new(
+        tiling: Tiling,
+        placer: Placer,
+        keys_active: Arc<AtomicBool>,
+        screen: Option<Screen>,
+    ) -> Self {
         Self {
             tiling,
             placer,
             keys_active,
             early: Vec::new(),
+            screen,
         }
     }
 
@@ -283,12 +307,16 @@ struct Core {
     apps: HashMap<Pid, AppHandle>,
     next_generation: u64,
     inbox: Option<Arc<Inbox>>,
+    /// The inputs of the batch being drained; kept to swap with the inbox's queue.
+    inputs: Vec<Stamped>,
     retry: Option<Timer>,
     listing: Backoff,
     query: Backoff,
     subscription: Subscription,
     spaces_warned: bool,
     tiler: Option<Tiler>,
+    /// Runs while windows animate.
+    clock: Option<Clock>,
     output: Box<dyn Output>,
 }
 
@@ -322,12 +350,14 @@ fn run(
         apps: HashMap::new(),
         next_generation: 0,
         inbox: None,
+        inputs: Vec::new(),
         retry: None,
         listing: Backoff::default(),
         query: Backoff::default(),
         subscription: Subscription::default(),
         spaces_warned: false,
         tiler,
+        clock: None,
         output,
     }));
     // SAFETY: the core lives for the rest of the process; it is never freed.
@@ -346,6 +376,26 @@ fn run(
     unsafe {
         (*core).inbox = Some(inbox.clone());
         (*core).retry = retry;
+        if let Some(tiler) = &mut (*core).tiler {
+            if let Err(e) = tiler.placer.start(inbox.clone()) {
+                eprintln!("meguriwm: could not start the Dock bridge thread: {e}");
+            }
+            if tiler.placer.animates() {
+                match tiler.screen.take() {
+                    Some(screen) => {
+                        (*core).clock = Some(objc2::rc::autoreleasepool(|_| {
+                            Clock::install(&screen, core.cast(), tick)
+                        }));
+                    }
+                    None => {
+                        eprintln!(
+                            "meguriwm: no screen to take frames from; windows are placed without animations"
+                        );
+                        tiler.placer.stop_animating();
+                    }
+                }
+            }
+        }
     }
     if ready.send(inbox).is_ok() {
         CFRunLoop::run();
@@ -357,8 +407,10 @@ impl Core {
         let Some(inbox) = self.inbox.clone() else {
             return;
         };
-        let inputs = inbox.0.take();
+        let mut inputs = std::mem::take(&mut self.inputs);
+        inbox.0.take_into(&mut inputs);
         if inputs.is_empty() && !self.has_pending_work() {
+            self.inputs = inputs;
             // A timer that fired a little early still leaves its work owed.
             self.arm_retry(Instant::now());
             return;
@@ -373,7 +425,8 @@ impl Core {
         let mut stale = 0;
         let mut changes = Vec::new();
         let mut commands = Vec::new();
-        for Stamped { source, input, .. } in inputs {
+        let mut actions = Vec::new();
+        for Stamped { source, input, .. } in inputs.drain(..) {
             if !self.is_current(source) {
                 stale += 1;
                 continue;
@@ -389,8 +442,18 @@ impl Core {
                         tiler.placer.resized(id, frame, Instant::now());
                     }
                 }
+                Input::Bridge(reply) => {
+                    if let Some(tiler) = self.tiler.as_mut() {
+                        let mut placed = Vec::new();
+                        tiler
+                            .placer
+                            .reply(reply, &self.apps, Instant::now(), &mut placed);
+                        actions.extend(placed.into_iter().map(Action::Placed));
+                    }
+                }
             }
         }
+        self.inputs = inputs;
         let listing = self.list(begin, &mut changes);
         let reads = if self.query.ready(begin) {
             self.world.take_reads()
@@ -422,8 +485,12 @@ impl Core {
             let second = self.read_server(again, begin, &mut changes);
             query = query.map(|q| q.and(second)).or(second);
         }
-        let mut actions = Vec::new();
         let layout = self.tile(&changes, commands, &mut actions);
+        let now = Instant::now();
+        if self.tiler.as_ref().is_some_and(|t| t.placer.frame_due(now)) {
+            self.show_frame(now);
+        }
+        self.sync_clock();
         if let Some(tiler) = &self.tiler {
             let active = self.world.is_synced()
                 && self
@@ -523,10 +590,38 @@ impl Core {
     }
 
     fn has_pending_work(&self) -> bool {
+        let now = Instant::now();
         self.world.wants_listing()
             || self.world.has_pending_reads()
             || self.subscription.failed
-            || self.placement_due(Instant::now())
+            || self.placement_due(now)
+            || self.tiler.as_ref().is_some_and(|t| t.placer.frame_due(now))
+    }
+
+    /// A display frame: shows the moving windows where they are at `at`, when the
+    /// display shows the frame.
+    fn frame(&mut self, at: Instant) {
+        self.show_frame(at);
+        self.sync_clock();
+        self.arm_retry(Instant::now());
+    }
+
+    fn show_frame(&mut self, at: Instant) {
+        let Some(tiler) = &mut self.tiler else {
+            return;
+        };
+        let press = input::left_button_press().map(|p| Point { x: p.x, y: p.y });
+        let world = &self.world;
+        tiler
+            .placer
+            .frame(at, press, |id| world.window(id).map(|w| w.frame));
+    }
+
+    /// Runs the frame clock exactly while frames are owed.
+    fn sync_clock(&self) {
+        if let (Some(clock), Some(tiler)) = (&self.clock, &self.tiler) {
+            clock.run(tiler.placer.animating());
+        }
     }
 
     /// Schedules the next attempt at work a batch left owed.
@@ -543,13 +638,19 @@ impl Core {
             .tiler
             .as_ref()
             .filter(|_| self.world.is_synced())
-            .and_then(|t| t.placer.next_wake())
+            .and_then(|t| t.placer.next_wake(now))
+            .map(|at| at.saturating_duration_since(now));
+        let frames = self
+            .tiler
+            .as_ref()
+            .and_then(|t| t.placer.frame_deadline())
             .map(|at| at.saturating_duration_since(now));
         if let Some(wait) = owed
             .iter()
             .filter(|(owed, _)| *owed)
             .map(|(_, backoff)| backoff.wait(now))
             .chain(placement)
+            .chain(frames)
             .min()
         {
             retry.arm(wait);
@@ -844,6 +945,14 @@ unsafe extern "C-unwind" fn perform(info: *mut c_void) {
 
 unsafe extern "C-unwind" fn fire(_timer: *mut CFRunLoopTimer, info: *mut c_void) {
     drain_or_abort(info);
+}
+
+unsafe fn tick(info: *mut c_void, at: Instant) {
+    // SAFETY: as in `drain_or_abort`; the display link fires on the same run loop.
+    let core = unsafe { &mut *info.cast::<Core>() };
+    if catch_unwind(AssertUnwindSafe(|| core.frame(at))).is_err() {
+        std::process::abort();
+    }
 }
 
 #[cfg(test)]

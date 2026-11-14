@@ -1,3 +1,5 @@
+mod bridge;
+mod clock;
 mod core;
 mod debug;
 mod input;
@@ -94,6 +96,7 @@ fn run() -> Result<()> {
                     }
                     "--no-keys" => options.keys = false,
                     "--commands-stdin" => options.commands_stdin = true,
+                    "--no-animations" => options.no_animations = true,
                     "--redact" => options.redact = true,
                     _ => {
                         return Err(meguri_dock::Error::Precondition(format!(
@@ -132,7 +135,8 @@ fn help() {
         "MeguriWM
 
   meguriwm doctor
-  meguriwm run --manage <bundle-id>... [--area x,y,w,h] [--no-keys] [--commands-stdin] [--redact]
+  meguriwm run --manage <bundle-id>... [--area x,y,w,h] [--no-keys] [--commands-stdin]
+               [--no-animations] [--redact]
   meguriwm debug windows [--redact]
   meguriwm debug watch [--redact]
   meguriwm dock prepare
@@ -146,8 +150,10 @@ No security settings or scripting additions are installed.
 
 `run` tiles the windows of the apps named with --manage, and no others. It needs the
 Dock bridge of this build (`dock inject`). --area lays out in that rectangle instead of
-the display's visible frame. --commands-stdin reads `focus|swap <left|right|up|down>
-[window]` and `float [window]` lines. Key bindings (off with --no-keys):
+the display's visible frame. Windows animate into place (Hyprland's default, 800 ms)
+unless --no-animations is given. --commands-stdin reads `focus|swap
+<left|right|up|down> [window]` and `float [window]` lines. Key bindings (off with
+--no-keys):
 {}",
         bindings.join("\n")
     );

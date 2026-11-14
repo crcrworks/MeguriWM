@@ -8,11 +8,19 @@
 //! target. `near` targets fit on screen from either origin; `tall` ones only from the
 //! new origin, which exposes the app's view of the origin.
 //!
+//! Every move is verified by the bridge (`verified`: it read the window back at the
+//! new origin). The probe also reads WindowServer itself right after each move
+//! returns (`at once`), from its own connection; the two must agree.
+//!
 //! Only the fixture's window is touched. Needs the Dock bridge of this build
 //! (`meguriwm dock inject`) and Accessibility access for the terminal.
 //!
 //! usage: cargo run --example move_resize -- <MeguriFixture binary> [trials]
 
+#[path = "common/fixture.rs"]
+mod fixture;
+
+use fixture::{Fixture, rect};
 use meguri_dock::{DockClient, Move, MoveOptions, MoveStatus};
 use meguri_sys::{
     ax::{Element, attr},
@@ -20,109 +28,11 @@ use meguri_sys::{
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use std::{
-    io::{BufRead, BufReader},
-    process::{Child, Command, Stdio},
-    sync::mpsc::{Receiver, channel},
     thread,
     time::{Duration, Instant},
 };
 
 const SETTLE: Duration = Duration::from_millis(150);
-
-struct Fixture {
-    child: Child,
-    lines: Receiver<String>,
-    pid: i32,
-    wid: u32,
-}
-
-impl Fixture {
-    fn start(binary: &str) -> Fixture {
-        let mut child = Command::new(binary)
-            .args(["--scenario", "probe", "--hold", "--step-ms", "100"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start fixture");
-        let (tx, lines) = channel();
-        let stdout = child.stdout.take().unwrap();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut fixture = Fixture {
-            child,
-            lines,
-            pid: 0,
-            wid: 0,
-        };
-        let pid = fixture.wait_for(|l| field(l, "pid="));
-        let wid = fixture.wait_for(|l| l.contains("create A").then(|| field(l, "wid=")).flatten());
-        fixture.pid = pid as i32;
-        fixture.wid = wid as u32;
-        fixture
-    }
-
-    fn wait_for<T>(&self, mut f: impl FnMut(&str) -> Option<T>) -> T {
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
-            let line = self
-                .lines
-                .recv_timeout(until.saturating_duration_since(Instant::now()))
-                .expect("fixture output");
-            if let Some(v) = f(&line) {
-                return v;
-            }
-        }
-    }
-
-    fn signal(&self, name: &str) {
-        let ok = Command::new("/bin/kill")
-            .args([name, &self.pid.to_string()])
-            .status()
-            .is_ok_and(|s| s.success());
-        assert!(ok, "signal fixture");
-    }
-
-    /// The frame AppKit has for the window.
-    fn appkit_frame(&self) -> CGRect {
-        while self.lines.try_recv().is_ok() {}
-        self.signal("-USR1");
-        self.wait_for(|l| {
-            let rest = l.split(" frame A ").nth(1)?;
-            let mut parts = rest.split_whitespace().skip(1);
-            let (x, y) = parts.next()?.split_once(',')?;
-            let (w, h) = parts.next()?.split_once('x')?;
-            Some(rect(
-                x.parse().ok()?,
-                y.parse().ok()?,
-                w.parse().ok()?,
-                h.parse().ok()?,
-            ))
-        })
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn field(line: &str, key: &str) -> Option<u64> {
-    let rest = line.split(key).nth(1)?;
-    rest.split(|c: char| !c.is_ascii_digit())
-        .next()?
-        .parse()
-        .ok()
-}
-
-fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
-    CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
-}
 
 fn same(a: CGRect, b: CGRect) -> bool {
     (a.origin.x - b.origin.x).abs() <= 1.0
@@ -162,7 +72,10 @@ struct Probe {
 }
 
 impl Probe {
-    fn dock_move(&mut self, to: CGPoint, direct: bool) {
+    /// Moves through the Dock with `verify`. Returns whether the bridge reported the
+    /// move as done (it reads the window back itself), and whether WindowServer has
+    /// the new origin, read here, as soon as the reply is back.
+    fn dock_move(&mut self, to: CGPoint, direct: bool) -> (bool, bool) {
         let moves = [Move {
             window: self.fixture.wid,
             x: to.x,
@@ -170,12 +83,18 @@ impl Probe {
         }];
         let options = MoveOptions {
             direct,
-            reassociate: false,
+            verify: true,
+            ..MoveOptions::default()
         };
         self.dock
             .move_windows(&moves, options, &mut self.statuses)
             .expect("Dock move");
-        assert_eq!(self.statuses, [MoveStatus::Moved], "Dock move status");
+        assert_ne!(self.statuses, [MoveStatus::Refused], "Dock move status");
+        let now = server_frame(self.cid, self.fixture.wid);
+        (
+            self.statuses == [MoveStatus::Moved],
+            (now.origin.x - to.x).abs() <= 1.0 && (now.origin.y - to.y).abs() <= 1.0,
+        )
     }
 
     fn size(&self, size: CGSize) {
@@ -207,34 +126,38 @@ impl Probe {
                 .wait_for(|l| l.contains("stall start").then_some(()));
         }
         let begin = Instant::now();
+        let moved;
         let expected = match order {
             Order::MoveThenSize => {
-                self.dock_move(to.origin, direct);
+                moved = self.dock_move(to.origin, direct);
                 self.size(to.size);
                 to
             }
             Order::MoveThenSync => {
-                self.dock_move(to.origin, direct);
+                moved = self.dock_move(to.origin, direct);
                 self.window.set_position(to.origin).expect("AX position");
                 self.size(to.size);
                 to
             }
             Order::SizeThenMove => {
                 self.size(to.size);
-                self.dock_move(to.origin, direct);
+                moved = self.dock_move(to.origin, direct);
                 to
             }
             Order::MoveOnly => {
-                self.dock_move(to.origin, direct);
+                moved = self.dock_move(to.origin, direct);
                 CGRect::new(to.origin, from.size)
             }
         };
         let issued = begin.elapsed();
+        let (verified, at_once) = moved;
         thread::sleep(SETTLE);
         let server = server_frame(self.cid, self.fixture.wid);
         let appkit = self.fixture.appkit_frame();
         Trial {
             issued,
+            verified,
+            at_once,
             server_ok: same(server, expected),
             appkit_ok: same(appkit, expected),
             server,
@@ -246,6 +169,8 @@ impl Probe {
 
 struct Trial {
     issued: Duration,
+    verified: bool,
+    at_once: bool,
     server_ok: bool,
     appkit_ok: bool,
     server: CGRect,
@@ -307,8 +232,8 @@ fn main() {
         probe.fixture.pid, probe.fixture.wid
     );
     println!(
-        "{:<5} {:<13} {:<11} {:<6} {:>6} {:>6} {:>10}  first mismatch",
-        "set", "order", "move", "app", "server", "appkit", "issued p50"
+        "{:<5} {:<13} {:<11} {:<6} {:>6} {:>6} {:>8} {:>7} {:>10}  first mismatch",
+        "set", "order", "move", "app", "server", "appkit", "verified", "at once", "issued p50"
     );
     for (set, (a, b), order, direct, stall) in [
         ("near", near, Order::MoveOnly, false, false),
@@ -332,6 +257,8 @@ fn main() {
         }
         let server = results.iter().filter(|t| t.server_ok).count();
         let appkit = results.iter().filter(|t| t.appkit_ok).count();
+        let verified = results.iter().filter(|t| t.verified).count();
+        let at_once = results.iter().filter(|t| t.at_once).count();
         let mut issued: Vec<_> = results.iter().map(|t| t.issued).collect();
         issued.sort();
         let mismatch = results
@@ -347,7 +274,7 @@ fn main() {
             })
             .unwrap_or_default();
         println!(
-            "{:<5} {:<13} {:<11} {:<6} {:>3}/{:<2} {:>3}/{:<2} {:>8.3}ms  {}",
+            "{:<5} {:<13} {:<11} {:<6} {:>3}/{:<2} {:>3}/{:<2} {:>5}/{:<2} {:>4}/{:<2} {:>8.3}ms  {}",
             set,
             format!("{order:?}"),
             if direct { "direct" } else { "transaction" },
@@ -355,6 +282,10 @@ fn main() {
             server,
             trials,
             appkit,
+            trials,
+            verified,
+            trials,
+            at_once,
             trials,
             issued[issued.len() / 2].as_secs_f64() * 1e3,
             mismatch

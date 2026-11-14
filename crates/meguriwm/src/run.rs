@@ -2,16 +2,20 @@
 //! those. Prints what the core sees and does, like `debug watch`.
 //!
 //! Windows move through the Dock bridge, which must already run this build
-//! (`meguriwm dock inject`); `run` itself never asks for privileges.
+//! (`meguriwm dock inject`); `run` itself never asks for privileges. They animate
+//! as Hyprland's `windowsMove` does by default (800 ms along its `default` curve),
+//! by their look only ([`crate::place`]), unless `--no-animations` is given.
 
 use crate::{
+    bridge,
+    clock::Screen,
     core::{self, Tiler},
     debug::{self, Printer},
     input,
     observe::{server, workspace},
-    place::{self, Placer},
+    place::Placer,
 };
-use meguri_core::{Rect, Scope, Settings, Tiling};
+use meguri_core::{Animation, Rect, Scope, Settings, Tiling};
 use meguri_dock::{DockClient, Error, Preflight, Result};
 use meguri_sys::{ax, skylight};
 use objc2::MainThreadMarker;
@@ -25,6 +29,8 @@ pub struct Options {
     pub keys: bool,
     pub commands_stdin: bool,
     pub redact: bool,
+    /// Place windows at once.
+    pub no_animations: bool,
 }
 
 pub fn run(options: Options) -> Result<()> {
@@ -51,7 +57,25 @@ pub fn run(options: Options) -> Result<()> {
             "the Dock bridge is not reachable ({e}); run `meguriwm dock inject` first"
         ))
     })?;
-    let dock = place::check_bridge(dock)?;
+    let dock = bridge::check(dock)?;
+    let mut screen = None;
+    let animation = if options.no_animations {
+        None
+    } else if !dock.hello().can_update() {
+        eprintln!(
+            "meguriwm: the Dock bridge could not resolve the SkyLight transform function; \
+             windows are placed without animations"
+        );
+        None
+    } else {
+        screen = Screen::fastest(mtm);
+        if screen.is_none() {
+            eprintln!(
+                "meguriwm: no screen to take frames from; windows are placed without animations"
+            );
+        }
+        screen.as_ref().map(|_| Animation::default())
+    };
     let keys_active = Arc::new(AtomicBool::new(false));
     let tiler = Tiler::new(
         Tiling::new(
@@ -61,8 +85,9 @@ pub fn run(options: Options) -> Result<()> {
                 ..Settings::default()
             },
         ),
-        Placer::new(dock),
+        Placer::new(dock, animation),
         keys_active.clone(),
+        screen,
     );
     let cid = skylight::main_connection();
     let printer = Printer::new(

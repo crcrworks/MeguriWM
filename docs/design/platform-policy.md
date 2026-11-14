@@ -56,13 +56,13 @@ M1.5 で fixture を使って検証し、移行した（[検証記録](../resear
 
 ### 操作（M2 以降）
 
-M2 の実装と検証は [tiling.md](../development/tiling.md) にある。
+M2 の実装と検証は [tiling.md](../development/tiling.md)、M3 のアニメーションは [animation.md](../development/animation.md) にある。
 
 | 操作 | 経路 | 状態 |
 |---|---|---|
-| 移動 | Dock 経由の `SLSTransactionMoveWindowWithGroup` + `SLSTransactionCommit`（T2a）。IPC の `MOVE` で、まとめて 1 つの transaction にする | 済 |
+| 移動 | Dock 経由の `SLSTransactionMoveWindowWithGroup` + `SLSTransactionCommit`（T2a）。IPC の `MOVE` で、まとめて 1 つの transaction にする。commit の後、Dock の接続の `SLSWindowQueryWindows` で読み戻し、動かなかったウィンドウにはサイズ変更を送らない | 済 |
 | 実サイズの変更 | AX（アプリの再レイアウトが必要なため、原理的に AX）。アプリごとのスレッドで非同期に実行し、EUI は OFF にする。移動の直後は、サイズの前に AX で同じ位置を設定する（アプリが古い位置を基準に切り詰めるため） | 済（AX） |
-| アニメーション中の見た目 | Transaction による transform・alpha（T2a） | 確認済 |
+| アニメーション中の見た目 | Dock 経由の `SLSTransactionSetWindowTransform`（T2a）。IPC の `UPDATE` で、移動（先）と transform（後）を 1 つの transaction にする。表示フレームごとに 1 回（`CADisplayLink`）。接続が閉じたら Dock が transform を戻す。alpha はまだ使わない | 済（transform） |
 | 重ね順・raise | `SLSOrderWindow`（T2a） | 確認済 |
 | フォーカス | `_SLPSSetFrontProcessWithOptions` + `SLPSPostEventRecordTo`（T1）。AX の raise は使わない | 実装済・未検証 |
 | Space 間の移動 | `SLSBridgedMoveWindowsToManagedSpaceOperation` など（T1+） | 候補 |
@@ -108,6 +108,9 @@ M2 の実装と検証は [tiling.md](../development/tiling.md) にある。
   - 必須のシンボルは直接リンクし、欠けていれば起動時に失敗させる。
   - 任意の機能に使うシンボルと `SLSWindowQueryKey…` などのデータシンボルは、`dlsym` で解決する（rift と同じ）。
   - OS を更新したら [`probes/symdump.c`](../research/probes/symdump.c) で、使っているシンボルの有無を確認する。
+- **書き込みの成否は、戻り値ではなく読み戻しで確かめる。**
+  - `SLSTransactionCommit` の戻り値は CGError ではない（2026-11-15、macOS 26.2。ポインタのような値が返る）。yabai は CGError と宣言しているが、戻り値は見ていない。
+  - `SLSGetWindowBounds` は、移動を要求した接続から読むと、WindowServer が動かさなかったときでも、要求した位置を返す。実際の位置は `SLSWindowQueryWindows` と `CGWindowListCreateDescriptionFromArray` で読む（[probes/m2/readback.m](../research/probes/m2/readback.m)）。
 - **通知コードの名前は参考実装によって違う。** 例えば 811 は、glide では `kCGSWindowCreated`、rift では `WindowLevelChanged` になっている。採用する前に、fixture で実際の意味と payload を確かめる。
 - **検証の範囲。** fixture を使ったプローブで、自分のウィンドウだけを使って確かめる。ユーザーのウィンドウを操作して確かめることはしない。
 

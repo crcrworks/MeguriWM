@@ -92,6 +92,17 @@ impl<T> Mailbox<T> {
         std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Moves the queued messages into `buffer`, which must be empty, and leaves the
+    /// queue `buffer`'s allocation: a steady stream of messages (a frame's reply per
+    /// display frame) then allocates nothing.
+    pub fn take_into(&self, buffer: &mut Vec<T>) {
+        debug_assert!(buffer.is_empty());
+        std::mem::swap(
+            &mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()),
+            buffer,
+        );
+    }
+
     pub fn waker(&self) -> &Waker {
         &self.waker
     }
@@ -192,6 +203,28 @@ mod tests {
         spin(0.05);
         assert_eq!(performs.load(Ordering::SeqCst), 2);
         assert_eq!(mailbox.take(), vec![101], "messages still queue");
+    }
+
+    #[test]
+    fn taking_into_a_buffer_hands_its_allocation_to_the_queue() {
+        let performs = AtomicUsize::new(0);
+        let info = (&performs as *const AtomicUsize).cast_mut().cast();
+        // SAFETY: `performs` outlives every run of this thread's run loop below.
+        let mailbox = Mailbox::new(unsafe { Waker::install(info, count) }.unwrap());
+        let mut buffer = Vec::with_capacity(8);
+        let spare = buffer.as_ptr();
+        mailbox.send(1);
+        mailbox.send(2);
+        mailbox.take_into(&mut buffer);
+        assert_eq!(buffer, [1, 2]);
+        buffer.clear();
+        // The queue now holds the spare buffer: the next message goes there.
+        mailbox.send(3);
+        let mut next = Vec::new();
+        mailbox.take_into(&mut next);
+        assert_eq!((next.as_slice(), next.as_ptr()), (&[3][..], spare));
+        mailbox.waker().invalidate();
+        spin(0.01);
     }
 
     #[test]

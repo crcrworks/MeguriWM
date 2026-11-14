@@ -22,7 +22,9 @@ enum {
     MG_START_EXCEPTION
 };
 #define MG_CLIENTS 8
-#define MG_MAX_BODY (8u + MG_MAX_MOVES * MG_MOVE_ENTRY)
+#define MG_MAX_MOVE_BODY (8u + MG_MAX_MOVES * MG_MOVE_ENTRY)
+#define MG_MAX_UPDATE_BODY (8u + MG_MAX_MOVES * MG_UPDATE_ENTRY)
+#define MG_MAX_BODY MG_MAX_UPDATE_BODY
 #define MG_MAX_REPLY (4u + MG_MAX_MOVES * 4u)
 // Windows whose owner was checked, per client. Window ids are not reused while
 // WindowServer runs, so an entry stays valid until the managed set changes.
@@ -43,6 +45,9 @@ typedef struct {
     uint32_t managed_count;
     uint32_t verified[MG_VERIFIED];
     uint32_t verified_count, verified_next;
+    // Windows this client showed elsewhere (UPDATE SHOW) and has not reset.
+    uint32_t shown[MG_MAX_SHOWN];
+    uint32_t shown_count;
 } Client;
 typedef struct {
     int fd, cid;
@@ -53,19 +58,33 @@ typedef struct {
     bool running;
 } Server;
 // SkyLight entry points, resolved at start. Window moves are offered only when all
-// of them resolve (MG_CAP_MOVE).
+// but `transaction_transform` resolve (MG_CAP_MOVE); UPDATE needs that one too
+// (MG_CAP_UPDATE).
 typedef struct {
     int (*window_owner)(int cid, uint32_t wid, int *owner);
     int (*connection_pid)(int cid, pid_t *pid);
     int (*move)(int cid, uint32_t wid, CGPoint *point);
     CFTypeRef (*transaction)(int cid);
     void (*transaction_move)(CFTypeRef tx, uint32_t wid, CGPoint point);
-    int (*commit)(CFTypeRef tx, int synchronous);
+    // Returns no error code (a pointer-like value on macOS 26.2), so nothing is read.
+    void (*commit)(CFTypeRef tx, int synchronous);
     void (*reassociate)(int cid, CFArrayRef wids);
+    // Reading windows back. SLSGetWindowBounds is no use for that: on the connection
+    // that moved a window, it returns the requested origin even when WindowServer did
+    // not move the window. A query returns where WindowServer has it.
+    CFTypeRef (*query)(int cid, CFArrayRef wids, uint32_t flags);
+    CFTypeRef (*query_windows)(CFTypeRef query);
+    int (*iterator_count)(CFTypeRef iterator);
+    bool (*iterator_advance)(CFTypeRef iterator);
+    uint32_t (*iterator_wid)(CFTypeRef iterator);
+    CGRect (*iterator_bounds)(CFTypeRef iterator);
+    // The window's transform maps screen points to its own: translate(-x, -y) for a
+    // window shown at its bounds.
+    void (*transaction_transform)(CFTypeRef tx, uint32_t wid, int, int, CGAffineTransform t);
 } Sky;
 static Server server = {.fd = -1};
 static Sky sky;
-static bool can_move;
+static bool can_move, can_update;
 static Client clients[MG_CLIENTS];
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static double now(void) {
@@ -78,7 +97,9 @@ static void reset_client(Client *c) {
     c->fd = -1;
     c->needed = MG_HEADER_SIZE;
 }
+static void restore_shown(Client *c);
 static void close_client(Client *c) {
+    restore_shown(c);
     if (c->fd >= 0)
         close(c->fd);
     reset_client(c);
@@ -98,7 +119,9 @@ static long body_limit(uint16_t opcode) {
     case MG_MANAGE:
         return 4 + MG_MAX_MANAGED * 4;
     case MG_MOVE:
-        return can_move ? (long)MG_MAX_BODY : 0;
+        return can_move ? (long)MG_MAX_MOVE_BODY : 0;
+    case MG_UPDATE:
+        return can_update ? (long)MG_MAX_UPDATE_BODY : 0;
     default:
         return -1;
     }
@@ -178,41 +201,297 @@ static uint32_t handle_manage(Client *c, uint32_t length) {
     respond(c, MG_OK, 0);
     return MG_OK;
 }
+// Reads windows in one query, on this connection (so after anything it committed
+// before), and calls `each` for every window WindowServer returns. A window that is
+// gone is not returned. Returns false when the query itself failed.
+static bool read_windows(NSArray *wids, void (^each)(uint32_t wid, CGRect bounds)) {
+    if (!wids.count)
+        return true;
+    CFTypeRef query = sky.query(server.cid, (__bridge CFArrayRef)wids, 0);
+    CFTypeRef iterator = query ? sky.query_windows(query) : NULL;
+    if (iterator) {
+        // Read before the first advance, as rift does: some replies look empty otherwise.
+        sky.iterator_count(iterator);
+        while (sky.iterator_advance(iterator))
+            each(sky.iterator_wid(iterator), sky.iterator_bounds(iterator));
+        CFRelease(iterator);
+    }
+    if (query)
+        CFRelease(query);
+    return iterator != NULL;
+}
+// Marks every move in `status` that did not take effect: reads the moved windows
+// back in one query, after the moves. Entries are `stride` bytes, the new origin at
+// `at`; `moving` picks the entries that move (NULL: all). A window that is gone, or
+// that the query cannot read, counts as not moved: the caller then does not act on a
+// position the window may not have.
+static void verify_moves(const uint8_t *entries, uint32_t count, uint32_t stride, uint32_t at,
+                         const bool *moving, uint32_t *status) {
+    NSMutableArray *wids = [NSMutableArray arrayWithCapacity:count];
+    for (uint32_t i = 0; i < count; i++)
+        if (status[i] == MG_OK && (!moving || moving[i]))
+            [wids addObject:@(mg_u32(entries + i * stride))];
+    if (!wids.count)
+        return;
+    bool found[MG_MAX_MOVES] = {false}, *f = found;
+    read_windows(wids, ^(uint32_t wid, CGRect bounds) {
+        for (uint32_t i = 0; i < count; i++) {
+            const uint8_t *e = entries + i * stride;
+            if (status[i] == MG_OK && (!moving || moving[i]) && mg_u32(e) == wid &&
+                fabs(bounds.origin.x - mg_f64(e + at)) <= MG_MOVE_TOLERANCE &&
+                fabs(bounds.origin.y - mg_f64(e + at + 8)) <= MG_MOVE_TOLERANCE)
+                f[i] = true;
+        }
+    });
+    for (uint32_t i = 0; i < count; i++)
+        if (status[i] == MG_OK && (!moving || moving[i]) && !found[i])
+            status[i] = MG_MOVE_NOT_APPLIED;
+}
+static bool is_shown(const Client *c, uint32_t wid) {
+    for (uint32_t i = 0; i < c->shown_count; i++)
+        if (c->shown[i] == wid)
+            return true;
+    return false;
+}
+// Records that `wid` is shown elsewhere; false when the client has too many.
+static bool add_shown(Client *c, uint32_t wid) {
+    if (is_shown(c, wid))
+        return true;
+    if (c->shown_count == MG_MAX_SHOWN)
+        return false;
+    c->shown[c->shown_count++] = wid;
+    return true;
+}
+static void forget_shown(Client *c, uint32_t wid) {
+    for (uint32_t i = 0; i < c->shown_count; i++)
+        if (c->shown[i] == wid) {
+            c->shown[i] = c->shown[--c->shown_count];
+            return;
+        }
+}
+static CGAffineTransform own_transform(CGRect bounds) {
+    // Built by hand: the payload links only Foundation.
+    return (CGAffineTransform){1, 0, 0, 1, -bounds.origin.x, -bounds.origin.y};
+}
+// The `n` windows were just given the transforms of their bounds `before`, read
+// before the commit. A move shifts a window's transform along with it, so one that
+// moved between that read and the commit keeps showing at its old origin: read them
+// again and redo the ones that moved.
+static void redo_moved_resets(const uint32_t *wids, const CGRect *before, uint32_t n) {
+    if (!n)
+        return;
+    NSMutableArray *read = [NSMutableArray arrayWithCapacity:n];
+    for (uint32_t i = 0; i < n; i++)
+        [read addObject:@(wids[i])];
+    __block CFTypeRef tx = NULL;
+    read_windows(read, ^(uint32_t wid, CGRect r) {
+        for (uint32_t i = 0; i < n; i++) {
+            if (wids[i] != wid)
+                continue;
+            if (fabs(r.origin.x - before[i].origin.x) > MG_MOVE_TOLERANCE ||
+                fabs(r.origin.y - before[i].origin.y) > MG_MOVE_TOLERANCE) {
+                if (!tx)
+                    tx = sky.transaction(server.cid);
+                if (tx)
+                    sky.transaction_transform(tx, wid, 0, 0, own_transform(r));
+            }
+            break;
+        }
+    });
+    if (tx) {
+        sky.commit(tx, 0);
+        CFRelease(tx);
+    }
+}
+// Gives every window the client still shows elsewhere its own transform back, at
+// the origin read now: the client went away (closed, failed, timed out, or STOP).
+static void restore_shown(Client *c) {
+    if (!c->shown_count || !can_update) {
+        c->shown_count = 0;
+        return;
+    }
+    @autoreleasepool {
+        @try {
+            NSMutableArray *wids = [NSMutableArray arrayWithCapacity:c->shown_count];
+            for (uint32_t i = 0; i < c->shown_count; i++)
+                [wids addObject:@(c->shown[i])];
+            CFTypeRef tx = sky.transaction(server.cid);
+            if (tx) {
+                uint32_t reset[MG_MAX_SHOWN], *rs = reset;
+                CGRect before[MG_MAX_SHOWN], *bs = before;
+                __block uint32_t n = 0;
+                read_windows(wids, ^(uint32_t wid, CGRect bounds) {
+                    if (n == MG_MAX_SHOWN)
+                        return;
+                    sky.transaction_transform(tx, wid, 0, 0, own_transform(bounds));
+                    rs[n] = wid;
+                    bs[n++] = bounds;
+                });
+                sky.commit(tx, 0);
+                CFRelease(tx);
+                redo_moved_resets(reset, before, n);
+            }
+        } @catch (NSException *e) {
+            NSLog(@"Meguri Dock bridge restoring transforms: %@", e);
+        }
+    }
+    c->shown_count = 0;
+}
+// Moves windows and sets what they look like, in one transaction (see protocol.h).
+// SHOW scales the window's current size to the visual rectangle; RESET restores the
+// transform of its current origin. Both read the windows first, in one query, and
+// read the ones it missed once more; a window neither query returns, or one returned
+// without a size, is not applied (MG_MOVE_NOT_APPLIED). One neither returns is gone
+// and no longer counts as shown. A client may always reset what it showed, also
+// after its owner left the managed set.
+static uint32_t handle_update(Client *c, uint32_t length) {
+    const uint8_t *b = c->in + MG_HEADER_SIZE;
+    if (length < 8)
+        return MG_BAD_REQUEST;
+    uint32_t flags = mg_u32(b), count = mg_u32(b + 4);
+    if (count == 0 || count > MG_MAX_MOVES || length != 8 + count * MG_UPDATE_ENTRY ||
+        (flags & ~MG_MOVE_VERIFY))
+        return MG_BAD_REQUEST;
+    const uint8_t *entries = b + 8;
+    uint32_t all = MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t op = mg_u32(entries + i * MG_UPDATE_ENTRY + 4);
+        if (!op || (op & ~all) || ((op & MG_UPDATE_RESET) && op != MG_UPDATE_RESET))
+            return MG_BAD_REQUEST;
+    }
+    uint32_t status[MG_MAX_MOVES], ops[MG_MAX_MOVES];
+    bool moving[MG_MAX_MOVES], found[MG_MAX_MOVES] = {false}, *f = found;
+    CGRect bounds[MG_MAX_MOVES], *bs = bounds;
+    NSMutableArray *read = [NSMutableArray array];
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
+        uint32_t wid = mg_u32(e), op = ops[i] = mg_u32(e + 4);
+        moving[i] = op & MG_UPDATE_MOVE;
+        bool valid = true;
+        if (op & MG_UPDATE_MOVE)
+            valid = isfinite(mg_f64(e + 8)) && isfinite(mg_f64(e + 16));
+        if (op & MG_UPDATE_SHOW) {
+            double w = mg_f64(e + 40), h = mg_f64(e + 48);
+            valid = valid && isfinite(mg_f64(e + 24)) && isfinite(mg_f64(e + 32)) && isfinite(w) &&
+                    isfinite(h) && w > 0 && h > 0;
+        }
+        bool allowed =
+            op == MG_UPDATE_RESET ? is_shown(c, wid) || may_move(c, wid) : may_move(c, wid);
+        status[i] = valid && allowed ? MG_OK : MG_MOVE_REFUSED;
+        if (status[i] == MG_OK && (op & MG_UPDATE_SHOW) && !add_shown(c, wid))
+            status[i] = MG_MOVE_REFUSED;
+        if (status[i] == MG_OK && (op & (MG_UPDATE_SHOW | MG_UPDATE_RESET)))
+            [read addObject:@(wid)];
+    }
+    void (^take)(uint32_t, CGRect) = ^(uint32_t wid, CGRect r) {
+        for (uint32_t i = 0; i < count; i++)
+            if (mg_u32(entries + i * MG_UPDATE_ENTRY) == wid) {
+                f[i] = true;
+                bs[i] = r;
+            }
+    };
+    read_windows(read, take);
+    // A window one query misses is read once more before it counts as gone: a reply
+    // can miss a window that is still there. (Its owner is no test: a window another
+    // connection gave a transform still has one after its owner released it.)
+    NSMutableArray *missed = [NSMutableArray array];
+    for (uint32_t i = 0; i < count; i++)
+        if (status[i] == MG_OK && (ops[i] & (MG_UPDATE_SHOW | MG_UPDATE_RESET)) && !found[i])
+            [missed addObject:@(mg_u32(entries + i * MG_UPDATE_ENTRY))];
+    if (missed.count)
+        read_windows(missed, take);
+    for (uint32_t i = 0; i < count; i++) {
+        bool reads = ops[i] & (MG_UPDATE_SHOW | MG_UPDATE_RESET);
+        if (status[i] == MG_OK && reads &&
+            (!found[i] || bounds[i].size.width <= 0 || bounds[i].size.height <= 0)) {
+            status[i] = MG_MOVE_NOT_APPLIED;
+            if (!found[i])
+                forget_shown(c, mg_u32(entries + i * MG_UPDATE_ENTRY));
+        }
+    }
+    CFTypeRef tx = sky.transaction(server.cid);
+    if (!tx)
+        return MG_FAILED;
+    uint32_t reset[MG_MAX_MOVES], resets = 0;
+    CGRect reset_bounds[MG_MAX_MOVES];
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
+        if (status[i] == MG_OK && (ops[i] & MG_UPDATE_MOVE))
+            sky.transaction_move(tx, mg_u32(e), (CGPoint){mg_f64(e + 8), mg_f64(e + 16)});
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
+        uint32_t wid = mg_u32(e);
+        if (status[i] != MG_OK)
+            continue;
+        if (ops[i] & MG_UPDATE_SHOW) {
+            // Screen point (x, y) of the visual rectangle maps to the window's (0, 0),
+            // and its far corner to the window's size.
+            double sx = bounds[i].size.width / mg_f64(e + 40);
+            double sy = bounds[i].size.height / mg_f64(e + 48);
+            CGAffineTransform t = {sx, 0, 0, sy, -mg_f64(e + 24) * sx, -mg_f64(e + 32) * sy};
+            sky.transaction_transform(tx, wid, 0, 0, t);
+        } else if (ops[i] & MG_UPDATE_RESET) {
+            sky.transaction_transform(tx, wid, 0, 0, own_transform(bounds[i]));
+            forget_shown(c, wid);
+            reset[resets] = wid;
+            reset_bounds[resets++] = bounds[i];
+        }
+    }
+    sky.commit(tx, 0);
+    CFRelease(tx);
+    redo_moved_resets(reset, reset_bounds, resets);
+    if (flags & MG_MOVE_VERIFY)
+        verify_moves(entries, count, MG_UPDATE_ENTRY, 8, moving, status);
+    uint8_t *out = c->reply + MG_HEADER_SIZE;
+    mg_put32(out, count);
+    for (uint32_t i = 0; i < count; i++)
+        mg_put32(out + 4 + i * 4, status[i]);
+    respond(c, MG_OK, 4 + count * 4);
+    return MG_OK;
+}
 // Moves windows of managed processes. By default all moves go into one transaction,
 // so they appear together; MG_MOVE_DIRECT moves each window on its own and reports
-// WindowServer's error for it.
+// WindowServer's error for it. A transaction reports nothing, so a window it did not
+// move still counts as moved, unless MG_MOVE_VERIFY reads it back.
 static uint32_t handle_move(Client *c, uint32_t length) {
     const uint8_t *b = c->in + MG_HEADER_SIZE;
     if (length < 8)
         return MG_BAD_REQUEST;
     uint32_t flags = mg_u32(b), count = mg_u32(b + 4);
     if (count == 0 || count > MG_MAX_MOVES || length != 8 + count * MG_MOVE_ENTRY ||
-        (flags & ~(MG_MOVE_DIRECT | MG_MOVE_REASSOCIATE)))
+        (flags & ~(MG_MOVE_DIRECT | MG_MOVE_REASSOCIATE | MG_MOVE_VERIFY)))
         return MG_BAD_REQUEST;
-    uint8_t *out = c->reply + MG_HEADER_SIZE;
-    mg_put32(out, count);
+    const uint8_t *entries = b + 8;
     CFTypeRef tx = (flags & MG_MOVE_DIRECT) ? NULL : sky.transaction(server.cid);
     if (!(flags & MG_MOVE_DIRECT) && !tx)
         return MG_FAILED;
-    NSMutableArray *moved = (flags & MG_MOVE_REASSOCIATE) ? [NSMutableArray array] : nil;
+    uint32_t status[MG_MAX_MOVES];
     for (uint32_t i = 0; i < count; i++) {
-        const uint8_t *e = b + 8 + i * MG_MOVE_ENTRY;
+        const uint8_t *e = entries + i * MG_MOVE_ENTRY;
         uint32_t wid = mg_u32(e);
         CGPoint p = {mg_f64(e + 4), mg_f64(e + 12)};
-        uint32_t status = MG_OK;
+        status[i] = MG_OK;
         if (!isfinite(p.x) || !isfinite(p.y) || !may_move(c, wid))
-            status = MG_MOVE_REFUSED;
+            status[i] = MG_MOVE_REFUSED;
         else if (tx)
             sky.transaction_move(tx, wid, p);
         else
-            status = (uint32_t)sky.move(server.cid, wid, &p);
-        if (status == MG_OK)
-            [moved addObject:@(wid)];
-        mg_put32(out + 4 + i * 4, status);
+            status[i] = (uint32_t)sky.move(server.cid, wid, &p);
     }
     if (tx) {
         sky.commit(tx, 0);
         CFRelease(tx);
+    }
+    if (flags & MG_MOVE_VERIFY)
+        verify_moves(entries, count, MG_MOVE_ENTRY, 4, NULL, status);
+    NSMutableArray *moved = (flags & MG_MOVE_REASSOCIATE) ? [NSMutableArray array] : nil;
+    uint8_t *out = c->reply + MG_HEADER_SIZE;
+    mg_put32(out, count);
+    for (uint32_t i = 0; i < count; i++) {
+        if (status[i] == MG_OK)
+            [moved addObject:@(mg_u32(entries + i * MG_MOVE_ENTRY))];
+        mg_put32(out + 4 + i * 4, status[i]);
     }
     // Lets a window moved to another display join that display's Space.
     if (moved.count)
@@ -233,7 +512,8 @@ static void handle(Client *c) {
                 mg_put32(b, (uint32_t)server.identity.pid);
                 mg_put32(b + 4, server.identity.uid);
                 mg_put32(b + 8, (uint32_t)server.cid);
-                mg_put32(b + 12, MG_CAP_SKYLIGHT | (can_move ? MG_CAP_MOVE : 0));
+                mg_put32(b + 12, MG_CAP_SKYLIGHT | (can_move ? MG_CAP_MOVE : 0) |
+                                     (can_update ? MG_CAP_UPDATE : 0));
                 mg_put64(b + 16, server.identity.start_us);
                 memcpy(b + 24, MG_BUILD_ID, strlen(MG_BUILD_ID));
                 respond(c, MG_OK, MG_HELLO_SIZE);
@@ -247,6 +527,9 @@ static void handle(Client *c) {
                 break;
             case MG_MOVE:
                 status = handle_move(c, length);
+                break;
+            case MG_UPDATE:
+                status = handle_update(c, length);
                 break;
             default:
                 status = MG_BAD_OPCODE;
@@ -403,9 +686,19 @@ static void resolve_skylight(void) {
         .transaction_move = dlsym(RTLD_DEFAULT, "SLSTransactionMoveWindowWithGroup"),
         .commit = dlsym(RTLD_DEFAULT, "SLSTransactionCommit"),
         .reassociate = dlsym(RTLD_DEFAULT, "SLSReassociateWindowsSpacesByGeometry"),
+        .query = dlsym(RTLD_DEFAULT, "SLSWindowQueryWindows"),
+        .query_windows = dlsym(RTLD_DEFAULT, "SLSWindowQueryResultCopyWindows"),
+        .iterator_count = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetCount"),
+        .iterator_advance = dlsym(RTLD_DEFAULT, "SLSWindowIteratorAdvance"),
+        .iterator_wid = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetWindowID"),
+        .iterator_bounds = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetBounds"),
+        .transaction_transform = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowTransform"),
     };
     can_move = sky.window_owner && sky.connection_pid && sky.move && sky.transaction &&
-               sky.transaction_move && sky.commit && sky.reassociate;
+               sky.transaction_move && sky.commit && sky.reassociate && sky.query &&
+               sky.query_windows && sky.iterator_count && sky.iterator_advance &&
+               sky.iterator_wid && sky.iterator_bounds;
+    can_update = can_move && sky.transaction_transform;
 }
 static int start_locked(void) {
     if (server.running)

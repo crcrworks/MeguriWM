@@ -14,6 +14,7 @@
 // only empty bodies), which the client never sees: it requires a matching build.
 #define MG_MANAGE 3u
 #define MG_MOVE 4u
+#define MG_UPDATE 5u
 #define MG_OK 0u
 #define MG_BAD_REQUEST 1u
 #define MG_BAD_VERSION 2u
@@ -21,6 +22,7 @@
 #define MG_FAILED 4u
 #define MG_CAP_SKYLIGHT 1u
 #define MG_CAP_MOVE 2u
+#define MG_CAP_UPDATE 4u
 // MANAGE: count (4) + count pids (4 each). Replaces the client's managed set.
 #define MG_MAX_MANAGED 64u
 // MOVE: flags (4) + count (4) + count entries of wid (4), x (8), y (8) as IEEE 754
@@ -29,7 +31,30 @@
 #define MG_MOVE_ENTRY 20u
 #define MG_MOVE_DIRECT 1u
 #define MG_MOVE_REASSOCIATE 2u
+// Reads the moved windows back and reports MG_MOVE_NOT_APPLIED for one that is not
+// at its new origin.
+#define MG_MOVE_VERIFY 4u
+// Per-window statuses besides MG_OK and WindowServer's errors (CGError, 1000 up).
 #define MG_MOVE_REFUSED 1u
+#define MG_MOVE_NOT_APPLIED 2u
+// How far (points) a window read back may be from its new origin and count as moved.
+#define MG_MOVE_TOLERANCE 1.0
+// UPDATE: flags (4, only MG_MOVE_VERIFY) + count (4, as MOVE) + count entries of wid (4),
+// ops (4), then the new origin x, y and the visual rectangle x, y, width, height (8
+// each, IEEE 754 bits). All of it goes into one transaction, every move before every
+// transform: a move shifts the window's transform along with it. The reply is as for
+// MOVE.
+#define MG_UPDATE_ENTRY 56u
+// Moves the window to the new origin.
+#define MG_UPDATE_MOVE 1u
+// Shows the window at the visual rectangle (its transform), without changing its
+// bounds. The window's size is read in the same request.
+#define MG_UPDATE_SHOW 2u
+// Gives the window back the transform of its own bounds. Alone in its entry.
+#define MG_UPDATE_RESET 4u
+// Windows one client has shown elsewhere and not reset (a window stays until a
+// reset applies or it is gone); reset when the client goes away.
+#define MG_MAX_SHOWN 256u
 static inline uint16_t mg_u16(const uint8_t *p) {
     uint16_t v;
     memcpy(&v, p, 2);

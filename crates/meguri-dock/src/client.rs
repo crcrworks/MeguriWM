@@ -20,6 +20,39 @@ impl DockInfo {
     pub fn can_move(&self) -> bool {
         self.capabilities & protocol::CAPABILITY_MOVE != 0
     }
+
+    /// Whether the payload can also set transforms ([`DockClient::update`]).
+    pub fn can_update(&self) -> bool {
+        self.capabilities & protocol::CAPABILITY_UPDATE != 0
+    }
+}
+
+/// What a window should look like after an [`DockClient::update`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Show {
+    /// Leave its transform as it is.
+    Keep,
+    /// Show it at this rectangle (global top-left-origin points) by scaling its
+    /// current size to it with its transform. Its bounds, input and AX frame stay
+    /// where they are. Width and height must be positive.
+    At {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    /// Show it at its own bounds again (the transform of its current origin). May not
+    /// be combined with a move.
+    Reset,
+}
+
+/// One window of an [`DockClient::update`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowUpdate {
+    pub window: u32,
+    /// The new top-left of its bounds, if it moves.
+    pub move_to: Option<(f64, f64)>,
+    pub show: Show,
 }
 
 /// A window to place at `x, y` (top-left of its frame, in global top-left-origin
@@ -34,11 +67,15 @@ pub struct Move {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MoveOptions {
     /// Move each window on its own (`SLSMoveWindowWithGroup`) and report its error,
-    /// instead of one transaction for all of them. Transaction moves only report
-    /// refusals.
+    /// instead of one transaction for all of them. A transaction reports only
+    /// refusals and a failed commit; [`verify`](Self::verify) finds the rest.
     pub direct: bool,
     /// Let moved windows join the Space of the display they land on.
     pub reassociate: bool,
+    /// Read the moved windows back after the moves (one WindowServer query for all
+    /// of them), and report [`MoveStatus::NotApplied`] for one that is not at its
+    /// new origin.
+    pub verify: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +84,10 @@ pub enum MoveStatus {
     /// The window is not owned by a process given to [`DockClient::manage`] (or it
     /// no longer exists).
     Refused,
+    /// Read back after the move ([`MoveOptions::verify`]), the window was not at its
+    /// new origin: WindowServer did not move it, something moved it again, or it is
+    /// gone.
+    NotApplied,
     /// WindowServer's error for a direct move.
     Failed(i32),
 }
@@ -175,15 +216,14 @@ impl DockClient {
                 protocol::MAX_MOVES
             )));
         }
-        let flags = if options.direct {
-            protocol::MOVE_DIRECT
-        } else {
-            0
-        } | if options.reassociate {
-            protocol::MOVE_REASSOCIATE
-        } else {
-            0
-        };
+        let flags = [
+            (options.direct, protocol::MOVE_DIRECT),
+            (options.reassociate, protocol::MOVE_REASSOCIATE),
+            (options.verify, protocol::MOVE_VERIFY),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |flags, (_, flag)| flags | flag);
         self.body.clear();
         self.body.extend_from_slice(&flags.to_be_bytes());
         self.body
@@ -194,19 +234,87 @@ impl DockClient {
             self.body.extend_from_slice(&m.y.to_bits().to_be_bytes());
         }
         self.request(protocol::MOVE, 4 + moves.len() * 4)?;
+        self.read_statuses(moves.len(), statuses)
+    }
+    /// Moves windows and sets their transforms in one transaction: every move first,
+    /// then every transform, so they appear together. The payload reads the windows'
+    /// sizes itself, right before. `verify` reads the moved windows back as for
+    /// [`MoveOptions::verify`]. A window to show or reset that is gone reports
+    /// [`MoveStatus::NotApplied`].
+    ///
+    /// The bridge remembers the windows this connection shows elsewhere and resets
+    /// them when the connection closes, for whatever reason.
+    pub fn update(
+        &mut self,
+        updates: &[WindowUpdate],
+        verify: bool,
+        statuses: &mut Vec<MoveStatus>,
+    ) -> Result<()> {
+        if updates.is_empty() || updates.len() > protocol::MAX_MOVES {
+            return Err(Error::Protocol(format!(
+                "an update request carries 1 to {} windows",
+                protocol::MAX_MOVES
+            )));
+        }
+        if updates
+            .iter()
+            .any(|u| u.move_to.is_some() && u.show == Show::Reset)
+        {
+            return Err(Error::Protocol("a reset cannot move the window".into()));
+        }
+        let flags = if verify { protocol::MOVE_VERIFY } else { 0 };
+        self.body.clear();
+        self.body.extend_from_slice(&flags.to_be_bytes());
+        self.body
+            .extend_from_slice(&(updates.len() as u32).to_be_bytes());
+        for u in updates {
+            let (mx, my) = u.move_to.unwrap_or((0.0, 0.0));
+            let (show, [vx, vy, vw, vh]) = match u.show {
+                Show::Keep => (0, [0.0; 4]),
+                Show::At {
+                    x,
+                    y,
+                    width,
+                    height,
+                } => (protocol::UPDATE_SHOW, [x, y, width, height]),
+                Show::Reset => (protocol::UPDATE_RESET, [0.0; 4]),
+            };
+            let ops = show
+                | if u.move_to.is_some() {
+                    protocol::UPDATE_MOVE
+                } else {
+                    0
+                };
+            if ops == 0 {
+                return Err(Error::Protocol("an update must move, show or reset".into()));
+            }
+            self.body.extend_from_slice(&u.window.to_be_bytes());
+            self.body.extend_from_slice(&ops.to_be_bytes());
+            for v in [mx, my, vx, vy, vw, vh] {
+                self.body.extend_from_slice(&v.to_bits().to_be_bytes());
+            }
+        }
+        self.request(protocol::UPDATE, 4 + updates.len() * 4)?;
+        self.read_statuses(updates.len(), statuses)
+    }
+
+    /// Parses the reply of a MOVE or UPDATE with `count` windows.
+    fn read_statuses(&mut self, count: usize, statuses: &mut Vec<MoveStatus>) -> Result<()> {
         let word = |i: usize| u32::from_be_bytes(self.reply[i..i + 4].try_into().unwrap());
-        if word(0) as usize != moves.len() {
+        if word(0) as usize != count {
             let _ = self.stream.shutdown(Shutdown::Both);
             return Err(Error::Protocol("move reply count mismatch".into()));
         }
         statuses.clear();
-        statuses.extend((0..moves.len()).map(|i| match word(4 + i * 4) {
+        statuses.extend((0..count).map(|i| match word(4 + i * 4) {
             0 => MoveStatus::Moved,
             protocol::MOVE_REFUSED => MoveStatus::Refused,
+            protocol::MOVE_NOT_APPLIED => MoveStatus::NotApplied,
             e => MoveStatus::Failed(e as i32),
         }));
         Ok(())
     }
+
     /// Stop the listener; the dylib remains mapped until Dock exits.
     pub fn stop(mut self) -> Result<()> {
         self.body.clear();

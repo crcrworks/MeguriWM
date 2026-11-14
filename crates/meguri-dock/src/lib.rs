@@ -8,10 +8,12 @@ mod native;
 mod native_tests;
 mod protocol;
 
-pub use client::{DockClient, DockInfo, Move, MoveOptions, MoveStatus};
+pub use client::{DockClient, DockInfo, Move, MoveOptions, MoveStatus, Show, WindowUpdate};
 pub use error::{Error, Result};
 pub use manager::{DockBridge, Preflight, PreparedInjection, SudoMode};
 pub use native::DockIdentity;
-pub use protocol::{CAPABILITY_MOVE, CAPABILITY_SKYLIGHT, MAX_MANAGED, MAX_MOVES};
+pub use protocol::{
+    CAPABILITY_MOVE, CAPABILITY_SKYLIGHT, CAPABILITY_UPDATE, MAX_MANAGED, MAX_MOVES, MAX_SHOWN,
+};
 pub const BUILD_ID: &str = env!("MEGURI_BUILD_ID");
 pub const PROTOCOL_VERSION: u16 = protocol::VERSION;

@@ -2,7 +2,9 @@
 //! bridge. Signatures were cross-checked on macOS 26.2 against public counterparts
 //! (`CGWindowListCopyWindowInfo`): see `docs/research/probes`.
 
-use objc2_core_foundation::{CFArray, CFNumber, CFRetained, CFString, CFType, CGRect};
+use objc2_core_foundation::{
+    CFArray, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGRect,
+};
 use std::{ffi::c_void, ptr::NonNull};
 
 pub type ConnectionId = i32;
@@ -96,6 +98,8 @@ unsafe extern "C" {
         clear_tags: *mut u64,
     ) -> Option<NonNull<CFArray>>;
     fn SLSManagedDisplayGetCurrentSpace(cid: ConnectionId, display_uuid: &CFString) -> u64;
+    fn SLSGetWindowTransform(cid: ConnectionId, wid: u32, transform: *mut CGAffineTransform)
+    -> i32;
 }
 
 /// SkyLight refuses window lists longer than this (glide 98d73b3).
@@ -103,6 +107,23 @@ pub const MAX_NOTIFICATION_WINDOWS: usize = 1024;
 
 pub fn main_connection() -> ConnectionId {
     SLSMainConnectionID()
+}
+
+/// A window's transform: the map from screen points to the window's own points. A
+/// window shown at its bounds has `translate(-x, -y)`; WindowServer adds a move's
+/// offset to it. Unlike `SLSGetWindowBounds`, it reads the same on every connection,
+/// also one that set it (2026-11-15, macOS 26.2).
+pub fn window_transform(cid: ConnectionId, wid: u32) -> Option<CGAffineTransform> {
+    let mut t = CGAffineTransform {
+        a: 0.0,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        tx: 0.0,
+        ty: 0.0,
+    };
+    // SAFETY: a valid out-pointer.
+    (unsafe { SLSGetWindowTransform(cid, wid, &mut t) } == 0).then_some(t)
 }
 
 /// Registers `callback` for one notification kind.

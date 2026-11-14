@@ -4,12 +4,14 @@
 //! state plus semantic [`Change`]s. Nothing here calls into macOS, so the model is
 //! deterministic and covered by plain unit tests.
 
+pub mod animation;
 pub mod event;
 pub mod geometry;
 pub mod layout;
 pub mod tiling;
 pub mod world;
 
+pub use animation::{Animation, Bezier, Motion};
 pub use event::{
     ActivationPolicy, AppInfo, Display, DisplayId, Event, Pid, ServerNotice, ServerWindow, SpaceId,
     WindowId, WindowTags,

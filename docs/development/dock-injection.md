@@ -42,14 +42,29 @@ constructor による暗黙の起動は行わない。`meguri_dock_start()` は�
 
 - `HELLO (1)`: 応答は 56 bytes。PID / UID / SkyLight main connection ID / capabilities（各4）、起動時刻（8）、build ID（32）。
   - capabilities bit 0: SkyLight 接続を取得できた
-  - capabilities bit 1: 移動に使う SkyLight の関数をすべて解決できた。`SLSGetWindowOwner`、`SLSConnectionGetPID`、`SLSMoveWindowWithGroup`、`SLSTransactionCreate`、`SLSTransactionMoveWindowWithGroup`、`SLSTransactionCommit`、`SLSReassociateWindowsSpacesByGeometry` の 7 つである。`MOVE` はこれが立つときだけ使える
+  - capabilities bit 1: 移動に使う SkyLight の関数をすべて解決できた。`MOVE` はこれが立つときだけ使える。必要な関数は次の 13 個。
+    - 移動: `SLSGetWindowOwner`、`SLSConnectionGetPID`、`SLSMoveWindowWithGroup`、`SLSTransactionCreate`、`SLSTransactionMoveWindowWithGroup`、`SLSTransactionCommit`、`SLSReassociateWindowsSpacesByGeometry`
+    - 読み戻し: `SLSWindowQueryWindows`、`SLSWindowQueryResultCopyWindows`、`SLSWindowIteratorGetCount`、`SLSWindowIteratorAdvance`、`SLSWindowIteratorGetWindowID`、`SLSWindowIteratorGetBounds`
+  - capabilities bit 2: bit 1 に加えて `SLSTransactionSetWindowTransform` を解決できた。`UPDATE` はこれが立つときだけ使える。
 - `STOP (2)`: body なし。応答後に全クライアントと listener を閉じ、自身が作ったソケットを inode の照合後に削除する。
 - `MANAGE (3)`: body は、件数（4）と pid（各4、最大 64）。この接続が動かしてよいプロセスを置き換える。接続した直後は空で、何も動かせない。Dock 自身の pid と 0 以下の pid があれば、全体を拒否する。応答の body はない。
 - `MOVE (4)`: body は、flags（4）、件数（4、1〜256）、各ウィンドウの wid（4）・x（8）・y（8）。座標はグローバルの左上原点。
   - 各ウィンドウについて、`SLSGetWindowOwner` と `SLSConnectionGetPID` で所有者を調べ、`MANAGE` で受け取った pid のものだけを動かす。確かめた wid は接続ごとに 512 件まで覚える（`MANAGE` で消える）。
-  - 既定では、全件を 1 つの `SLSTransaction` に入れ（`SLSTransactionMoveWindowWithGroup`）、最後に 1 回 commit する。flags bit 0（DIRECT）では、1 枚ずつ `SLSMoveWindowWithGroup` を呼ぶ。flags bit 1（REASSOCIATE）では、動かしたウィンドウを `SLSReassociateWindowsSpacesByGeometry` に渡す。
-  - 応答の body は、件数（4）と、各ウィンドウの状態（各4）。0 は移動、1 は拒否（管理外、所有者が取れない、座標が有限でない）、それ以外は DIRECT のときの CGError。
-  - transaction の経路では、`SLSTransactionMoveWindowWithGroup` と commit の戻り値を見ていない。そのため、WindowServer が動かせなかったウィンドウも 0（移動）になる。
+  - 既定では、全件を 1 つの `SLSTransaction` に入れ（`SLSTransactionMoveWindowWithGroup`）、最後に 1 回 commit する。flags bit 0（DIRECT）では、1 枚ずつ `SLSMoveWindowWithGroup` を呼ぶ。
+  - flags bit 2（VERIFY）では、移動の後に、動かしたウィンドウを同じ接続の `SLSWindowQueryWindows` 1 回でまとめて読み戻す。新しい左上から 1pt より離れていたウィンドウと、読めなかったウィンドウ（消えた、問い合わせが失敗した）は、2（未適用）にする。
+  - flags bit 1（REASSOCIATE）では、移動したウィンドウを `SLSReassociateWindowsSpacesByGeometry` に渡す。VERIFY のときは、未適用のウィンドウを除く。
+  - 応答の body は、件数（4）と、各ウィンドウの状態（各4）。0 は移動、1 は拒否（管理外、所有者が取れない、座標が有限でない）、2 は未適用（VERIFY のときだけ）、それ以外は DIRECT のときの CGError（1000 以上）。
+  - transaction の経路は失敗を返さない。`SLSTransactionMoveWindowWithGroup` は戻り値がなく、`SLSTransactionCommit` の戻り値は CGError ではなかった（ポインタのような値。2026-11-15、macOS 26.2）。そのため、VERIFY がなければ、WindowServer が動かせなかったウィンドウも 0（移動）になる。`run` は常に VERIFY を付ける。
+  - 読み戻しに `SLSGetWindowBounds` は使えない。移動を要求した接続で読むと、WindowServer が動かさなかったときでも、要求した位置を返す。`SLSWindowQueryWindows` と `CGWindowListCreateDescriptionFromArray` は、実際の位置を返す（[probes/m2/readback.m](../research/probes/m2/readback.m)）。
+- `UPDATE (5)`: ウィンドウを動かし、見た目（transform）を変える。アニメーションに使う（[animation.md](animation.md)）。body は、flags（4、VERIFY だけ）、件数（4、1〜256）、各ウィンドウ 56 bytes。各ウィンドウは、wid（4）、操作（4）、新しい左上の x・y、見せる矩形の x・y・幅・高さ（各 8）。応答は `MOVE` と同じ。
+  - 操作は bit の組み合わせ。MOVE（1）は新しい左上へ動かす。SHOW（2）は、bounds を変えずに、見せる矩形に表示する。RESET（4）は、今の位置の transform（`[1 0 0 1 | -x -y]`）に戻す。RESET はほかと組み合わせない。操作が 0、未知の bit、RESET との組み合わせは、要求全体をエラーにして切断する。
+  - MOVE と SHOW は、`MOVE` と同じく管理対象のプロセスのウィンドウだけに効く。RESET は、この接続が SHOW したウィンドウなら、所有者が管理対象から外れた後も受け付ける。
+  - SHOW と RESET のウィンドウは、`SLSWindowQueryWindows` 1 回でまとめて読む。そこに現れなかったウィンドウだけを、もう 1 回読む（応答が、まだあるウィンドウを落とすことがあるため）。2 回とも現れなかったウィンドウと、大きさが 0 のウィンドウは 2（未適用）にする。SHOW の矩形の幅・高さが正の有限値でなければ 1（拒否）にする。
+  - 「消えたか」の判定に `SLSGetWindowOwner` は使えない。別の接続が transform を設定したウィンドウは、所有者が解放した後も、200ms たっても所有者を返し続けた（テスト用のホストで確認。2026-11-15、macOS 26.2）。どの接続も触っていないウィンドウなら、解放の直後からエラー 1000 を返す。
+  - SHOW の transform は `[sx 0 0 sy | -vx·sx -vy·sy]`。sx・sy は、読んだ実際の幅・高さを矩形の幅・高さで割った値である。transform は画面の点をウィンドウ内の点に写すので、ウィンドウの実際の左上には依らない。
+  - 全件を 1 つの transaction に入れる。移動をすべて先に、transform を後に入れる。移動は transform もずらすため、逆にすると、見せる位置がずれる。commit の後、VERIFY なら移動を `MOVE` と同じく読み戻す。
+  - RESET の transform は、transaction の前に読んだ位置から作る。読んでから commit までにウィンドウが動くと（アプリが動かしたなど）、その移動が transform もずらすので、古い位置の transform が残ってしまう。そのため、commit の後に RESET したウィンドウをもう 1 回読み、位置が変わっていたものだけ、新しい位置の transform を設定し直す（もう 1 つの transaction）。
+  - 接続ごとに、SHOW して RESET していないウィンドウを 256 件まで覚える。それを超える SHOW は 1（拒否）にする。RESET が適用されるか、上の 2 回の読み取りでウィンドウが消えたとわかると、枠が空く。**接続が閉じたら、覚えているウィンドウをすべて、その時点の位置の transform に戻す**（1 つの transaction。上と同じく、commit の後にもう 1 回読んで直す）。クライアントが異常終了しても、ウィンドウが別の場所に見えたまま残らない。
 
 **クライアントの制限は uid だけである。** 同じユーザーのプロセスなら、アクセシビリティの許可がなくても接続し、任意の pid を `MANAGE` して、そのウィンドウを動かせる（TCC を経由しない）。`--manage` による絞り込みは、meguriwm 自身の動作を制限するもので、ブリッジの利用者を制限するものではない。対策（`LOCAL_PEERTOKEN` によるクライアントのコード署名の確認など）は未定。
 
@@ -93,7 +108,7 @@ cargo run -- doctor
 
 再起動しない場合は `open -a Dock` で起動し、PID を再確認する。`killall` は使用しない。
 
-M2 のペイロードが変えるのは、管理対象のウィンドウの位置だけである。transform・alpha・明度は変えないので、切断時に元へ戻す状態はない。動かしたウィンドウは、その位置のまま残る。M3 でアニメーションに transform などを使うときは、PoC で検証した状態保存と、切断時の復元を同時に入れる。
+ペイロードが変えるのは、管理対象のウィンドウの位置と transform だけである。位置は、動かしたまま残る。transform は、接続が閉じたときに、その接続が別の場所に見せたウィンドウを元に戻す（`UPDATE` を参照）。`dock stop` は全クライアントを閉じるので、そのときも戻す。alpha と明度は変えない。Dock 自体が落ちたときに transform が戻るかは、確かめていない。
 
 ## 自動テスト
 
@@ -110,6 +125,11 @@ M2 のペイロードが変えるのは、管理対象のウィンドウの位�
 - `MANAGE` で置き換えると、それまでに確認したウィンドウの記憶も消え、前の pid のウィンドウは拒否される。
 - 境界値: 256 件の `MOVE` は通り、257 件は拒否される。64 件の `MANAGE` は通り、65 件は拒否される。
 - 9 本目の接続はすぐに閉じられ、1 本閉じると新しい接続を受け付ける。
+- VERIFY 付きの移動の状態は、テストプロセスが問い合わせで読んだ実際の位置と一致する。テスト用のホストは Dock ではないので、WindowServer はその移動を適用しない。そのため、transaction でも DIRECT でも 2（未適用）になる。移動できた場合の一致は、実際の Dock で `move_resize` が確かめる（下記）。
+- 未知の flags（bit 3）は拒否される。
+- `UPDATE`: 接続した直後は何も管理していないので拒否される。大きさ 0 の矩形と NaN の座標は拒否される。VERIFY 付きの移動は、テスト用のホストでは 2（未適用）になる。SHOW したウィンドウは、所有者を管理対象から外した後も RESET でき、RESET した後は（もう見せていないので）拒否される。消えたウィンドウは 2（未適用）。RESET と移動の組み合わせ、操作 0、未知の操作は、要求全体をエラーにして切断する。transform が実際に適用されるかは、Dock でないテスト用のホストでは確かめられないので、状態だけを確かめる（適用は実際の Dock で `transform` のプローブが確かめる）。
+- 別の場所に見せられるのは 256 枚までで、257 枚目は拒否される。同じウィンドウを見せ直しても枠は増えず、RESET すると枠が空く。見せていたウィンドウを解放すると、次の SHOW が 2（未適用）になり、枠が空く。
+- テストプロセスがウィンドウを解放した後は、自分の接続の問い合わせからも消えるまで待ってから、次の要求を送る。解放はメッセージで届くので、ほかの接続から見えなくなるのが遅れることがある（並列実行のときに、まれに起きた）。
 
 テストプロセスは終了時に回収する。
 
@@ -145,3 +165,26 @@ M2 のペイロードが変えるのは、管理対象のウィンドウの位�
 | `examples/move_resize.rs` | Dock 経由の移動は中央値 0.16ms 前後（transaction でも direct でも同じ） |
 
 修正の前は、`run` の接続が 3 秒の無通信タイムアウトで切られ、次の `MOVE` が broken pipe になった。待っているだけのクライアントは切らないように変えた。
+
+その後、`MOVE` の VERIFY を加えたペイロードを、同じ手順で入れ直した（4 回目、build `222dfd3466b16d65`）。
+
+| 確認 | 結果 |
+|---|---|
+| `dock status` | protocol 1、capabilities `0x3`（読み戻しの関数を含む 13 個をすべて解決） |
+| `examples/move_resize.rs`（各 20 回、240 回） | VERIFY の判定は 240 回すべて「移動」で、プローブ自身が応答の直後に別の接続から読んだ位置と、すべて一致した（transaction、DIRECT、fixture が 200ms 止まっている間を含む）。移動のみの往復の中央値は、0.308ms（VERIFY なし）から 0.424ms になった（どちらもプローブ自身の読み取りを含む） |
+| `tools/fixture/tile_e2e.py`（2 回） | 2 回とも 21 項目すべて合格。`move!` は 0 件で、未適用の誤検出はなかった |
+
+### M3（2026-11-15）
+
+`UPDATE` と、接続が閉じたときの transform の復元を加えたペイロードを、同じ手順で入れ直した（build `861b87115323b965`）。
+
+| 確認 | 結果 |
+|---|---|
+| `dock status` | protocol 1、capabilities `0x7`（`SLSTransactionSetWindowTransform` を解決） |
+| `examples/transform.rs` | fixture のウィンドウ 1 枚で全項目合格。SHOW は transform だけを変え、bounds を変えない。移動と SHOW を 1 回で送ると、bounds は動き、見た目は元の矩形に残る（移動が先、transform が後）。RESET で今の位置の transform に戻る。144Hz で 115 フレームの往復は中央値 0.157ms、p95 0.260ms、最大 2.211ms。2 本目の接続から別の場所に見せて閉じると、3.6ms で元の transform に戻った |
+| `tools/fixture/tile_e2e.py` | アニメーションあり・なしとも全項目合格。詳細は [animation.md](animation.md#実機検証) |
+
+レビューの指摘への修正（2 回目の読み取りと、RESET を commit の後に直すこと）を入れたペイロードを、`dock stop` の後に入れ直した（build `2fd3eb373423f0b4`、capabilities `0x7`）。`examples/transform.rs` は 4 回とも全項目合格した。1 枚の 1 フレームの往復の中央値は、入れ直した直後の 1 回目だけ 1.648ms で、続く 3 回は 0.190〜0.199ms だった。フレームの経路（SHOW だけ、読めないウィンドウなし）で増えた処理はない。
+
+- transform を Dock でないプロセスから設定しても、WindowServer は適用しない（`MOVE` と同じ）。`SLSGetWindowTransform` は、どの接続から読んでも、適用されている値を返した。
+- transform を変えても、bounds は変わらず、ウィンドウの通知も来ない。

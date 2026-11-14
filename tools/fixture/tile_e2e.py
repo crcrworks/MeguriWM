@@ -5,18 +5,22 @@ Runs `meguriwm run --manage dev.meguri.fixture` confined to a rectangle in the
 bottom-right corner of the primary display (--area), then the fixture's `tile`
 script, and after each step compares the frames AppKit reports for the fixture's
 windows (SIGUSR1) with the dwindle layout expected in that rectangle. Then it drives
-swap and float through the command input. Only the fixture's windows move, which it
-checks on its own: the frames of every other window (read through `debug windows`,
-kept in memory, never printed) must be the same before and after. No window is
-focused unless --focus is given (focusing activates the fixture, which takes focus
-from the app you are using).
+swap and float through the command input. Windows animate (their look moves through
+their WindowServer transform); once each step's animations end, every fixture
+window must be shown at its own frame again, which this reads with
+SLSGetWindowTransform. --no-animations runs without them. Only the fixture's windows
+move, which it checks on its own: the frames of every other window (read through
+`debug windows`, kept in memory, never printed) must be the same before and after.
+No window is focused unless --focus is given (focusing activates the fixture, which
+takes focus from the app you are using).
 
 Needs the Dock bridge of this build: `meguriwm dock inject`.
-Usage: tools/fixture/tile_e2e.py [--step-ms N] [--focus] [--log PATH]
+Usage: tools/fixture/tile_e2e.py [--step-ms N] [--no-animations] [--focus] [--log PATH]
 Build first: cargo build && tools/fixture/build.sh
 """
 
 import argparse
+import ctypes
 import os
 import re
 import signal
@@ -35,7 +39,57 @@ AREA_W, AREA_H, MARGIN = 700, 500, 20
 OUTER, INNER = 8, 8
 # Time for a placement to land and the fixture to report it.
 SETTLE_S = 0.6
+# Animations take 800 ms from the send; time after SETTLE_S for them to end.
+LOOK_S = 1.0
 FRAME_BUDGET_MS = 1000 / 144
+
+
+class CGAffineTransform(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_double) for n in ("a", "b", "c", "d", "tx", "ty")]
+
+
+SKY = ctypes.CDLL("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight")
+SKY.SLSMainConnectionID.restype = ctypes.c_int
+SKY.SLSGetWindowTransform.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(CGAffineTransform)]
+SKY.SLSGetWindowTransform.restype = ctypes.c_int
+SKY.SLSGetWindowBounds.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(ctypes.c_double * 4)]
+SKY.SLSGetWindowBounds.restype = ctypes.c_int
+
+
+def transform(wid):
+    """The transform WindowServer applies to `wid` (read-only), or None."""
+    t = CGAffineTransform()
+    if SKY.SLSGetWindowTransform(SKY.SLSMainConnectionID(), wid, ctypes.byref(t)):
+        return None
+    return (t.a, t.b, t.c, t.d, t.tx, t.ty)
+
+
+def bounds(wid):
+    """`wid`'s bounds as WindowServer has them (read-only), or None."""
+    r = (ctypes.c_double * 4)()
+    if SKY.SLSGetWindowBounds(SKY.SLSMainConnectionID(), wid, ctypes.byref(r)):
+        return None
+    return tuple(r)
+
+
+def shown_elsewhere(wid):
+    """Whether `wid` is shown away from its own bounds right now. The bounds are read
+    on both sides of the transform; if they differ (the window moved in between), or
+    a read fails, this says no: a transform is compared only with the bounds it was
+    applied to."""
+    before, t, after = bounds(wid), transform(wid), bounds(wid)
+    if before is None or t is None or before != after:
+        return False
+    return not natural(t, before)
+
+
+def natural(t, frame):
+    """Whether `t` shows a window at its own `frame`: a translation by its origin."""
+    if t is None or frame is None:
+        return False
+    a, b, c, d, tx, ty = t
+    return (abs(a - 1) <= 1e-3 and abs(d - 1) <= 1e-3 and abs(b) <= 1e-3 and abs(c) <= 1e-3
+            and abs(tx + frame[0]) <= 1 and abs(ty + frame[1]) <= 1)
 
 
 class Lines:
@@ -149,6 +203,7 @@ def same(a, b):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--step-ms", type=int, default=1500)
+    parser.add_argument("--no-animations", action="store_true", help="run meguriwm without them")
     parser.add_argument("--focus", action="store_true", help="also check focus commands")
     parser.add_argument("--log", type=Path)
     args = parser.parse_args()
@@ -166,7 +221,8 @@ def main():
 
     wm = subprocess.Popen(
         [MEGURIWM, "run", "--manage", BUNDLE, "--area", ",".join(map(str, area)),
-         "--no-keys", "--commands-stdin", "--redact"],
+         "--no-keys", "--commands-stdin", "--redact"]
+        + (["--no-animations"] if args.no_animations else []),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -182,9 +238,24 @@ def main():
         wm.stdin.write(line + "\n")
         wm.stdin.flush()
 
-    def layout(name, expected):
-        """After SETTLE_S, every named window is at its expected frame (None: any)."""
-        time.sleep(SETTLE_S)
+    # Steps that move a tile, and the steps where a window was seen shown away from
+    # its bounds (on its way).
+    moving, away = [], []
+
+    def layout(name, expected, moves=True):
+        """After SETTLE_S, every named window is at its expected frame (None: any).
+        Within LOOK_S more, each is shown at its own frame: the animations ended.
+        Meanwhile notes whether a window was seen away from its bounds (moving).
+        `moves`: whether the step moves a tile (else nothing may be seen moving)."""
+        if moves:
+            moving.append(name)
+        end = time.monotonic() + SETTLE_S
+        while time.monotonic() < end:
+            if any(want is not None and shown_elsewhere(fx.wid[n]) for n, want in expected.items()):
+                away.append(name)
+                time.sleep(max(0, end - time.monotonic()))
+                break
+            time.sleep(0.01)
         got = fx.frames()
         bad = [
             f"{n} {got.get(n)} != {want}"
@@ -192,9 +263,19 @@ def main():
             if want is not None and not same(got.get(n), want)
         ]
         check(name, not bad, "; ".join(bad))
+        deadline = time.monotonic() + LOOK_S
+        while True:
+            off = [n for n, want in expected.items()
+                   if want is not None and not natural(transform(fx.wid[n]), got.get(n))]
+            if not off or time.monotonic() > deadline:
+                break
+            time.sleep(0.02)
+        check(f"{name}: shown at their own frames", not off,
+              "; ".join(f"{n} {transform(fx.wid[n])}" for n in off))
         return got
 
     fx = None
+    teardown = None
     try:
         if not out.wait_for(r"^synced after", 15):
             sys.exit("run did not sync within 15 s: " + " | ".join(err.lines))
@@ -209,7 +290,7 @@ def main():
         layout("third window splits the second", {"A": left, "B": top_right, "C": bottom_right})
         fx.step("create F", step_timeout)
         layout("fixed-size window floats, tiles unchanged",
-               {"A": left, "B": top_right, "C": bottom_right})
+               {"A": left, "B": top_right, "C": bottom_right}, moves=False)
         # F as created, before meguriwm could have touched it.
         m = fx.out.wait_for(r" create F wid=\d+ (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+)$", 1)
         f_frame = tuple(float(m[i]) for i in range(1, 5)) if m else None
@@ -232,10 +313,20 @@ def main():
         layout("tiling it again splits the remaining one", {"B": left, "A": right})
         mark = len(out.lines)
         command(f"swap up {fx.wid['A']}")
-        layout("swap with nothing in that direction changes nothing", {"B": left, "A": right})
+        layout("swap with nothing in that direction changes nothing", {"B": left, "A": right},
+               moves=False)
         check("swap with nothing in that direction reports none and places nothing",
               out.wait_for(rf"command swap-up {fx.wid['A']} -> none$", 1, mark)
               and not any(re.match(r"^\s+place ", l) for l in out.lines[mark:]))
+        mark = len(out.lines)
+        command(f"swap right {fx.wid['B']}")
+        time.sleep(0.2)
+        command(f"swap left {fx.wid['B']}")
+        layout("swapping back half way ends where it started", {"B": left, "A": right})
+        if not args.no_animations:
+            m = out.wait_for(r"^\s+anim motions=\d+ retargets=(\d+) .*", 2, mark)
+            check("swapping back half way turns the motions around",
+                  m and int(m[1]) >= 2 and not m[0].endswith(" cut"), m[0].strip() if m else "no anim")
         check("floating window kept its frame through the commands",
               same(fx.frames().get("F"), f_frame), f"{fx.frames().get('F')} != {f_frame}")
         if args.focus:
@@ -243,6 +334,9 @@ def main():
             m = out.wait_for(rf"command focus-left {fx.wid['A']} -> focus (\d+)", 2)
             check("focus left picks the left tile", m and int(m[1]) == fx.wid["B"])
     finally:
+        # The fixture closes its windows one by one as it exits; a placement for the
+        # rest can race with their closing (the bridge then reports `not-applied`).
+        teardown = len(out.lines)
         if fx:
             fx.proc.terminate()
             fx.proc.wait(timeout=5)
@@ -264,6 +358,7 @@ def main():
     if args.log:
         args.log.write_text("\n".join(lines) + "\n")
     text = "\n".join(lines)
+    before_teardown = "\n".join(lines[:teardown])
     layouts = [float(m) for m in re.findall(r" layout=([\d.]+)ms", text)]
     processing = [float(m) for m in re.findall(r"processing=([\d.]+)ms", text)]
     places = re.findall(r"^\s+place (\d+) .* attempt=(\d+)$", text, re.M)
@@ -275,7 +370,24 @@ def main():
     check("every placement landed on the first attempt", all(a == "1" for _, a in places),
           ", ".join(f"{w}#{a}" for w, a in places if a != "1"))
     check("no window gave up", not re.search(r"^\s+gave-up ", text, re.M))
-    check("no move refused or failed", not re.search(r"^\s+move! ", text, re.M))
+    check("no move refused, not applied or failed before the fixture exits",
+          not re.search(r"^\s+move! ", before_teardown, re.M))
+    anims = re.findall(
+        r"^\s+anim motions=(\d+) retargets=(\d+) frames=(\d+) skipped=(\d+) "
+        r"slowest=([\d.]+)ms took=([\d.]+)ms( cut)?$", text, re.M)
+    if args.no_animations:
+        check("nothing animated", not anims)
+        check("no window was ever shown away from its bounds", not away, ", ".join(away))
+    else:
+        check("windows animated", anims, f"{len(anims)} animations")
+        unseen = [n for n in moving if n not in away]
+        check("every step that moves tiles showed them on their way, away from their bounds",
+              not unseen, ", ".join(unseen))
+        still = [n for n in away if n not in moving]
+        check("steps that move nothing showed no window away from its bounds",
+              not still, ", ".join(still))
+        check("no animation was cut short before the fixture exits",
+              not re.search(r"^\s+anim .* cut$", before_teardown, re.M))
     check("no warnings on stderr", not err.lines)
 
     failed = 0
@@ -292,8 +404,16 @@ def main():
         return f"{name}: n={len(values)} p50={p50:.3f}ms max={max(values):.3f}ms"
 
     print(f"area {area}, {len(places)} placements")
-    print(summary("layout (commands, layout, Dock IPC)", layouts))
+    print(summary("layout (commands, layout, hand-off to the bridge and AX threads)", layouts))
     print(summary("processing", processing))
+    if anims:
+        frames = sum(int(a[2]) for a in anims)
+        skipped = sum(int(a[3]) for a in anims)
+        print(f"animations: {len(anims)} runs, {sum(int(a[0]) for a in anims)} motions, "
+              f"{sum(int(a[1]) for a in anims)} retargets, {frames} frames, {skipped} skipped")
+        print(summary("animation run (first motion to last reset)", [float(a[5]) for a in anims]))
+        print(summary("slowest frame round trip per run", [float(a[4]) for a in anims]))
+        print(f"steps where a window was seen on its way: {len(away)} of {len(moving)} moving")
     if layouts and max(layouts) > FRAME_BUDGET_MS:
         print(f"note: a layout pass exceeded the {FRAME_BUDGET_MS:.2f} ms frame budget")
     sys.exit(1 if failed else 0)

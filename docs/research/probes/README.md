@@ -76,11 +76,34 @@ kill "$PID"
 
 `crates/meguriwm/examples/move_resize.rs`。fixture のウィンドウ 1 枚だけを、Dock ブリッジの `MOVE` と AX で動かす。移動とサイズ変更をいくつかの順序で適用し、WindowServer と AppKit の最終的な frame を目標と比べる。fixture のメインスレッドを 200ms 止めた場合（SIGUSR2）も試す。
 
+移動はすべて VERIFY 付きで送る。Dock 側の読み戻しの判定（`verified`）と、プローブ自身が応答の直後に読んだ位置（`at once`）が一致するかも数える。
+
 このビルドの Dock ブリッジ（`meguriwm dock inject`）と、ターミナルのアクセシビリティの許可が必要。結果と、そこから決めた順序（移動 → AX で同じ位置 → サイズ）は [tiling.md](../../development/tiling.md#プローブ-移動とサイズ変更の順序) にある。
 
 ```sh
 tools/fixture/build.sh
 cargo run --example move_resize -- target/fixture/MeguriFixture.app/Contents/MacOS/MeguriFixture 20
+```
+
+[m2/readback.m](m2/readback.m) は、移動が効いたかをどの読み取りで確かめられるかを調べる。自分で作った 1×1 のウィンドウ（画面には出さない）を、別のプロセス（Dock ではないので、WindowServer はその移動を適用しない）と、所有者自身が動かす。そして、どちらの接続からも、`SLSGetWindowBounds`、`SLSWindowQueryWindows`、`CGWindowListCreateDescriptionFromArray` で読む。`SLSTransactionCommit` の戻り値も表示する。Dock ブリッジも権限も要らない。結果は [dock-injection.md](../../development/dock-injection.md#ipc) にある。
+
+```sh
+OUT=$(mktemp -d)
+clang -fobjc-arc -O2 -o "$OUT/readback" docs/research/probes/m2/readback.m \
+  -framework Foundation -framework CoreGraphics \
+  -F/System/Library/PrivateFrameworks -framework SkyLight
+"$OUT/readback"
+```
+
+## M3 — transform で見た目だけを動かす（fixture）
+
+`crates/meguriwm/examples/transform.rs`。fixture のウィンドウ 1 枚だけに、Dock ブリッジの `UPDATE` を送る。別の場所に見せる、移動と元の位置に見せることを 1 回で行う、RESET、`run` と同じ手順の 144Hz の動き、接続を閉じたときの復元を確かめ、1 フレームの往復を測る。transform は `SLSGetWindowTransform` で読む。ウィンドウは、最後に開始時の位置と transform に戻る。
+
+このビルドの Dock ブリッジ（`meguriwm dock inject`）が必要。結果は [animation.md](../../development/animation.md#実機検証) にある。
+
+```sh
+tools/fixture/build.sh
+cargo run --example transform -- target/fixture/MeguriFixture.app/Contents/MacOS/MeguriFixture [frames]
 ```
 
 ## PoC 1 — Dock 注入・操作・20枚144Hz測定

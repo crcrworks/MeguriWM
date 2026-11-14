@@ -368,9 +368,21 @@ fn action_line(out: &mut String, action: &Action) {
             "move! {id} {}",
             match status {
                 MoveStatus::Refused => "refused".to_owned(),
+                MoveStatus::NotApplied => "not-applied".to_owned(),
                 MoveStatus::Failed(e) => format!("failed({e})"),
                 MoveStatus::Moved => "moved".to_owned(),
             }
+        ),
+        Action::Placed(Placed::Animated(a)) => write!(
+            out,
+            "anim motions={} retargets={} frames={} skipped={} slowest={} took={}{}",
+            a.started,
+            a.retargeted,
+            a.frames,
+            a.skipped,
+            ms(a.slowest),
+            ms(a.took),
+            if a.cut { " cut" } else { "" }
         ),
     };
 }

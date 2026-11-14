@@ -1,6 +1,6 @@
 use crate::{
-    BUILD_ID, Error, Move, MoveOptions, MoveStatus, artifacts, artifacts::Artifacts,
-    client::DockClient, native, protocol,
+    BUILD_ID, Error, Move, MoveOptions, MoveStatus, Show, WindowUpdate, artifacts,
+    artifacts::Artifacts, client::DockClient, native, protocol,
 };
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -51,7 +51,12 @@ impl Host {
     }
     fn raw(&self) -> UnixStream {
         let s = UnixStream::connect(&self.path).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        match s.set_read_timeout(Some(Duration::from_secs(2))) {
+            // EINVAL: the payload already closed it (a client it turns away); reads
+            // then end at once.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {}
+            r => r.unwrap(),
+        }
         s
     }
 }
@@ -156,7 +161,30 @@ unsafe extern "C" {
     fn SLSNewWindow(cid: i32, kind: i32, x: f32, y: f32, region: *const u8, wid: *mut u32) -> i32;
     fn SLSReleaseWindow(cid: i32, wid: u32) -> i32;
     fn CGSNewRegionWithRect(rect: *const CgRect, region: *mut *const u8) -> i32;
+    fn SLSWindowQueryWindows(cid: i32, windows: *const u8, flags: u32) -> *const u8;
+    fn SLSWindowQueryResultCopyWindows(query: *const u8) -> *const u8;
+    fn SLSWindowIteratorGetCount(iterator: *const u8) -> i32;
+    fn SLSWindowIteratorAdvance(iterator: *const u8) -> bool;
+    fn SLSWindowIteratorGetBounds(iterator: *const u8) -> Bounds;
     fn CFRelease(object: *const u8);
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFTypeArrayCallBacks: u8;
+    fn CFNumberCreate(allocator: *const u8, kind: isize, value: *const i32) -> *const u8;
+    fn CFArrayCreate(
+        allocator: *const u8,
+        values: *const *const u8,
+        count: isize,
+        callbacks: *const u8,
+    ) -> *const u8;
+}
+#[repr(C)]
+struct Bounds {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
 }
 
 /// An invisible window of this test process, never ordered in.
@@ -176,6 +204,49 @@ impl OwnWindow {
             CFRelease(region);
         }
         Self(wid)
+    }
+}
+impl OwnWindow {
+    /// The window's origin as WindowServer has it. A query, not SLSGetWindowBounds,
+    /// which returns what a connection asked for rather than where the window is.
+    fn origin(&self) -> (f64, f64) {
+        query_origin(self.0).expect("the window is there")
+    }
+
+    /// Releases the window and waits until WindowServer no longer has it: the
+    /// release is a message, which other connections may see later.
+    fn release(self) -> u32 {
+        let wid = self.0;
+        drop(self);
+        let until = Instant::now() + Duration::from_secs(2);
+        while query_origin(wid).is_some() {
+            assert!(Instant::now() < until, "window {wid} still there");
+            thread::sleep(Duration::from_millis(5));
+        }
+        wid
+    }
+}
+
+/// A window's origin from one query on this process's connection; `None` if the
+/// query does not return it.
+fn query_origin(wid: u32) -> Option<(f64, f64)> {
+    const SINT32: isize = 3;
+    // SAFETY: every object is created here and released once; the iterator is read
+    // only while it holds a record.
+    unsafe {
+        let wid = wid as i32;
+        let number = CFNumberCreate(std::ptr::null(), SINT32, &wid);
+        let array = CFArrayCreate(std::ptr::null(), &number, 1, &kCFTypeArrayCallBacks);
+        let query = SLSWindowQueryWindows(SLSMainConnectionID(), array, 0);
+        assert!(!query.is_null());
+        let iterator = SLSWindowQueryResultCopyWindows(query);
+        assert!(!iterator.is_null());
+        let b = (SLSWindowIteratorGetCount(iterator) == 1 && SLSWindowIteratorAdvance(iterator))
+            .then(|| SLSWindowIteratorGetBounds(iterator));
+        for object in [iterator, query, array, number] {
+            CFRelease(object);
+        }
+        b.map(|b| (b.x, b.y))
     }
 }
 impl Drop for OwnWindow {
@@ -214,7 +285,7 @@ fn native_payload_moves_only_windows_of_managed_processes() {
     for direct in [false, true] {
         let options = MoveOptions {
             direct,
-            reassociate: false,
+            ..MoveOptions::default()
         };
         client.move_windows(&moves, options, &mut statuses).unwrap();
         assert_eq!(statuses, [MoveStatus::Refused; 3]);
@@ -235,6 +306,7 @@ fn native_payload_moves_only_windows_of_managed_processes() {
         let options = MoveOptions {
             direct,
             reassociate: true,
+            ..MoveOptions::default()
         };
         client.move_windows(&moves, options, &mut statuses).unwrap();
         assert_ne!(statuses[0], MoveStatus::Refused, "direct {direct}");
@@ -252,9 +324,10 @@ fn native_payload_moves_only_windows_of_managed_processes() {
     // A malformed body is refused and the connection closed; others keep working.
     for (opcode, body) in [
         (protocol::MOVE, vec![0u8; 8]),
+        // An unknown flag.
         (
             protocol::MOVE,
-            [0, 0, 0, 4, 0, 0, 0, 1]
+            [0, 0, 0, 8, 0, 0, 0, 1]
                 .into_iter()
                 .chain([0; 20])
                 .collect(),
@@ -281,7 +354,7 @@ fn native_payload_moves_only_windows_of_managed_processes() {
     bad.write_all(&protocol::request_with_body(
         protocol::MOVE,
         6,
-        protocol::MAX_BODY + 1,
+        protocol::MAX_MOVE_BODY + 1,
     ))
     .unwrap();
     let mut response = [0; protocol::HEADER_SIZE];
@@ -299,6 +372,216 @@ fn native_payload_moves_only_windows_of_managed_processes() {
     split.read_exact(&mut header).unwrap();
     protocol::response_header(&header, protocol::MANAGE, 7, 0).unwrap();
     client.info().unwrap();
+}
+
+/// A verified move counts as moved only if the window is at the new origin. The
+/// host is not Dock, so WindowServer may not let it move the window; the status
+/// has to say so either way.
+#[test]
+fn verified_moves_agree_with_where_the_window_is() {
+    let host = Host::start();
+    let mut client = host.client();
+    let own = OwnWindow::new();
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let mut statuses = Vec::new();
+    for (direct, to) in [
+        (false, -120.0),
+        (false, -140.0),
+        (true, -160.0),
+        (true, -180.0),
+    ] {
+        let options = MoveOptions {
+            direct,
+            verify: true,
+            ..MoveOptions::default()
+        };
+        let moves = [Move {
+            window: own.0,
+            x: to,
+            y: to,
+        }];
+        client.move_windows(&moves, options, &mut statuses).unwrap();
+        let (x, y) = own.origin();
+        let there = (x - to).abs() <= 1.0 && (y - to).abs() <= 1.0;
+        eprintln!(
+            "direct {direct}: {:?}, at the new origin: {there}",
+            statuses[0]
+        );
+        match statuses[0] {
+            MoveStatus::Moved => assert!(there, "direct {direct}: moved but at {x},{y}"),
+            MoveStatus::NotApplied | MoveStatus::Failed(_) => {
+                assert!(!there, "direct {direct}: {:?} but moved", statuses[0])
+            }
+            MoveStatus::Refused => panic!("direct {direct}: refused a managed window"),
+        }
+    }
+}
+
+fn show(window: u32, x: f64, width: f64) -> WindowUpdate {
+    WindowUpdate {
+        window,
+        move_to: None,
+        show: Show::At {
+            x,
+            y: x,
+            width,
+            height: width,
+        },
+    }
+}
+
+fn reset(window: u32) -> WindowUpdate {
+    WindowUpdate {
+        window,
+        move_to: None,
+        show: Show::Reset,
+    }
+}
+
+/// UPDATE checks every window as MOVE does. A client may always reset what it
+/// showed, also once the owner is no longer managed. The host is not Dock, so
+/// WindowServer applies neither its moves nor its transforms; the statuses are what
+/// is checked here, the effect on screen by `examples/transform.rs` with Dock.
+#[test]
+fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
+    let host = Host::start();
+    let mut client = host.client();
+    assert!(client.info().unwrap().can_update());
+    let own = OwnWindow::new();
+    let mut statuses = Vec::new();
+    // A new connection manages nothing.
+    client
+        .update(
+            &[show(own.0, -150.0, 2.0), reset(own.0)],
+            false,
+            &mut statuses,
+        )
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused; 2]);
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let moved = WindowUpdate {
+        move_to: Some((-130.0, -130.0)),
+        ..show(own.0, -150.0, 2.0)
+    };
+    let nan = WindowUpdate {
+        move_to: Some((f64::NAN, 0.0)),
+        show: Show::Keep,
+        window: own.0,
+    };
+    client
+        .update(
+            &[show(own.0, -150.0, 2.0), show(own.0, -150.0, 0.0), nan],
+            false,
+            &mut statuses,
+        )
+        .unwrap();
+    assert_eq!(
+        statuses,
+        [MoveStatus::Moved, MoveStatus::Refused, MoveStatus::Refused],
+        "an empty size and a NaN are refused"
+    );
+    // Verified: WindowServer did not move the window for the host.
+    client.update(&[moved], true, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::NotApplied]);
+    // The window was shown; its owner leaves the managed set, the reset still goes.
+    client.manage(&[1]).unwrap();
+    client
+        .update(&[show(own.0, -150.0, 2.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    client
+        .update(&[reset(own.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    client
+        .update(&[reset(own.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused], "no longer shown");
+    // A window that is gone.
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let wid = own.0;
+    client
+        .update(&[show(wid, -150.0, 2.0)], false, &mut statuses)
+        .unwrap();
+    own.release();
+    client
+        .update(&[show(wid, -150.0, 2.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::NotApplied]);
+    // Malformed entries close the connection: a reset with a move, no operation, an
+    // unknown one.
+    assert!(matches!(
+        client.update(
+            &[WindowUpdate {
+                move_to: Some((0.0, 0.0)),
+                ..reset(wid)
+            }],
+            false,
+            &mut statuses
+        ),
+        Err(Error::Protocol(_))
+    ));
+    for ops in [0u32, 8, 4 | 1, 4 | 2] {
+        let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        body.extend_from_slice(&wid.to_be_bytes());
+        body.extend_from_slice(&ops.to_be_bytes());
+        body.extend_from_slice(&[0; 48]);
+        assert_eq!(raw_status(&host, protocol::UPDATE, &body), 1, "ops {ops}");
+    }
+    // DIRECT is not an UPDATE flag; an empty update is malformed.
+    let mut direct = vec![0, 0, 0, 1, 0, 0, 0, 1];
+    direct.extend_from_slice(&wid.to_be_bytes());
+    direct.extend_from_slice(&protocol::UPDATE_SHOW.to_be_bytes());
+    for v in [0.0f64, 0.0, 0.0, 0.0, 2.0, 2.0] {
+        direct.extend_from_slice(&v.to_bits().to_be_bytes());
+    }
+    assert_eq!(raw_status(&host, protocol::UPDATE, &direct), 1);
+    assert_eq!(
+        raw_status(&host, protocol::UPDATE, &[0, 0, 0, 0, 0, 0, 0, 0]),
+        1
+    );
+    client.info().unwrap();
+}
+
+/// A client shows at most 256 windows elsewhere at once; a reset frees a place, and
+/// so does a window that is gone, once an update finds it gone.
+#[test]
+fn a_client_shows_at_most_256_windows_elsewhere() {
+    let host = Host::start();
+    let mut client = host.client();
+    let mut windows: Vec<OwnWindow> = (0..257).map(|_| OwnWindow::new()).collect();
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let mut statuses = Vec::new();
+    let first: Vec<_> = windows[..256]
+        .iter()
+        .map(|w| show(w.0, -150.0, 2.0))
+        .collect();
+    client.update(&first, false, &mut statuses).unwrap();
+    assert!(statuses.iter().all(|s| *s == MoveStatus::Moved));
+    // Showing one of them again takes no new place.
+    let again = [show(windows[0].0, -160.0, 2.0)];
+    client.update(&again, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    let last = [show(windows[256].0, -150.0, 2.0)];
+    client.update(&last, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    client
+        .update(&[reset(windows[0].0)], false, &mut statuses)
+        .unwrap();
+    client.update(&last, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    let extra = OwnWindow::new();
+    let more = [show(extra.0, -150.0, 2.0)];
+    client.update(&more, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused], "full again");
+    // Its id stays among those shown until an update finds it gone.
+    let gone = windows.swap_remove(1).release();
+    client
+        .update(&[show(gone, -160.0, 2.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::NotApplied]);
+    client.update(&more, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
 }
 
 #[test]

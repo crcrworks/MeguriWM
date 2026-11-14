@@ -8,20 +8,40 @@ pub(crate) const STOP: u16 = 2;
 /// Replaces the processes whose windows this connection may move.
 pub(crate) const MANAGE: u16 = 3;
 pub(crate) const MOVE: u16 = 4;
+/// Moves windows and sets their transforms in one transaction.
+pub(crate) const UPDATE: u16 = 5;
 pub const MAX_MANAGED: usize = 64;
-/// Most windows one MOVE request carries.
+/// Most windows one MOVE or UPDATE request carries.
 pub const MAX_MOVES: usize = 256;
+#[cfg(test)]
 pub(crate) const MOVE_ENTRY: usize = 20;
 pub(crate) const MOVE_DIRECT: u32 = 1;
 pub(crate) const MOVE_REASSOCIATE: u32 = 2;
+pub(crate) const MOVE_VERIFY: u32 = 4;
 /// Per-window status of a MOVE: the window is not owned by a managed process.
 pub(crate) const MOVE_REFUSED: u32 = 1;
+/// Per-window status of a verified MOVE: read back, the window was not at its new
+/// origin.
+pub(crate) const MOVE_NOT_APPLIED: u32 = 2;
 /// HELLO capability: the payload has a SkyLight connection.
 pub const CAPABILITY_SKYLIGHT: u32 = 1;
 /// HELLO capability: the payload resolved everything MOVE needs.
 pub const CAPABILITY_MOVE: u32 = 2;
-/// Largest request body (a full MOVE) and reply body (its statuses, or HELLO).
-pub(crate) const MAX_BODY: usize = 8 + MAX_MOVES * MOVE_ENTRY;
+/// HELLO capability: the payload resolved everything UPDATE needs.
+pub const CAPABILITY_UPDATE: u32 = 4;
+pub(crate) const UPDATE_ENTRY: usize = 56;
+pub(crate) const UPDATE_MOVE: u32 = 1;
+pub(crate) const UPDATE_SHOW: u32 = 2;
+pub(crate) const UPDATE_RESET: u32 = 4;
+/// Most windows one connection may show elsewhere at a time (not reset since); the
+/// bridge refuses to show more and resets them all when the connection closes.
+pub const MAX_SHOWN: usize = 256;
+/// Largest bodies of a full MOVE and UPDATE, and of any request.
+#[cfg(test)]
+pub(crate) const MAX_MOVE_BODY: usize = 8 + MAX_MOVES * MOVE_ENTRY;
+pub(crate) const MAX_UPDATE_BODY: usize = 8 + MAX_MOVES * UPDATE_ENTRY;
+pub(crate) const MAX_BODY: usize = MAX_UPDATE_BODY;
+/// Largest reply body (the statuses of a full MOVE or UPDATE, or HELLO).
 pub(crate) const MAX_REPLY: usize = 4 + MAX_MOVES * 4;
 const RESPONSE: u16 = 0x8000;
 #[cfg(test)]
