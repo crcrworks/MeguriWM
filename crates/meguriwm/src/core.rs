@@ -17,7 +17,7 @@ use crate::{
 };
 use meguri_core::{
     Change, Command, Effect, Event, Manage, Observation, Pid, Point, Reads, Rect, ServerNotice,
-    ServerWindow, Style, Tiling, WindowId, WindowTags, World,
+    ServerWindow, Style, Tiling, WindowId, WindowTags, Workspace, World, workspace::hidden,
 };
 use meguri_sys::{
     display, input, process,
@@ -73,6 +73,10 @@ enum Input {
     Bridge(bridge::Reply),
     /// The border thread answered.
     Border(border::Reply),
+    /// Stop: put the parked windows back, then exit with `code`.
+    Quit {
+        code: i32,
+    },
 }
 
 struct Stamped {
@@ -131,6 +135,15 @@ impl Inbox {
             at: Instant::now(),
             source: Source::Platform,
             input: Input::Border(reply),
+        });
+    }
+
+    /// Asks the core to stop: it puts the parked windows back and exits with `code`.
+    pub fn quit(&self, code: i32) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::Quit { code },
         });
     }
 
@@ -202,6 +215,11 @@ pub enum Action {
         subject: Option<WindowId>,
         effect: Effect,
     },
+    /// A Space shows another workspace (after a command, or because a window of it
+    /// was focused).
+    Workspace(Workspace),
+    /// Stopping: the parked windows put back where their workspace has them.
+    Unparked(usize),
     /// Focusing a window (after a focus command) failed.
     FocusFailed {
         id: WindowId,
@@ -233,6 +251,8 @@ pub struct Tiler {
     pub keys_active: Arc<AtomicBool>,
     /// Commands that came before the initial sync; they run right after it.
     early: Vec<(Command, Option<WindowId>)>,
+    /// Stopping: where the parked windows go, and the exit code.
+    stopping: Option<(Vec<meguri_core::Target>, i32)>,
     /// The screen whose display link the frame clock becomes, when windows animate.
     screen: Option<Screen>,
     /// How the windows in scope are bordered; `None` for no borders. The borders
@@ -254,6 +274,7 @@ impl Tiler {
             placer,
             keys_active,
             early: Vec::new(),
+            stopping: None,
             screen,
             border,
         }
@@ -464,6 +485,7 @@ impl Core {
         let mut commands = Vec::new();
         let mut actions = Vec::new();
         let mut restack = Vec::new();
+        let mut quit = None;
         for Stamped { source, input, .. } in inputs.drain(..) {
             if !self.is_current(source) {
                 stale += 1;
@@ -510,6 +532,9 @@ impl Core {
                     if let Some(borders) = &mut self.borders {
                         borders.answer(reply);
                     }
+                }
+                Input::Quit { code } => {
+                    quit.get_or_insert(code);
                 }
             }
         }
@@ -570,7 +595,43 @@ impl Core {
             layout,
             processing: begin.elapsed(),
         };
+        if let Some(code) = quit {
+            self.quit(code, &mut actions);
+        }
         self.output.batch(&self.world, &changes, &actions, &stats);
+        if let Some(code) = quit {
+            self.exit(code);
+        }
+    }
+
+    /// Works out where the parked windows go when stopping. Nothing is placed from
+    /// now on.
+    fn quit(&mut self, code: i32, actions: &mut Vec<Action>) {
+        let Some(tiler) = &mut self.tiler else {
+            return;
+        };
+        let targets = if self.world.is_synced() {
+            tiler.tiling.unparked(&self.world)
+        } else {
+            Vec::new()
+        };
+        actions.push(Action::Unparked(targets.len()));
+        tiler.stopping = Some((targets, code));
+    }
+
+    /// Ends the process, through the bridge thread when windows go back: it moves
+    /// them and exits once that is done.
+    fn exit(&mut self, code: i32) -> ! {
+        if let Some(tiler) = &mut self.tiler
+            && let Some((targets, code)) = tiler.stopping.take()
+            && tiler.placer.quit(&targets, code)
+        {
+            // The bridge thread exits the process; wait for it here.
+            loop {
+                thread::park();
+            }
+        }
+        crate::run::exit(code)
     }
 
     /// Runs the commands, then lays out and places windows when something could have
@@ -608,31 +669,53 @@ impl Core {
             tiler.tiling.update(&self.world);
             relayout = false;
         }
+        let mut stale = false;
         for (command, subject) in commands {
+            // A command acts on what the ones before it in this batch left: a window a
+            // switch just parked takes none.
+            if stale {
+                tiler.tiling.update(&self.world);
+                stale = false;
+            }
             let effect = tiler.tiling.command(&self.world, command, subject);
             actions.push(Action::Command {
                 command,
                 subject,
                 effect,
             });
-            match effect {
-                Effect::Relayout => relayout = true,
-                Effect::Focus(id) => {
-                    if let Some(w) = self.world.window(id)
-                        && let Err(reason) = process::focus_window(w.pid.0, id.0)
-                    {
-                        actions.push(Action::FocusFailed { id, reason });
-                    }
+            let focus = match effect {
+                Effect::Relayout | Effect::Switched(None) => {
+                    relayout = true;
+                    stale = true;
+                    None
                 }
-                Effect::None => {}
+                Effect::Switched(Some(id)) => {
+                    relayout = true;
+                    stale = true;
+                    Some(id)
+                }
+                Effect::Focus(id) => Some(id),
+                Effect::None => None,
+            };
+            if let Some(id) = focus
+                && let Some(w) = self.world.window(id)
+                && let Err(reason) = process::focus_window(w.pid.0, id.0)
+            {
+                actions.push(Action::FocusFailed { id, reason });
             }
         }
         let pids = tiler.pids(&self.world, self.borders.is_some());
-        let targets = if relayout {
-            tiler.tiling.update(&self.world)
-        } else {
-            tiler.tiling.targets()
-        };
+        if relayout {
+            tiler.tiling.update(&self.world);
+        }
+        actions.extend(
+            tiler
+                .tiling
+                .take_switches()
+                .into_iter()
+                .map(Action::Workspace),
+        );
+        let targets = tiler.tiling.targets();
         let mut placed = Vec::new();
         tiler.placer.apply(
             &self.world,
@@ -702,6 +785,13 @@ impl Core {
             world,
             |pid| tiler.tiling.in_scope(world, pid),
             |id| tiler.placer.shown_elsewhere(id),
+            // Parked, or still in (or already in) the corner on the way.
+            |id| {
+                tiler.tiling.is_parked(id)
+                    || world
+                        .window(id)
+                        .is_some_and(|w| hidden(w.frame, world.displays()))
+            },
             restack,
             now,
         );

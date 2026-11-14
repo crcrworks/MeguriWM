@@ -39,13 +39,18 @@
 //! - The count starts over only once the window has stayed at the target for
 //!   [`SETTLE`], so an app that keeps putting its window back cannot make this loop.
 //! - Nothing is sent while the left mouse button is held, so a drag is not fought.
+//!
+//! A window parked in a corner by a workspace switch, or brought back from it, is
+//! placed without a motion ([`meguri_core::workspace`]).
 
 use crate::{
     bridge::{self, Reply, Request},
     core::Inbox,
     observe::app::AppHandle,
 };
-use meguri_core::{Animation, Motion, Pid, Point, Rect, Size, Target, WindowId, World, border};
+use meguri_core::{
+    Animation, Motion, Pid, Point, Rect, Size, Target, WindowId, World, border, workspace::hidden,
+};
 use meguri_dock::{DockClient, MAX_SHOWN, Move, MoveStatus, Show, WindowUpdate};
 use meguri_sys::input;
 use std::{
@@ -662,13 +667,36 @@ impl Placer {
         let mut orders = self.spare_orders.pop().unwrap_or_default();
         updates.clear();
         orders.clear();
+        let displays = world.displays();
         for s in sends {
             let room = self.motions.len()
                 + self.resets.len()
                 + self.companions.len()
                 + self.settling.len()
                 < MAX_SHOWN;
+            // Parking a window or bringing it back from its corner (a workspace
+            // switch) is instant, as in rift: a motion would cross the screen. One
+            // still on its way is shown at its target at once, at its own scale, and
+            // reset by the next frame.
+            let jump = hidden(s.frame, displays)
+                || world
+                    .window(s.id)
+                    .is_some_and(|w| hidden(w.frame, displays));
+            if jump && (self.motions.remove(&s.id).is_some() || self.resets.contains(&s.id)) {
+                if !self.resets.contains(&s.id) {
+                    self.resets.push(s.id);
+                }
+                self.reset_failures.remove(&s.id);
+                updates.push(WindowUpdate {
+                    window: s.id.0,
+                    move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
+                    show: show_at(s.frame),
+                });
+                orders.push(*s);
+                continue;
+            }
             let from = match self.motions.get_mut(&s.id) {
+                _ if jump => None,
                 Some(motion) => {
                     let from = motion.at(animation, now);
                     if motion.retarget(animation, s.frame, now) {
@@ -804,6 +832,25 @@ impl Placer {
             self.frame = Some((batch, sent));
             self.last_frame = sent;
             self.stats.frames += 1;
+        }
+    }
+
+    /// Moves the windows to `targets` (their origins only), read back, and then has
+    /// the bridge thread end the process with `code`. Used when stopping, for the
+    /// parked windows. Returns false if the bridge thread is gone; nothing is moved
+    /// then.
+    pub fn quit(&mut self, targets: &[Target], code: i32) -> bool {
+        let moves = targets
+            .iter()
+            .map(|t| Move {
+                window: t.id.0,
+                x: t.frame.origin.x,
+                y: t.frame.origin.y,
+            })
+            .collect();
+        match &self.link {
+            Link::Running(tx) => tx.send(Request::Quit { moves, code }).is_ok(),
+            _ => false,
         }
     }
 
@@ -1467,6 +1514,115 @@ mod tests {
         );
         assert_eq!(a.took, Duration::from_millis(801));
         assert_eq!(p.frame_deadline(), None);
+    }
+
+    /// `world` on a display of 1100×500 points, whose corner parks windows at
+    /// [`CORNER`].
+    fn on_display(frames: &[(WindowId, Rect)]) -> World {
+        use meguri_core::{Display, DisplayId, Event, SpaceId};
+        let mut w = world(frames);
+        w.apply(Event::DisplaysChanged(vec![Display {
+            id: DisplayId(1),
+            bounds: Rect::new(0.0, 0.0, 1100.0, 500.0),
+            visible: Rect::new(0.0, 0.0, 1100.0, 500.0),
+            current_space: Some(SpaceId(1)),
+            scale: 1.0,
+        }]));
+        w
+    }
+
+    const CORNER: Rect = Rect::new(1099.0, 499.0, 500.0, 400.0);
+
+    #[test]
+    fn windows_parked_or_coming_back_from_their_corner_move_without_a_motion() {
+        let (mut p, rx) = animated();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        let w = on_display(&[(A, RIGHT), (B, CORNER)]);
+        p.apply_at(
+            &w,
+            &[target(A, CORNER), target(B, LEFT)],
+            &[10],
+            &HashMap::new(),
+            t0,
+            None,
+            &mut out,
+        );
+        let (_, updates, verify) = update(&rx);
+        assert!(verify);
+        assert_eq!(
+            updates,
+            [
+                WindowUpdate {
+                    window: A.0,
+                    move_to: Some((CORNER.origin.x, CORNER.origin.y)),
+                    show: Show::Keep,
+                },
+                WindowUpdate {
+                    window: B.0,
+                    move_to: Some((LEFT.origin.x, LEFT.origin.y)),
+                    show: Show::Keep,
+                },
+            ]
+        );
+        assert!(!p.animating());
+    }
+
+    #[test]
+    fn a_window_parked_on_its_way_is_shown_there_at_once_and_reset() {
+        let (mut p, rx) = animated();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        let w = on_display(&[(A, LEFT)]);
+        p.apply_at(
+            &w,
+            &[target(A, RIGHT)],
+            &[10],
+            &HashMap::new(),
+            t0,
+            None,
+            &mut out,
+        );
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0);
+        assert!(p.shown_elsewhere(A));
+        // Half way there, its workspace is hidden.
+        let w = on_display(&[(A, RIGHT)]);
+        let mid = t0 + Duration::from_millis(400);
+        p.apply_at(
+            &w,
+            &[target(A, CORNER)],
+            &[10],
+            &HashMap::new(),
+            mid,
+            None,
+            &mut out,
+        );
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(
+            updates,
+            [WindowUpdate {
+                window: A.0,
+                move_to: Some((CORNER.origin.x, CORNER.origin.y)),
+                show: show_at(CORNER),
+            }]
+        );
+        answer(&mut p, batch, updates, moved(1), mid);
+        // The next frame gives it back its own transform; no motion is left.
+        p.frame(
+            mid + Duration::from_millis(7),
+            None,
+            |_| Some(CORNER),
+            &mut (),
+        );
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(updates[0].show, Show::Reset);
+        let done = answer(&mut p, batch, updates, moved(1), mid);
+        assert!(!p.animating());
+        let [Placed::Animated(a)] = done[..] else {
+            panic!("{done:?}");
+        };
+        assert_eq!((a.started, a.cut), (1, false));
     }
 
     /// Companions that record what the placer asked of them.

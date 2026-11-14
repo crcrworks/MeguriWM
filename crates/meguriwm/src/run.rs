@@ -6,6 +6,10 @@
 //! as Hyprland's `windowsMove` does by default (800 ms along its `default` curve),
 //! by their look only ([`crate::place`]), unless `--no-animations` is given, and
 //! have Hyprland's default borders ([`crate::border`]) unless `--no-borders` is.
+//!
+//! On SIGHUP, SIGINT or SIGTERM, the windows parked by workspace switches are put
+//! back first ([`meguri_core::workspace`]); a second signal, or [`STOP_PATIENCE`]
+//! passing, ends the process at once.
 
 use crate::{
     bridge,
@@ -18,9 +22,40 @@ use crate::{
 };
 use meguri_core::{Animation, Rect, Scope, Settings, Style, Tiling};
 use meguri_dock::{DockClient, Error, Preflight, Result};
-use meguri_sys::{ax, skylight};
+use meguri_sys::{ax, signal::Termination, skylight};
 use objc2::MainThreadMarker;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::{
+    io::Write as _,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+/// How long stopping may take before the process ends anyway: putting the parked
+/// windows back is one move request, which times out after 2 s.
+pub const STOP_PATIENCE: Duration = Duration::from_secs(3);
+
+/// Ends the process with `code`. Threads may race to end it (the bridge thread done
+/// putting windows back, a second signal, [`STOP_PATIENCE`]); `exit` must run once,
+/// so the others wait for it.
+pub fn exit(code: i32) -> ! {
+    static EXITING: AtomicBool = AtomicBool::new(false);
+    if !EXITING.swap(true, Ordering::SeqCst) {
+        std::process::exit(code);
+    }
+    loop {
+        thread::park();
+    }
+}
+
+/// Prints a warning to standard error, if it is still there: `eprintln!` panics when
+/// it is not, which would end the thread before it ends the process.
+pub fn warn(message: std::fmt::Arguments) {
+    let _ = writeln!(std::io::stderr(), "meguriwm: {message}");
+}
 
 #[derive(Debug, Default)]
 pub struct Options {
@@ -101,8 +136,31 @@ pub fn run(options: Options) -> Result<()> {
             redact: options.redact,
         },
     );
+    let termination = Termination::take()
+        .map_err(|e| Error::Precondition(format!("taking termination signals: {e}")))?;
     let inbox = core::spawn(cid, Some(tiler), Box::new(printer))
         .map_err(|e| Error::Precondition(format!("core thread: {e}")))?;
+    let stopper = inbox.clone();
+    thread::Builder::new()
+        .name("meguri-signals".into())
+        .spawn(move || {
+            let (sig, times) = termination.wait();
+            let code = 128 + sig;
+            if times > 1 {
+                exit(code);
+            }
+            stopper.quit(code);
+            thread::spawn(move || {
+                thread::sleep(STOP_PATIENCE);
+                warn(format_args!(
+                    "stopping took over {STOP_PATIENCE:?}; exiting"
+                ));
+                exit(code)
+            });
+            termination.wait();
+            exit(code)
+        })
+        .map_err(|e| Error::Precondition(format!("signal thread: {e}")))?;
     server::register(cid, inbox.clone()).map_err(Error::Precondition)?;
     if options.keys {
         input::spawn_keys(inbox.clone(), keys_active).map_err(Error::Precondition)?;

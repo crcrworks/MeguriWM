@@ -62,6 +62,20 @@ impl Rect {
             && other.origin.y < self.max_y()
     }
 
+    /// The part both share; zero-sized (at the nearer corner) when they do not
+    /// overlap.
+    pub fn intersection(&self, other: &Rect) -> Rect {
+        let x0 = self.origin.x.max(other.origin.x);
+        let y0 = self.origin.y.max(other.origin.y);
+        let x1 = self.max_x().min(other.max_x());
+        let y1 = self.max_y().min(other.max_y());
+        Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+    }
+
+    pub fn area(&self) -> f64 {
+        self.size.width * self.size.height
+    }
+
     /// Equality within `epsilon` points on every edge. WindowServer and AX report
     /// fractional values for the same frame, so exact comparison causes churn.
     pub fn approx_eq(&self, other: &Rect, epsilon: f64) -> bool {

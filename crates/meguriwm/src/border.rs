@@ -3,7 +3,8 @@
 //! ([`meguri_sys::overlay`]): a transparent window its frame grown by the width,
 //! holding the ring, on the window's Space, ordered right above it at its level.
 //! Clicks pass through it. Tiled and floating windows have one; windows that are
-//! minimized, hidden, in native fullscreen or off screen have theirs ordered out.
+//! minimized, hidden, in native fullscreen, off screen or parked by a workspace
+//! switch ([`meguri_core::workspace`]) have theirs ordered out.
 //!
 //! The core keeps what each border should be ([`Borders`]) and a thread of its own
 //! draws and places them (the painter). Its WindowServer calls block for several
@@ -212,7 +213,8 @@ impl Borders {
 
     /// Brings the borders in line with the world. `in_scope` tells the apps whose
     /// windows have one; `away` the windows the placer shows elsewhere, whose
-    /// border must not follow their frame; `restack` the windows that were
+    /// border must not follow their frame; `parked` the windows of hidden
+    /// workspaces, whose border is ordered out; `restack` the windows that were
     /// reordered, shown again or moved to another Space, whose border is put back
     /// above them.
     pub fn update(
@@ -220,6 +222,7 @@ impl Borders {
         world: &World,
         in_scope: impl Fn(Pid) -> bool,
         away: impl Fn(WindowId) -> bool,
+        parked: impl Fn(WindowId) -> bool,
         restack: &[WindowId],
         now: Instant,
     ) {
@@ -236,7 +239,8 @@ impl Borders {
         for w in world.windows() {
             let id = w.id;
             let wanted = in_scope(w.pid)
-                && matches!(world.manage(id), Some(Manage::Tile | Manage::Float(_)));
+                && matches!(world.manage(id), Some(Manage::Tile | Manage::Float(_)))
+                && !parked(id);
             if !wanted {
                 self.failed.remove(&id);
                 if let Some(b) = self.borders.get_mut(&id)
@@ -710,7 +714,7 @@ mod tests {
 
     /// What one pass sends, with the window shown elsewhere or not.
     fn pass(b: &mut Borders, rx: &mpsc::Receiver<Vec<Op>>, world: &World, away: bool) -> Vec<Op> {
-        b.update(world, |_| true, |_| away, &[], Instant::now());
+        b.update(world, |_| true, |_| away, |_| false, &[], Instant::now());
         rx.try_iter().flatten().collect()
     }
 
@@ -730,6 +734,36 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_parked_window_has_its_border_ordered_out_until_it_is_back() {
+        let (mut b, rx) = borders();
+        let mut world = world();
+        let made = pass(&mut b, &rx, &world, false);
+        assert!(made.iter().any(|op| matches!(op, Op::Raise { .. })));
+        let parked = |b: &mut Borders, world: &World, yes: bool| {
+            b.update(world, |_| true, |_| false, |_| yes, &[], Instant::now());
+            rx.try_iter().flatten().collect::<Vec<_>>()
+        };
+        assert_eq!(parked(&mut b, &world, true), [Op::Hide { id: ID }]);
+        // Parked in the corner: nothing follows it there.
+        at(&mut world, Rect::new(999.0, 629.0, 600.0, 400.0));
+        assert_eq!(parked(&mut b, &world, true), []);
+        // Back at its frame: shown again where it was, without a redraw.
+        at(&mut world, OLD);
+        let back = parked(&mut b, &world, false);
+        assert!(
+            matches!(
+                back[..],
+                [Op::Raise {
+                    id: ID,
+                    space: true,
+                    ..
+                }]
+            ),
+            "{back:?}"
+        );
     }
 
     #[test]

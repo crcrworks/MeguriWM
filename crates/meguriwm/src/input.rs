@@ -29,13 +29,16 @@ mod key {
     pub const K: u16 = 0x28;
     pub const L: u16 = 0x25;
     pub const SPACE: u16 = 0x31;
+    /// 1 to 9, then 0.
+    pub const DIGITS: [u16; 10] = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d];
 }
 
 const OPTION: Modifiers = Modifiers::OPTION;
 const OPTION_SHIFT: Modifiers = Modifiers::OPTION.with(Modifiers::SHIFT);
 
 /// The built-in bindings: Option + h/j/k/l moves focus, Option + Shift + h/j/k/l
-/// swaps, Option + Shift + Space toggles floating.
+/// swaps, Option + Shift + Space toggles floating. The digits are bound as well
+/// ([`workspace_binding`]).
 pub const BINDINGS: [(&str, Modifiers, u16, Command); 9] = [
     ("alt-h", OPTION, key::H, Command::Focus(Direction::Left)),
     ("alt-j", OPTION, key::J, Command::Focus(Direction::Down)),
@@ -80,6 +83,18 @@ pub fn binding(press: KeyPress) -> Option<Command> {
         .iter()
         .find(|(_, m, k, _)| *m == press.modifiers && *k == press.keycode)
         .map(|(_, _, _, c)| *c)
+        .or_else(|| workspace_binding(press))
+}
+
+/// As Hyprland binds them: Option + 1 to 9 and 0 shows workspace 1 to 10, and with
+/// Shift moves the focused window there (and shows it).
+pub fn workspace_binding(press: KeyPress) -> Option<Command> {
+    let n = key::DIGITS.iter().position(|&k| k == press.keycode)? as u8 + 1;
+    match press.modifiers {
+        OPTION => Some(Command::Workspace(n)),
+        OPTION_SHIFT => Some(Command::MoveToWorkspace(n)),
+        _ => None,
+    }
 }
 
 /// Starts the key tap on its own thread. While `active` is set (an app in scope is
@@ -116,8 +131,9 @@ pub fn spawn_keys(inbox: Arc<Inbox>, active: Arc<AtomicBool>) -> Result<(), Stri
         .map_err(|_| "input thread exited during setup".to_owned())?
 }
 
-/// Parses `focus|swap <left|right|up|down> [window]` or `float [window]`. Without a
-/// window id the command acts on the focused window.
+/// Parses `focus|swap <left|right|up|down> [window]`, `float [window]`,
+/// `workspace <1-10> [window]` or `movetoworkspace <1-10> [window]`. Without a window
+/// id the command acts on the focused window (a workspace is shown on its Space).
 pub fn parse(line: &str) -> Result<(Command, Option<WindowId>), String> {
     let mut words = line.split_whitespace();
     let verb = words.next().ok_or("empty command")?;
@@ -128,13 +144,25 @@ pub fn parse(line: &str) -> Result<(Command, Option<WindowId>), String> {
         Some("down") => Ok(Direction::Down),
         other => Err(format!("expected left, right, up or down, got {other:?}")),
     };
+    let number = |word: Option<&str>| {
+        word.and_then(|w| w.parse::<u8>().ok())
+            .filter(|n| (1..=meguri_core::workspace::COUNT).contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "expected a workspace from 1 to {}, got {word:?}",
+                    meguri_core::workspace::COUNT
+                )
+            })
+    };
     let command = match verb {
         "focus" => Command::Focus(direction(words.next())?),
         "swap" => Command::Swap(direction(words.next())?),
         "float" => Command::ToggleFloat,
+        "workspace" => Command::Workspace(number(words.next())?),
+        "movetoworkspace" => Command::MoveToWorkspace(number(words.next())?),
         other => {
             return Err(format!(
-                "unknown command {other:?}; use focus, swap or float"
+                "unknown command {other:?}; use focus, swap, float, workspace or movetoworkspace"
             ));
         }
     };
@@ -205,6 +233,19 @@ mod tests {
     }
 
     #[test]
+    fn digits_show_and_move_to_workspaces_one_to_ten() {
+        assert_eq!(binding(press(0x12, OPTION)), Some(Command::Workspace(1)));
+        assert_eq!(binding(press(0x19, OPTION)), Some(Command::Workspace(9)));
+        assert_eq!(binding(press(0x1d, OPTION)), Some(Command::Workspace(10)));
+        assert_eq!(
+            binding(press(0x13, OPTION_SHIFT)),
+            Some(Command::MoveToWorkspace(2))
+        );
+        assert_eq!(binding(press(0x12, Modifiers::default())), None);
+        assert_eq!(binding(press(0x12, OPTION.with(Modifiers::COMMAND))), None);
+    }
+
+    #[test]
     fn command_lines_parse_with_and_without_a_window() {
         assert_eq!(
             parse("swap left 42"),
@@ -215,6 +256,11 @@ mod tests {
             Ok((Command::Focus(Direction::Up), None))
         );
         assert_eq!(parse("float"), Ok((Command::ToggleFloat, None)));
+        assert_eq!(parse("workspace 10"), Ok((Command::Workspace(10), None)));
+        assert_eq!(
+            parse("movetoworkspace 2 42"),
+            Ok((Command::MoveToWorkspace(2), Some(WindowId(42))))
+        );
         for bad in [
             "",
             "swap",
@@ -222,6 +268,10 @@ mod tests {
             "float x",
             "jump left",
             "float 1 2",
+            "workspace",
+            "workspace 0",
+            "workspace 11",
+            "movetoworkspace x",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

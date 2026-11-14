@@ -1,6 +1,6 @@
 # タイル配置（M2）
 
-`meguriwm run` は、現在の Space にあるウィンドウを dwindle でタイル配置する。キー操作で、フォーカスの移動、入れ替え、浮動化の切り替えができる。ウィンドウは見た目だけを transform で動かすアニメーションで目標へ向かう（M3、[animation.md](animation.md)）。この文書は配置そのもの（M2）を扱う。
+`meguriwm run` は、現在の Space にあるウィンドウを dwindle でタイル配置する。キー操作で、フォーカスの移動、入れ替え、浮動化の切り替えができる。Space ごとに 10 個の仮想ワークスペースがあり、隠れたワークスペースのウィンドウは画面の隅に置いておく（[workspace.md](workspace.md)）。ウィンドウは見た目だけを transform で動かすアニメーションで目標へ向かう（M3、[animation.md](animation.md)）。この文書は配置そのもの（M2）を扱う。
 
 開発中は、`--manage` で指定したアプリのウィンドウだけを動かす。
 
@@ -9,7 +9,7 @@
 | 場所 | 内容 |
 |---|---|
 | `meguri-core/src/layout.rs` | `Dwindle`（分割の木）、`Gaps`、方向による隣の探索 `neighbor` |
-| `meguri-core/src/tiling.rs` | Space ごとの木、管理範囲 `Scope`、コマンド（`Focus` / `Swap` / `ToggleFloat`）、各ウィンドウの目標 frame の計算 |
+| `meguri-core/src/tiling.rs` | ワークスペースごとの木、管理範囲 `Scope`、コマンド（`Focus` / `Swap` / `ToggleFloat` / `Workspace` / `MoveToWorkspace`）、各ウィンドウの目標 frame の計算 |
 | `meguri-dock/native/payload.m` | `MANAGE`、`MOVE`、`UPDATE`。Dock 内で WindowServer にウィンドウを動かさせる |
 | `meguriwm/src/place.rs` | `Placer`: 移動をブリッジのスレッドに渡し、応答を受けてサイズ変更を送る。いつ送るかは、I/O を持たない `Schedule` が決める（収まるのを待つ時間、再送、ドラッグ中の保留） |
 | `meguriwm/src/bridge.rs` | Dock ブリッジ専用のスレッド: `MANAGE`・`MOVE`・`UPDATE` の IPC、再接続 |
@@ -29,7 +29,7 @@
    - 位置が違えば、まとめて Dock ブリッジのスレッドに渡す。そのスレッドが 1 回の `MOVE` で送り、Dock 側は 1 つの `SLSTransaction` にする。commit の後、Dock 側は同じ接続の問い合わせ 1 回で全件を読み戻し、新しい位置にないウィンドウを `not-applied` として返す（VERIFY。往復は 1 枚で 0.3ms 前後）。結果はコアの受信箱に返り、移動したウィンドウのうち、サイズも違うものをそこで AX スレッドに渡す。コアは IPC を待たない。
    - 位置が同じでサイズだけ違えば、すぐにそのアプリの AX スレッドにサイズ変更を頼む。AX スレッドは、終えたら（失敗しても）コアに知らせる。
    - 移動の結果が返る前に目標が変わっていたら、古い目標のサイズ変更は送らない。
-5. フォーカスのコマンドなら、コアスレッドから `process::focus_window` を呼ぶ（AX は使わない）。
+5. フォーカスのコマンドか、フォーカスを動かすワークスペースの切り替えなら、コアスレッドから `process::focus_window` を呼ぶ（AX は使わない）。
 
 タイトルの変化、AX の失敗、追跡しないウィンドウの報告は、レイアウトのきっかけにしない。初回の同期より前に届いたコマンドは、同期の直後に処理する。
 
@@ -62,7 +62,7 @@ Hyprland の dwindle（`preserve_split = false`）と同じ規則にする。
 - 新しいウィンドウは、その木で最後に入れたウィンドウと、最後にフォーカスしたウィンドウのうち、後の方の隣に入る。そのウィンドウが木から外れていたら、配置の順で最後のウィンドウの隣に入る。
 - 隙間は内側 8pt、外側 8pt。前半の長さは `round((長さ - 内側の隙間) × 比率)` で丸める。比率は今は 0.5 で固定。
 - ウィンドウの frame は、割り当てからボーダーの幅（既定 1pt）を各辺で引いたものにする。ボーダーは割り当ての内側に収まる（Hyprland と同じ。[border.md](border.md#見た目)）。`--no-borders` では割り当てどおりにする。
-- 1 つの Space に 1 つの木を持つ。ウィンドウの Space は、frame の中心を含むディスプレイの現在の Space で決める。中心がどのディスプレイにもなければ、重なりが最も大きいディスプレイにする。どのディスプレイとも重ならないウィンドウは配置しない。
+- 1 つの Space の各ワークスペースに、1 つの木を持つ（[workspace.md](workspace.md)）。配置するのは、各 Space が表示しているワークスペースの木である。ウィンドウの Space は、frame の中心を含むディスプレイの現在の Space で決める。中心がどのディスプレイにもなければ、重なりが最も大きいディスプレイにする。どのディスプレイとも重ならないウィンドウは配置しない。
 - 「ディスプレイごとに個別の操作スペース」が OFF だと、複数のディスプレイが同じ Space を返しうる。その場合、その Space の木は最初のディスプレイだけに配置する（1 つのウィンドウに、ディスプレイごとの目標ができないようにする）。
 - 配置するのは、`World` で tile に分類されたウィンドウ（標準でサイズ可変）だけである。サイズ固定やパネルは float のまま動かさない。どちらも、浮動化の切り替えで逆にできる。切り替えは、ウィンドウが閉じるまで覚えておく。
 - 方向による隣は、その方向にあり、縦横で重なるウィンドウのうち、隙間が最も小さいものにする。同じなら、重なりの長い方を選ぶ。重なるものがなければ、その方向で中心が最も近いものにする。
@@ -79,19 +79,20 @@ cargo run -- run --manage <bundle-id> [--manage <bundle-id> …] [--area x,y,w,h
 | `--manage <bundle-id>` | 配置するアプリ。必須で、複数指定できる。それ以外のアプリのウィンドウは動かさない |
 | `--area x,y,w,h` | この矩形（グローバル座標、左上原点）だけに配置する。矩形の中心を含むディスプレイだけが対象で、他のディスプレイのウィンドウは動かさない。開発と E2E 用 |
 | `--no-keys` | キーバインドを使わない |
-| `--commands-stdin` | 標準入力からコマンドを読む。`focus <left\|right\|up\|down> [wid]`、`swap <方向> [wid]`、`float [wid]`。wid を省くとフォーカスのあるウィンドウが対象 |
+| `--commands-stdin` | 標準入力からコマンドを読む。`focus <left\|right\|up\|down> [wid]`、`swap <方向> [wid]`、`float [wid]`、`workspace <1-10> [wid]`、`movetoworkspace <1-10> [wid]`。wid を省くとフォーカスのあるウィンドウが対象 |
 | `--no-animations` | アニメーションなしで、すぐに配置する |
 | `--no-borders` | ボーダーを描かない（[border.md](border.md)） |
 | `--redact` | タイトルを文字数に置き換える |
 
 出力は `debug watch` と同じ形式に、次の行が加わる。
 
-- `command <名前> <wid|focused> -> none|relayout|focus <wid>`
+- `command <名前> <wid|focused> -> none|relayout|focus <wid>|switched|switched, focus <wid>`
 - `place <wid> (<目標>) move+size|move|size attempt=<n>`（移動を含むものは、ブリッジが移動を報告したバッチに出る）
 - `gave-up <wid> target (...) frame (...)`
 - `move! <wid> refused|not-applied|failed(<CGError>)`
 - `focus! <wid>: <理由>`
 - `anim motions=<n> … took=<ms>`: アニメーションの 1 回分（[animation.md](animation.md#使い方)）
+- `workspace <n> space=<id>`、`stop unpark=<n>`: ワークスペースの表示と、停止するときに戻すウィンドウの数（[workspace.md](workspace.md#コマンド)）
 - バッチの見出しの ` layout=`: コマンドとレイアウトの計算、ブリッジと AX スレッドへの受け渡しの合計時間（IPC と AX の処理は含まない）
 
 ### キーバインド
@@ -103,6 +104,8 @@ cargo run -- run --manage <bundle-id> [--manage <bundle-id> …] [--area x,y,w,h
 | Option + h / j / k / l | 左 / 下 / 上 / 右のウィンドウにフォーカスを移す |
 | Option + Shift + h / j / k / l | その方向のウィンドウと入れ替える |
 | Option + Shift + Space | 浮動化を切り替える |
+| Option + 1〜9、0 | ワークスペース 1〜9、10 を表示する |
+| Option + Shift + 1〜9、0 | フォーカスのあるウィンドウを、ワークスペース 1〜9、10 へ移す |
 
 - キーバインドが働くのは、`--manage` で指定したアプリが前面にあるときだけである。そのときだけ対応するキーを飲み込み、それ以外はすべてのキーをそのまま通す。開発中に、ほかのアプリのショートカットや文字入力を奪わないためである（配列によっては Option + L で @ を打つ）。前面のアプリはコアがバッチごとに調べ、タップのコールバックはその結果（`AtomicBool`）を読むだけにする。
 - 押しっぱなしの自動リピートは飲み込むが、コマンドは繰り返さない。
@@ -124,8 +127,9 @@ cargo run -- run --manage <bundle-id> [--manage <bundle-id> …] [--area x,y,w,h
   - アクセシビリティの許可
   - ブリッジに接続でき、ビルド ID がこのビルドと一致し、移動の関数を解決できていること（capabilities bit 1）。アニメーションには、さらに transform の関数（bit 2）が要る。なければ警告して、アニメーションなしで配置する
 - **切断時の復元。** 動かしたウィンドウは、その位置とサイズのまま残る。アニメーションで変える transform は、Dock 側が元に戻す。接続が閉じたら（`run` の終了や強制終了を含む）、その接続が別の場所に見せたウィンドウを、その時点の位置の transform に戻す。alpha と明度は変えない。
+  - ワークスペースで隅に置いたウィンドウは、SIGHUP・SIGINT・SIGTERM を受けたときに、meguriwm が戻してから終わる。SIGKILL や異常終了では、隅に残る（[workspace.md](workspace.md#停止)）。
   - 例外: AX スレッドは、サイズ変更の間だけアプリの EUI を OFF にする。その間に meguriwm が強制終了されると、EUI は OFF のまま残る（アプリを再起動するか、支援技術が設定し直すまで）。
-- **フォーカス。** フォーカスを変えるのは、フォーカスのコマンドを受けたときだけである。配置だけではアプリを前面にしない。
+- **フォーカス。** フォーカスを変えるのは、フォーカスのコマンドと、フォーカスのあるウィンドウを隠すワークスペースの切り替えを受けたときだけである。配置だけではアプリを前面にしない。
 
 ## E2E
 
@@ -135,10 +139,10 @@ cargo run -- run --manage <bundle-id> [--manage <bundle-id> …] [--area x,y,w,h
 - fixture の `tile` は、A・B・C（サイズ可変）と F（サイズ固定）を生成し、B を最小化して戻し、C を破棄する。
 - 各手順の 0.6 秒後に、fixture に SIGUSR1 を送る。fixture は、AppKit が持っている frame を出力する。それを期待する dwindle の配置（ボーダーの幅だけ内側）と比べる（誤差 1pt）。
 - その後、標準入力から `swap left`、`float` を 2 回、`swap up`（その方向に相手がいない）を送る。`swap up` は `-> none` と出て、その後に `place` が出ないことも確かめる。最後に `swap right` と、その 0.2 秒後の `swap left` を送り、元の配置に戻ることを確かめる。
-- アニメーションの確認（途中の見た目、終わった後の transform、途中で向きを変えること）は [animation.md](animation.md#e2e)、ボーダーの確認は [border.md](border.md#e2e) にある。`--no-animations` を付けると、アニメーションなしで、`--no-borders` を付けると、ボーダーなしで、同じ手順を確かめる。
+- アニメーションの確認（途中の見た目、終わった後の transform、途中で向きを変えること）は [animation.md](animation.md#e2e)、ボーダーの確認は [border.md](border.md#e2e)、ワークスペースの切り替えと停止の確認は [workspace.md](workspace.md#e2e) にある。`--no-animations` を付けると、アニメーションなしで、`--no-borders` を付けると、ボーダーなしで、同じ手順を確かめる。
 - 次も確かめる。
   - **ほかのウィンドウの frame が変わっていないこと。** 開始前と、meguriwm と fixture が終わった後に `debug windows --redact` で読み、fixture 以外のすべてのウィンドウを比べる。meguriwm 自身のログに頼らない確認である。一覧はメモリにだけ置き、アプリ名は表示しない。試験中にユーザーがウィンドウを動かすと失敗するので、そのときは再実行する。
-  - F（サイズ固定）の frame が、作ったときのまま変わらないこと（手順の最後と、コマンドの後）。基準は fixture が作成時に出力する frame で、meguriwm が触る前のものである。F が `place` の行に出ないことも確かめる。
+  - F（サイズ固定）の frame が、作ったときのまま変わらないこと（手順の最後と、コマンドの後）。基準は fixture が作成時に出力する frame で、meguriwm が触る前のものである。ワークスペースの手順より前に、F が `place` の行に出ないことも確かめる。
   - `place` の行が fixture のウィンドウだけであること
   - すべての配置が 1 回目で着いたこと
   - `gave-up` と `move!` がないこと
@@ -212,7 +216,7 @@ cargo run --example move_resize -- target/fixture/MeguriFixture.app/Contents/Mac
 ## 既知の課題
 
 - **フォーカスとキーバインドは、実機で未検証。** 自動の E2E は、ユーザーのフォーカスを奪わないよう、フォーカスを確かめない。キーは、組み立てたイベントの解読だけをテストしている。
-- **Space の切り替えは未検証。** この Mac は Space が 1 つ。ウィンドウが `World` から外れると木からも外れ、戻ったときは新しいウィンドウとして入るので、並びは保たれない。
+- **Space の切り替えは未検証。** この Mac は Space が 1 つ。ウィンドウが `World` から外れると木からも外れ、戻ったときは新しいウィンドウとして入るので、並びは保たれない（ワークスペースには戻る。[workspace.md](workspace.md#ワークスペース)）。
 - **ウィンドウの Space は、木に入れたときに決めたまま更新しない。** タイル中のウィンドウを別のディスプレイへドラッグしても、マウスを離すと元の位置へ戻される。ディスプレイをまたぐ移動の `REASSOCIATE` もまだ使っていない。
 - **ドラッグで入れ替える操作はない。** 同じディスプレイの中でドラッグしたウィンドウも、離すと元の位置へ戻る。
 - **重ね順と raise は扱わない。** タイルは重ならないが、float のウィンドウとの前後は変えない。

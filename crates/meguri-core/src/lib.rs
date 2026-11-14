@@ -10,6 +10,7 @@ pub mod event;
 pub mod geometry;
 pub mod layout;
 pub mod tiling;
+pub mod workspace;
 pub mod world;
 
 pub use animation::{Animation, Bezier, Motion};
@@ -20,7 +21,7 @@ pub use event::{
 };
 pub use geometry::{Point, Rect, Size};
 pub use layout::{Direction, Dwindle, Gaps};
-pub use tiling::{Command, Effect, Scope, Settings, Target, Tiling};
+pub use tiling::{Command, Effect, Scope, Settings, Target, Tiling, Workspace};
 pub use world::{
     App, Change, FloatReason, IgnoreReason, Manage, Observation, Reads, Window, World,
 };

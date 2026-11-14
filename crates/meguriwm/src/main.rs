@@ -129,10 +129,13 @@ fn value<'a>(v: Option<&&'a str>, flag: &str) -> Result<&'a str> {
 }
 
 fn help() {
-    let bindings: Vec<String> = input::BINDINGS
+    let mut bindings: Vec<String> = input::BINDINGS
         .iter()
         .map(|(keys, _, _, command)| format!("    {keys:<16} {}", debug::command_label(*command)))
         .collect();
+    bindings.push("    alt-1 .. alt-0   workspace-1 .. workspace-10".to_owned());
+    bindings
+        .push("    alt-shift-1 .. alt-shift-0  movetoworkspace-1 .. movetoworkspace-10".to_owned());
     println!(
         "MeguriWM
 
@@ -155,8 +158,11 @@ Dock bridge of this build (`dock inject`). --area lays out in that rectangle ins
 the display's visible frame. Windows animate into place (Hyprland's default, 800 ms)
 unless --no-animations is given, and have Hyprland's default borders (1 pt, white
 around the focused window, grey around the others) unless --no-borders is.
---commands-stdin reads `focus|swap <left|right|up|down> [window]` and
-`float [window]` lines. Key bindings (off with --no-keys):
+Every Space has 10 workspaces; the windows of the hidden ones are parked in a corner
+of their display, one point left on it, and put back when `run` stops.
+--commands-stdin reads `focus|swap <left|right|up|down> [window]`, `float [window]`,
+`workspace <1-10> [window]` and `movetoworkspace <1-10> [window]` lines. Key bindings
+(off with --no-keys):
 {}",
         bindings.join("\n")
     );

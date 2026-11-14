@@ -14,6 +14,13 @@ move, which it checks on its own: the frames of every other window (read through
 No window is focused unless --focus is given (focusing activates the fixture, which
 takes focus from the app you are using).
 
+Then it switches workspaces: the windows of a hidden workspace must be parked with
+their top-left point in the bottom-right corner of the primary display (one point
+across left on it, at their own size), and stay there; showing it again,
+and moving a window to another workspace, must put every window where its workspace
+has it. Last, it stops meguriwm (SIGTERM) with every window parked, and the parked
+windows must be back where their workspace has them.
+
 Tiles keep their border inside their share of the layout. After each step, every
 fixture window on screen must have exactly one border window of meguriwm's around
 it (its frame grown by the border width), stacked right above it; while a window
@@ -47,6 +54,9 @@ BUNDLE = "dev.meguri.fixture"
 AREA_W, AREA_H, MARGIN = 700, 500, 20
 OUTER, INNER = 8, 8
 BORDER = 1
+# How far an app may lift a parked window to keep its title bar on the screen (above
+# the Dock, when it is at the bottom, also by its height).
+LIFT = 64
 # Time for a placement to land and the fixture to report it.
 SETTLE_S = 0.6
 # Animations take 800 ms from the send; time after SETTLE_S for them to end.
@@ -205,6 +215,40 @@ def primary_visible(out):
     sys.exit("no display at the origin in `meguriwm debug windows`")
 
 
+def displays(out):
+    """(bounds, visible frame) of every display, from `debug windows`."""
+    pattern = (r"^\s+\d+ bounds \((-?\d+),(-?\d+) (\d+)x(\d+)\) "
+               r"visible \((-?\d+),(-?\d+) (\d+)x(\d+)\)")
+    return [(tuple(int(m[i]) for i in range(1, 5)), tuple(int(m[i]) for i in range(5, 9)))
+            for m in re.finditer(pattern, out, re.M)]
+
+
+def overlap(a, b):
+    w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return max(w, 0) * max(h, 0)
+
+
+def park(screen, visible, frame, others):
+    """Where a window at `frame` is parked (meguri_core::workspace::park): its top-left
+    point in the bottom-right corner of the display's bounds `screen`, unless another
+    place reaches less onto the other displays (beside the display, at the top of its
+    `visible` frame)."""
+    sx, sy, sw, sh = screen
+    w, h = frame[2], frame[3]
+    right, left, bottom, top = sx + sw - 1, sx - w + 1, sy + sh - 1, visible[1]
+    best = (right, bottom, w, h)
+    least = sum(overlap(best, o) for o in others)
+    for x, y in ((left, bottom), (right, top), (left, top)):
+        if least <= 0:
+            break
+        r = (x, y, w, h)
+        o = sum(overlap(r, b) for b in others)
+        if o < least:
+            best, least = r, o
+    return best
+
+
 def split(rect):
     """Two halves along the longer side, with the inner gap (Dwindle::layout)."""
     x, y, w, h = rect
@@ -273,6 +317,8 @@ def main():
     before = debug_windows()
     others_before = window_frames(before)
     vx, vy, vw, vh = primary_visible(before)
+    primary = next(b for b, _ in displays(before) if b[:2] == (0, 0))
+    others = [b for b, _ in displays(before) if b[:2] != (0, 0)]
     area = (vx + vw - AREA_W - MARGIN, vy + vh - AREA_H - MARGIN, AREA_W, AREA_H)
     inset = (area[0] + OUTER, area[1] + OUTER, area[2] - 2 * OUTER, area[3] - 2 * OUTER)
     left, right = split(inset)
@@ -319,9 +365,12 @@ def main():
         app resized it on the way, and meguriwm draws the ring's corners for that size
         (which only the eye can check). Reads only."""
         wid = fx.wid[n]
+        # A move landing between the reads (a window parked, or its app moving it)
+        # would compare a transform with other bounds: no sample.
+        frame = bounds(wid)
         t = transform(wid)
         seen = look(wid)
-        if seen is None or natural(t, bounds(wid)):
+        if seen is None or frame is None or natural(t, frame) or bounds(wid) != frame:
             return False
         (sx, sy, sw, sh), size = seen
         found = None
@@ -378,8 +427,9 @@ def main():
         check(f"{name}: borders", not problems, "; ".join(problems))
 
     def layout(name, expected, moves=True):
-        """After SETTLE_S, every named window is at its expected frame (None: any).
-        Within LOOK_S more, each is shown at its own frame: the animations ended.
+        """After SETTLE_S, every named window is at its expected frame (None: any,
+        checked by the caller). Within LOOK_S more, each is shown at its own frame:
+        the animations ended.
         Meanwhile notes whether a window was seen away from its bounds (moving).
         `moves`: whether the step moves a tile (else nothing may be seen moving)."""
         if moves:
@@ -388,11 +438,10 @@ def main():
         sample = not args.no_borders and not args.no_animations
         while time.monotonic() < end:
             if sample:
-                seen = [follow(name, n) for n, want in expected.items() if want is not None]
+                seen = [follow(name, n) for n in expected]
                 if any(seen) and name not in away:
                     away.append(name)
-            elif any(want is not None and shown_elsewhere(fx.wid[n])
-                     for n, want in expected.items()):
+            elif any(shown_elsewhere(fx.wid[n]) for n in expected):
                 away.append(name)
                 time.sleep(max(0, end - time.monotonic()))
                 break
@@ -406,8 +455,7 @@ def main():
         check(name, not bad, "; ".join(bad))
         deadline = time.monotonic() + LOOK_S
         while True:
-            off = [n for n, want in expected.items()
-                   if want is not None and not natural(transform(fx.wid[n]), got.get(n))]
+            off = [n for n in expected if not natural(transform(fx.wid[n]), got.get(n))]
             if not off or time.monotonic() > deadline:
                 break
             time.sleep(0.02)
@@ -419,6 +467,11 @@ def main():
 
     fx = None
     teardown = None
+    workspaces = None
+    # Where the floating window is parked, and where it was made.
+    away_f = f_frame = None
+    # How far apps lifted their parked windows.
+    lifts = []
     # Fixture windows not on screen (minimized).
     hidden = set()
     try:
@@ -476,20 +529,128 @@ def main():
                   m and int(m[1]) >= 2 and not m[0].endswith(" cut"), m[0].strip() if m else "no anim")
         check("floating window kept its frame through the commands",
               same(fx.frames().get("F"), f_frame), f"{fx.frames().get('F')} != {f_frame}")
+
+        # Workspaces. Nothing is focused (the fixture is not frontmost), so focus
+        # stays where it is.
+        def parked(frame):
+            return park(primary, (vx, vy, vw, vh), frame, others)
+
+        # The Dock at the bottom: an app keeps the title bar above it.
+        lift = LIFT + (primary[1] + primary[3]) - (vy + vh)
+
+        def showing(frame):
+            """Points of `frame` on the primary display, across and down."""
+            w = min(frame[0] + frame[2], primary[0] + primary[2]) - max(frame[0], primary[0])
+            h = min(frame[1] + frame[3], primary[1] + primary[3]) - max(frame[1], primary[1])
+            return max(w, 0), max(h, 0)
+
+        def in_corner(got, want):
+            """Parked: in the corner at its size, with a point across (or down) left
+            on the screen. The app may lift it (AppKit keeps the title bar on the
+            screen); up to `lift` is accepted."""
+            return (got is not None and abs(got[0] - want[0]) <= 1
+                    and want[1] - lift <= got[1] <= want[1] + 1
+                    and all(abs(p - q) <= 1 for p, q in zip(got[2:], want[2:]))
+                    and min(showing(got)) == 1)
+
+        def corner(name, expected):
+            """Each named window is parked, as AppKit and WindowServer both have it."""
+            got = fx.frames()
+            bad = []
+            for n, want in expected.items():
+                server = bounds(fx.wid[n])
+                if not (in_corner(got.get(n), want) and same(server, got.get(n))):
+                    bad.append(f"{n} {got.get(n)} / {server} not at {want}")
+                elif got.get(n):
+                    lifts.append(want[1] - got[n][1])
+            check(name, not bad, "; ".join(bad))
+
+        def stays(name, expected):
+            """A second later, the parked windows are still in their corner: the
+            system did not take them back on screen."""
+            time.sleep(1.0)
+            corner(name, expected)
+
+        workspaces = len(out.lines)
+        command("workspace 2")
+        hidden.update("ABF")
+        away_a, away_b, away_f = parked(right), parked(left), parked(f_frame)
+        layout("showing workspace 2 parks every window of workspace 1",
+               {"A": None, "B": None, "F": None}, moves=False)
+        corner("showing workspace 2 parks every window of workspace 1",
+               {"A": away_a, "B": away_b, "F": away_f})
+        check("the switch is reported and moves no focus",
+              out.wait_for(r"command workspace-2 focused -> switched$", 1, workspaces)
+              and out.wait_for(r"^\s+workspace 2 space=\d+$", 1, workspaces))
+        stays("parked windows stay in their corner", {"A": away_a, "B": away_b, "F": away_f})
+        command("workspace 1")
+        hidden.difference_update("ABF")
+        layout("showing workspace 1 again brings every window back",
+               {"B": left, "A": right, "F": f_frame}, moves=False)
+        command(f"movetoworkspace 3 {fx.wid['A']}")
+        hidden.update("BF")
+        layout("a window moved to workspace 3 is shown there alone",
+               {"A": inset, "B": None, "F": None})
+        corner("the others are parked", {"B": away_b, "F": away_f})
+        command("workspace 1")
+        hidden.difference_update("BF")
+        hidden.add("A")
+        layout("workspace 1 goes on without it", {"B": inset, "A": None, "F": f_frame},
+               moves=False)
+        corner("the window moved away is parked", {"A": parked(inset)})
+        mark = len(out.lines)
+        command(f"movetoworkspace 1 {fx.wid['A']}")
+        check("a parked window takes no command",
+              out.wait_for(rf"command movetoworkspace-1 {fx.wid['A']} -> none$", 1, mark))
+        command("workspace 3")
+        hidden.discard("A")
+        hidden.update("BF")
+        layout("workspace 3 again", {"A": inset, "B": None, "F": None}, moves=False)
+        corner("workspace 1 is parked again", {"B": parked(inset), "F": away_f})
+        command(f"movetoworkspace 1 {fx.wid['A']}")
+        hidden.difference_update("BF")
+        layout("moving it back splits the tile it left", {"B": left, "A": right, "F": f_frame})
+
         if args.focus:
             command(f"focus left {fx.wid['A']}")
             m = out.wait_for(rf"command focus-left {fx.wid['A']} -> focus (\d+)", 2)
             check("focus left picks the left tile", m and int(m[1]) == fx.wid["B"])
+
+        # Stopping with every window parked puts them back.
+        command("workspace 2")
+        hidden.update("ABF")
+        layout("parking every window before stopping",
+               {"A": None, "B": None, "F": None}, moves=False)
+        corner("every window is parked before stopping",
+               {"A": away_a, "B": away_b, "F": away_f})
+        mark = len(out.lines)
+        teardown = mark
+        wm.terminate()
+        wm.wait(timeout=5)
+        check("stopping reports the parked windows it puts back",
+              out.wait_for(r"^\s+stop unpark=3$", 1, mark))
+        time.sleep(SETTLE_S)
+        got = fx.frames()
+        back = {"B": left, "A": right, "F": f_frame}
+        bad = [f"{n} {got.get(n)} != {want}" for n, want in back.items()
+               if not same(got.get(n), want)]
+        check("stopping puts the parked windows back where their workspace has them",
+              not bad, "; ".join(bad))
+        check("meguriwm exits with the signal's status", wm.returncode == 128 + signal.SIGTERM,
+              f"status {wm.returncode}")
     finally:
         # The fixture closes its windows one by one as it exits; a placement for the
         # rest can race with their closing (the bridge then reports `not-applied`).
-        teardown = len(out.lines)
+        if teardown is None:
+            teardown = len(out.lines)
         if fx:
             fx.proc.terminate()
             fx.proc.wait(timeout=5)
-            out.wait_for(r"app- \d+ MeguriFixture", 3)
-        wm.terminate()
-        wm.wait(timeout=5)
+            if wm.poll() is None:
+                out.wait_for(r"app- \d+ MeguriFixture", 3)
+        if wm.poll() is None:
+            wm.terminate()
+            wm.wait(timeout=5)
 
     # meguriwm's border windows went with it.
     left_over = sorted(o for o in overlays if bounds(o) is not None and owner(o) == wm.pid)
@@ -524,7 +685,16 @@ def main():
     check("only fixture windows were placed", places and all(int(w) in managed for w, _ in places),
           f"{len(places)} placements")
     f_wid = fx.wid.get("F") if fx else None
-    check("the floating window was never placed", all(int(w) != f_wid for w, _ in places))
+    before_workspaces = "\n".join(lines[:workspaces]) if workspaces else text
+    after_workspaces = "\n".join(lines[workspaces:]) if workspaces else ""
+    f_places = [(int(x), int(y)) for w, x, y in re.findall(
+        r"^\s+place (\d+) \((-?\d+),(-?\d+) ", after_workspaces, re.M) if int(w) == f_wid]
+    f_allowed = {tuple(f[:2]) for f in (away_f, f_frame) if f}
+    check("the floating window was placed only by workspace switches",
+          all(int(w) != f_wid
+              for w in re.findall(r"^\s+place (\d+) ", before_workspaces, re.M))
+          and all(p in f_allowed for p in f_places),
+          f"{f_places} not in {sorted(f_allowed)}")
     check("every placement landed on the first attempt", all(a == "1" for _, a in places),
           ", ".join(f"{w}#{a}" for w, a in places if a != "1"))
     check("no window gave up", not re.search(r"^\s+gave-up ", text, re.M))
@@ -562,6 +732,8 @@ def main():
         return f"{name}: n={len(values)} p50={p50:.3f}ms max={max(values):.3f}ms"
 
     print(f"area {area}, {len(places)} placements")
+    if lifts:
+        print(f"parked windows lifted by their app: {sorted(set(round(v) for v in lifts))} pt")
     print(summary("layout (commands, layout, hand-off to the bridge and AX threads)", layouts))
     print(summary("processing", processing))
     if anims:

@@ -119,8 +119,7 @@ impl Output for Printer {
             action_line(&mut out, action);
             out.push('\n');
         }
-        print!("{out}");
-        let _ = std::io::stdout().flush();
+        emit(&out);
     }
 }
 
@@ -200,8 +199,7 @@ impl Printer {
             "\nfocus: {}",
             focus.map_or_else(|| "-".to_owned(), |id| self.window_label(world, id))
         );
-        print!("{out}");
-        let _ = std::io::stdout().flush();
+        emit(&out);
     }
 
     fn change(&self, out: &mut String, world: &World, change: &Change) {
@@ -324,8 +322,8 @@ impl Printer {
     }
 }
 
-/// Tiling actions, one line each: `command …`, `place …`, `gave-up …`, `move! …`,
-/// `focus! …`.
+/// Tiling actions, one line each: `command …`, `workspace …`, `place …`,
+/// `gave-up …`, `move! …`, `focus! …`.
 fn action_line(out: &mut String, action: &Action) {
     let _ = match action {
         Action::Command {
@@ -341,9 +339,13 @@ fn action_line(out: &mut String, action: &Action) {
                 Effect::None => "none".to_owned(),
                 Effect::Relayout => "relayout".to_owned(),
                 Effect::Focus(id) => format!("focus {id}"),
+                Effect::Switched(None) => "switched".to_owned(),
+                Effect::Switched(Some(id)) => format!("switched, focus {id}"),
             }
         ),
+        Action::Workspace(ws) => write!(out, "workspace {} space={}", ws.number, ws.space.0),
         Action::FocusFailed { id, reason } => write!(out, "focus! {id}: {reason}"),
+        Action::Unparked(n) => write!(out, "stop unpark={n}"),
         Action::Placed(Placed::Sent {
             id,
             frame,
@@ -392,6 +394,8 @@ pub fn command_label(command: Command) -> String {
         Command::Focus(d) => format!("focus-{}", direction_label(d)),
         Command::Swap(d) => format!("swap-{}", direction_label(d)),
         Command::ToggleFloat => "toggle-float".to_owned(),
+        Command::Workspace(n) => format!("workspace-{n}"),
+        Command::MoveToWorkspace(n) => format!("movetoworkspace-{n}"),
     }
 }
 
@@ -486,4 +490,13 @@ fn ms(d: Duration) -> String {
 fn exit(code: i32) -> ! {
     let _ = std::io::stdout().flush();
     std::process::exit(code)
+}
+
+/// Writes `out` to standard output. A reader that went away (a pipe closed by `tee`
+/// on Ctrl-C) is not an error: `print!` would panic, which aborts the core before it
+/// puts parked windows back.
+fn emit(out: &str) {
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(out.as_bytes());
+    let _ = stdout.flush();
 }

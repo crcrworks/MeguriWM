@@ -49,6 +49,10 @@ pub enum Request {
         verify: bool,
         statuses: Vec<MoveStatus>,
     },
+    /// The last request: makes these moves (if the bridge can be reached) and ends
+    /// the process with `code`. Closing the connection then resets every window it
+    /// showed elsewhere.
+    Quit { moves: Vec<Move>, code: i32 },
 }
 
 #[derive(Debug)]
@@ -177,6 +181,29 @@ impl Worker {
                         updates,
                         statuses,
                     });
+                }
+                Ok(Request::Quit { moves, code }) => {
+                    if !moves.is_empty() {
+                        if self.dock.is_none() {
+                            self.reconnect();
+                        }
+                        let mut statuses = Vec::new();
+                        if self.dock.is_some() && self.sync_managed() {
+                            self.move_windows(&moves, &mut statuses);
+                        }
+                        let moved = statuses
+                            .iter()
+                            .filter(|s| matches!(s, MoveStatus::Moved))
+                            .count();
+                        if moved < moves.len() {
+                            crate::run::warn(format_args!(
+                                "put back {moved} of {} parked windows; the others stay in \
+                                 the corner of their display",
+                                moves.len()
+                            ));
+                        }
+                    }
+                    crate::run::exit(code);
                 }
             }
         }
