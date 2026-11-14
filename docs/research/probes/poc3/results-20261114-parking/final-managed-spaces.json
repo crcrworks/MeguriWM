@@ -1,0 +1,24 @@
+{
+  "windows" : [
+
+  ],
+  "managed" : [
+    {
+      "Current Space" : {
+        "id64" : 1,
+        "uuid" : "",
+        "type" : 0,
+        "ManagedSpaceID" : 1
+      },
+      "Spaces" : [
+        {
+          "id64" : 1,
+          "uuid" : "",
+          "type" : 0,
+          "ManagedSpaceID" : 1
+        }
+      ],
+      "Display Identifier" : "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+    }
+  ]
+}

@@ -1,0 +1,232 @@
+use crate::{
+    BUILD_ID, DockClient, DockIdentity, DockInfo, Error, Result,
+    artifacts::{self, Artifacts},
+    native,
+};
+use std::{
+    os::fd::OwnedFd,
+    path::PathBuf,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug)]
+pub struct Preflight {
+    pub macos: String,
+    pub sip: String,
+    pub boot_args: String,
+    pub dock: DockIdentity,
+    pub competing_processes: Vec<String>,
+}
+fn output(program: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| Error::io("read system prerequisites", e))?;
+    if !out.status.success() {
+        return Err(Error::Precondition(
+            String::from_utf8_lossy(&out.stderr).trim().into(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+}
+impl Preflight {
+    pub fn inspect() -> Result<Self> {
+        let mut competing = Vec::new();
+        for name in [
+            "yabai",
+            "skhd",
+            "AeroSpace",
+            "aerospace",
+            "Amethyst",
+            "glide",
+            "Glide",
+        ] {
+            let status = Command::new("/usr/bin/pgrep")
+                .args(["-x", name])
+                .output()
+                .map_err(|e| Error::io("check competing window managers", e))?;
+            match status.status.code() {
+                Some(0) => competing.push(name.to_owned()),
+                Some(1) => (),
+                _ => {
+                    return Err(Error::Precondition(
+                        "could not check competing window managers".into(),
+                    ));
+                }
+            }
+        }
+        Ok(Self {
+            macos: output("/usr/bin/sw_vers", &["-productVersion"])?,
+            sip: output("/usr/bin/csrutil", &["status"])?,
+            boot_args: output("/usr/sbin/sysctl", &["-n", "kern.bootargs"])?,
+            dock: native::current_dock()?,
+            competing_processes: competing,
+        })
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.macos.split('.').next() != Some("26") {
+            return Err(Error::Precondition(format!(
+                "this injector targets macOS 26; found {}",
+                self.macos
+            )));
+        }
+        if !self.sip.contains("status: disabled") {
+            return Err(Error::Precondition("Dock injection requires SIP disabled; MeguriWM does not change system security settings".into()));
+        }
+        if !self
+            .boot_args
+            .split_whitespace()
+            .any(|v| v == "-arm64e_preview_abi")
+        {
+            return Err(Error::Precondition("the running kernel must have -arm64e_preview_abi; configure and reboot before injection".into()));
+        }
+        if !self.competing_processes.is_empty() {
+            return Err(Error::Precondition(format!(
+                "stop competing window managers first: {}",
+                self.competing_processes.join(", ")
+            )));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub enum SudoMode {
+    #[default]
+    Interactive,
+    Stdin,
+}
+/// A concrete, reviewable helper invocation. Preparation does not inject.
+#[derive(Debug)]
+pub struct PreparedInjection {
+    pub dock: DockIdentity,
+    pub injector: PathBuf,
+    pub payload: PathBuf,
+}
+impl PreparedInjection {
+    pub fn command(&self, sudo: SudoMode) -> Command {
+        let mut command = Command::new("/usr/bin/sudo");
+        if matches!(sudo, SudoMode::Stdin) {
+            command.args(["-S", "-p", ""]);
+        }
+        command
+            .arg("--")
+            .arg(&self.injector)
+            .arg("--pid")
+            .arg(self.dock.pid.to_string())
+            .arg("--uid")
+            .arg(self.dock.uid.to_string())
+            .arg("--start-us")
+            .arg(self.dock.start_us.to_string())
+            .arg("--payload")
+            .arg(&self.payload);
+        command
+    }
+}
+pub struct DockBridge;
+impl DockBridge {
+    pub fn prepare() -> Result<PreparedInjection> {
+        let preflight = Preflight::inspect()?;
+        preflight.validate()?;
+        let artifacts = Artifacts::prepare()?;
+        Ok(PreparedInjection {
+            dock: preflight.dock,
+            injector: artifacts.injector,
+            payload: artifacts.payload,
+        })
+    }
+    /// Idempotent for a matching payload. Re-discovers Dock on every call.
+    /// A Dock restart needs another privileged injection, not a reused old PID.
+    pub fn ensure_injected(sudo: SudoMode) -> Result<DockClient> {
+        let prepared = Self::prepare()?;
+        let _lock = lock()?;
+        if native::current_dock()? != prepared.dock {
+            return Err(Error::Precondition(
+                "Dock changed while preparing injection; retry".into(),
+            ));
+        }
+        let path = artifacts::socket(prepared.dock.uid, prepared.dock.pid);
+        match DockClient::connect_to(&path, prepared.dock) {
+            Ok(mut client) => {
+                let info = client.info()?;
+                if info.build_id != BUILD_ID {
+                    return Err(Error::BuildMismatch {
+                        running: info.build_id,
+                        expected: BUILD_ID,
+                    });
+                }
+                return Ok(client);
+            }
+            Err(e) if e.absent_socket() => artifacts::remove_stale_socket(&path)?,
+            Err(e) => return Err(e),
+        }
+        let status = prepared
+            .command(sudo)
+            .status()
+            .map_err(|e| Error::io("run privileged injector helper", e))?;
+        if !status.success() {
+            return Err(Error::HelperFailed(status));
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if native::current_dock()? != prepared.dock {
+                return Err(Error::Precondition(
+                    "Dock restarted during injection; retry against its new identity".into(),
+                ));
+            }
+            match DockClient::connect_to(&path, prepared.dock) {
+                Ok(mut client) => {
+                    let info = client.info()?;
+                    if info.build_id != BUILD_ID {
+                        return Err(Error::BuildMismatch {
+                            running: info.build_id,
+                            expected: BUILD_ID,
+                        });
+                    }
+                    return Ok(client);
+                }
+                Err(e) if e.absent_socket() => (),
+                Err(e) => return Err(e),
+            }
+            if Instant::now() >= until {
+                return Err(Error::Timeout("Dock payload handshake"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    pub fn status() -> Result<DockInfo> {
+        DockClient::connect()?.info()
+    }
+    pub fn stop() -> Result<()> {
+        // Serialize with injection, and wait for endpoint removal before returning.
+        artifacts::validate_directory(&artifacts::root(native::uid()))?;
+        let _lock = lock()?;
+        let dock = native::current_dock()?;
+        DockClient::connect_to(&artifacts::socket(dock.uid, dock.pid), dock)?.stop()?;
+        let path = artifacts::socket(dock.uid, dock.pid);
+        let until = Instant::now() + Duration::from_secs(3);
+        while path.exists() {
+            if Instant::now() >= until {
+                return Err(Error::Timeout("Dock bridge shutdown"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+fn lock() -> Result<OwnedFd> {
+    let path = artifacts::root(native::uid()).join("inject.lock");
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match native::try_lock(&path) {
+            Ok(fd) => return Ok(fd),
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::WouldBlock => (),
+            Err(e) => return Err(e),
+        }
+        if Instant::now() >= until {
+            return Err(Error::Timeout("another injection operation"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}

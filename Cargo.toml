@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+meguri-core = { path = "crates/meguri-core" }
+meguri-sys = { path = "crates/meguri-sys" }
+meguri-dock = { path = "crates/meguri-dock" }

@@ -1,0 +1,176 @@
+[
+  {
+    "name": "method-3-flush",
+    "mode": 6,
+    "utc": "2026-11-14T10:03:03.219747+00:00",
+    "returncode": 0,
+    "wall_s": 10.138219082999967,
+    "stdout": "mode=6 samples=1440 wall_s=10.034684 client_cpu_pct=6.5542 dock_cpu_pct=2.2090 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 50.89651306364497,
+      "76661": 2.268643024154706,
+      "77223": 0.394546612896471
+    },
+    "dock_pid": 76661,
+    "windowserver_pid": 407,
+    "fixture_pid": 77223,
+    "metrics": {
+      "read_ns": {
+        "median_ms": 5.8124585,
+        "p95_ms": 6.607542,
+        "max_ms": 9.080583,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.001041,
+        "p95_ms": 0.001791,
+        "max_ms": 0.009834,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.1498125,
+        "p95_ms": 0.200541,
+        "max_ms": 1.364375,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.017291667,
+        "p95_ms": 0.030708332999999997,
+        "max_ms": 0.04825,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.08925,
+        "p95_ms": 0.117791667,
+        "max_ms": 0.164458333,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.10791666700000001,
+        "p95_ms": 0.14795833300000003,
+        "max_ms": 0.21095833300000003,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 5.9754585,
+        "p95_ms": 6.772958,
+        "max_ms": 9.244625,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0401875,
+        "p95_ms": 0.056624667000000004,
+        "max_ms": 1.2965,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 6.999958,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.018083,
+        "p95_ms": 0.02125,
+        "max_ms": 0.030458,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.99480870799971,
+    "refresh_hz": 143.97474149237112,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 47,
+    "callback_deadline_miss": 67,
+    "client_cpu_pct": 6.5542,
+    "dock_cpu_pct": 2.209
+  },
+  {
+    "name": "method-4-flush",
+    "mode": 7,
+    "utc": "2026-11-14T10:03:13.388356+00:00",
+    "returncode": 0,
+    "wall_s": 10.139173041999584,
+    "stdout": "mode=7 samples=1440 wall_s=10.030182 client_cpu_pct=6.1777 dock_cpu_pct=2.0539 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 50.497214898999985,
+      "76661": 2.2684295755410138,
+      "77223": 0.3945094913984364
+    },
+    "dock_pid": 76661,
+    "windowserver_pid": 407,
+    "fixture_pid": 77223,
+    "metrics": {
+      "read_ns": {
+        "median_ms": 5.7427705,
+        "p95_ms": 6.498334,
+        "max_ms": 8.726125,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.0009795,
+        "p95_ms": 0.001708,
+        "max_ms": 0.010542,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.146083,
+        "p95_ms": 0.194416,
+        "max_ms": 0.310916,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.016625,
+        "p95_ms": 0.029333333,
+        "max_ms": 0.044833332999999996,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.085708333,
+        "p95_ms": 0.112916667,
+        "max_ms": 0.161541667,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.1045625,
+        "p95_ms": 0.14020833300000002,
+        "max_ms": 0.203,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 5.9031875,
+        "p95_ms": 6.650375,
+        "max_ms": 8.919416,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0394166665,
+        "p95_ms": 0.057791333000000014,
+        "max_ms": 0.180624333,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 6.999875,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.006041,
+        "p95_ms": 0.007459,
+        "max_ms": 0.014625,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994808625000132,
+    "refresh_hz": 143.97474268798217,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 29,
+    "callback_deadline_miss": 45,
+    "client_cpu_pct": 6.1777,
+    "dock_cpu_pct": 2.0539
+  }
+]

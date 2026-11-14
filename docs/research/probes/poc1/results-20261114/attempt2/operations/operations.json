@@ -1,0 +1,3357 @@
+[
+  {
+    "label": "00-baseline",
+    "time": 1794649687.852034,
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 38236,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -148.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "observation": {
+      "windows": [
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 20,
+          "alpha": 1,
+          "wid": 300,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 21,
+          "alpha": 1,
+          "wid": 299,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 22,
+          "alpha": 1,
+          "wid": 298,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 23,
+          "alpha": 1,
+          "wid": 297,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 24,
+          "alpha": 1,
+          "wid": 296,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 25,
+          "alpha": 1,
+          "wid": 295,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 26,
+          "alpha": 1,
+          "wid": 294,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 27,
+          "alpha": 1,
+          "wid": 293,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 28,
+          "alpha": 1,
+          "wid": 292,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 29,
+          "alpha": 1,
+          "wid": 291,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 30,
+          "alpha": 1,
+          "wid": 290,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 31,
+          "alpha": 1,
+          "wid": 289,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 32,
+          "alpha": 1,
+          "wid": 288,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 33,
+          "alpha": 1,
+          "wid": 287,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 34,
+          "alpha": 1,
+          "wid": 286,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 35,
+          "alpha": 1,
+          "wid": 285,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 36,
+          "alpha": 1,
+          "wid": 284,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 37,
+          "alpha": 1,
+          "wid": 283,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 38,
+          "alpha": 1,
+          "wid": 282,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 39,
+          "alpha": 1,
+          "wid": 281,
+          "level": 0
+        }
+      ],
+      "managed": [
+        {
+          "Current Space": {
+            "id64": 1,
+            "uuid": "",
+            "type": 0,
+            "ManagedSpaceID": 1
+          },
+          "Spaces": [
+            {
+              "id64": 1,
+              "uuid": "",
+              "type": 0,
+              "ManagedSpaceID": 1
+            }
+          ],
+          "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+        }
+      ]
+    }
+  },
+  {
+    "label": "01-transform-call",
+    "time": 1794649687.910892,
+    "magic": 1296519217,
+    "status": 0,
+    "dock_pid": 38236,
+    "count": 20,
+    "build_ns": 23041.666666666664,
+    "commit_ns": 447750.0,
+    "service_ns": 471083.3333333333,
+    "tags": 0,
+    "state": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "label": "01-transform",
+    "time": 1794649688.296572,
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 38236,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.2999999523162842,
+        0.0,
+        0.0,
+        1.2999999523162842,
+        -266.5,
+        -231.39999389648438,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "observation": {
+      "windows": [
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 21,
+          "alpha": 1,
+          "wid": 300,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 22,
+          "alpha": 1,
+          "wid": 299,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 23,
+          "alpha": 1,
+          "wid": 298,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 24,
+          "alpha": 1,
+          "wid": 297,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 25,
+          "alpha": 1,
+          "wid": 296,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 26,
+          "alpha": 1,
+          "wid": 295,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 27,
+          "alpha": 1,
+          "wid": 294,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 28,
+          "alpha": 1,
+          "wid": 293,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 29,
+          "alpha": 1,
+          "wid": 292,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 30,
+          "alpha": 1,
+          "wid": 291,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 31,
+          "alpha": 1,
+          "wid": 290,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 32,
+          "alpha": 1,
+          "wid": 289,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 33,
+          "alpha": 1,
+          "wid": 288,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 34,
+          "alpha": 1,
+          "wid": 287,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 35,
+          "alpha": 1,
+          "wid": 286,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 36,
+          "alpha": 1,
+          "wid": 285,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 37,
+          "alpha": 1,
+          "wid": 284,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 38,
+          "alpha": 1,
+          "wid": 283,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 205,
+            "Height": 210,
+            "Y": 178,
+            "Width": 262
+          },
+          "spaces": [
+            1
+          ],
+          "z": 39,
+          "alpha": 1,
+          "wid": 282,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 40,
+          "alpha": 1,
+          "wid": 281,
+          "level": 0
+        }
+      ],
+      "managed": [
+        {
+          "Current Space": {
+            "id64": 1,
+            "uuid": "",
+            "type": 0,
+            "ManagedSpaceID": 1
+          },
+          "Spaces": [
+            {
+              "id64": 1,
+              "uuid": "",
+              "type": 0,
+              "ManagedSpaceID": 1
+            }
+          ],
+          "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+        }
+      ]
+    }
+  },
+  {
+    "label": "01-restored",
+    "time": 1794649688.753948,
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 38236,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -148.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "observation": {
+      "windows": [
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 21,
+          "alpha": 1,
+          "wid": 300,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 22,
+          "alpha": 1,
+          "wid": 299,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 23,
+          "alpha": 1,
+          "wid": 298,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 24,
+          "alpha": 1,
+          "wid": 297,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 25,
+          "alpha": 1,
+          "wid": 296,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 26,
+          "alpha": 1,
+          "wid": 295,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 27,
+          "alpha": 1,
+          "wid": 294,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 28,
+          "alpha": 1,
+          "wid": 293,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 29,
+          "alpha": 1,
+          "wid": 292,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 30,
+          "alpha": 1,
+          "wid": 291,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 31,
+          "alpha": 1,
+          "wid": 290,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 32,
+          "alpha": 1,
+          "wid": 289,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 33,
+          "alpha": 1,
+          "wid": 288,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 34,
+          "alpha": 1,
+          "wid": 287,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 35,
+          "alpha": 1,
+          "wid": 286,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 36,
+          "alpha": 1,
+          "wid": 285,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 37,
+          "alpha": 1,
+          "wid": 284,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 38,
+          "alpha": 1,
+          "wid": 283,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 39,
+          "alpha": 1,
+          "wid": 282,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 40,
+          "alpha": 1,
+          "wid": 281,
+          "level": 0
+        }
+      ],
+      "managed": [
+        {
+          "Current Space": {
+            "id64": 1,
+            "uuid": "",
+            "type": 0,
+            "ManagedSpaceID": 1
+          },
+          "Spaces": [
+            {
+              "id64": 1,
+              "uuid": "",
+              "type": 0,
+              "ManagedSpaceID": 1
+            }
+          ],
+          "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+        }
+      ]
+    }
+  },
+  {
+    "label": "02-alpha-call",
+    "time": 1794649688.816881,
+    "magic": 1296519217,
+    "status": 0,
+    "dock_pid": 38236,
+    "count": 20,
+    "build_ns": 7958.333333333333,
+    "commit_ns": 68208.33333333333,
+    "service_ns": 76291.66666666666,
+    "tags": 0,
+    "state": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "label": "02-alpha",
+    "time": 1794649689.216735,
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 38236,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -148.0,
+        0.4000000059604645,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "observation": {
+      "windows": [
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 21,
+          "alpha": 1,
+          "wid": 300,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 22,
+          "alpha": 1,
+          "wid": 299,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 23,
+          "alpha": 1,
+          "wid": 298,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 24,
+          "alpha": 1,
+          "wid": 297,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 25,
+          "alpha": 1,
+          "wid": 296,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 26,
+          "alpha": 1,
+          "wid": 295,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 27,
+          "alpha": 1,
+          "wid": 294,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 28,
+          "alpha": 1,
+          "wid": 293,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 29,
+          "alpha": 1,
+          "wid": 292,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 30,
+          "alpha": 1,
+          "wid": 291,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 31,
+          "alpha": 1,
+          "wid": 290,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 32,
+          "alpha": 1,
+          "wid": 289,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 33,
+          "alpha": 1,
+          "wid": 288,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 34,
+          "alpha": 1,
+          "wid": 287,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 35,
+          "alpha": 1,
+          "wid": 286,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 36,
+          "alpha": 1,
+          "wid": 285,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 37,
+          "alpha": 1,
+          "wid": 284,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 38,
+          "alpha": 1,
+          "wid": 283,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 39,
+          "alpha": 0.4000000059604645,
+          "wid": 282,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 40,
+          "alpha": 1,
+          "wid": 281,
+          "level": 0
+        }
+      ],
+      "managed": [
+        {
+          "Current Space": {
+            "id64": 1,
+            "uuid": "",
+            "type": 0,
+            "ManagedSpaceID": 1
+          },
+          "Spaces": [
+            {
+              "id64": 1,
+              "uuid": "",
+              "type": 0,
+              "ManagedSpaceID": 1
+            }
+          ],
+          "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+        }
+      ]
+    }
+  },
+  {
+    "label": "02-restored",
+    "time": 1794649689.694283,
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 38236,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -148.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "observation": {
+      "windows": [
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 21,
+          "alpha": 1,
+          "wid": 300,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 22,
+          "alpha": 1,
+          "wid": 299,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 23,
+          "alpha": 1,
+          "wid": 298,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 24,
+          "alpha": 1,
+          "wid": 297,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 25,
+          "alpha": 1,
+          "wid": 296,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 26,
+          "alpha": 1,
+          "wid": 295,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 27,
+          "alpha": 1,
+          "wid": 294,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 28,
+          "alpha": 1,
+          "wid": 293,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 29,
+          "alpha": 1,
+          "wid": 292,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 30,
+          "alpha": 1,
+          "wid": 291,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 31,
+          "alpha": 1,
+          "wid": 290,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 32,
+          "alpha": 1,
+          "wid": 289,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 33,
+          "alpha": 1,
+          "wid": 288,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 34,
+          "alpha": 1,
+          "wid": 287,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 35,
+          "alpha": 1,
+          "wid": 286,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 36,
+          "alpha": 1,
+          "wid": 285,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 37,
+          "alpha": 1,
+          "wid": 284,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 38,
+          "alpha": 1,
+          "wid": 283,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 39,
+          "alpha": 1,
+          "wid": 282,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 40,
+          "alpha": 1,
+          "wid": 281,
+          "level": 0
+        }
+      ],
+      "managed": [
+        {
+          "Current Space": {
+            "id64": 1,
+            "uuid": "",
+            "type": 0,
+            "ManagedSpaceID": 1
+          },
+          "Spaces": [
+            {
+              "id64": 1,
+              "uuid": "",
+              "type": 0,
+              "ManagedSpaceID": 1
+            }
+          ],
+          "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+        }
+      ]
+    }
+  },
+  {
+    "label": "02-system-alpha-zero-call",
+    "time": 1794649689.7682402,
+    "magic": 1296519217,
+    "status": 0,
+    "dock_pid": 38236,
+    "count": 20,
+    "build_ns": 12208.333333333332,
+    "commit_ns": 122416.66666666666,
+    "service_ns": 135000.0,
+    "tags": 0,
+    "state": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "label": "02-system-alpha-zero",
+    "time": 1794649690.190021,
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 38236,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -148.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "observation": {
+      "windows": [
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 21,
+          "alpha": 1,
+          "wid": 300,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 22,
+          "alpha": 1,
+          "wid": 299,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 23,
+          "alpha": 1,
+          "wid": 298,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 24,
+          "alpha": 1,
+          "wid": 297,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 25,
+          "alpha": 1,
+          "wid": 296,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 26,
+          "alpha": 1,
+          "wid": 295,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 27,
+          "alpha": 1,
+          "wid": 294,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 28,
+          "alpha": 1,
+          "wid": 293,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 29,
+          "alpha": 1,
+          "wid": 292,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 30,
+          "alpha": 1,
+          "wid": 291,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 31,
+          "alpha": 1,
+          "wid": 290,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 32,
+          "alpha": 1,
+          "wid": 289,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 33,
+          "alpha": 1,
+          "wid": 288,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 34,
+          "alpha": 1,
+          "wid": 287,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 35,
+          "alpha": 1,
+          "wid": 286,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 36,
+          "alpha": 1,
+          "wid": 285,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 37,
+          "alpha": 1,
+          "wid": 284,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 38,
+          "alpha": 1,
+          "wid": 283,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 39,
+          "alpha": 1,
+          "wid": 282,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 40,
+          "alpha": 1,
+          "wid": 281,
+          "level": 0
+        }
+      ],
+      "managed": [
+        {
+          "Current Space": {
+            "id64": 1,
+            "uuid": "",
+            "type": 0,
+            "ManagedSpaceID": 1
+          },
+          "Spaces": [
+            {
+              "id64": 1,
+              "uuid": "",
+              "type": 0,
+              "ManagedSpaceID": 1
+            }
+          ],
+          "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+        }
+      ]
+    }
+  },
+  {
+    "label": "02-click-zero",
+    "time": 1794649690.515597,
+    "clicks": "0,281,120.000,140.000\n"
+  },
+  {
+    "label": "02-system-restored",
+    "time": 1794649690.942903,
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 38236,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -148.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "observation": {
+      "windows": [
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 21,
+          "alpha": 1,
+          "wid": 300,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 22,
+          "alpha": 1,
+          "wid": 299,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 23,
+          "alpha": 1,
+          "wid": 298,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 24,
+          "alpha": 1,
+          "wid": 297,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 25,
+          "alpha": 1,
+          "wid": 296,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 26,
+          "alpha": 1,
+          "wid": 295,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 27,
+          "alpha": 1,
+          "wid": 294,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 28,
+          "alpha": 1,
+          "wid": 293,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 29,
+          "alpha": 1,
+          "wid": 292,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 30,
+          "alpha": 1,
+          "wid": 291,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 31,
+          "alpha": 1,
+          "wid": 290,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 32,
+          "alpha": 1,
+          "wid": 289,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 33,
+          "alpha": 1,
+          "wid": 288,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 34,
+          "alpha": 1,
+          "wid": 287,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 35,
+          "alpha": 1,
+          "wid": 286,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 36,
+          "alpha": 1,
+          "wid": 285,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 37,
+          "alpha": 1,
+          "wid": 284,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 38,
+          "alpha": 1,
+          "wid": 283,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 39,
+          "alpha": 1,
+          "wid": 282,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 40,
+          "alpha": 1,
+          "wid": 281,
+          "level": 0
+        }
+      ],
+      "managed": [
+        {
+          "Current Space": {
+            "id64": 1,
+            "uuid": "",
+            "type": 0,
+            "ManagedSpaceID": 1
+          },
+          "Spaces": [
+            {
+              "id64": 1,
+              "uuid": "",
+              "type": 0,
+              "ManagedSpaceID": 1
+            }
+          ],
+          "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+        }
+      ]
+    }
+  },
+  {
+    "label": "03-move-no-reassociate-call",
+    "time": 1794649691.018386,
+    "magic": 1296519217,
+    "status": 0,
+    "dock_pid": 38236,
+    "count": 20,
+    "build_ns": 74416.66666666666,
+    "commit_ns": 144375.0,
+    "service_ns": 219166.66666666666,
+    "tags": 0,
+    "state": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "label": "03-move-no-reassociate",
+    "time": 1794649691.417349,
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 38236,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        220.0,
+        600.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -220.0,
+        -600.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "observation": {
+      "windows": [
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 21,
+          "alpha": 1,
+          "wid": 300,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 22,
+          "alpha": 1,
+          "wid": 299,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 23,
+          "alpha": 1,
+          "wid": 298,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 24,
+          "alpha": 1,
+          "wid": 297,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 25,
+          "alpha": 1,
+          "wid": 296,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 26,
+          "alpha": 1,
+          "wid": 295,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 27,
+          "alpha": 1,
+          "wid": 294,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 28,
+          "alpha": 1,
+          "wid": 293,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 29,
+          "alpha": 1,
+          "wid": 292,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 30,
+          "alpha": 1,
+          "wid": 291,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 31,
+          "alpha": 1,
+          "wid": 290,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 32,
+          "alpha": 1,
+          "wid": 289,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 33,
+          "alpha": 1,
+          "wid": 288,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 34,
+          "alpha": 1,
+          "wid": 287,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 35,
+          "alpha": 1,
+          "wid": 286,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 36,
+          "alpha": 1,
+          "wid": 285,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 37,
+          "alpha": 1,
+          "wid": 284,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 38,
+          "alpha": 1,
+          "wid": 283,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 220,
+            "Height": 272,
+            "Y": 600,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 39,
+          "alpha": 1,
+          "wid": 282,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 40,
+          "alpha": 1,
+          "wid": 281,
+          "level": 0
+        }
+      ],
+      "managed": [
+        {
+          "Current Space": {
+            "id64": 1,
+            "uuid": "",
+            "type": 0,
+            "ManagedSpaceID": 1
+          },
+          "Spaces": [
+            {
+              "id64": 1,
+              "uuid": "",
+              "type": 0,
+              "ManagedSpaceID": 1
+            }
+          ],
+          "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+        }
+      ]
+    }
+  },
+  {
+    "label": "03-click-no-reassociate",
+    "time": 1794649691.742124,
+    "clicks": "0,281,120.000,140.000\n1,282,110.000,172.000\n"
+  },
+  {
+    "label": "03-restored",
+    "time": 1794649692.1709828,
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 38236,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -100.0,
+        304.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "observation": {
+      "windows": [
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 21,
+          "alpha": 1,
+          "wid": 300,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 22,
+          "alpha": 1,
+          "wid": 299,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 23,
+          "alpha": 1,
+          "wid": 298,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 24,
+          "alpha": 1,
+          "wid": 297,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 25,
+          "alpha": 1,
+          "wid": 296,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 848,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 26,
+          "alpha": 1,
+          "wid": 295,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 27,
+          "alpha": 1,
+          "wid": 294,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 28,
+          "alpha": 1,
+          "wid": 293,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 29,
+          "alpha": 1,
+          "wid": 292,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 30,
+          "alpha": 1,
+          "wid": 291,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 31,
+          "alpha": 1,
+          "wid": 290,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 498,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 32,
+          "alpha": 1,
+          "wid": 289,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2670,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 33,
+          "alpha": 1,
+          "wid": 288,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 2280,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 34,
+          "alpha": 1,
+          "wid": 287,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1890,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 35,
+          "alpha": 1,
+          "wid": 286,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1500,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 36,
+          "alpha": 1,
+          "wid": 285,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 1110,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 37,
+          "alpha": 1,
+          "wid": 284,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 720,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 38,
+          "alpha": 1,
+          "wid": 283,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 100,
+            "Height": 272,
+            "Y": -304,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 39,
+          "alpha": 1,
+          "wid": 282,
+          "level": 0
+        },
+        {
+          "bounds": {
+            "X": 160,
+            "Height": 272,
+            "Y": 148,
+            "Width": 340
+          },
+          "spaces": [
+            1
+          ],
+          "z": 40,
+          "alpha": 1,
+          "wid": 281,
+          "level": 0
+        }
+      ],
+      "managed": [
+        {
+          "Current Space": {
+            "id64": 1,
+            "uuid": "",
+            "type": 0,
+            "ManagedSpaceID": 1
+          },
+          "Spaces": [
+            {
+              "id64": 1,
+              "uuid": "",
+              "type": 0,
+              "ManagedSpaceID": 1
+            }
+          ],
+          "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"
+        }
+      ]
+    }
+  },
+  {
+    "label": "final-restore",
+    "time": 1794649692.248578,
+    "magic": 1296519217,
+    "status": 0,
+    "dock_pid": 38236,
+    "count": 20,
+    "build_ns": 0.0,
+    "commit_ns": 0.0,
+    "service_ns": 0.0,
+    "tags": 0,
+    "state": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ]
+  }
+]

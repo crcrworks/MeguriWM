@@ -1,0 +1,422 @@
+{
+  "cocoa-textedit": {
+    "cold_contact_ms": 25.163,
+    "restore": "restored=1 673x439@441+103",
+    "eui0_resize_ax": {
+      "median_ms": 4.607146,
+      "p95_ms": 5.878625,
+      "max_ms": 6.44125,
+      "n": 20
+    },
+    "eui0_resize_notify": {
+      "median_ms": 14.4435415,
+      "p95_ms": 17.464625,
+      "max_ms": 17.612792,
+      "n": 20
+    },
+    "eui0_resize_timeouts": 0,
+    "eui0_move_ax": {
+      "median_ms": 0.515604,
+      "p95_ms": 0.781625,
+      "max_ms": 0.893625,
+      "n": 20
+    },
+    "eui0_move_notify": {
+      "median_ms": 6.418167,
+      "p95_ms": 9.564292,
+      "max_ms": 9.564292,
+      "n": 19
+    },
+    "eui0_move_timeouts": 1,
+    "eui0_anim_frame": {
+      "median_ms": 3.2315,
+      "p95_ms": 9.87625,
+      "max_ms": 9.999917,
+      "n": 30
+    },
+    "eui0_anim_summary": "late=6 target=1300x900@700+350 end=1297x898@696+349 after500ms=1300x900@700+350",
+    "eui1_resize_ax": {
+      "median_ms": 0.8971455,
+      "p95_ms": 1.319542,
+      "max_ms": 2.851875,
+      "n": 20
+    },
+    "eui1_resize_notify": {
+      "median_ms": 18.7287085,
+      "p95_ms": 21.882958,
+      "max_ms": 22.190458,
+      "n": 20
+    },
+    "eui1_resize_timeouts": 0,
+    "eui1_move_ax": {
+      "median_ms": 1.763271,
+      "p95_ms": 5.117167,
+      "max_ms": 5.125667,
+      "n": 20
+    },
+    "eui1_move_notify": {
+      "median_ms": 15.2905625,
+      "p95_ms": 18.522708,
+      "max_ms": 20.262417,
+      "n": 20
+    },
+    "eui1_move_timeouts": 0,
+    "eui1_anim_frame": {
+      "median_ms": 0.633,
+      "p95_ms": 2.280083,
+      "max_ms": 3.706333,
+      "n": 30
+    },
+    "eui1_anim_summary": "late=0 target=1300x900@700+350 end=1054x736@300+161 after500ms=1054x736@700+514"
+  },
+  "electron-vscode": {
+    "cold_contact_ms": 16.647875,
+    "restore": "restored=1 1200x800@1120+320",
+    "eui0_resize_ax": {
+      "median_ms": 2.114,
+      "p95_ms": 2.537542,
+      "max_ms": 2.585542,
+      "n": 20
+    },
+    "eui0_resize_notify": {
+      "median_ms": 51.0815415,
+      "p95_ms": 67.477417,
+      "max_ms": 68.78075,
+      "n": 20
+    },
+    "eui0_resize_timeouts": 0,
+    "eui0_move_ax": {
+      "median_ms": 0.7216875,
+      "p95_ms": 0.820375,
+      "max_ms": 0.983667,
+      "n": 20
+    },
+    "eui0_move_notify": {
+      "median_ms": 8.018083,
+      "p95_ms": 9.921958,
+      "max_ms": 9.921958,
+      "n": 19
+    },
+    "eui0_move_timeouts": 1,
+    "eui0_anim_frame": {
+      "median_ms": 3.3859375,
+      "p95_ms": 19.738583,
+      "max_ms": 21.647708,
+      "n": 30
+    },
+    "eui0_anim_summary": "late=11 target=1300x900@700+350 end=1299x900@699+350 after500ms=1300x900@700+350",
+    "eui1_resize_ax": {
+      "median_ms": 0.623021,
+      "p95_ms": 1.0155,
+      "max_ms": 3.312875,
+      "n": 20
+    },
+    "eui1_resize_notify": {
+      "median_ms": 30.0005835,
+      "p95_ms": 75.76075,
+      "max_ms": 75.965167,
+      "n": 20
+    },
+    "eui1_resize_timeouts": 0,
+    "eui1_move_ax": {
+      "median_ms": 10.6957915,
+      "p95_ms": 67.698458,
+      "max_ms": 69.630083,
+      "n": 20
+    },
+    "eui1_move_notify": {
+      "median_ms": 21.5365415,
+      "p95_ms": 79.054417,
+      "max_ms": 85.313042,
+      "n": 20
+    },
+    "eui1_move_timeouts": 0,
+    "eui1_anim_frame": {
+      "median_ms": 0.6690835,
+      "p95_ms": 5.560583,
+      "max_ms": 12.558375,
+      "n": 30
+    },
+    "eui1_anim_summary": "late=1 target=1300x900@700+350 end=1054x736@300+160 after500ms=1054x736@700+514"
+  },
+  "chromium-chrome": {
+    "cold_contact_ms": 19.200833,
+    "restore": "restored=0 1200x897@22+52",
+    "eui0_resize_ax": {
+      "median_ms": 3.323833,
+      "p95_ms": 3.818917,
+      "max_ms": 3.835042,
+      "n": 20
+    },
+    "eui0_resize_notify": {
+      "median_ms": 8.8099585,
+      "p95_ms": 12.493958,
+      "max_ms": 14.49475,
+      "n": 20
+    },
+    "eui0_resize_timeouts": 0,
+    "eui0_move_ax": {
+      "median_ms": 0.7857915,
+      "p95_ms": 0.968292,
+      "max_ms": 1.020583,
+      "n": 20
+    },
+    "eui0_move_notify": {
+      "median_ms": 5.935917,
+      "p95_ms": 10.430708,
+      "max_ms": 10.430708,
+      "n": 19
+    },
+    "eui0_move_timeouts": 1,
+    "eui0_anim_frame": {
+      "median_ms": 7.287625,
+      "p95_ms": 15.441417,
+      "max_ms": 15.821583,
+      "n": 30
+    },
+    "eui0_anim_summary": "late=19 target=1300x900@700+350 end=1299x900@696+349 after500ms=1300x900@700+350",
+    "eui1_resize_ax": {
+      "median_ms": 0.8745415,
+      "p95_ms": 2.095125,
+      "max_ms": 2.288708,
+      "n": 20
+    },
+    "eui1_resize_notify": {
+      "median_ms": 16.0894585,
+      "p95_ms": 22.096,
+      "max_ms": 22.940917,
+      "n": 20
+    },
+    "eui1_resize_timeouts": 0,
+    "eui1_move_ax": {
+      "median_ms": 0.326458,
+      "p95_ms": 1.718042,
+      "max_ms": 2.814958,
+      "n": 20
+    },
+    "eui1_move_notify": {
+      "median_ms": 13.996917,
+      "p95_ms": 18.063792,
+      "max_ms": 18.574,
+      "n": 20
+    },
+    "eui1_move_timeouts": 0,
+    "eui1_anim_frame": {
+      "median_ms": 0.89975,
+      "p95_ms": 7.362833,
+      "max_ms": 10.797542,
+      "n": 30
+    },
+    "eui1_anim_summary": "late=2 target=1300x900@700+350 end=1011x707@301+194 after500ms=1011x707@700+543"
+  },
+  "firefox-devedition": {
+    "cold_contact_ms": 25.565667,
+    "restore": "restored=0 1054x736@4+220",
+    "eui0_resize_ax": {
+      "median_ms": 2.015833,
+      "p95_ms": 2.580958,
+      "max_ms": 5.232,
+      "n": 20
+    },
+    "eui0_resize_notify": {
+      "median_ms": 21.0644375,
+      "p95_ms": 26.156292,
+      "max_ms": 28.541833,
+      "n": 20
+    },
+    "eui0_resize_timeouts": 0,
+    "eui0_move_ax": {
+      "median_ms": 0.791354,
+      "p95_ms": 0.99075,
+      "max_ms": 0.997458,
+      "n": 20
+    },
+    "eui0_move_notify": {
+      "median_ms": 8.391542,
+      "p95_ms": 10.917875,
+      "max_ms": 10.917875,
+      "n": 19
+    },
+    "eui0_move_timeouts": 1,
+    "eui0_anim_frame": {
+      "median_ms": 4.854625,
+      "p95_ms": 13.272917,
+      "max_ms": 13.474458,
+      "n": 30
+    },
+    "eui0_anim_summary": "late=10 target=1300x900@700+350 end=1297x898@692+347 after500ms=1300x900@700+350",
+    "eui1_resize_ax": {
+      "median_ms": 0.6285625,
+      "p95_ms": 1.781792,
+      "max_ms": 2.013,
+      "n": 20
+    },
+    "eui1_resize_notify": {
+      "median_ms": 21.6923955,
+      "p95_ms": 29.974333,
+      "max_ms": 32.260917,
+      "n": 20
+    },
+    "eui1_resize_timeouts": 0,
+    "eui1_move_ax": {
+      "median_ms": 2.6679375,
+      "p95_ms": 5.639208,
+      "max_ms": 6.507958,
+      "n": 20
+    },
+    "eui1_move_notify": {
+      "median_ms": 16.0815,
+      "p95_ms": 19.409667,
+      "max_ms": 21.65175,
+      "n": 20
+    },
+    "eui1_move_timeouts": 0,
+    "eui1_anim_frame": {
+      "median_ms": 0.757021,
+      "p95_ms": 7.639625,
+      "max_ms": 9.572125,
+      "n": 30
+    },
+    "eui1_anim_summary": "late=2 target=1300x900@700+350 end=1054x736@320+181 after500ms=1054x736@700+514"
+  },
+  "java-swing": {
+    "cold_contact_ms": 15.957083,
+    "restore": "restored=1 900x650@200+200",
+    "eui0_resize_ax": {
+      "median_ms": 6.820708,
+      "p95_ms": 9.571708,
+      "max_ms": 10.70725,
+      "n": 20
+    },
+    "eui0_resize_notify": {
+      "median_ms": 13.6349795,
+      "p95_ms": 16.186375,
+      "max_ms": 18.5435,
+      "n": 20
+    },
+    "eui0_resize_timeouts": 0,
+    "eui0_move_ax": {
+      "median_ms": 4.8590835,
+      "p95_ms": 7.341458,
+      "max_ms": 7.367375,
+      "n": 20
+    },
+    "eui0_move_notify": {
+      "median_ms": 11.419958,
+      "p95_ms": 13.628625,
+      "max_ms": 13.628625,
+      "n": 19
+    },
+    "eui0_move_timeouts": 1,
+    "eui0_anim_frame": {
+      "median_ms": 13.0012295,
+      "p95_ms": 22.077292,
+      "max_ms": 24.6115,
+      "n": 30
+    },
+    "eui0_anim_summary": "late=29 target=1300x900@700+350 end=1300x900@699+350 after500ms=1300x900@700+350",
+    "eui1_resize_ax": {
+      "median_ms": 5.242625,
+      "p95_ms": 15.018458,
+      "max_ms": 16.279167,
+      "n": 20
+    },
+    "eui1_resize_notify": {
+      "median_ms": 20.9401665,
+      "p95_ms": 29.657667,
+      "max_ms": 30.209333,
+      "n": 20
+    },
+    "eui1_resize_timeouts": 0,
+    "eui1_move_ax": {
+      "median_ms": 8.872958,
+      "p95_ms": 13.938542,
+      "max_ms": 16.572375,
+      "n": 20
+    },
+    "eui1_move_notify": {
+      "median_ms": 21.0216455,
+      "p95_ms": 25.739167,
+      "max_ms": 28.267375,
+      "n": 20
+    },
+    "eui1_move_timeouts": 0,
+    "eui1_anim_frame": {
+      "median_ms": 8.185125,
+      "p95_ms": 28.116625,
+      "max_ms": 31.676083,
+      "n": 30
+    },
+    "eui1_anim_summary": "late=18 target=1300x900@700+350 end=1155x805@423+269 after500ms=1155x805@700+445"
+  },
+  "gpu-alacritty": {
+    "cold_contact_ms": 26.438292,
+    "restore": "restored=1 800x600@1320+233",
+    "eui0_resize_ax": {
+      "median_ms": 2.3258125,
+      "p95_ms": 6.395875,
+      "max_ms": 9.746875,
+      "n": 20
+    },
+    "eui0_resize_notify": {
+      "median_ms": 15.9765835,
+      "p95_ms": 22.531458,
+      "max_ms": 24.980125,
+      "n": 20
+    },
+    "eui0_resize_timeouts": 0,
+    "eui0_move_ax": {
+      "median_ms": 0.8797915,
+      "p95_ms": 1.121167,
+      "max_ms": 1.2355,
+      "n": 20
+    },
+    "eui0_move_notify": {
+      "median_ms": 8.117458,
+      "p95_ms": 10.713583,
+      "max_ms": 10.713583,
+      "n": 19
+    },
+    "eui0_move_timeouts": 1,
+    "eui0_anim_frame": {
+      "median_ms": 20.6864375,
+      "p95_ms": 27.638875,
+      "max_ms": 28.327667,
+      "n": 30
+    },
+    "eui0_anim_summary": "late=30 target=1300x900@700+350 end=1299x900@696+349 after500ms=1300x900@700+350",
+    "eui1_resize_ax": {
+      "median_ms": 0.875542,
+      "p95_ms": 1.64075,
+      "max_ms": 4.359708,
+      "n": 20
+    },
+    "eui1_resize_notify": {
+      "median_ms": 14.8739795,
+      "p95_ms": 20.41225,
+      "max_ms": 20.658458,
+      "n": 20
+    },
+    "eui1_resize_timeouts": 0,
+    "eui1_move_ax": {
+      "median_ms": 17.5005625,
+      "p95_ms": 29.416458,
+      "max_ms": 33.6585,
+      "n": 20
+    },
+    "eui1_move_notify": {
+      "median_ms": 28.0034165,
+      "p95_ms": 35.602958,
+      "max_ms": 41.522458,
+      "n": 20
+    },
+    "eui1_move_timeouts": 0,
+    "eui1_anim_frame": {
+      "median_ms": 3.530396,
+      "p95_ms": 47.41175,
+      "max_ms": 54.119833,
+      "n": 30
+    },
+    "eui1_anim_summary": "late=7 target=1300x900@700+350 end=1118x779@369+226 after500ms=1118x779@700+471"
+  }
+}

@@ -1,0 +1,263 @@
+//! Main-thread observers: app lifecycle and activation from `NSWorkspace`, display
+//! geometry from `NSScreen`, and the active Space. macOS 26 only delivers Space
+//! notifications to a process that runs `NSApplication`, so this owns the main thread.
+
+use crate::core::Inbox;
+use block2::RcBlock;
+use meguri_core::{ActivationPolicy, AppInfo, Display, DisplayId, Event, Pid, Rect, SpaceId};
+use meguri_sys::{display, skylight::ConnectionId};
+use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDidChangeScreenParametersNotification, NSRunningApplication, NSScreen,
+    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
+    NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
+    NSWorkspaceDidUnhideApplicationNotification,
+};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSObjectProtocol, NSRect,
+    ns_string,
+};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    panic::{AssertUnwindSafe, catch_unwind},
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
+};
+
+type Token = Retained<ProtocolObject<dyn NSObjectProtocol>>;
+
+/// Apps reported to the core. Only regular apps (Dock icon, can own document
+/// windows) are observed; an app that becomes regular later is picked up when it is
+/// activated.
+#[derive(Default)]
+struct Reported(HashSet<i32>);
+
+/// Runs the main thread forever: reports the current state, then forwards changes.
+pub fn run(mtm: MainThreadMarker, cid: ConnectionId, inbox: Arc<Inbox>) -> ! {
+    let app = NSApplication::sharedApplication(mtm);
+    // A WM never takes focus or shows a Dock icon.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+
+    let workspace = NSWorkspace::sharedWorkspace();
+    let reported = Rc::new(RefCell::new(Reported::default()));
+    let _tokens = observe(mtm, cid, &workspace, &inbox, &reported);
+
+    inbox.event(Event::DisplaysChanged(displays(mtm, cid)));
+    for running in workspace.runningApplications() {
+        report_launch(&running, true, &inbox, &reported);
+    }
+    inbox.event(Event::InitialAppsListed);
+    if let Some(front) = workspace.frontmostApplication() {
+        activate(&front, &inbox, &reported);
+    }
+
+    app.run();
+    // `run` only returns after `stop:`, which MeguriWM never sends.
+    std::process::exit(0)
+}
+
+fn observe(
+    mtm: MainThreadMarker,
+    cid: ConnectionId,
+    workspace: &NSWorkspace,
+    inbox: &Arc<Inbox>,
+    reported: &Rc<RefCell<Reported>>,
+) -> Vec<Token> {
+    let center = workspace.notificationCenter();
+    let mut tokens = Vec::new();
+    let mut on = |center: &NSNotificationCenter,
+                  name: &NSNotificationName,
+                  f: Box<dyn Fn(&NSNotification)>| {
+        let block = RcBlock::new(move |n: NonNull<NSNotification>| {
+            // SAFETY: the center passes a live notification for the call.
+            let n = unsafe { n.as_ref() };
+            // A panic must not unwind into NSNotificationCenter; drop the event.
+            if catch_unwind(AssertUnwindSafe(|| f(n))).is_err() {
+                eprintln!("meguriwm: panic in a workspace notification handler; event dropped");
+            }
+        });
+        // SAFETY: a nil queue runs the block synchronously on the posting thread,
+        // which is the main thread for workspace and application notifications.
+        tokens.push(unsafe {
+            center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block)
+        });
+    };
+    // SAFETY (all statics below): AppKit exports these constants for the process.
+    let names = unsafe {
+        (
+            NSWorkspaceDidLaunchApplicationNotification,
+            NSWorkspaceDidTerminateApplicationNotification,
+            NSWorkspaceDidActivateApplicationNotification,
+            NSWorkspaceDidHideApplicationNotification,
+            NSWorkspaceDidUnhideApplicationNotification,
+            NSWorkspaceActiveSpaceDidChangeNotification,
+            NSApplicationDidChangeScreenParametersNotification,
+        )
+    };
+    let (launch, terminate, activated, hide, unhide, space, screens) = names;
+
+    let (i, r) = (inbox.clone(), reported.clone());
+    on(
+        &center,
+        launch,
+        Box::new(move |n| {
+            if let Some(app) = running_app(n) {
+                report_launch(&app, false, &i, &r);
+            }
+        }),
+    );
+    let (i, r) = (inbox.clone(), reported.clone());
+    on(
+        &center,
+        terminate,
+        Box::new(move |n| {
+            if let Some(app) = running_app(n) {
+                let pid = app.processIdentifier();
+                if r.borrow_mut().0.remove(&pid) {
+                    i.event(Event::AppTerminated(Pid(pid)));
+                }
+            }
+        }),
+    );
+    let (i, r) = (inbox.clone(), reported.clone());
+    on(
+        &center,
+        activated,
+        Box::new(move |n| {
+            if let Some(app) = running_app(n) {
+                activate(&app, &i, &r);
+            }
+        }),
+    );
+    for (name, hidden) in [(hide, true), (unhide, false)] {
+        let (i, r) = (inbox.clone(), reported.clone());
+        on(
+            &center,
+            name,
+            Box::new(move |n| {
+                if let Some(app) = running_app(n) {
+                    let pid = app.processIdentifier();
+                    if r.borrow().0.contains(&pid) {
+                        i.event(if hidden {
+                            Event::AppHidden(Pid(pid))
+                        } else {
+                            Event::AppShown(Pid(pid))
+                        });
+                    }
+                }
+            }),
+        );
+    }
+    let i = inbox.clone();
+    on(
+        &center,
+        space,
+        Box::new(move |_| {
+            i.event(Event::ActiveSpaceChanged);
+            i.event(Event::DisplaysChanged(displays(mtm, cid)));
+        }),
+    );
+    let i = inbox.clone();
+    on(
+        &NSNotificationCenter::defaultCenter(),
+        screens,
+        Box::new(move |_| {
+            i.event(Event::DisplaysChanged(displays(mtm, cid)));
+        }),
+    );
+    tokens
+}
+
+fn running_app(n: &NSNotification) -> Option<Retained<NSRunningApplication>> {
+    // SAFETY: AppKit exports this constant for the process.
+    let key = unsafe { NSWorkspaceApplicationKey };
+    n.userInfo()?.objectForKey(key)?.downcast().ok()
+}
+
+fn app_info(app: &NSRunningApplication) -> AppInfo {
+    let policy = app.activationPolicy();
+    AppInfo {
+        pid: Pid(app.processIdentifier()),
+        bundle_id: app.bundleIdentifier().map(|s| s.to_string()),
+        name: app
+            .localizedName()
+            .map(|s| s.to_string())
+            .unwrap_or_default(),
+        policy: if policy == NSApplicationActivationPolicy::Regular {
+            ActivationPolicy::Regular
+        } else if policy == NSApplicationActivationPolicy::Accessory {
+            ActivationPolicy::Accessory
+        } else {
+            ActivationPolicy::Prohibited
+        },
+        hidden: app.isHidden(),
+    }
+}
+
+fn report_launch(
+    app: &NSRunningApplication,
+    initial: bool,
+    inbox: &Inbox,
+    reported: &RefCell<Reported>,
+) {
+    let info = app_info(app);
+    if info.policy != ActivationPolicy::Regular || info.pid.0 == std::process::id() as i32 {
+        return;
+    }
+    if reported.borrow_mut().0.insert(info.pid.0) {
+        inbox.event(Event::AppLaunched { app: info, initial });
+    }
+}
+
+fn activate(app: &NSRunningApplication, inbox: &Inbox, reported: &RefCell<Reported>) {
+    report_launch(app, false, inbox, reported);
+    inbox.event(Event::AppActivated(Pid(app.processIdentifier())));
+}
+
+/// Displays in global top-left coordinates. The visible area comes from `NSScreen`
+/// (bottom-left origin relative to the primary display) and is flipped here.
+fn displays(mtm: MainThreadMarker, cid: ConnectionId) -> Vec<Display> {
+    let screens = NSScreen::screens(mtm);
+    let primary_height = screens.firstObject().map_or(0.0, |s| s.frame().size.height);
+    let key = ns_string!("NSScreenNumber");
+    let visible: Vec<(u32, NSRect)> = screens
+        .iter()
+        .filter_map(|screen| {
+            let number = screen.deviceDescription().objectForKey(key)?;
+            let number = number.downcast::<NSNumber>().ok()?;
+            Some((number.unsignedIntValue(), screen.visibleFrame()))
+        })
+        .collect();
+    display::active_displays(cid)
+        .into_iter()
+        .map(|d| {
+            let bounds = Rect::new(
+                d.bounds.origin.x,
+                d.bounds.origin.y,
+                d.bounds.size.width,
+                d.bounds.size.height,
+            );
+            let visible = visible
+                .iter()
+                .find(|(id, _)| *id == d.id)
+                .map_or(bounds, |(_, f)| {
+                    Rect::new(
+                        f.origin.x,
+                        primary_height - (f.origin.y + f.size.height),
+                        f.size.width,
+                        f.size.height,
+                    )
+                });
+            Display {
+                id: DisplayId(d.id),
+                bounds,
+                visible,
+                current_space: d.current_space.map(SpaceId),
+            }
+        })
+        .collect()
+}

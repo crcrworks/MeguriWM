@@ -1,0 +1,9 @@
+{
+  "dock_pid": 38344,
+  "remaining_fixture_pids": {
+    "MeguriP3A": "",
+    "MeguriP3B": "",
+    "MeguriP5": ""
+  },
+  "poc3_socket_absent": true
+}

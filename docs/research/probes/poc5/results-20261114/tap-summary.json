@@ -1,0 +1,11 @@
+{
+  "listen" : true,
+  "fixture_pid" : 92458,
+  "hotkey_registration" : 0,
+  "sample_limit_reached" : 0,
+  "timeouts" : 1,
+  "userinput_branch_checks" : 2,
+  "secure_at_exit" : 0,
+  "AX" : 1,
+  "pid" : 92459
+}

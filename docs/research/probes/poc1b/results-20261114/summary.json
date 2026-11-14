@@ -1,0 +1,447 @@
+[
+  {
+    "name": "getter-commit",
+    "mode": 0,
+    "read_mode": 0,
+    "send": 1,
+    "utc": "2026-11-14T10:53:27.080323+00:00",
+    "returncode": 0,
+    "wall_s": 10.139781917000619,
+    "stdout": "mode=0 read_mode=0 send=true samples=1438 wall_s=10.029906 client_cpu_pct=6.8936 dock_cpu_pct=1.6630 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\nscreenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 50.98728988768293,
+      "6577": 1.775186108275242,
+      "32135": 0.29586435137920725
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135,
+    "metrics": {
+      "read_ns": {
+        "median_ms": 5.8375835,
+        "p95_ms": 6.66775,
+        "max_ms": 20.547,
+        "n": 1438
+      },
+      "calc_ns": {
+        "median_ms": 0.001083,
+        "p95_ms": 0.001667,
+        "max_ms": 0.009,
+        "n": 1438
+      },
+      "rtt_ns": {
+        "median_ms": 0.108,
+        "p95_ms": 0.147458,
+        "max_ms": 0.236875,
+        "n": 1438
+      },
+      "build_ns": {
+        "median_ms": 0.017833333,
+        "p95_ms": 0.03175,
+        "max_ms": 0.054958333,
+        "n": 1438
+      },
+      "commit_ns": {
+        "median_ms": 0.0473958335,
+        "p95_ms": 0.0635,
+        "max_ms": 0.080666667,
+        "n": 1438
+      },
+      "service_ns": {
+        "median_ms": 0.06660416649999999,
+        "p95_ms": 0.093,
+        "max_ms": 0.116083333,
+        "n": 1438
+      },
+      "total_ns": {
+        "median_ms": 5.952229,
+        "p95_ms": 6.791167,
+        "max_ms": 20.684375,
+        "n": 1438
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0404165,
+        "p95_ms": 0.057834,
+        "max_ms": 0.155166667,
+        "n": 1438
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 20.8275,
+        "n": 1437
+      },
+      "ping_ns": {
+        "median_ms": 0.016375,
+        "p95_ms": 0.018625,
+        "max_ms": 0.027292,
+        "n": 1000
+      }
+    },
+    "callback_count": 1438,
+    "callback_span_s": 9.994808707999255,
+    "refresh_hz": 143.77463761260412,
+    "missing_displaylink_slots": 2,
+    "callback_over_budget": 45,
+    "callback_deadline_miss": 65,
+    "client_cpu_pct": 6.8936,
+    "dock_cpu_pct": 1.663
+  },
+  {
+    "name": "batch-commit",
+    "mode": 0,
+    "read_mode": 1,
+    "send": 1,
+    "utc": "2026-11-14T10:53:38.262188+00:00",
+    "returncode": 0,
+    "wall_s": 10.124412707999909,
+    "stdout": "mode=0 read_mode=1 send=true samples=1440 wall_s=10.039994 client_cpu_pct=2.2611 dock_cpu_pct=1.4249 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\nscreenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 32.79202553029785,
+      "6577": 1.4815674185375314,
+      "32135": 0.395084644943342
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135,
+    "metrics": {
+      "read_ns": {
+        "median_ms": 0.0757295,
+        "p95_ms": 0.091208,
+        "max_ms": 0.381708,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.000958,
+        "p95_ms": 0.002458,
+        "max_ms": 0.010708,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.0932915,
+        "p95_ms": 0.12025,
+        "max_ms": 0.277708,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.013375,
+        "p95_ms": 0.023125,
+        "max_ms": 0.04125,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.041708333,
+        "p95_ms": 0.055291667,
+        "max_ms": 0.071,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.056666667000000004,
+        "p95_ms": 0.07475,
+        "max_ms": 0.1025,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 0.1706875,
+        "p95_ms": 0.206875,
+        "max_ms": 0.53175,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0357085,
+        "p95_ms": 0.047167,
+        "max_ms": 0.207874667,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 7.000083,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.004959,
+        "p95_ms": 0.008625,
+        "max_ms": 0.01425,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994808833000207,
+    "refresh_hz": 143.97473969175215,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 0,
+    "callback_deadline_miss": 0,
+    "client_cpu_pct": 2.2611,
+    "dock_cpu_pct": 1.4249
+  },
+  {
+    "name": "noread-commit",
+    "mode": 0,
+    "read_mode": 2,
+    "send": 1,
+    "utc": "2026-11-14T10:53:49.432580+00:00",
+    "returncode": 0,
+    "wall_s": 10.108030082999903,
+    "stdout": "mode=0 read_mode=2 send=true samples=1440 wall_s=10.039313 client_cpu_pct=1.9742 dock_cpu_pct=1.5149 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\nscreenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 30.965479666153318,
+      "6577": 1.5828999190365929,
+      "32135": 0.39572497975914767
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135,
+    "metrics": {
+      "read_ns": {
+        "median_ms": 0.000125,
+        "p95_ms": 0.00025,
+        "max_ms": 0.009459,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.001,
+        "p95_ms": 0.001625,
+        "max_ms": 0.009833,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.0935,
+        "p95_ms": 0.132917,
+        "max_ms": 3.182166,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.01475,
+        "p95_ms": 0.026375,
+        "max_ms": 0.045041667,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.0426041665,
+        "p95_ms": 0.056875,
+        "max_ms": 0.083833333,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.057791667,
+        "p95_ms": 0.082375,
+        "max_ms": 0.108666667,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 0.094875,
+        "p95_ms": 0.134625,
+        "max_ms": 3.182667,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0351876665,
+        "p95_ms": 0.050750333,
+        "max_ms": 3.158082667,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 6.999875,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.005042,
+        "p95_ms": 0.026208,
+        "max_ms": 0.033125,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994808625000587,
+    "refresh_hz": 143.97474268798217,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 0,
+    "callback_deadline_miss": 3,
+    "client_cpu_pct": 1.9742,
+    "dock_cpu_pct": 1.5149
+  },
+  {
+    "name": "getter-readonly",
+    "mode": 0,
+    "read_mode": 0,
+    "send": 0,
+    "utc": "2026-11-14T10:54:00.588786+00:00",
+    "returncode": 0,
+    "wall_s": 10.091808750000382,
+    "stdout": "mode=0 read_mode=0 send=false samples=1437 wall_s=10.023056 client_cpu_pct=3.8266 dock_cpu_pct=0.0182 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\nscreenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 18.926240551277747,
+      "6577": 0.09909026466637738,
+      "32135": 0.2972707939991321
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135,
+    "metrics": {
+      "read_ns": {
+        "median_ms": 0.389917,
+        "p95_ms": 3.97675,
+        "max_ms": 27.802791,
+        "n": 1437
+      },
+      "calc_ns": {
+        "median_ms": 0.000584,
+        "p95_ms": 0.0015,
+        "max_ms": 0.011917,
+        "n": 1437
+      },
+      "rtt_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1437
+      },
+      "build_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1437
+      },
+      "commit_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1437
+      },
+      "service_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1437
+      },
+      "total_ns": {
+        "median_ms": 0.390625,
+        "p95_ms": 3.977166,
+        "max_ms": 27.804333,
+        "n": 1437
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1437
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 28.696167,
+        "n": 1436
+      },
+      "ping_ns": {
+        "median_ms": 0.008583,
+        "p95_ms": 0.027375,
+        "max_ms": 0.045084,
+        "n": 1000
+      }
+    },
+    "callback_count": 1437,
+    "callback_span_s": 9.994808707999255,
+    "refresh_hz": 143.6745856727206,
+    "missing_displaylink_slots": 3,
+    "callback_over_budget": 3,
+    "callback_deadline_miss": 7,
+    "client_cpu_pct": 3.8266,
+    "dock_cpu_pct": 0.0182
+  },
+  {
+    "name": "batch-readonly",
+    "mode": 0,
+    "read_mode": 1,
+    "send": 0,
+    "utc": "2026-11-14T10:54:11.732249+00:00",
+    "returncode": 0,
+    "wall_s": 10.104190832999848,
+    "stdout": "mode=0 read_mode=1 send=false samples=1440 wall_s=10.032767 client_cpu_pct=1.3848 dock_cpu_pct=0.0211 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\nscreenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 9.402039368628973,
+      "6577": 0.0989688354592477,
+      "32135": 0.3958753418369908
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135,
+    "metrics": {
+      "read_ns": {
+        "median_ms": 0.076479,
+        "p95_ms": 0.096083,
+        "max_ms": 0.188375,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.000625,
+        "p95_ms": 0.001167,
+        "max_ms": 0.00775,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 0.077167,
+        "p95_ms": 0.096917,
+        "max_ms": 0.18925,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 7.000417,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.008125,
+        "p95_ms": 0.025791,
+        "max_ms": 0.048083,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994809166999403,
+    "refresh_hz": 143.97473488049837,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 0,
+    "callback_deadline_miss": 0,
+    "client_cpu_pct": 1.3848,
+    "dock_cpu_pct": 0.0211
+  }
+]

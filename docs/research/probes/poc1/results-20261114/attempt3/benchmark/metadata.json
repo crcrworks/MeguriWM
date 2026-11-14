@@ -1,0 +1,19 @@
+[
+  {
+    "name": "idle",
+    "mode": -1,
+    "utc": "2026-11-14T09:50:06.531057+00:00",
+    "returncode": 1,
+    "wall_s": 10.097336834000089,
+    "stdout": "mode=-1 samples=1440 wall_s=10.051507 client_cpu_pct=0.0270 dock_cpu_pct=0.0004 displaylink_result=0 error=None restore=Err(Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" })\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\nBroken pipe (os error 32)\n",
+    "cpu_ps_pct": {
+      "407": 9.309385389965385,
+      "41984": 0.09903601478686613,
+      "42269": 0.2971080443605984
+    },
+    "dock_pid": 41984,
+    "windowserver_pid": 407,
+    "fixture_pid": 42269
+  }
+]

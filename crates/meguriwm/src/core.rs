@@ -1,0 +1,1036 @@
+//! The core thread: owns the [`World`], applies observations in batches, lists the
+//! windows on the current Spaces and re-reads the windows that changed from
+//! WindowServer. When tiling is on, it then runs commands, lays out and places the
+//! windows ([`Tiler`]). It never calls AX, so no app can stall it.
+
+use crate::{
+    observe::{
+        app::AppHandle,
+        runloop::{Mailbox, Timer, Waker},
+    },
+    place::{Placed, Placer},
+};
+use meguri_core::{
+    Change, Command, Effect, Event, Manage, Observation, Pid, Reads, Rect, ServerWindow, Tiling,
+    WindowId, WindowTags, World,
+};
+use meguri_sys::{
+    display, process,
+    skylight::{
+        self, ATTRIBUTE_ON_SCREEN, ConnectionId, MAX_NOTIFICATION_WINDOWS, QUERY_TITLES, Query,
+        WindowRecord,
+    },
+    thread::{Qos, set_current_qos},
+};
+use objc2_core_foundation::{CFRunLoop, CFRunLoopTimer};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    fmt,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Delay before retrying a WindowServer call that failed: one frame at 144 Hz,
+/// doubling per consecutive failure up to [`RETRY_MAX`]. Every batch honours it, so
+/// a stream of events cannot turn a failing call into one attempt per event.
+const RETRY_BASE: Duration = Duration::from_millis(7);
+const RETRY_MAX: Duration = Duration::from_secs(1);
+
+/// Who produced an event. App observers tag theirs with the generation of the
+/// observer, so events from a replaced or stopped observer are dropped (late events
+/// after termination, pid reuse).
+#[derive(Clone, Copy, Debug)]
+enum Source {
+    Platform,
+    App { pid: Pid, generation: u64 },
+}
+
+enum Input {
+    Event(Event),
+    /// A command for `subject`, or for the focused window when `None`.
+    Command {
+        command: Command,
+        subject: Option<WindowId>,
+    },
+    /// An app thread finished resizing a window to `frame`.
+    Resized {
+        id: WindowId,
+        frame: Rect,
+    },
+}
+
+struct Stamped {
+    at: Instant,
+    source: Source,
+    input: Input,
+}
+
+/// The core thread's queue. Any thread may send; the core drains it in one batch per
+/// wakeup.
+pub struct Inbox(Mailbox<Stamped>);
+
+impl Inbox {
+    /// Sends a fact from a platform-wide source (workspace, WindowServer, timers).
+    pub fn event(&self, event: Event) {
+        self.push(Source::Platform, event);
+    }
+
+    /// Sends a fact from the app observer with the given generation.
+    pub fn app_event(&self, pid: Pid, generation: u64, event: Event) {
+        self.push(Source::App { pid, generation }, event);
+    }
+
+    /// Sends a command (from a key binding or the command input). Ignored unless
+    /// tiling is on.
+    pub fn command(&self, command: Command, subject: Option<WindowId>) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::Command { command, subject },
+        });
+    }
+
+    /// Reports, from the app observer with the given generation, that a resize asked
+    /// for with [`AppHandle::resize`] was carried out (or failed).
+    pub fn resized(&self, pid: Pid, generation: u64, id: WindowId, frame: Rect) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::App { pid, generation },
+            input: Input::Resized { id, frame },
+        });
+    }
+
+    fn push(&self, source: Source, event: Event) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source,
+            input: Input::Event(event),
+        });
+    }
+}
+
+/// One WindowServer call of a batch, for diagnostics.
+#[derive(Clone, Copy, Debug)]
+pub struct Call {
+    /// Windows listed, or windows asked for by a query.
+    pub windows: usize,
+    pub took: Duration,
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Outcome {
+    Ok,
+    /// A query returned fewer windows than it counted.
+    Incomplete,
+    Failed,
+}
+
+impl Call {
+    /// Two calls of a batch reported as one: their windows and times add up, and the
+    /// worse outcome counts.
+    fn and(self, other: Option<Call>) -> Call {
+        let Some(other) = other else {
+            return self;
+        };
+        Call {
+            windows: self.windows + other.windows,
+            took: self.took + other.took,
+            outcome: self.outcome.max(other.outcome),
+        }
+    }
+}
+
+/// Timing of one batch, for diagnostics.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchStats {
+    pub inputs: usize,
+    /// Inputs dropped because their app observer was replaced or stopped.
+    pub stale: usize,
+    /// From the oldest input being queued until the batch started.
+    pub queue_delay: Duration,
+    /// Reading the current Spaces and listing their windows.
+    pub listing: Option<Call>,
+    /// The batched read of windows.
+    pub query: Option<Call>,
+    /// Running commands, laying out and placing windows, including the Dock IPC.
+    pub layout: Option<Duration>,
+    /// From the batch starting until changes were ready for the output.
+    pub processing: Duration,
+}
+
+/// What tiling did in a batch, for the output.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Command {
+        command: Command,
+        subject: Option<WindowId>,
+        effect: Effect,
+    },
+    /// Focusing a window (after a focus command) failed.
+    FocusFailed {
+        id: WindowId,
+        reason: String,
+    },
+    Placed(Placed),
+}
+
+impl BatchStats {
+    pub fn failed(&self) -> bool {
+        [self.listing, self.query]
+            .iter()
+            .any(|call| call.is_some_and(|c| c.outcome != Outcome::Ok))
+    }
+}
+
+/// Consumer of the core's results. Runs on the core thread.
+pub trait Output: Send + 'static {
+    fn batch(&mut self, world: &World, changes: &[Change], actions: &[Action], stats: &BatchStats);
+}
+
+/// Tiling for the windows of the apps in the scope: the layout and the placer that
+/// moves and resizes them.
+pub struct Tiler {
+    pub tiling: Tiling,
+    pub placer: Placer,
+    /// Set while an app in scope is frontmost: only then do key bindings act (and
+    /// swallow their keys). Read by the key tap without locking.
+    pub keys_active: Arc<AtomicBool>,
+    /// Commands that came before the initial sync; they run right after it.
+    early: Vec<(Command, Option<WindowId>)>,
+}
+
+impl Tiler {
+    pub fn new(tiling: Tiling, placer: Placer, keys_active: Arc<AtomicBool>) -> Self {
+        Self {
+            tiling,
+            placer,
+            keys_active,
+            early: Vec::new(),
+        }
+    }
+
+    /// Pids of the running apps in scope: the only ones whose windows are placed.
+    fn pids(&self, world: &World) -> Vec<i32> {
+        let mut pids: Vec<i32> = world
+            .apps()
+            .filter(|a| self.tiling.scope().contains(&a.info))
+            .map(|a| a.info.pid.0)
+            .collect();
+        pids.sort_unstable();
+        pids
+    }
+}
+
+/// Pacing of one kind of WindowServer call after failures. The first failure of a
+/// streak and the recovery are logged; the attempts in between are not.
+#[derive(Debug, Default)]
+struct Backoff {
+    failures: u32,
+    until: Option<Instant>,
+}
+
+impl Backoff {
+    fn ready(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    /// How long until an owed retry may run.
+    fn wait(&self, now: Instant) -> Duration {
+        self.until
+            .map_or(RETRY_BASE, |until| until.saturating_duration_since(now))
+    }
+
+    fn fail(&mut self, now: Instant, what: fmt::Arguments<'_>) {
+        if self.failures == 0 {
+            eprintln!("meguriwm: {what}; retrying");
+        }
+        self.failures = self.failures.saturating_add(1);
+        let delay = RETRY_BASE.saturating_mul(1 << (self.failures - 1).min(8));
+        self.until = Some(now + delay.min(RETRY_MAX));
+    }
+
+    fn succeed(&mut self, what: &str) {
+        if self.failures > 0 {
+            eprintln!(
+                "meguriwm: {what} recovered after {} failed attempts",
+                self.failures
+            );
+        }
+        *self = Self::default();
+    }
+}
+
+/// The windows WindowServer sends per-window notifications for.
+#[derive(Debug, Default)]
+struct Subscription {
+    /// The last request failed; it is sent again once `backoff` allows.
+    failed: bool,
+    backoff: Backoff,
+    limit_warned: bool,
+}
+
+struct Core {
+    cid: ConnectionId,
+    world: World,
+    apps: HashMap<Pid, AppHandle>,
+    next_generation: u64,
+    inbox: Option<Arc<Inbox>>,
+    retry: Option<Timer>,
+    listing: Backoff,
+    query: Backoff,
+    subscription: Subscription,
+    spaces_warned: bool,
+    tiler: Option<Tiler>,
+    output: Box<dyn Output>,
+}
+
+/// Starts the core thread and returns its inbox. Without a tiler the core only
+/// observes.
+pub fn spawn(
+    cid: ConnectionId,
+    tiler: Option<Tiler>,
+    output: Box<dyn Output>,
+) -> std::io::Result<Arc<Inbox>> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("meguri-core".into())
+        .spawn(move || run(cid, tiler, output, ready_tx))?;
+    ready_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("core thread exited during setup"))
+}
+
+fn run(
+    cid: ConnectionId,
+    tiler: Option<Tiler>,
+    output: Box<dyn Output>,
+    ready: mpsc::SyncSender<Arc<Inbox>>,
+) {
+    // PoC 4: utility QoS misses frames under load; default or higher does not.
+    set_current_qos(Qos::UserInteractive);
+    let core = Box::into_raw(Box::new(Core {
+        cid,
+        world: World::new(),
+        apps: HashMap::new(),
+        next_generation: 0,
+        inbox: None,
+        retry: None,
+        listing: Backoff::default(),
+        query: Backoff::default(),
+        subscription: Subscription::default(),
+        spaces_warned: false,
+        tiler,
+        output,
+    }));
+    // SAFETY: the core lives for the rest of the process; it is never freed.
+    let Some(waker) = (unsafe { Waker::install(core.cast(), perform) }) else {
+        return;
+    };
+    // SAFETY: as above.
+    let retry = unsafe { Timer::install(core.cast(), fire) };
+    if retry.is_none() {
+        eprintln!(
+            "meguriwm: could not create the retry timer; failed calls wait for the next event"
+        );
+    }
+    let inbox = Arc::new(Inbox(Mailbox::new(waker)));
+    // SAFETY: no callback can run before the run loop does.
+    unsafe {
+        (*core).inbox = Some(inbox.clone());
+        (*core).retry = retry;
+    }
+    if ready.send(inbox).is_ok() {
+        CFRunLoop::run();
+    }
+}
+
+impl Core {
+    fn drain(&mut self) {
+        let Some(inbox) = self.inbox.clone() else {
+            return;
+        };
+        let inputs = inbox.0.take();
+        if inputs.is_empty() && !self.has_pending_work() {
+            // A timer that fired a little early still leaves its work owed.
+            self.arm_retry(Instant::now());
+            return;
+        }
+        let begin = Instant::now();
+        let queue_delay = inputs
+            .iter()
+            .map(|s| s.at)
+            .min()
+            .map_or(Duration::ZERO, |at| begin.saturating_duration_since(at));
+        let count = inputs.len();
+        let mut stale = 0;
+        let mut changes = Vec::new();
+        let mut commands = Vec::new();
+        for Stamped { source, input, .. } in inputs {
+            if !self.is_current(source) {
+                stale += 1;
+                continue;
+            }
+            match input {
+                Input::Event(event) => {
+                    self.route(&event, &inbox);
+                    changes.extend(self.world.apply(event));
+                }
+                Input::Command { command, subject } => commands.push((command, subject)),
+                Input::Resized { id, frame } => {
+                    if let Some(tiler) = &mut self.tiler {
+                        tiler.placer.resized(id, frame, Instant::now());
+                    }
+                }
+            }
+        }
+        let listing = self.list(begin, &mut changes);
+        let reads = if self.query.ready(begin) {
+            self.world.take_reads()
+        } else {
+            Reads::default()
+        };
+        // Subscribe before reading, so that a change right after the read of a
+        // tracked window still notifies.
+        self.subscribe(begin);
+        let mark = changes.len();
+        let mut query = self.read_server(reads, begin, &mut changes);
+        self.subscribe(begin);
+        // Windows the read added were not subscribed while they were read; read them
+        // once more now that they are, so a change in between is not missed. This
+        // costs a query only when windows appear, where subscribing to every
+        // candidate before the read would cost a request for each menu or tooltip.
+        let added: Vec<WindowId> = changes[mark..]
+            .iter()
+            .filter_map(|c| match c {
+                Change::WindowAdded(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if !added.is_empty() && self.query.ready(begin) {
+            let again = Reads {
+                ids: added,
+                titles: false,
+            };
+            let second = self.read_server(again, begin, &mut changes);
+            query = query.map(|q| q.and(second)).or(second);
+        }
+        let mut actions = Vec::new();
+        let layout = self.tile(&changes, commands, &mut actions);
+        if let Some(tiler) = &self.tiler {
+            let active = self.world.is_synced()
+                && self
+                    .world
+                    .frontmost()
+                    .is_some_and(|pid| tiler.tiling.in_scope(&self.world, pid));
+            tiler.keys_active.store(active, Ordering::Relaxed);
+        }
+        self.arm_retry(Instant::now());
+        let stats = BatchStats {
+            inputs: count,
+            stale,
+            queue_delay,
+            listing,
+            query,
+            layout,
+            processing: begin.elapsed(),
+        };
+        self.output.batch(&self.world, &changes, &actions, &stats);
+    }
+
+    /// Runs the commands, then lays out and places windows when something could have
+    /// changed the layout or a placement is due. Waits for the initial sync, so the
+    /// first layout sees every window; commands from before it wait too.
+    fn tile(
+        &mut self,
+        changes: &[Change],
+        mut commands: Vec<(Command, Option<WindowId>)>,
+        actions: &mut Vec<Action>,
+    ) -> Option<Duration> {
+        let tiler = self.tiler.as_mut()?;
+        if !self.world.is_synced() {
+            tiler.early.append(&mut commands);
+            return None;
+        }
+        if !tiler.early.is_empty() {
+            commands.splice(0..0, tiler.early.drain(..));
+        }
+        let begin = Instant::now();
+        let due = tiler.placer.due(begin);
+        let mut relayout = changes.iter().any(|c| {
+            !matches!(
+                c,
+                Change::WindowTitle(_)
+                    | Change::AppObservationFailed(_)
+                    | Change::WindowSkipped { .. }
+            )
+        });
+        if commands.is_empty() && !relayout && !due {
+            return None;
+        }
+        if !commands.is_empty() {
+            // Commands act on the layout the user sees, so bring it up to date first.
+            tiler.tiling.update(&self.world);
+            relayout = false;
+        }
+        for (command, subject) in commands {
+            let effect = tiler.tiling.command(&self.world, command, subject);
+            actions.push(Action::Command {
+                command,
+                subject,
+                effect,
+            });
+            match effect {
+                Effect::Relayout => relayout = true,
+                Effect::Focus(id) => {
+                    if let Some(w) = self.world.window(id)
+                        && let Err(reason) = process::focus_window(w.pid.0, id.0)
+                    {
+                        actions.push(Action::FocusFailed { id, reason });
+                    }
+                }
+                Effect::None => {}
+            }
+        }
+        let pids = tiler.pids(&self.world);
+        let targets = if relayout {
+            tiler.tiling.update(&self.world)
+        } else {
+            tiler.tiling.targets()
+        };
+        let mut placed = Vec::new();
+        tiler.placer.apply(
+            &self.world,
+            targets,
+            &pids,
+            &self.apps,
+            Instant::now(),
+            &mut placed,
+        );
+        actions.extend(placed.into_iter().map(Action::Placed));
+        Some(begin.elapsed())
+    }
+
+    fn placement_due(&self, now: Instant) -> bool {
+        self.world.is_synced() && self.tiler.as_ref().is_some_and(|t| t.placer.due(now))
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.world.wants_listing()
+            || self.world.has_pending_reads()
+            || self.subscription.failed
+            || self.placement_due(Instant::now())
+    }
+
+    /// Schedules the next attempt at work a batch left owed.
+    fn arm_retry(&self, now: Instant) {
+        let Some(retry) = &self.retry else {
+            return;
+        };
+        let owed = [
+            (self.world.wants_listing(), &self.listing),
+            (self.world.has_pending_reads(), &self.query),
+            (self.subscription.failed, &self.subscription.backoff),
+        ];
+        let placement = self
+            .tiler
+            .as_ref()
+            .filter(|_| self.world.is_synced())
+            .and_then(|t| t.placer.next_wake())
+            .map(|at| at.saturating_duration_since(now));
+        if let Some(wait) = owed
+            .iter()
+            .filter(|(owed, _)| *owed)
+            .map(|(_, backoff)| backoff.wait(now))
+            .chain(placement)
+            .min()
+        {
+            retry.arm(wait);
+        }
+    }
+
+    fn is_current(&self, source: Source) -> bool {
+        match source {
+            Source::Platform => true,
+            Source::App { pid, generation } => self
+                .apps
+                .get(&pid)
+                .is_some_and(|handle| handle.generation() == generation),
+        }
+    }
+
+    /// Side effects of an event on the observer threads.
+    fn route(&mut self, event: &Event, inbox: &Arc<Inbox>) {
+        match event {
+            Event::AppLaunched { app, .. } => {
+                // The startup listing and the launch notification can both report
+                // an app; the world merges them and only the first starts observing.
+                if self.world.app(app.pid).is_none() {
+                    self.observe(app.pid, inbox);
+                }
+            }
+            Event::AppActivated(pid) => {
+                // An app that could not be observed (hung, or AX not up in time)
+                // gets another attempt when the user switches to it.
+                let failed = matches!(
+                    self.world.app(*pid).map(|a| &a.observation),
+                    Some(Observation::Failed(_))
+                );
+                if failed && !self.apps.contains_key(pid) {
+                    self.observe(*pid, inbox);
+                }
+            }
+            // The observer thread exits after reporting a failure.
+            Event::AppObservationFailed { pid, .. } => {
+                self.apps.remove(pid);
+            }
+            Event::AppTerminated(pid) => {
+                if let Some(handle) = self.apps.remove(pid) {
+                    handle.stop();
+                }
+            }
+            // AX only lists windows on the active Spaces; attach title observers to
+            // the ones that just became visible.
+            Event::ActiveSpaceChanged => {
+                for handle in self.apps.values() {
+                    handle.rescan();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn observe(&mut self, pid: Pid, inbox: &Arc<Inbox>) {
+        self.next_generation += 1;
+        match AppHandle::spawn(pid, self.next_generation, inbox.clone()) {
+            Ok(handle) => {
+                if let Some(old) = self.apps.insert(pid, handle) {
+                    old.stop();
+                }
+            }
+            Err(e) => inbox.event(Event::AppObservationFailed {
+                pid,
+                reason: format!("spawn observer thread: {e}"),
+            }),
+        }
+    }
+
+    /// Replaces the WindowServer notification set when the tracked windows changed,
+    /// or when the previous request failed and its retry is due.
+    fn subscribe(&mut self, now: Instant) {
+        let tracked = self.world.take_subscription();
+        let sub = &self.subscription;
+        let retry = sub.failed && sub.backoff.ready(now);
+        let Some(mut ids) =
+            tracked.or_else(|| retry.then(|| self.world.windows().map(|w| w.id).collect()))
+        else {
+            return;
+        };
+        if ids.len() > MAX_NOTIFICATION_WINDOWS {
+            // Keep the windows layouts act on; the rest only lose notifications.
+            ids.sort_by_key(|&id| {
+                !matches!(self.world.manage(id), Some(Manage::Tile | Manage::Float(_)))
+            });
+            if !self.subscription.limit_warned {
+                self.subscription.limit_warned = true;
+                eprintln!(
+                    "meguriwm: {} windows exceed the {MAX_NOTIFICATION_WINDOWS}-window \
+                     notification limit; unmanaged windows beyond it get no notifications",
+                    ids.len()
+                );
+            }
+            ids.truncate(MAX_NOTIFICATION_WINDOWS);
+        }
+        let ids: Vec<u32> = ids.iter().map(|id| id.0).collect();
+        let sub = &mut self.subscription;
+        let e = skylight::request_window_notifications(self.cid, &ids);
+        if e == 0 {
+            sub.failed = false;
+            sub.backoff.succeed("SLSRequestNotificationsForWindows");
+        } else {
+            sub.failed = true;
+            sub.backoff.fail(
+                now,
+                format_args!(
+                    "SLSRequestNotificationsForWindows ({} windows) returned {e}",
+                    ids.len()
+                ),
+            );
+        }
+    }
+
+    /// Lists the windows on the current Spaces when the world asks for it. The world
+    /// reads the unknown ones in the same batch.
+    fn list(&mut self, now: Instant, changes: &mut Vec<Change>) -> Option<Call> {
+        if !self.world.wants_listing() || !self.listing.ready(now) {
+            return None;
+        }
+        self.world.take_listing();
+        let begin = Instant::now();
+        // Read here rather than taken from the world's displays, so a retry also
+        // retries reading a Space that could not be read.
+        let displays = display::active_displays(self.cid);
+        let mut spaces: Vec<u64> = displays.iter().filter_map(|d| d.current_space).collect();
+        spaces.sort_unstable();
+        spaces.dedup();
+        let unread = displays
+            .iter()
+            .filter(|d| d.current_space.is_none())
+            .count();
+        // Without any Space the listing would be empty and still complete the sync.
+        let result = if unread > 0 && spaces.is_empty() {
+            None
+        } else {
+            skylight::list_windows(self.cid, &spaces)
+        };
+        let took = begin.elapsed();
+        let Some(ids) = result else {
+            self.world.request_listing();
+            self.listing.fail(
+                now,
+                format_args!(
+                    "listing the windows on the current Spaces failed ({} displays, \
+                     {unread} without a readable current Space)",
+                    displays.len()
+                ),
+            );
+            return Some(Call {
+                windows: 0,
+                took,
+                outcome: Outcome::Failed,
+            });
+        };
+        self.listing
+            .succeed("listing the windows on the current Spaces");
+        if unread > 0 && !self.spaces_warned {
+            self.spaces_warned = true;
+            eprintln!(
+                "meguriwm: {unread} of {} displays have no readable current Space; their \
+                 windows are found only when they join a Space",
+                displays.len()
+            );
+        }
+        let windows = ids.len();
+        changes.extend(self.world.apply(Event::WindowsListed(
+            ids.into_iter().map(WindowId).collect(),
+        )));
+        Some(Call {
+            windows,
+            took,
+            outcome: Outcome::Ok,
+        })
+    }
+
+    /// Reads every window of `reads` in one WindowServer query.
+    fn read_server(
+        &mut self,
+        reads: Reads,
+        now: Instant,
+        changes: &mut Vec<Change>,
+    ) -> Option<Call> {
+        if reads.ids.is_empty() {
+            return None;
+        }
+        let ids: Vec<u32> = reads.ids.iter().map(|id| id.0).collect();
+        let flags = if reads.titles { QUERY_TITLES } else { 0 };
+        let begin = Instant::now();
+        let result = skylight::query_windows(self.cid, &ids, flags);
+        let took = begin.elapsed();
+        let outcome = match &result {
+            Some(q) if q.complete => {
+                self.query.succeed("SLSWindowQueryWindows");
+                Outcome::Ok
+            }
+            Some(q) => {
+                self.query.fail(
+                    now,
+                    format_args!(
+                        "SLSWindowQueryWindows returned fewer windows than it counted \
+                         ({} for {} ids)",
+                        q.records.len(),
+                        ids.len()
+                    ),
+                );
+                Outcome::Incomplete
+            }
+            None => {
+                self.query.fail(
+                    now,
+                    format_args!("SLSWindowQueryWindows failed for {} windows", ids.len()),
+                );
+                Outcome::Failed
+            }
+        };
+        apply_read(&mut self.world, reads, result, changes);
+        Some(Call {
+            windows: ids.len(),
+            took,
+            outcome,
+        })
+    }
+}
+
+/// Applies one batched read. Only a complete read reports windows as missing: after
+/// a failed read (`None`) every id goes back for a retry, and after an incomplete one
+/// the records apply and the ids it left out go back.
+fn apply_read(world: &mut World, reads: Reads, result: Option<Query>, changes: &mut Vec<Change>) {
+    let Some(Query { records, complete }) = result else {
+        world.retry_reads(reads);
+        return;
+    };
+    let Reads { ids, titles } = reads;
+    let mut found: Vec<u32> = records.iter().map(|r| r.id).collect();
+    found.sort_unstable();
+    let missing: Vec<WindowId> = ids
+        .into_iter()
+        .filter(|id| found.binary_search(&id.0).is_err())
+        .collect();
+    changes.extend(world.apply(Event::ServerWindows {
+        windows: records.into_iter().map(server_window).collect(),
+        titles,
+    }));
+    if missing.is_empty() {
+        return;
+    }
+    if complete {
+        changes.extend(world.apply(Event::ServerWindowsMissing(missing)));
+    } else {
+        world.retry_reads(Reads {
+            ids: missing,
+            titles,
+        });
+    }
+}
+
+fn server_window(r: WindowRecord) -> ServerWindow {
+    ServerWindow {
+        id: WindowId(r.id),
+        pid: Pid(r.pid),
+        bounds: Rect::new(
+            r.bounds.origin.x,
+            r.bounds.origin.y,
+            r.bounds.size.width,
+            r.bounds.size.height,
+        ),
+        level: r.level,
+        alpha: r.alpha,
+        parent: (r.parent != 0).then_some(WindowId(r.parent)),
+        tags: WindowTags(r.tags),
+        on_screen: r.attributes & ATTRIBUTE_ON_SCREEN != 0,
+        title: r.title,
+    }
+}
+
+fn drain_or_abort(info: *mut c_void) {
+    // SAFETY: `info` is the leaked core, only ever touched on this thread, and run
+    // loop callbacks never overlap.
+    let core = unsafe { &mut *info.cast::<Core>() };
+    if catch_unwind(AssertUnwindSafe(|| core.drain())).is_err() {
+        // The world may be half-updated; continuing would act on a wrong model.
+        std::process::abort();
+    }
+}
+
+unsafe extern "C-unwind" fn perform(info: *mut c_void) {
+    drain_or_abort(info);
+}
+
+unsafe extern "C-unwind" fn fire(_timer: *mut CFRunLoopTimer, info: *mut c_void) {
+    drain_or_abort(info);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meguri_core::{ActivationPolicy, AppInfo};
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+    const STANDARD: u64 = WindowTags::DOCUMENT | WindowTags::TILE_CAPABLE;
+
+    fn record(id: u32) -> WindowRecord {
+        WindowRecord {
+            id,
+            pid: 1,
+            bounds: CGRect::new(CGPoint::new(10.0, 40.0), CGSize::new(300.0, 200.0)),
+            level: 0,
+            alpha: 1.0,
+            parent: 0,
+            tags: STANDARD,
+            attributes: ATTRIBUTE_ON_SCREEN | 1,
+            title: None,
+        }
+    }
+
+    fn complete(records: Vec<WindowRecord>) -> Option<Query> {
+        Some(Query {
+            records,
+            complete: true,
+        })
+    }
+
+    fn reads(ids: &[u32]) -> Reads {
+        Reads {
+            ids: ids.iter().copied().map(WindowId).collect(),
+            titles: false,
+        }
+    }
+
+    /// A world with app 1 and its listed and read windows `ids`.
+    fn world_with_windows(ids: &[u32]) -> World {
+        let mut w = World::new();
+        w.apply(Event::AppLaunched {
+            app: AppInfo {
+                pid: Pid(1),
+                bundle_id: None,
+                name: "App".into(),
+                policy: ActivationPolicy::Regular,
+                hidden: false,
+            },
+            initial: false,
+        });
+        w.apply(Event::WindowsListed(
+            ids.iter().copied().map(WindowId).collect(),
+        ));
+        let reads = w.take_reads();
+        let mut changes = Vec::new();
+        apply_read(
+            &mut w,
+            reads,
+            complete(ids.iter().copied().map(record).collect()),
+            &mut changes,
+        );
+        assert_eq!(w.windows().count(), ids.len());
+        w
+    }
+
+    #[test]
+    fn records_map_tags_attributes_and_titles() {
+        let s = server_window(WindowRecord {
+            parent: 7,
+            attributes: 1,
+            title: Some("t".into()),
+            ..record(10)
+        });
+        assert_eq!(s.tags, WindowTags(STANDARD));
+        assert!(!s.on_screen);
+        assert_eq!(s.parent, Some(WindowId(7)));
+        assert_eq!(s.title.as_deref(), Some("t"));
+        assert!(server_window(record(10)).on_screen);
+    }
+
+    #[test]
+    fn a_failed_read_keeps_windows_and_candidates_for_a_retry() {
+        let mut w = world_with_windows(&[10, 11]);
+        w.apply(Event::Server {
+            notice: meguri_core::ServerNotice::Moved,
+            id: WindowId(10),
+        });
+        w.apply(Event::WindowsListed(vec![WindowId(12)]));
+        let reads = w.take_reads();
+        let mut changes = Vec::new();
+        apply_read(&mut w, reads, None, &mut changes);
+        assert!(changes.is_empty());
+        assert_eq!(w.windows().count(), 2);
+        let retry = w.take_reads();
+        assert_eq!(retry.ids, vec![WindowId(10), WindowId(12)]);
+        assert!(retry.titles);
+    }
+
+    #[test]
+    fn an_empty_successful_read_needs_a_second_one_to_remove() {
+        let mut w = world_with_windows(&[10]);
+        let mut changes = Vec::new();
+        apply_read(&mut w, reads(&[10]), complete(vec![]), &mut changes);
+        assert!(changes.is_empty());
+        let again = w.take_reads();
+        assert_eq!(again.ids, vec![WindowId(10)], "re-read scheduled");
+        apply_read(&mut w, again, complete(vec![]), &mut changes);
+        assert_eq!(
+            changes,
+            vec![Change::WindowRemoved {
+                id: WindowId(10),
+                pid: Pid(1)
+            }]
+        );
+    }
+
+    fn moved(id: u32) -> WindowRecord {
+        WindowRecord {
+            bounds: CGRect::new(CGPoint::new(60.0, 40.0), CGSize::new(300.0, 200.0)),
+            ..record(id)
+        }
+    }
+
+    #[test]
+    fn a_partial_read_updates_present_windows_and_strikes_absent_ones() {
+        let mut w = world_with_windows(&[10, 11]);
+        let mut changes = Vec::new();
+        apply_read(
+            &mut w,
+            reads(&[10, 11]),
+            complete(vec![moved(11)]),
+            &mut changes,
+        );
+        assert!(changes.contains(&Change::WindowFrame(WindowId(11))));
+        assert!(w.window(WindowId(10)).is_some());
+        assert_eq!(w.take_reads().ids, vec![WindowId(10)]);
+        assert_eq!(
+            w.window(WindowId(11)).unwrap().frame,
+            Rect::new(60.0, 40.0, 300.0, 200.0)
+        );
+        // The strike counts: a second complete absence removes 10.
+        apply_read(&mut w, reads(&[10]), complete(vec![]), &mut changes);
+        assert!(w.window(WindowId(10)).is_none());
+    }
+
+    #[test]
+    fn an_incomplete_read_applies_its_records_and_retries_the_rest_without_a_strike() {
+        let mut w = world_with_windows(&[10, 11]);
+        w.apply(Event::WindowsListed(vec![WindowId(12)]));
+        let mut changes = Vec::new();
+        let incomplete = Some(Query {
+            records: vec![moved(11)],
+            complete: false,
+        });
+        let all = Reads {
+            ids: vec![WindowId(10), WindowId(11), WindowId(12)],
+            titles: true,
+        };
+        w.take_reads();
+        apply_read(&mut w, all, incomplete, &mut changes);
+        assert_eq!(changes, vec![Change::WindowFrame(WindowId(11))]);
+        let retry = w.take_reads();
+        assert_eq!(retry.ids, vec![WindowId(10), WindowId(12)]);
+        assert!(retry.titles);
+        // 10 was not struck: one complete absence only schedules a re-read.
+        apply_read(&mut w, reads(&[10]), complete(vec![]), &mut changes);
+        assert!(w.window(WindowId(10)).is_some());
+    }
+
+    #[test]
+    fn backoff_doubles_from_one_frame_and_resets_on_success() {
+        let now = Instant::now();
+        let mut b = Backoff::default();
+        assert!(b.ready(now));
+        assert_eq!(b.wait(now), RETRY_BASE, "an owed read with no failure");
+        let mut waits = Vec::new();
+        for _ in 0..12 {
+            b.fail(now, format_args!("test"));
+            assert!(!b.ready(now));
+            waits.push(b.wait(now));
+        }
+        assert_eq!(&waits[..3], &[RETRY_BASE, RETRY_BASE * 2, RETRY_BASE * 4]);
+        assert_eq!(waits[11], RETRY_MAX);
+        assert!(b.ready(now + RETRY_MAX));
+        b.succeed("test");
+        assert!(b.ready(now));
+        assert_eq!(b.failures, 0);
+    }
+}

@@ -1,0 +1,16 @@
+Timestamp               Ty Process[PID:TID]
+2026-11-14 21:09:08.259 E  Dock[32246:b73bc] [com.apple.dock:app-state-handler] Did not find tile from bookmark: <private>
+2026-11-14 21:09:08.597 E  Dock[32246:b73bc] [com.apple.dock:app-state-handler] Did not find tile from bookmark: <private>
+2026-11-14 21:09:08.933 E  Dock[32246:b73bc] [com.apple.dock:app-state-handler] Launch notification lack value for foreground type key
+2026-11-14 21:09:22.955 E  Dock[38344:b99dd] [com.apple.uninstalld:] bootstrap_look_up failed 1102
+2026-11-14 21:09:22.993 E  Dock[38344:b99dd] IconCacheCreateImage not aligned for identier 2
+2026-11-14 21:09:22.993 E  Dock[38344:b99dd] IconCacheCreateImage not aligned for identier 1474454019
+2026-11-14 21:09:22.994 E  Dock[38344:b99dd] IconCacheCreateImage not aligned for identier -2108832021
+2026-11-14 21:09:22.994 E  Dock[38344:b99dd] IconCacheCreateImage not aligned for identier 1474454020
+2026-11-14 21:09:22.994 E  Dock[38344:b99dd] IconCacheCreateImage not aligned for identier 1474454000
+2026-11-14 21:09:22.994 E  Dock[38344:b99dd] IconCacheCreateImage not aligned for identier 1474454005
+2026-11-14 21:09:22.995 E  Dock[38344:b99dd] IconCacheCreateImage not aligned for identier 1474454008
+2026-11-14 21:09:22.995 E  Dock[38344:b99dd] IconCacheCreateImage not aligned for identier 1474454010
+2026-11-14 21:09:22.995 E  Dock[38344:b99dd] IconCacheCreateImage not aligned for identier 1474454017
+2026-11-14 21:09:23.005 E  Dock[38344:b99dd] [com.apple.siri:Utility] AFIsDeviceGreymatterEligible Missing entitlements for os_eligibility lookup
+2026-11-14 21:09:23.033 E  Dock[38344:b99dd] [com.apple.dock:app-state-handler] Launch notification lack value for foreground type key

@@ -1,0 +1,28 @@
+{
+  "time": "2026-11-14T18:49:59.541735+09:00",
+  "os": "ProductName:\t\tmacOS\nProductVersion:\t\t26.2\nBuildVersion:\t\t25C56",
+  "arch": "arm64",
+  "sip": "System Integrity Protection status: disabled.",
+  "boot_args": "boot-args\t-arm64e_preview_abi",
+  "boot_time": "kern.boottime: { sec = 1794648406, usec = 561035 } Sat Nov 14 18:26:46 2026",
+  "dock": "41984",
+  "reference_head": "b2dc8b4c892d74738a6e865d73048ed2dc3c9ed1",
+  "hardware": "Apple M5, 24 GB",
+  "display": "DELL S3422DWG 3440x1440 144Hz",
+  "planned_dock_pids": [
+    885,
+    38236,
+    41984,
+    47430,
+    56124,
+    76661,
+    82930
+  ],
+  "crashes": 0,
+  "clean_dock_pid": 82930,
+  "completed_live_tests_at": "2026-11-14T19:06:32.129354+09:00",
+  "competing_wm_after": [],
+  "fixture_processes_after": [],
+  "poc_socket_after": "absent",
+  "active_kernel_bootargs": "-arm64e_preview_abi"
+}

@@ -1,0 +1,11 @@
+{
+  "date": "2026-11-14T21:00:18+0900",
+  "os": "ProductName:\t\tmacOS\nProductVersion:\t\t26.2\nBuildVersion:\t\t25C56\n",
+  "dock_before": 9616,
+  "timebase": {
+    "numer": 125,
+    "denom": 3
+  },
+  "request_size": 1552,
+  "response_size": 144
+}

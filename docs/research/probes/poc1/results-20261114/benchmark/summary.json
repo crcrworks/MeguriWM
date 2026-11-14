@@ -1,0 +1,625 @@
+[
+  {
+    "name": "idle",
+    "mode": -1,
+    "utc": "2026-11-14T09:58:51.326324+00:00",
+    "returncode": 0,
+    "wall_s": 10.062518417000092,
+    "stdout": "mode=-1 samples=1440 wall_s=10.023307 client_cpu_pct=0.0284 dock_cpu_pct=0.0001 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 7.354023807298478,
+      "56124": 0.09937870009863077,
+      "68533": 0.39751480039452197
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection.",
+    "metrics": {
+      "read_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 4.2e-05,
+        "p95_ms": 0.000167,
+        "max_ms": 0.000834,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0,
+        "p95_ms": 0.0,
+        "max_ms": 0.0,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 7.0,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.016208,
+        "p95_ms": 0.019459,
+        "max_ms": 0.027375,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994808750000175,
+    "refresh_hz": 143.97474088736314,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 0,
+    "callback_deadline_miss": 0,
+    "client_cpu_pct": 1.1833333333333333,
+    "dock_cpu_pct": 0.004166666666666667
+  },
+  {
+    "name": "commit-async",
+    "mode": 0,
+    "utc": "2026-11-14T09:59:01.429630+00:00",
+    "returncode": 0,
+    "wall_s": 10.128134041000067,
+    "stdout": "mode=0 samples=1440 wall_s=10.031398 client_cpu_pct=0.1616 dock_cpu_pct=0.0399 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 51.243397638599276,
+      "56124": 1.7772276637664497,
+      "68533": 0.3949394808369892
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection.",
+    "metrics": {
+      "read_ns": {
+        "median_ms": 5.939375,
+        "p95_ms": 6.761958,
+        "max_ms": 8.244166,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.001083,
+        "p95_ms": 0.001792,
+        "max_ms": 0.023334,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.1075835,
+        "p95_ms": 0.143625,
+        "max_ms": 1.017292,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.0179375,
+        "p95_ms": 0.031,
+        "max_ms": 0.044583332999999996,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.046666667,
+        "p95_ms": 0.063208333,
+        "max_ms": 0.081333333,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.066291667,
+        "p95_ms": 0.090791667,
+        "max_ms": 0.114416667,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 6.0605415,
+        "p95_ms": 6.879042,
+        "max_ms": 8.373208,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0394588335,
+        "p95_ms": 0.056624667000000004,
+        "max_ms": 0.9558753329999999,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 6.999875,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.020479,
+        "p95_ms": 0.028416,
+        "max_ms": 0.033792,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994808625000132,
+    "refresh_hz": 143.97474268798217,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 55,
+    "callback_deadline_miss": 95,
+    "client_cpu_pct": 6.7333333333333325,
+    "dock_cpu_pct": 1.6624999999999999
+  },
+  {
+    "name": "commit-sync",
+    "mode": 1,
+    "utc": "2026-11-14T09:59:11.587802+00:00",
+    "returncode": 0,
+    "wall_s": 10.117574084000125,
+    "stdout": "mode=1 samples=1440 wall_s=10.029407 client_cpu_pct=0.1603 dock_cpu_pct=0.0155 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 53.6689917456298,
+      "56124": 0.6918654552843606,
+      "68533": 0.39535168873392096
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection.",
+    "metrics": {
+      "read_ns": {
+        "median_ms": 5.9376245,
+        "p95_ms": 6.732458,
+        "max_ms": 8.205,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.001042,
+        "p95_ms": 0.001833,
+        "max_ms": 0.009,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.135104,
+        "p95_ms": 0.242958,
+        "max_ms": 6.542833,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.0031666669999999997,
+        "p95_ms": 0.014166666999999999,
+        "max_ms": 0.046125,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.094625,
+        "p95_ms": 0.16654166699999998,
+        "max_ms": 6.503416667000001,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.0985625,
+        "p95_ms": 0.19508333300000003,
+        "max_ms": 6.514791667000001,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 6.0902495,
+        "p95_ms": 6.893042,
+        "max_ms": 8.365792,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0361251665,
+        "p95_ms": 0.0505,
+        "max_ms": 1.46075,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 6.999875,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.006042,
+        "p95_ms": 0.007667,
+        "max_ms": 0.01125,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994808624999905,
+    "refresh_hz": 143.97474268798217,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 55,
+    "callback_deadline_miss": 113,
+    "client_cpu_pct": 6.679166666666666,
+    "dock_cpu_pct": 0.6458333333333333
+  },
+  {
+    "name": "method-1-sync",
+    "mode": 2,
+    "utc": "2026-11-14T09:59:21.736758+00:00",
+    "returncode": 0,
+    "wall_s": 10.101095084000008,
+    "stdout": "mode=2 samples=1440 wall_s=10.031489 client_cpu_pct=0.1607 dock_cpu_pct=0.0134 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 53.558549394999645,
+      "56124": 0.5939950025323407,
+      "68533": 0.2969975012661707
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection.",
+    "metrics": {
+      "read_ns": {
+        "median_ms": 5.96025,
+        "p95_ms": 6.70625,
+        "max_ms": 8.40175,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.001125,
+        "p95_ms": 0.001834,
+        "max_ms": 0.009209,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.13425,
+        "p95_ms": 0.247334,
+        "max_ms": 7.577334,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.003083333,
+        "p95_ms": 0.016583333,
+        "max_ms": 0.04675,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.09422916649999999,
+        "p95_ms": 0.172,
+        "max_ms": 7.5384583329999995,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.097833333,
+        "p95_ms": 0.198416667,
+        "max_ms": 7.543833332999999,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 6.1039165,
+        "p95_ms": 6.920208,
+        "max_ms": 8.56875,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.036375,
+        "p95_ms": 0.04975,
+        "max_ms": 2.518625,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 6.999875,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.003875,
+        "p95_ms": 0.006833,
+        "max_ms": 0.010709,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994808624999905,
+    "refresh_hz": 143.97474268798217,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 66,
+    "callback_deadline_miss": 99,
+    "client_cpu_pct": 6.695833333333334,
+    "dock_cpu_pct": 0.5583333333333333
+  },
+  {
+    "name": "method-2-async",
+    "mode": 3,
+    "utc": "2026-11-14T09:59:31.871718+00:00",
+    "returncode": 0,
+    "wall_s": 10.132694334000007,
+    "stdout": "mode=3 samples=1440 wall_s=10.029783 client_cpu_pct=0.1588 dock_cpu_pct=0.0394 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 52.799382115457405,
+      "56124": 1.7764278094920367,
+      "68533": 0.394761735442674
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection.",
+    "metrics": {
+      "read_ns": {
+        "median_ms": 5.9094795,
+        "p95_ms": 6.771333,
+        "max_ms": 13.357208,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.001083,
+        "p95_ms": 0.00175,
+        "max_ms": 0.011959,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.1089165,
+        "p95_ms": 0.144917,
+        "max_ms": 0.561542,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.01875,
+        "p95_ms": 0.0315,
+        "max_ms": 0.046833333,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.047604166499999996,
+        "p95_ms": 0.064291667,
+        "max_ms": 0.093041667,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.0675625,
+        "p95_ms": 0.093083333,
+        "max_ms": 0.13654166699999998,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 6.034708,
+        "p95_ms": 6.898709,
+        "max_ms": 13.584333,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.040375333,
+        "p95_ms": 0.056875333,
+        "max_ms": 0.512333667,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 6.999958,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.006042,
+        "p95_ms": 0.007834,
+        "max_ms": 0.0435,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994808707999937,
+    "refresh_hz": 143.97474149237112,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 49,
+    "callback_deadline_miss": 101,
+    "client_cpu_pct": 6.616666666666666,
+    "dock_cpu_pct": 1.6416666666666664
+  },
+  {
+    "name": "method-3",
+    "mode": 4,
+    "utc": "2026-11-14T09:59:42.025760+00:00",
+    "returncode": 0,
+    "wall_s": 10.079133958000057,
+    "stdout": "mode=4 samples=1440 wall_s=10.030409 client_cpu_pct=0.1046 dock_cpu_pct=0.0241 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 10.516776584347847,
+      "56124": 1.0913636078096798,
+      "68533": 0.3968594937489749
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection.",
+    "metrics": {
+      "read_ns": {
+        "median_ms": 0.3937915,
+        "p95_ms": 1.045416,
+        "max_ms": 6.572542,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.0005,
+        "p95_ms": 0.001208,
+        "max_ms": 0.007167,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.053229,
+        "p95_ms": 0.107042,
+        "max_ms": 0.166375,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.008416667,
+        "p95_ms": 0.016791667,
+        "max_ms": 0.035208333,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.021916667,
+        "p95_ms": 0.049416667000000004,
+        "max_ms": 0.075875,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.0311041665,
+        "p95_ms": 0.067208333,
+        "max_ms": 0.100541667,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 0.443875,
+        "p95_ms": 1.139917,
+        "max_ms": 6.689959,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.022104,
+        "p95_ms": 0.040959,
+        "max_ms": 0.087291667,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 7.000333,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.005708,
+        "p95_ms": 0.009041,
+        "max_ms": 0.059333,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994809082999836,
+    "refresh_hz": 143.97473609051428,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 0,
+    "callback_deadline_miss": 0,
+    "client_cpu_pct": 4.358333333333333,
+    "dock_cpu_pct": 1.0041666666666667
+  },
+  {
+    "name": "method-4",
+    "mode": 5,
+    "utc": "2026-11-14T09:59:52.143417+00:00",
+    "returncode": 0,
+    "wall_s": 10.567717540999865,
+    "stdout": "mode=5 samples=1440 wall_s=10.029814 client_cpu_pct=0.0791 dock_cpu_pct=0.0204 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 16.46523947341782,
+      "56124": 0.8516503175905722,
+      "68533": 0.37851125226247706
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection.",
+    "metrics": {
+      "read_ns": {
+        "median_ms": 0.393125,
+        "p95_ms": 3.868375,
+        "max_ms": 8.423334,
+        "n": 1440
+      },
+      "calc_ns": {
+        "median_ms": 0.000459,
+        "p95_ms": 0.001292,
+        "max_ms": 0.009125,
+        "n": 1440
+      },
+      "rtt_ns": {
+        "median_ms": 0.049917,
+        "p95_ms": 0.088334,
+        "max_ms": 1.1845,
+        "n": 1440
+      },
+      "build_ns": {
+        "median_ms": 0.007333333,
+        "p95_ms": 0.015708333,
+        "max_ms": 0.0305,
+        "n": 1440
+      },
+      "commit_ns": {
+        "median_ms": 0.019541667000000002,
+        "p95_ms": 0.037625,
+        "max_ms": 0.065208333,
+        "n": 1440
+      },
+      "service_ns": {
+        "median_ms": 0.0277291665,
+        "p95_ms": 0.053958333,
+        "max_ms": 0.090208333,
+        "n": 1440
+      },
+      "total_ns": {
+        "median_ms": 0.444,
+        "p95_ms": 3.936875,
+        "max_ms": 9.609,
+        "n": 1440
+      },
+      "ipc_overhead_ns": {
+        "median_ms": 0.0217495,
+        "p95_ms": 0.036500332999999996,
+        "max_ms": 1.1360833330000002,
+        "n": 1440
+      },
+      "interval_ns": {
+        "median_ms": 6.945625,
+        "p95_ms": 6.945625,
+        "max_ms": 7.00025,
+        "n": 1439
+      },
+      "ping_ns": {
+        "median_ms": 0.008458,
+        "p95_ms": 0.010583,
+        "max_ms": 0.020459,
+        "n": 1000
+      }
+    },
+    "callback_count": 1440,
+    "callback_span_s": 9.994809000000032,
+    "refresh_hz": 143.97473728612522,
+    "missing_displaylink_slots": 0,
+    "callback_over_budget": 2,
+    "callback_deadline_miss": 3,
+    "client_cpu_pct": 3.2958333333333334,
+    "dock_cpu_pct": 0.85
+  }
+]

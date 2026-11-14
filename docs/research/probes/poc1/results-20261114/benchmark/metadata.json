@@ -1,0 +1,135 @@
+[
+  {
+    "name": "idle",
+    "mode": -1,
+    "utc": "2026-11-14T09:58:51.326324+00:00",
+    "returncode": 0,
+    "wall_s": 10.062518417000092,
+    "stdout": "mode=-1 samples=1440 wall_s=10.023307 client_cpu_pct=0.0284 dock_cpu_pct=0.0001 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 7.354023807298478,
+      "56124": 0.09937870009863077,
+      "68533": 0.39751480039452197
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection."
+  },
+  {
+    "name": "commit-async",
+    "mode": 0,
+    "utc": "2026-11-14T09:59:01.429630+00:00",
+    "returncode": 0,
+    "wall_s": 10.128134041000067,
+    "stdout": "mode=0 samples=1440 wall_s=10.031398 client_cpu_pct=0.1616 dock_cpu_pct=0.0399 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 51.243397638599276,
+      "56124": 1.7772276637664497,
+      "68533": 0.3949394808369892
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection."
+  },
+  {
+    "name": "commit-sync",
+    "mode": 1,
+    "utc": "2026-11-14T09:59:11.587802+00:00",
+    "returncode": 0,
+    "wall_s": 10.117574084000125,
+    "stdout": "mode=1 samples=1440 wall_s=10.029407 client_cpu_pct=0.1603 dock_cpu_pct=0.0155 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 53.6689917456298,
+      "56124": 0.6918654552843606,
+      "68533": 0.39535168873392096
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection."
+  },
+  {
+    "name": "method-1-sync",
+    "mode": 2,
+    "utc": "2026-11-14T09:59:21.736758+00:00",
+    "returncode": 0,
+    "wall_s": 10.101095084000008,
+    "stdout": "mode=2 samples=1440 wall_s=10.031489 client_cpu_pct=0.1607 dock_cpu_pct=0.0134 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 53.558549394999645,
+      "56124": 0.5939950025323407,
+      "68533": 0.2969975012661707
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection."
+  },
+  {
+    "name": "method-2-async",
+    "mode": 3,
+    "utc": "2026-11-14T09:59:31.871718+00:00",
+    "returncode": 0,
+    "wall_s": 10.132694334000007,
+    "stdout": "mode=3 samples=1440 wall_s=10.029783 client_cpu_pct=0.1588 dock_cpu_pct=0.0394 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 52.799382115457405,
+      "56124": 1.7764278094920367,
+      "68533": 0.394761735442674
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection."
+  },
+  {
+    "name": "method-3",
+    "mode": 4,
+    "utc": "2026-11-14T09:59:42.025760+00:00",
+    "returncode": 0,
+    "wall_s": 10.079133958000057,
+    "stdout": "mode=4 samples=1440 wall_s=10.030409 client_cpu_pct=0.1046 dock_cpu_pct=0.0241 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 10.516776584347847,
+      "56124": 1.0913636078096798,
+      "68533": 0.3968594937489749
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection."
+  },
+  {
+    "name": "method-4",
+    "mode": 5,
+    "utc": "2026-11-14T09:59:52.143417+00:00",
+    "returncode": 0,
+    "wall_s": 10.567717540999865,
+    "stdout": "mode=5 samples=1440 wall_s=10.029814 client_cpu_pct=0.0791 dock_cpu_pct=0.0204 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "screenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 16.46523947341782,
+      "56124": 0.8516503175905722,
+      "68533": 0.37851125226247706
+    },
+    "dock_pid": 56124,
+    "windowserver_pid": 407,
+    "fixture_pid": 68533,
+    "cpu_counter_correction": 41.666666666666664,
+    "cpu_counter_note": "Original client reported Mach-tick deltas as ns. Convert with observed timebase 125/3; stdout preserved. Corrected source now converts at collection."
+  }
+]

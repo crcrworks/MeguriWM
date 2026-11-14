@@ -1,0 +1,62 @@
+{
+  "thread-ui-batch-commit": {
+    "dl": "0x21",
+    "total_med": 0.0745415,
+    "total_p95": 0.113708,
+    "total_p99": 0.135333,
+    "total_max": 2.47975,
+    "iv_max": 6.999875,
+    "wake_med": 0.04175000003669993,
+    "wake_p99": 0.08137500026350608,
+    "wake_max": 6.992916999479348,
+    "over": 0,
+    "deadline": 2,
+    "gaps": 0,
+    "N": 1440
+  },
+  "thread-default-batch-commit": {
+    "dl": "0x15",
+    "total_med": 0.0756665,
+    "total_p95": 0.1085,
+    "total_p99": 0.131625,
+    "total_max": 2.695417,
+    "iv_max": 6.999917,
+    "wake_med": 0.04179200004728045,
+    "wake_p99": 0.8393749994866084,
+    "wake_max": 2.3468750005122274,
+    "over": 0,
+    "deadline": 0,
+    "gaps": 0,
+    "N": 1440
+  },
+  "thread-utility-batch-commit": {
+    "dl": "0x11",
+    "total_med": 0.1730205,
+    "total_p95": 18.505,
+    "total_p99": 50.157625,
+    "total_max": 83.354833,
+    "iv_max": 84.025125,
+    "wake_med": 0.10131199996976648,
+    "wake_p99": 24.373833000026934,
+    "wake_max": 53.58116700062965,
+    "over": 52,
+    "deadline": 96,
+    "gaps": 744,
+    "N": 694
+  },
+  "batch-commit": {
+    "dl": "main",
+    "total_med": 0.074292,
+    "total_p95": 0.103709,
+    "total_p99": 0.115917,
+    "total_max": 0.143834,
+    "iv_max": 6.999875,
+    "wake_med": 0.042021000353997806,
+    "wake_p99": 0.5440830000225105,
+    "wake_max": 2.3929999997562845,
+    "over": 0,
+    "deadline": 0,
+    "gaps": 0,
+    "N": 1440
+  }
+}

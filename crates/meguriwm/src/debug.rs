@@ -1,0 +1,477 @@
+//! `meguriwm debug …`: runs the observation pipeline read-only and prints what the
+//! core sees. Nothing here moves, resizes or focuses a window.
+
+use crate::{
+    core::{self, Action, BatchStats, Call, Outcome, Output},
+    observe::{server, workspace},
+    place::Placed,
+};
+use meguri_core::{
+    App, Change, Command, Direction, Display, Effect, FloatReason, IgnoreReason, Manage,
+    Observation, Pid, Rect, Window, WindowId, World,
+};
+use meguri_dock::MoveStatus;
+use meguri_dock::{Error, Result};
+use meguri_sys::{ax, skylight};
+use objc2::MainThreadMarker;
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    io::Write as _,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Print one snapshot after the initial sync and exit.
+    Windows,
+    /// Print the snapshot, then every change with batch timings.
+    Watch,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Print title lengths instead of titles.
+    pub redact: bool,
+}
+
+pub fn run(mode: Mode, options: Options) -> Result<()> {
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| Error::Precondition("debug commands must run on the main thread".into()))?;
+    if !ax::is_trusted() {
+        return Err(Error::Precondition(
+            "Accessibility access is not granted. Allow the app that runs meguriwm \
+             (for example the terminal) in System Settings > Privacy & Security > \
+             Accessibility"
+                .into(),
+        ));
+    }
+    let cid = skylight::main_connection();
+    let inbox = core::spawn(cid, None, Box::new(Printer::new(mode, options)))
+        .map_err(|e| Error::Precondition(format!("core thread: {e}")))?;
+    server::register(cid, inbox.clone()).map_err(Error::Precondition)?;
+    workspace::run(mtm, cid, inbox)
+}
+
+pub struct Printer {
+    mode: Mode,
+    options: Options,
+    started: Instant,
+    /// [`uptime`] at `started`, printed so batch times can be matched with other
+    /// processes' clocks (the E2E fixture prints the same clock).
+    started_uptime: Duration,
+    /// Names of apps seen so far, so removals can still be labelled.
+    names: HashMap<Pid, String>,
+    synced: bool,
+}
+
+impl Output for Printer {
+    fn batch(&mut self, world: &World, changes: &[Change], actions: &[Action], stats: &BatchStats) {
+        for change in changes {
+            if let Change::AppAdded(pid) = change
+                && let Some(app) = world.app(*pid)
+            {
+                self.names.insert(*pid, app.info.name.clone());
+            }
+        }
+        if !self.synced {
+            if changes.contains(&Change::Synced) {
+                self.synced = true;
+                self.snapshot(world);
+                if self.mode == Mode::Windows {
+                    exit(0);
+                }
+            }
+            return;
+        }
+        if changes.is_empty() && actions.is_empty() && !stats.failed() {
+            return;
+        }
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "[{:>10.3}s] batch inputs={} queued={} processing={}",
+            self.started.elapsed().as_secs_f64(),
+            stats.inputs,
+            ms(stats.queue_delay),
+            ms(stats.processing),
+        );
+        if let Some(call) = stats.listing {
+            let _ = write!(out, " listing={}", call_label(call));
+        }
+        if let Some(call) = stats.query {
+            let _ = write!(out, " query={}", call_label(call));
+        }
+        if let Some(layout) = stats.layout {
+            let _ = write!(out, " layout={}", ms(layout));
+        }
+        if stats.stale > 0 {
+            let _ = write!(out, " stale={}", stats.stale);
+        }
+        out.push('\n');
+        for change in changes {
+            out.push_str("    ");
+            self.change(&mut out, world, change);
+            out.push('\n');
+        }
+        for action in actions {
+            out.push_str("    ");
+            action_line(&mut out, action);
+            out.push('\n');
+        }
+        print!("{out}");
+        let _ = std::io::stdout().flush();
+    }
+}
+
+impl Printer {
+    pub fn new(mode: Mode, options: Options) -> Self {
+        Self {
+            mode,
+            options,
+            started: Instant::now(),
+            started_uptime: uptime(),
+            names: HashMap::new(),
+            synced: false,
+        }
+    }
+
+    fn snapshot(&self, world: &World) {
+        let mut out = String::new();
+        let _ = writeln!(out, "synced after {}", ms(self.started.elapsed()));
+        let _ = writeln!(
+            out,
+            "started at uptime {:.6}s",
+            self.started_uptime.as_secs_f64()
+        );
+        if !skylight::titles_available() {
+            let _ = writeln!(
+                out,
+                "titles: unavailable (WindowServer gives them only with Screen Recording \
+                 access, in System Settings > Privacy & Security)"
+            );
+        }
+        let _ = writeln!(out, "\ndisplays:");
+        for d in world.displays() {
+            display_line(&mut out, d);
+        }
+        // The sync does not wait for AX, so observers may still be starting.
+        let apps: Vec<&App> = world.apps().collect();
+        let ready = apps
+            .iter()
+            .filter(|a| a.observation == Observation::Ready)
+            .count();
+        let _ = writeln!(
+            out,
+            "\napps: {} total, {ready} with focus/title observers so far",
+            apps.len()
+        );
+        for app in &apps {
+            if let Observation::Failed(reason) = &app.observation {
+                let _ = writeln!(out, "  ! {}: {reason}", self.app_label(world, app.info.pid));
+            }
+        }
+        let mut windows: Vec<&Window> = world.windows().collect();
+        windows.sort_by_key(|w| (w.pid, w.id));
+        let _ = writeln!(out, "\nwindows: {}", windows.len());
+        let _ = writeln!(
+            out,
+            "  {:>6} {:>6}  {:<20} {:<22} {:<24} title",
+            "wid", "pid", "app", "manage", "frame"
+        );
+        for w in windows {
+            let app = world
+                .app(w.pid)
+                .map_or_else(|| "?".to_owned(), |a| a.info.name.clone());
+            let _ = writeln!(
+                out,
+                "  {:>6} {:>6}  {:<20} {:<22} {:<24} {}",
+                w.id.0,
+                w.pid.0,
+                truncate(&app, 20),
+                manage_label(world.manage(w.id)),
+                w.frame.to_string(),
+                self.title(w.title.as_deref()),
+            );
+        }
+        let focus = world.focused_window();
+        let _ = writeln!(
+            out,
+            "\nfocus: {}",
+            focus.map_or_else(|| "-".to_owned(), |id| self.window_label(world, id))
+        );
+        print!("{out}");
+        let _ = std::io::stdout().flush();
+    }
+
+    fn change(&self, out: &mut String, world: &World, change: &Change) {
+        let _ = match change {
+            Change::AppAdded(pid) => write!(out, "app+ {}", self.app_label(world, *pid)),
+            Change::AppRemoved(pid) => write!(out, "app- {}", self.app_label(world, *pid)),
+            Change::AppObservationFailed(pid) => {
+                let reason = match world.app(*pid).map(|a| &a.observation) {
+                    Some(Observation::Failed(reason)) => reason.as_str(),
+                    _ => "?",
+                };
+                write!(out, "app! {}: {reason}", self.app_label(world, *pid))
+            }
+            Change::AppHiddenChanged(pid) => {
+                let hidden = world.app(*pid).is_some_and(|a| a.info.hidden);
+                let _ = write!(out, "hidden {} {hidden}", self.app_label(world, *pid));
+                // How each window of the app is managed now (no `state` line follows
+                // when its tags changed before the app's visibility did).
+                for w in world.windows().filter(|w| w.pid == *pid) {
+                    let _ = write!(
+                        out,
+                        "\n      manage {} {}",
+                        w.id,
+                        manage_label(world.manage(w.id))
+                    );
+                }
+                Ok(())
+            }
+            Change::WindowAdded(id) => match world.window(*id) {
+                Some(w) => write!(
+                    out,
+                    "win+ {} {} {} {}",
+                    self.window_label(world, *id),
+                    manage_label(world.manage(*id)),
+                    w.frame,
+                    self.title(w.title.as_deref())
+                ),
+                None => write!(out, "win+ {id} (gone)"),
+            },
+            Change::WindowSkipped { id, pid, reason } => write!(
+                out,
+                "skip {id} ({}) {}",
+                self.app_label(world, *pid),
+                ignore_label(reason)
+            ),
+            Change::WindowRemoved { id, pid } => {
+                write!(out, "win- {id} {}", self.app_label(world, *pid))
+            }
+            Change::WindowFrame(id) => {
+                write!(
+                    out,
+                    "frame {id} {}",
+                    frame(world.window(*id).map(|w| w.frame))
+                )
+            }
+            Change::WindowTitle(id) => write!(
+                out,
+                "title {id} {}",
+                self.title(world.window(*id).and_then(|w| w.title.as_deref()))
+            ),
+            Change::WindowMinimized(id) => write!(
+                out,
+                "minimized {id} {} {}",
+                world.window(*id).is_some_and(|w| w.minimized()),
+                manage_label(world.manage(*id))
+            ),
+            Change::WindowState(id) => match world.window(*id) {
+                Some(w) => write!(
+                    out,
+                    "state {id} {} level={} parent={} on-screen={} tags={:#x}",
+                    manage_label(world.manage(*id)),
+                    w.level,
+                    w.parent.map_or_else(|| "-".to_owned(), |p| p.to_string()),
+                    w.on_screen,
+                    w.tags.0
+                ),
+                None => write!(out, "state {id} (gone)"),
+            },
+            Change::Focus(id) => write!(
+                out,
+                "focus {}",
+                id.map_or_else(|| "-".to_owned(), |id| self.window_label(world, id))
+            ),
+            Change::Displays => {
+                out.push_str("displays");
+                for d in world.displays() {
+                    out.push_str("\n  ");
+                    display_line(out, d);
+                    out.pop();
+                }
+                Ok(())
+            }
+            Change::ActiveSpace => write!(out, "active-space"),
+            Change::Synced => write!(out, "synced"),
+        };
+    }
+
+    fn app_label(&self, world: &World, pid: Pid) -> String {
+        let name = world
+            .app(pid)
+            .map(|a| a.info.name.as_str())
+            .or_else(|| self.names.get(&pid).map(String::as_str))
+            .unwrap_or("?");
+        format!("{pid} {name}")
+    }
+
+    fn window_label(&self, world: &World, id: WindowId) -> String {
+        match world.window(id) {
+            Some(w) => format!("{id} ({})", self.app_label(world, w.pid)),
+            None => id.to_string(),
+        }
+    }
+
+    fn title(&self, title: Option<&str>) -> String {
+        match title {
+            None => "-".to_owned(),
+            Some(t) if self.options.redact => format!("<{} chars>", t.chars().count()),
+            Some(t) => format!("{t:?}"),
+        }
+    }
+}
+
+/// Tiling actions, one line each: `command …`, `place …`, `gave-up …`, `move! …`,
+/// `focus! …`.
+fn action_line(out: &mut String, action: &Action) {
+    let _ = match action {
+        Action::Command {
+            command,
+            subject,
+            effect,
+        } => write!(
+            out,
+            "command {} {} -> {}",
+            command_label(*command),
+            subject.map_or_else(|| "focused".to_owned(), |id| id.to_string()),
+            match effect {
+                Effect::None => "none".to_owned(),
+                Effect::Relayout => "relayout".to_owned(),
+                Effect::Focus(id) => format!("focus {id}"),
+            }
+        ),
+        Action::FocusFailed { id, reason } => write!(out, "focus! {id}: {reason}"),
+        Action::Placed(Placed::Sent {
+            id,
+            frame,
+            moved,
+            resized,
+            attempt,
+        }) => write!(
+            out,
+            "place {id} {frame} {} attempt={attempt}",
+            match (moved, resized) {
+                (true, true) => "move+size",
+                (true, false) => "move",
+                (false, true) => "size",
+                (false, false) => "-",
+            }
+        ),
+        Action::Placed(Placed::GaveUp { id, target, frame }) => {
+            write!(out, "gave-up {id} target {target} frame {frame}")
+        }
+        Action::Placed(Placed::MoveFailed { id, status }) => write!(
+            out,
+            "move! {id} {}",
+            match status {
+                MoveStatus::Refused => "refused".to_owned(),
+                MoveStatus::Failed(e) => format!("failed({e})"),
+                MoveStatus::Moved => "moved".to_owned(),
+            }
+        ),
+    };
+}
+
+pub fn command_label(command: Command) -> String {
+    match command {
+        Command::Focus(d) => format!("focus-{}", direction_label(d)),
+        Command::Swap(d) => format!("swap-{}", direction_label(d)),
+        Command::ToggleFloat => "toggle-float".to_owned(),
+    }
+}
+
+fn direction_label(d: Direction) -> &'static str {
+    match d {
+        Direction::Left => "left",
+        Direction::Right => "right",
+        Direction::Up => "up",
+        Direction::Down => "down",
+    }
+}
+
+fn display_line(out: &mut String, d: &Display) {
+    let _ = writeln!(
+        out,
+        "  {} bounds {} visible {} space {}",
+        d.id.0,
+        d.bounds,
+        d.visible,
+        d.current_space
+            .map_or_else(|| "?".to_owned(), |s| s.0.to_string())
+    );
+}
+
+fn manage_label(manage: Option<Manage>) -> String {
+    match manage {
+        None => "?".to_owned(),
+        Some(Manage::Tile) => "tile".to_owned(),
+        Some(Manage::Float(reason)) => format!(
+            "float:{}",
+            match reason {
+                FloatReason::Floating => "floating",
+                FloatReason::NotTileCapable => "not-tileable",
+            }
+        ),
+        Some(Manage::Ignore(reason)) => format!("ignore:{}", ignore_label(&reason)),
+    }
+}
+
+fn ignore_label(reason: &IgnoreReason) -> String {
+    match reason {
+        IgnoreReason::UnknownApp => "unknown-app".to_owned(),
+        IgnoreReason::NonRegularApp => "non-regular".to_owned(),
+        IgnoreReason::NotAWindow => "not-window".to_owned(),
+        IgnoreReason::Minimized => "minimized".to_owned(),
+        IgnoreReason::AppHidden => "hidden".to_owned(),
+        IgnoreReason::NativeFullscreen => "fullscreen".to_owned(),
+        IgnoreReason::OffScreen => "off-screen".to_owned(),
+        IgnoreReason::Level(level) => format!("level{level}"),
+        IgnoreReason::ChildWindow => "child".to_owned(),
+    }
+}
+
+/// `N/time`, with `,failed` or `,incomplete` (fewer windows than it counted) appended
+/// when the call did not succeed.
+fn call_label(call: Call) -> String {
+    let label = format!("{}/{}", call.windows, ms(call.took));
+    match call.outcome {
+        Outcome::Ok => label,
+        Outcome::Failed => format!("{label},failed"),
+        Outcome::Incomplete => format!("{label},incomplete"),
+    }
+}
+
+fn frame(rect: Option<Rect>) -> String {
+    rect.map_or_else(|| "?".to_owned(), |r| r.to_string())
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        let mut t: String = s.chars().take(max - 1).collect();
+        t.push('…');
+        t
+    }
+}
+
+/// Time since boot, not counting sleep (`CLOCK_UPTIME_RAW`, the clock of [`Instant`]).
+fn uptime() -> Duration {
+    const CLOCK_UPTIME_RAW: u32 = 8;
+    unsafe extern "C" {
+        safe fn clock_gettime_nsec_np(clock: u32) -> u64;
+    }
+    Duration::from_nanos(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.3}ms", d.as_secs_f64() * 1e3)
+}
+
+fn exit(code: i32) -> ! {
+    let _ = std::io::stdout().flush();
+    std::process::exit(code)
+}

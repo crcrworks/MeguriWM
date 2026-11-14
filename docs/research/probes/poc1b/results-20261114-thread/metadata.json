@@ -1,0 +1,102 @@
+[
+  {
+    "name": "thread-ui-batch-commit",
+    "mode": 0,
+    "read_mode": 1,
+    "send": 1,
+    "dl_qos": "0x21",
+    "utc": "2026-11-14T10:57:38.444067+00:00",
+    "returncode": 0,
+    "wall_s": 10.170153875000324,
+    "stdout": "mode=0 read_mode=1 send=true samples=1440 wall_s=10.078250 client_cpu_pct=2.7312 dock_cpu_pct=1.5172 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\ndisplaylink on thread qos=0x21 screenMaximumFPS=144\n",
+    "cpu_ps_pct": {
+      "407": 31.562944272560816,
+      "6577": 1.5732308671681219,
+      "32135": 0.39330771679203097
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135
+  },
+  {
+    "name": "thread-userinit-batch-commit",
+    "mode": 0,
+    "read_mode": 1,
+    "send": 1,
+    "dl_qos": "0x19",
+    "utc": "2026-11-14T10:57:49.664685+00:00",
+    "returncode": 0,
+    "wall_s": 10.15554258300017,
+    "stdout": "mode=0 read_mode=1 send=true samples=1440 wall_s=10.074488 client_cpu_pct=2.7322 dock_cpu_pct=1.5131 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\ndisplaylink on thread qos=0x19 screenMaximumFPS=144\n",
+    "cpu_ps_pct": {
+      "407": 31.214481886044,
+      "6577": 1.6739627509865498,
+      "32135": 0.39387358846742343
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135
+  },
+  {
+    "name": "thread-default-batch-commit",
+    "mode": 0,
+    "read_mode": 1,
+    "send": 1,
+    "dl_qos": "0x15",
+    "utc": "2026-11-14T10:58:00.872334+00:00",
+    "returncode": 0,
+    "wall_s": 10.157448541999656,
+    "stdout": "mode=0 read_mode=1 send=true samples=1440 wall_s=10.075340 client_cpu_pct=2.7559 dock_cpu_pct=1.5246 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\ndisplaylink on thread qos=0x15 screenMaximumFPS=144\n",
+    "cpu_ps_pct": {
+      "407": 31.110174833116815,
+      "6577": 1.6736486460854145,
+      "32135": 0.49224960178982846
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135
+  },
+  {
+    "name": "thread-utility-batch-commit",
+    "mode": 0,
+    "read_mode": 1,
+    "send": 1,
+    "dl_qos": "0x11",
+    "utc": "2026-11-14T10:58:12.078720+00:00",
+    "returncode": 0,
+    "wall_s": 10.147850375000417,
+    "stdout": "mode=0 read_mode=1 send=true samples=1440 wall_s=10.067853 client_cpu_pct=2.7901 dock_cpu_pct=1.5416 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\ndisplaylink on thread qos=0x11 screenMaximumFPS=144\n",
+    "cpu_ps_pct": {
+      "407": 34.7856922358281,
+      "6577": 1.675231637419496,
+      "32135": 0.39417214998105615
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135
+  },
+  {
+    "name": "batch-commit",
+    "mode": 0,
+    "read_mode": 1,
+    "send": 1,
+    "dl_qos": "main",
+    "utc": "2026-11-14T10:58:23.274328+00:00",
+    "returncode": 0,
+    "wall_s": 10.12836412500019,
+    "stdout": "mode=0 read_mode=1 send=true samples=1440 wall_s=10.037693 client_cpu_pct=2.6259 dock_cpu_pct=1.5401 displaylink_result=0 error=None restore=Ok(())\n",
+    "stderr": "crosscheck ok: batch == getter for 20 windows (w0=Rect { x: 160.0, y: 148.0, w: 340.0, h: 272.0 })\nscreenMaximumFPS=144 AX=1 displayID=3\n",
+    "cpu_ps_pct": {
+      "407": 31.693173353401495,
+      "6577": 1.5797220363066002,
+      "32135": 0.39493050907665006
+    },
+    "dock_pid": 6577,
+    "windowserver_pid": 407,
+    "fixture_pid": 32135
+  }
+]

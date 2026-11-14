@@ -1,0 +1,8 @@
+[package]
+name = "meguri-core"
+description = "Platform-independent window-management model for MeguriWM"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

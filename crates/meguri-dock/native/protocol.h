@@ -1,0 +1,63 @@
+#pragma once
+#include <arpa/inet.h>
+#include <stdint.h>
+#include <string.h>
+#define MG_MAGIC 0x4d475244u
+#define MG_PROTOCOL_VERSION 1u
+#define MG_HEADER_SIZE 24u
+#define MG_HELLO_SIZE 56u
+#define MG_BUILD_ID_SIZE 32u
+#define MG_RESPONSE 0x8000u
+#define MG_HELLO 1u
+#define MG_STOP 2u
+// Requests with a body. Builds older than these answer MG_BAD_REQUEST (they accept
+// only empty bodies), which the client never sees: it requires a matching build.
+#define MG_MANAGE 3u
+#define MG_MOVE 4u
+#define MG_OK 0u
+#define MG_BAD_REQUEST 1u
+#define MG_BAD_VERSION 2u
+#define MG_BAD_OPCODE 3u
+#define MG_FAILED 4u
+#define MG_CAP_SKYLIGHT 1u
+#define MG_CAP_MOVE 2u
+// MANAGE: count (4) + count pids (4 each). Replaces the client's managed set.
+#define MG_MAX_MANAGED 64u
+// MOVE: flags (4) + count (4) + count entries of wid (4), x (8), y (8) as IEEE 754
+// bits. The reply body is count (4) + one status (4) per entry.
+#define MG_MAX_MOVES 256u
+#define MG_MOVE_ENTRY 20u
+#define MG_MOVE_DIRECT 1u
+#define MG_MOVE_REASSOCIATE 2u
+#define MG_MOVE_REFUSED 1u
+static inline uint16_t mg_u16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, 2);
+    return ntohs(v);
+}
+static inline uint32_t mg_u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return ntohl(v);
+}
+static inline uint64_t mg_u64(const uint8_t *p) {
+    return (uint64_t)mg_u32(p) << 32 | mg_u32(p + 4);
+}
+static inline double mg_f64(const uint8_t *p) {
+    uint64_t bits = mg_u64(p);
+    double v;
+    memcpy(&v, &bits, 8);
+    return v;
+}
+static inline void mg_put16(uint8_t *p, uint16_t v) {
+    v = htons(v);
+    memcpy(p, &v, 2);
+}
+static inline void mg_put32(uint8_t *p, uint32_t v) {
+    v = htonl(v);
+    memcpy(p, &v, 4);
+}
+static inline void mg_put64(uint8_t *p, uint64_t v) {
+    mg_put32(p, (uint32_t)(v >> 32));
+    mg_put32(p + 4, (uint32_t)v);
+}

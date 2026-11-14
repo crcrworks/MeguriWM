@@ -1,0 +1,83 @@
+{
+  "move-1-": {
+    "rtt_ms": {
+      "N": 0
+    },
+    "build_ms": {
+      "N": 0
+    },
+    "commit_ms": {
+      "N": 0
+    },
+    "first_806_ms": {
+      "N": 0
+    },
+    "offscreen_at_readback": 0
+  },
+  "move-0-": {
+    "rtt_ms": {
+      "N": 0
+    },
+    "build_ms": {
+      "N": 0
+    },
+    "commit_ms": {
+      "N": 0
+    },
+    "first_806_ms": {
+      "N": 0
+    },
+    "offscreen_at_readback": 0
+  },
+  "batch-": {
+    "rtt_ms": {
+      "N": 0
+    },
+    "build_ms": {
+      "N": 0
+    },
+    "commit_ms": {
+      "N": 0
+    }
+  },
+  "order-alpha-": {
+    "rtt_ms": {
+      "N": 20,
+      "median": 0.7282500000000001,
+      "p95": 2.252625,
+      "maximum": 2.5155416666666666
+    },
+    "build_ms": {
+      "N": 20,
+      "median": 0.025708333333333333,
+      "p95": 0.035875,
+      "maximum": 0.03754166666666667
+    },
+    "commit_ms": {
+      "N": 20,
+      "median": 0.039749999999999994,
+      "p95": 0.08075,
+      "maximum": 0.08466666666666665
+    }
+  },
+  "cmdtab": {
+    "correct_front": 0,
+    "trials": 0,
+    "workspace_ms": {
+      "N": 0
+    },
+    "carbon_ms": {
+      "N": 0
+    }
+  },
+  "dock": {
+    "correct_front": 0,
+    "trials": 0,
+    "workspace_ms": {
+      "N": 0
+    },
+    "carbon_ms": {
+      "N": 0
+    }
+  }
+}

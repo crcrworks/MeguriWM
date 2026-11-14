@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body>
+<div id="meguri-latency">
+  <h3>20枚・144Hz：1フレームの処理時間</h3>
+  <div class="legend">棒：p95　縦線：中央値　点：最大　各方式 N=1440</div>
+  <div class="axis" aria-hidden="true"><span>0 ms</span><span class="budget-label">予算 6.94 ms</span><span class="end-label"></span></div>
+  <div class="rows"></div>
+</div>
+<style>
+  #meguri-latency { color:var(--foreground); font-family:var(--font-sans); }
+  #meguri-latency h3 { font-size:16px; font-weight:500; margin:0 0 12px; }
+  #meguri-latency .legend { font-size:12px; color:var(--muted-foreground); margin-bottom:16px; }
+  #meguri-latency .axis { position:relative; height:25px; font-size:12px; color:var(--foreground); }
+  #meguri-latency .budget-label { position:absolute; transform:translateX(-50%); white-space:nowrap; }
+  #meguri-latency .end-label { position:absolute; right:0; }
+  #meguri-latency .row { margin-bottom:17px; }
+  #meguri-latency .labels { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 12px; margin-bottom:5px; font-size:13px; }
+  #meguri-latency .values { font-size:12px; font-variant-numeric:tabular-nums; color:var(--muted-foreground); }
+  #meguri-latency .plot { position:relative; height:18px; background:var(--muted); }
+  #meguri-latency .bar { position:absolute; height:8px; top:5px; left:0; background:var(--chart-1); }
+  #meguri-latency .range { position:absolute; top:8px; height:2px; background:var(--foreground); opacity:.5; }
+  #meguri-latency .median { position:absolute; top:2px; width:2px; height:14px; background:var(--foreground); }
+  #meguri-latency .max { position:absolute; top:6px; width:6px; height:6px; border-radius:50%; background:var(--foreground); transform:translateX(-3px); }
+  #meguri-latency .budget { position:absolute; top:0; width:1px; height:18px; background:var(--warning); }
+</style>
+<script>
+(() => {
+  const root=document.getElementById('meguri-latency');
+  const data=[{"name": "Commit(0) 非同期", "median": 6.0605415, "p95": 6.879042, "max": 8.373208}, {"name": "Commit(1) 同期", "median": 6.0902495, "p95": 6.893042, "max": 8.365792}, {"name": "UsingMethod(1)", "median": 6.1039165, "p95": 6.920208, "max": 8.56875}, {"name": "UsingMethod(2)", "median": 6.034708, "p95": 6.898709, "max": 13.584333}, {"name": "UsingMethod(3) + flush", "median": 5.9754585, "p95": 6.772958, "max": 9.244625}, {"name": "UsingMethod(4) + flush", "median": 5.9031875, "p95": 6.650375, "max": 8.919416}];
+  const budget=1000/144;
+  const domain=Math.ceil(Math.max(budget,...data.map(d=>d.max))/2)*2;
+  const pct=v=>`${v/domain*100}%`;
+  root.querySelector('.budget-label').style.left=pct(budget);
+  root.querySelector('.end-label').textContent=`${domain} ms`;
+  for(const d of data) {
+    const row=document.createElement('div');row.className='row';
+    const labels=document.createElement('div');labels.className='labels';
+    const label=document.createElement('span');label.textContent=d.name;
+    const values=document.createElement('span');values.className='values';values.textContent=`${d.median.toFixed(3)} / ${d.p95.toFixed(3)} / ${d.max.toFixed(3)} ms`;
+    labels.append(label,values);row.append(labels);
+    const plot=document.createElement('div');plot.className='plot';plot.setAttribute('role','img');plot.setAttribute('aria-label',`${d.name}：中央値 ${d.median.toFixed(3)}、p95 ${d.p95.toFixed(3)}、最大 ${d.max.toFixed(3)}ミリ秒。予算6.944ミリ秒。`);
+    for(const [kind,left,width]of [['bar',0,d.p95],['range',d.median,d.max-d.median],['median',d.median,null],['max',d.max,null],['budget',budget,null]]) {
+      const mark=document.createElement('span');mark.className=kind;mark.style.left=pct(left);if(width!==null)mark.style.width=pct(width);plot.append(mark);
+    }
+    row.append(plot);root.querySelector('.rows').append(row);
+  }
+})();
+</script>
+</body>
+</html>

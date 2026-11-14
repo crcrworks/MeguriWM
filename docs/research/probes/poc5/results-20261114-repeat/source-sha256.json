@@ -1,0 +1,12 @@
+{
+  "recorded_after_run": true,
+  "files": {
+    "run.py": "bf31776ad608f7e2ecf65d0ac9bef5b3979742a754edd22e963e369e32f2d81e",
+    "tap.m": "ef3c40b710a81397fd2ff3af2c82fe9fab30a45dd4b5a999d6c101ef5cdff630",
+    "summarize.py": "f39928158c90c07febaf1eec43f52fa67fb589cddbcdf7fe603c99b13e1ca837",
+    "stimulate.m": "7c17a4612f218f7367ad2f267bdf591baabbf5dc9e2d6669bcc2a97526d883b5",
+    "run.sh": "6549830425ac11321e176153a5631f9cc2a7fb0d00c91b684ade0a44958a2f90",
+    "build.sh": "86e1f0baed03e192b49a28585997c2af84e8a1e8f788543f9aeda770029e8dd5",
+    "fixture.m": "00e83732d14c75e04cb7e69887c8954803d1378006d87696b661f718260945a7"
+  }
+}

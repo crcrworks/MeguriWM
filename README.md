@@ -1,0 +1,58 @@
+# MeguriWM
+
+macOS 26 / Apple silicon 向けの Rust 製ウィンドウマネージャ。現在は実機 PoC、Dock 内で動作するペイロードの注入・IPC 基盤、観測パイプライン（M1。M1.5 でウィンドウの発見・状態・種別を SkyLight に移行）、アニメーションなしのタイル配置（M2）を実装している。
+
+| クレート | 内容 |
+|---|---|
+| `crates/meguri-core` | macOS に依存しない状態モデル（`Event` → `World` → `Change`）、WindowServer の tags などによるウィンドウ分類、dwindle レイアウトとタイル配置の状態 |
+| `crates/meguri-sys` | AX・SkyLight（in-process）・ディスプレイ・イベントタップ・フォーカスの FFI |
+| `crates/meguri-dock` | Dock 注入ヘルパー・ペイロード・IPC（ウィンドウの移動を含む） |
+| `crates/meguriwm` | CLI、観測スレッド、コアスレッド、配置、キー入力 |
+
+## ビルドと実行
+
+Rust（edition 2024 対応）と Xcode Command Line Tools / macOS 26 SDK が必要。Cargo のビルド時に `xcrun clang` で arm64e の注入ヘルパーと Objective-C dylib を作り、ad-hoc 署名して Rust バイナリに埋め込む。外部クレートは objc2 系のバインディング（`objc2`、`objc2-*`、`block2`）だけを使う。
+
+```sh
+cargo build
+cargo run -- doctor
+cargo run -- debug windows --redact
+cargo run -- debug watch --redact
+cargo run -- dock inject
+cargo run -- dock status
+cargo run -- run --manage <bundle-id> --redact
+cargo run -- dock stop
+```
+
+通常ユーザーとして実行する。注入時だけヘルパーを `sudo` で昇格する。同じビルドが稼働中なら `dock inject` は既存接続を再利用する。
+
+注入には SIP 完全無効と、再起動後のカーネルに `-arm64e_preview_abi` が必要。`doctor` は前提を確認する。MeguriWM はシステム設定を書き換えない。yabai / skhd など他の WM が稼働している場合は注入を拒否する。
+
+`dock stop` は IPC とワーカースレッドを停止する。dylib 自体は Dock が終了するまで残る。Dock の再起動後は、`dock inject` を再実行すると新しい PID を取得して注入する。常駐サービスによる自動再注入は未実装。
+
+`debug windows` / `debug watch` はアプリ・ウィンドウ・ディスプレイを観測して表示するだけで、ウィンドウを操作しない。実行するターミナルにアクセシビリティの許可が必要。タイトルの取得には画面収録の許可も要る（ない場合はタイトルなしで動く）。`--redact` はタイトルを文字数に置き換える。詳細は [観測パイプライン](docs/development/observation.md) を参照。
+
+`run` は、`--manage` で指定したアプリのウィンドウだけを、現在の Space でタイル配置する（開発中の安全策で、指定は必須）。位置は Dock ブリッジ経由で WindowServer が動かし、サイズはアプリごとの AX スレッドで変える。先に `dock inject` でこのビルドのブリッジを入れておく必要がある。キーバインドは Option + h/j/k/l（フォーカス）、Option + Shift + h/j/k/l（入れ替え）、Option + Shift + Space（浮動化の切り替え）で、指定したアプリが前面にあるときだけ働く。詳細は [タイル配置](docs/development/tiling.md) を参照。
+
+ペイロードは、診断用の `HELLO` と `STOP` に加えて、移動してよいプロセスを登録する `MANAGE` と、そのプロセスのウィンドウを動かす `MOVE` を提供する。アニメーション用の transform・alpha は、まだ本体に移植していない（[PoC 1](docs/research/probes/poc1/README.md)）。
+
+## 検証
+
+```sh
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+`cargo test` は専用の arm64e テストプロセスを使う。Dock への注入や sudo、ユーザーのウィンドウ操作は行わない。テストプロセスの実行には `-arm64e_preview_abi` が有効なカーネルが必要。
+
+観測の E2E は `tools/fixture/build.sh` で作る fixture アプリを使い、`tools/fixture/e2e.py`（`--scenario basic|kinds`）で結果を照合する。fixture は自分のウィンドウだけを変化させる。手順は [observation.md](docs/development/observation.md#e2e-fixture) にある。タイル配置の E2E は `tools/fixture/tile_e2e.py` で、fixture のウィンドウだけを画面右下の矩形に配置して照合する（Dock ブリッジが必要。手順は [tiling.md](docs/development/tiling.md#e2e)）。native コードは `xcrun clang-format --dry-run --Werror` で確認する。
+
+- [プラットフォーム方針（SIP 無効前提・SkyLight 優先）](docs/design/platform-policy.md)
+- [観測パイプラインの構成・検証結果](docs/development/observation.md)
+- [タイル配置（M2）の構成・使い方・検証結果](docs/development/tiling.md)
+- [注入の構成・API・復旧手順](docs/development/dock-injection.md)
+- [SkyLight による観測の検証（M1.5）](docs/research/skylight-observation.md)
+- [PoC 検証結果](docs/research/poc-results.md)
+- [実現可能性調査](docs/research/hyprland-feasibility.md)
+- [yabai 由来部分のライセンスと出典](third_party/yabai/README.md)

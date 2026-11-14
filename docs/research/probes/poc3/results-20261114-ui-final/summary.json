@@ -1,0 +1,86 @@
+{
+  "move-1-": {
+    "rtt_ms": {
+      "N": 0
+    },
+    "build_ms": {
+      "N": 0
+    },
+    "commit_ms": {
+      "N": 0
+    },
+    "first_806_ms": {
+      "N": 0
+    },
+    "offscreen_at_readback": 0
+  },
+  "move-0-": {
+    "rtt_ms": {
+      "N": 0
+    },
+    "build_ms": {
+      "N": 0
+    },
+    "commit_ms": {
+      "N": 0
+    },
+    "first_806_ms": {
+      "N": 0
+    },
+    "offscreen_at_readback": 0
+  },
+  "batch-": {
+    "rtt_ms": {
+      "N": 0
+    },
+    "build_ms": {
+      "N": 0
+    },
+    "commit_ms": {
+      "N": 0
+    }
+  },
+  "order-alpha-": {
+    "rtt_ms": {
+      "N": 0
+    },
+    "build_ms": {
+      "N": 0
+    },
+    "commit_ms": {
+      "N": 0
+    }
+  },
+  "cmdtab": {
+    "correct_front": 18,
+    "trials": 20,
+    "workspace_ms": {
+      "N": 18,
+      "median": 55.64154166666667,
+      "p95": 63.086124999999996,
+      "maximum": 63.086124999999996
+    },
+    "carbon_ms": {
+      "N": 18,
+      "median": 55.663645833333334,
+      "p95": 63.110416666666666,
+      "maximum": 63.110416666666666
+    }
+  },
+  "dock": {
+    "correct_front": 20,
+    "trials": 20,
+    "workspace_ms": {
+      "N": 20,
+      "median": 27.308875,
+      "p95": 29.010666666666665,
+      "maximum": 29.101625
+    },
+    "carbon_ms": {
+      "N": 20,
+      "median": 27.44108333333333,
+      "p95": 29.161666666666665,
+      "maximum": 29.22595833333333
+    }
+  }
+}

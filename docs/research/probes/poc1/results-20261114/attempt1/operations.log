@@ -1,0 +1,26 @@
+00-baseline {"response": {"magic": 1296519217, "status": 0, "dock_pid": 885, "count": 20, "build_ns": 0.0, "commit_ns": 0.0, "service_ns": 0.0, "tags": 35188671782913, "state": [160.0, 148.0, 340.0, 272.0, 1.0, 0.0, 0.0, 1.0, -160.0, -148.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]}, "observation": {"windows": [{"bounds": {"X": 2670, "Height": 272, "Y": 848, "Width": 340}, "spaces": [1], "z": 19, "alpha": 1, "wid": 276, "level": 0}, {"bounds": {"X": 2280, "Height": 272, "Y": 848, "Width": 340}, "spaces": [1], "z": 20, "alpha": 1, "wid": 275, "level": 0}, {"bounds": {"X": 1890, "Height": 272, "Y": 848, "Width": 340}, "spaces": [1], "z": 21, "alpha": 1, "wid": 274, "level": 0}, {"bounds": {"X": 1500, "Height": 272, "Y": 848, "Width": 340}, "spaces": [1], "z": 22, "alpha": 1, "wid": 273, "level": 0}, {"bounds": {"X": 1110, "Height": 272, "Y": 848, "Width": 340}, "spaces": [1], "z": 23, "alpha": 1, "wid": 272, "level": 0}, {"bounds": {"X": 720, "Height": 272, "Y": 848, "Width": 340}, "spaces": [1], "z": 24, "alpha": 1, "wid": 271, "level": 0}, {"bounds": {"X": 2670, "Height": 272, "Y": 498, "Width": 340}, "spaces": [1], "z": 25, "alpha": 1, "wid": 270, "level": 0}, {"bounds": {"X": 2280, "Height": 272, "Y": 498, "Width": 340}, "spaces": [1], "z": 26, "alpha": 1, "wid": 269, "level": 0}, {"bounds": {"X": 1890, "Height": 272, "Y": 498, "Width": 340}, "spaces": [1], "z": 27, "alpha": 1, "wid": 268, "level": 0}, {"bounds": {"X": 1500, "Height": 272, "Y": 498, "Width": 340}, "spaces": [1], "z": 28, "alpha": 1, "wid": 267, "level": 0}, {"bounds": {"X": 1110, "Height": 272, "Y": 498, "Width": 340}, "spaces": [1], "z": 29, "alpha": 1, "wid": 266, "level": 0}, {"bounds": {"X": 720, "Height": 272, "Y": 498, "Width": 340}, "spaces": [1], "z": 30, "alpha": 1, "wid": 265, "level": 0}, {"bounds": {"X": 2670, "Height": 272, "Y": 148, "Width": 340}, "spaces": [1], "z": 31, "alpha": 1, "wid": 264, "level": 0}, {"bounds": {"X": 2280, "Height": 272, "Y": 148, "Width": 340}, "spaces": [1], "z": 32, "alpha": 1, "wid": 263, "level": 0}, {"bounds": {"X": 1890, "Height": 272, "Y": 148, "Width": 340}, "spaces": [1], "z": 33, "alpha": 1, "wid": 262, "level": 0}, {"bounds": {"X": 1500, "Height": 272, "Y": 148, "Width": 340}, "spaces": [1], "z": 34, "alpha": 1, "wid": 261, "level": 0}, {"bounds": {"X": 1110, "Height": 272, "Y": 148, "Width": 340}, "spaces": [1], "z": 35, "alpha": 1, "wid": 260, "level": 0}, {"bounds": {"X": 720, "Height": 272, "Y": 148, "Width": 340}, "spaces": [1], "z": 36, "alpha": 1, "wid": 259, "level": 0}, {"bounds": {"X": 160, "Height": 272, "Y": 148, "Width": 340}, "spaces": [1], "z": 37, "alpha": 1, "wid": 258, "level": 0}, {"bounds": {"X": 160, "Height": 272, "Y": 148, "Width": 340}, "spaces": [1], "z": 38, "alpha": 1, "wid": 257, "level": 0}], "managed": [{"Current Space": {"id64": 1, "uuid": "", "type": 0, "ManagedSpaceID": 1}, "Spaces": [{"id64": 1, "uuid": "", "type": 0, "ManagedSpaceID": 1}], "Display Identifier": "87A6889C-98B7-47D4-84F3-3A6388BBBF62"}]}}
+Traceback (most recent call last):
+  File "/Users/heisannn/ghq/github.com/heisannn/MeguriWM/docs/research/probes/poc1/operations.py", line 47, in main
+    op('01-transform',1,[1.3,0,0,1.3,-(b[0]+45)*1.3,-(b[1]+30)*1.3]);restore('01-restored')
+    ~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/heisannn/ghq/github.com/heisannn/MeguriWM/docs/research/probes/poc1/operations.py", line 39, in op
+    record(label+'-call',exchange(s,3,operation=code,target=w,relative=relative,values=values,method=1));observe(label,region)
+                         ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/heisannn/ghq/github.com/heisannn/MeguriWM/docs/research/probes/poc1/operations.py", line 26, in exchange
+    if r.magic!=0x4d475031 or r.status:raise RuntimeError(result)
+                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: {'magic': 1296519217, 'status': 1790963400, 'dock_pid': 885, 'count': 20, 'build_ns': 18750.0, 'commit_ns': 98791.66666666666, 'service_ns': 117750.0, 'tags': 0, 'state': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/Users/heisannn/ghq/github.com/heisannn/MeguriWM/docs/research/probes/poc1/operations.py", line 68, in <module>
+    if __name__=='__main__':main()
+                            ~~~~^^
+  File "/Users/heisannn/ghq/github.com/heisannn/MeguriWM/docs/research/probes/poc1/operations.py", line 66, in main
+    try:record('final-restore',exchange(s,4))
+                               ~~~~~~~~^^^^^
+  File "/Users/heisannn/ghq/github.com/heisannn/MeguriWM/docs/research/probes/poc1/operations.py", line 26, in exchange
+    if r.magic!=0x4d475031 or r.status:raise RuntimeError(result)
+                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: {'magic': 1296519217, 'status': 1790963400, 'dock_pid': 885, 'count': 20, 'build_ns': 0.0, 'commit_ns': 0.0, 'service_ns': 0.0, 'tags': 0, 'state': [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}

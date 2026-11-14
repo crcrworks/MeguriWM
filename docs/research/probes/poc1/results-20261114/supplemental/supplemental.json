@@ -1,0 +1,312 @@
+[
+  {
+    "label": "primary-baseline",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  {
+    "label": "owner-stopped-move",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        220.0,
+        600.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -60.0,
+        -452.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  {
+    "label": "owner-resumed-restored",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        160.0,
+        148.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  {
+    "label": "shadow-baseline",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        220.0,
+        600.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -60.0,
+        -452.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  {
+    "label": "shadow-active-inactive-keys",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188671782913,
+      "state": [
+        220.0,
+        600.0,
+        340.0,
+        272.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -60.0,
+        -452.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  {
+    "label": "borderless-baseline",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188667588609,
+      "state": [
+        160.0,
+        180.0,
+        340.0,
+        240.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -180.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  {
+    "label": "borderless-user-radius",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188667588609,
+      "state": [
+        160.0,
+        180.0,
+        340.0,
+        240.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -180.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  {
+    "label": "borderless-user-radius-restored",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188667588609,
+      "state": [
+        160.0,
+        180.0,
+        340.0,
+        240.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -180.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  {
+    "label": "borderless-system-radius",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188667588609,
+      "state": [
+        160.0,
+        180.0,
+        340.0,
+        240.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -180.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  },
+  {
+    "label": "borderless-system-radius-restored",
+    "response": {
+      "magic": 1296519217,
+      "status": 0,
+      "dock_pid": 56124,
+      "count": 20,
+      "build_ns": 0.0,
+      "commit_ns": 0.0,
+      "service_ns": 0.0,
+      "tags": 35188667588609,
+      "state": [
+        160.0,
+        180.0,
+        340.0,
+        240.0,
+        1.0,
+        0.0,
+        0.0,
+        1.0,
+        -160.0,
+        -180.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  }
+]

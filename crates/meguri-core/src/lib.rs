@@ -1,0 +1,22 @@
+//! Platform-independent window-management model for MeguriWM.
+//!
+//! The platform layer reports facts as [`Event`]s and the [`World`] turns them into
+//! state plus semantic [`Change`]s. Nothing here calls into macOS, so the model is
+//! deterministic and covered by plain unit tests.
+
+pub mod event;
+pub mod geometry;
+pub mod layout;
+pub mod tiling;
+pub mod world;
+
+pub use event::{
+    ActivationPolicy, AppInfo, Display, DisplayId, Event, Pid, ServerNotice, ServerWindow, SpaceId,
+    WindowId, WindowTags,
+};
+pub use geometry::{Point, Rect, Size};
+pub use layout::{Direction, Dwindle, Gaps};
+pub use tiling::{Command, Effect, Scope, Settings, Target, Tiling};
+pub use world::{
+    App, Change, FloatReason, IgnoreReason, Manage, Observation, Reads, Window, World,
+};

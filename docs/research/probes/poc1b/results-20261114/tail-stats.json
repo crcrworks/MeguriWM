@@ -1,0 +1,52 @@
+{
+  "getter-commit": {
+    "total_p99_ms": 7.896833,
+    "total_p999_ms": 13.040458,
+    "interval_median_ms": 6.945625000000001,
+    "interval_p99_ms": 6.945625000000001,
+    "interval_max_ms": 20.8275,
+    "interval_min_ms": 6.945625000000001,
+    "slack_at_callback_median_ms": 6.833416000063153,
+    "slack_p01_ms": 5.756416000622266
+  },
+  "batch-commit": {
+    "total_p99_ms": 0.231333,
+    "total_p999_ms": 0.495542,
+    "interval_median_ms": 6.945625000000001,
+    "interval_p99_ms": 6.945625000000001,
+    "interval_max_ms": 7.000083,
+    "interval_min_ms": 6.945625000000001,
+    "slack_at_callback_median_ms": 6.828063000284601,
+    "slack_p01_ms": 5.999707999762904
+  },
+  "noread-commit": {
+    "total_p99_ms": 0.157583,
+    "total_p999_ms": 3.092833,
+    "interval_median_ms": 6.945625000000001,
+    "interval_p99_ms": 6.945625000000001,
+    "interval_max_ms": 6.999875,
+    "interval_min_ms": 6.945625000000001,
+    "slack_at_callback_median_ms": 6.810770999891247,
+    "slack_p01_ms": 5.962541999906534
+  },
+  "getter-readonly": {
+    "total_p99_ms": 6.010208,
+    "total_p999_ms": 8.460167,
+    "interval_median_ms": 6.945625000000001,
+    "interval_p99_ms": 6.945625000000001,
+    "interval_max_ms": 28.696167000000003,
+    "interval_min_ms": 6.0319579999999995,
+    "slack_at_callback_median_ms": 6.8462500003079185,
+    "slack_p01_ms": 6.393167000169342
+  },
+  "batch-readonly": {
+    "total_p99_ms": 0.115458,
+    "total_p999_ms": 0.162625,
+    "interval_median_ms": 6.945625000000001,
+    "interval_p99_ms": 6.945625000000001,
+    "interval_max_ms": 7.000417,
+    "interval_min_ms": 6.945625000000001,
+    "slack_at_callback_median_ms": 6.850124999800755,
+    "slack_p01_ms": 6.792875000428467
+  }
+}

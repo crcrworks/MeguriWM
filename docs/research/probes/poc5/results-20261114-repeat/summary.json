@@ -1,0 +1,132 @@
+{
+  "processing_ns": {
+    "synthetic_all": {
+      "N": 2000,
+      "median": 125.0,
+      "p95": 291,
+      "maximum": 4125
+    },
+    "synthetic_consumed": {
+      "N": 1000,
+      "median": 125.0,
+      "p95": 333,
+      "maximum": 3333
+    },
+    "synthetic_passed": {
+      "N": 1000,
+      "median": 125.0,
+      "p95": 291,
+      "maximum": 4125
+    },
+    "physical_bound": {
+      "N": 50,
+      "median": 500.0,
+      "p95": 1416,
+      "maximum": 2166
+    }
+  },
+  "phase_0": {
+    "samples": 2000,
+    "tagged": 2000,
+    "untagged": 0,
+    "bound": 1500,
+    "repeats": 400,
+    "secure_samples": 0,
+    "status_samples": 89,
+    "enabled_samples": 89,
+    "hotkeys": 0
+  },
+  "phase_1": {
+    "samples": 101,
+    "tagged": 101,
+    "untagged": 0,
+    "bound": 76,
+    "repeats": 20,
+    "secure_samples": 0,
+    "status_samples": 25,
+    "enabled_samples": 15,
+    "hotkeys": 0
+  },
+  "phase_2": {
+    "samples": 100,
+    "tagged": 100,
+    "untagged": 0,
+    "bound": 75,
+    "repeats": 20,
+    "secure_samples": 0,
+    "status_samples": 12,
+    "enabled_samples": 12,
+    "hotkeys": 0
+  },
+  "phase_3": {
+    "samples": 46,
+    "tagged": 0,
+    "untagged": 46,
+    "bound": 40,
+    "repeats": 42,
+    "secure_samples": 0,
+    "status_samples": 213,
+    "enabled_samples": 213,
+    "hotkeys": 0
+  },
+  "phase_4": {
+    "samples": 0,
+    "tagged": 0,
+    "untagged": 0,
+    "bound": 0,
+    "repeats": 0,
+    "secure_samples": 213,
+    "status_samples": 213,
+    "enabled_samples": 213,
+    "hotkeys": 0
+  },
+  "phase_5": {
+    "samples": 20,
+    "tagged": 0,
+    "untagged": 20,
+    "bound": 10,
+    "repeats": 10,
+    "secure_samples": 0,
+    "status_samples": 129,
+    "enabled_samples": 129,
+    "hotkeys": 0
+  },
+  "tap": {
+    "listen": true,
+    "fixture_pid": 99147,
+    "hotkey_registration": 0,
+    "sample_limit_reached": 0,
+    "timeouts": 1,
+    "userinput_notifications": 1,
+    "userinput_branch_checks": 0,
+    "secure_at_exit": 0,
+    "AX": 1,
+    "pid": 99149
+  },
+  "fixture": {
+    "phase": 6,
+    "delivered": [
+      800,
+      41,
+      40,
+      6,
+      61,
+      10,
+      0,
+      0
+    ],
+    "active": true,
+    "repeated": [
+      0,
+      0,
+      0,
+      3,
+      53,
+      1,
+      0,
+      0
+    ],
+    "pid": 99147,
+    "secure": 0
+  }
+}

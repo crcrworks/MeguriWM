@@ -1,0 +1,241 @@
+[
+  {
+    "phase": 0,
+    "duration": 0.4,
+    "fixture": {
+      "phase": 0,
+      "delivered": [
+        801,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "active": true,
+      "repeated": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "pid": 92458,
+      "secure": 0
+    }
+  },
+  {
+    "phase": 1,
+    "duration": 0.2,
+    "fixture": {
+      "phase": 1,
+      "delivered": [
+        801,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "active": true,
+      "repeated": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "pid": 92458,
+      "secure": 0
+    }
+  },
+  {
+    "phase": 2,
+    "duration": 0.2,
+    "fixture": {
+      "phase": 2,
+      "delivered": [
+        801,
+        41,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "active": true,
+      "repeated": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "pid": 92458,
+      "secure": 0
+    }
+  },
+  {
+    "phase": 2,
+    "duration": 0.4,
+    "fixture": {
+      "phase": 2,
+      "delivered": [
+        801,
+        41,
+        40,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "active": true,
+      "repeated": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "pid": 92458,
+      "secure": 0
+    }
+  },
+  {
+    "phase": 3,
+    "duration": 25,
+    "fixture": {
+      "phase": 3,
+      "delivered": [
+        801,
+        41,
+        40,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "active": false,
+      "repeated": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "pid": 92458,
+      "secure": 0
+    }
+  },
+  {
+    "phase": 4,
+    "duration": 25,
+    "fixture": {
+      "phase": 4,
+      "delivered": [
+        801,
+        41,
+        40,
+        0,
+        47,
+        0,
+        0,
+        0
+      ],
+      "active": true,
+      "repeated": [
+        1,
+        0,
+        0,
+        0,
+        44,
+        0,
+        0,
+        0
+      ],
+      "pid": 92458,
+      "secure": 1
+    }
+  },
+  {
+    "phase": 5,
+    "duration": 15,
+    "fixture": {
+      "phase": 5,
+      "delivered": [
+        801,
+        41,
+        40,
+        0,
+        47,
+        25,
+        0,
+        0
+      ],
+      "active": true,
+      "repeated": [
+        1,
+        0,
+        0,
+        0,
+        44,
+        19,
+        0,
+        0
+      ],
+      "pid": 92458,
+      "secure": 0
+    }
+  },
+  {
+    "phase": "final",
+    "fixture": {
+      "phase": 5,
+      "delivered": [
+        801,
+        41,
+        40,
+        0,
+        47,
+        25,
+        0,
+        0
+      ],
+      "active": true,
+      "repeated": [
+        1,
+        0,
+        0,
+        0,
+        44,
+        19,
+        0,
+        0
+      ],
+      "pid": 92458,
+      "secure": 0
+    }
+  }
+]

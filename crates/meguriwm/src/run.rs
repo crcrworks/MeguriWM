@@ -1,0 +1,121 @@
+//! `meguriwm run`: tiles the windows of the apps named with `--manage`, and only
+//! those. Prints what the core sees and does, like `debug watch`.
+//!
+//! Windows move through the Dock bridge, which must already run this build
+//! (`meguriwm dock inject`); `run` itself never asks for privileges.
+
+use crate::{
+    core::{self, Tiler},
+    debug::{self, Printer},
+    input,
+    observe::{server, workspace},
+    place::{self, Placer},
+};
+use meguri_core::{Rect, Scope, Settings, Tiling};
+use meguri_dock::{DockClient, Error, Preflight, Result};
+use meguri_sys::{ax, skylight};
+use objc2::MainThreadMarker;
+use std::sync::{Arc, atomic::AtomicBool};
+
+#[derive(Debug, Default)]
+pub struct Options {
+    /// Bundle ids of the apps to tile. Required while MeguriWM is in development.
+    pub manage: Vec<String>,
+    pub area: Option<Rect>,
+    pub keys: bool,
+    pub commands_stdin: bool,
+    pub redact: bool,
+}
+
+pub fn run(options: Options) -> Result<()> {
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| Error::Precondition("run must start on the main thread".into()))?;
+    if options.manage.is_empty() {
+        return Err(Error::Precondition(
+            "name the apps to tile with --manage <bundle-id>; during development MeguriWM \
+             only places windows of apps named this way"
+                .into(),
+        ));
+    }
+    Preflight::inspect()?.validate()?;
+    if !ax::is_trusted() {
+        return Err(Error::Precondition(
+            "Accessibility access is not granted. Allow the app that runs meguriwm \
+             (for example the terminal) in System Settings > Privacy & Security > \
+             Accessibility"
+                .into(),
+        ));
+    }
+    let dock = DockClient::connect().map_err(|e| {
+        Error::Precondition(format!(
+            "the Dock bridge is not reachable ({e}); run `meguriwm dock inject` first"
+        ))
+    })?;
+    let dock = place::check_bridge(dock)?;
+    let keys_active = Arc::new(AtomicBool::new(false));
+    let tiler = Tiler::new(
+        Tiling::new(
+            Scope::bundles(options.manage),
+            Settings {
+                area: options.area,
+                ..Settings::default()
+            },
+        ),
+        Placer::new(dock),
+        keys_active.clone(),
+    );
+    let cid = skylight::main_connection();
+    let printer = Printer::new(
+        debug::Mode::Watch,
+        debug::Options {
+            redact: options.redact,
+        },
+    );
+    let inbox = core::spawn(cid, Some(tiler), Box::new(printer))
+        .map_err(|e| Error::Precondition(format!("core thread: {e}")))?;
+    server::register(cid, inbox.clone()).map_err(Error::Precondition)?;
+    if options.keys {
+        input::spawn_keys(inbox.clone(), keys_active).map_err(Error::Precondition)?;
+    }
+    if options.commands_stdin {
+        input::spawn_stdin(inbox.clone())
+            .map_err(|e| Error::Precondition(format!("command input: {e}")))?;
+    }
+    workspace::run(mtm, cid, inbox)
+}
+
+/// Parses `x,y,w,h` (global top-left points).
+pub fn parse_area(s: &str) -> Option<Rect> {
+    let v: Vec<f64> = s
+        .split(',')
+        .map(|p| p.trim().parse().ok().filter(|v: &f64| v.is_finite()))
+        .collect::<Option<_>>()?;
+    match v[..] {
+        [x, y, w, h] if w > 0.0 && h > 0.0 => Some(Rect::new(x, y, w, h)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn areas_need_four_finite_numbers_and_a_positive_size() {
+        assert_eq!(
+            parse_area("10, 20,300,200"),
+            Some(Rect::new(10.0, 20.0, 300.0, 200.0))
+        );
+        for bad in [
+            "",
+            "1,2,3",
+            "1,2,3,4,5",
+            "nan,0,10,10",
+            "0,inf,10,10",
+            "0,0,0,10",
+            "0,0,10,-1",
+        ] {
+            assert_eq!(parse_area(bad), None, "{bad:?}");
+        }
+    }
+}

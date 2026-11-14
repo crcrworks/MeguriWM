@@ -1,0 +1,446 @@
+// MeguriWM E2E fixture: a regular app that changes only its own windows on a fixed
+// script, so observation can be checked without touching anyone else's windows.
+// It never activates itself or takes focus.
+//
+// Usage: MeguriFixture.app/Contents/MacOS/MeguriFixture
+//            [--scenario basic|kinds|tile|probe] [--step-ms N] [--hold]
+//   --scenario  basic (default) or kinds (window kinds and visibility changes) are
+//               checked by tools/fixture/e2e.py against `meguriwm debug watch`; kinds
+//               also drives the SkyLight observation probe. tile opens and closes
+//               windows for `meguriwm run` to lay out; probe opens one window for
+//               the move-and-resize probe
+//   --hold      stay running after the script (for SIGSTOP / termination tests)
+//
+// Signals: SIGUSR1 prints every window's frame as AppKit knows it
+// (`frame <name> wid=<n> x,y wxh`, top-left origin like WindowServer); SIGUSR2 blocks
+// the main thread for 200 ms, like a busy app.
+//
+// Every line is `fixture +<since start>s @<uptime>s <step>`. The uptime clock
+// (CLOCK_UPTIME_RAW) is the one `meguriwm debug watch` prints, so the two can be
+// matched step by step.
+
+#import <Cocoa/Cocoa.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static NSDate *started;
+static NSMutableDictionary<NSString *, NSWindow *> *windows;
+// Set while a multi-frame step runs; the script waits for it.
+static BOOL busy;
+
+static void say(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void say(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    printf("fixture %+.3fs @%.6fs %s\n", -started.timeIntervalSinceNow,
+           clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9, line.UTF8String);
+    fflush(stdout);
+}
+
+static const NSWindowStyleMask STANDARD = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                          NSWindowStyleMaskResizable |
+                                          NSWindowStyleMaskMiniaturizable;
+
+// Records `w` under `name` without showing it.
+static NSWindow *record(NSString *name, NSWindow *w) {
+    w.title = [NSString stringWithFormat:@"Meguri Fixture %@", name];
+    w.releasedWhenClosed = NO;
+    if (w.tabbingMode == NSWindowTabbingModeAutomatic) {
+        w.tabbingMode = NSWindowTabbingModeDisallowed;
+    }
+    windows[name] = w;
+    // The frame as created, top-left origin like `frame` lines.
+    NSRect f = w.frame;
+    CGFloat top = NSScreen.screens.firstObject.frame.size.height;
+    say(@"create %@ wid=%ld %g,%g %gx%g", name, (long)w.windowNumber, f.origin.x, top - NSMaxY(f),
+        f.size.width, f.size.height);
+    return w;
+}
+
+// Shows `w` without activating the app and records it under `name`.
+static NSWindow *show(NSString *name, NSWindow *w) {
+    record(name, w);
+    [w orderFrontRegardless];
+    return w;
+}
+
+static NSWindow *make_styled(NSString *name, NSRect frame, NSWindowStyleMask style) {
+    return show(name, [[NSWindow alloc] initWithContentRect:frame
+                                                  styleMask:style
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO]);
+}
+
+static NSWindow *make_window(NSString *name, NSRect frame) {
+    return make_styled(name, frame, STANDARD);
+}
+
+static NSPanel *make_panel(NSString *name, NSRect frame, NSWindowStyleMask style, BOOL floating) {
+    NSPanel *p = [[NSPanel alloc] initWithContentRect:frame
+                                            styleMask:style
+                                              backing:NSBackingStoreBuffered
+                                                defer:NO];
+    p.floatingPanel = floating;
+    p.hidesOnDeactivate = NO;
+    p.becomesKeyOnlyIfNeeded = YES;
+    show(name, p);
+    return p;
+}
+
+// Closes `name`. The window stays alive in WindowServer, ordered out: AppKit keeps a
+// closed window while its close animation holds it.
+static void close_window(NSString *name) {
+    [windows[name] close];
+    [windows removeObjectForKey:name];
+    say(@"close %@", name);
+}
+
+// Closes `name` and has AppKit free it, which destroys the WindowServer window (804).
+// That takes both: no close animation, and an event through AppKit's loop afterwards
+// (macOS 26.2; either alone leaves the window alive).
+static void destroy_window(NSString *name) {
+    windows[name].animationBehavior = NSWindowAnimationBehaviorNone;
+    [windows[name] close];
+    [windows removeObjectForKey:name];
+    [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                        location:NSZeroPoint
+                                   modifierFlags:0
+                                       timestamp:0
+                                    windowNumber:0
+                                         context:nil
+                                         subtype:0
+                                           data1:0
+                                           data2:0]
+             atStart:NO];
+    say(@"destroy %@", name);
+}
+
+// The script e2e.py checks: one of each change the observation pipeline reports.
+static NSArray<void (^)(void)> *basic_script(CGFloat x, CGFloat y) {
+    return @[
+        ^{
+            make_window(@"A", NSMakeRect(x, y, 300, 200));
+            make_window(@"B", NSMakeRect(x + 340, y, 300, 200));
+        },
+        ^{
+            NSWindow *a = windows[@"A"];
+            [a setFrameOrigin:NSMakePoint(a.frame.origin.x - 40, a.frame.origin.y + 40)];
+            say(@"move A");
+        },
+        ^{
+            NSWindow *a = windows[@"A"];
+            NSRect f = a.frame;
+            [a setFrame:NSMakeRect(f.origin.x, f.origin.y, 360, 240) display:YES];
+            say(@"resize A");
+        },
+        ^{
+            windows[@"A"].title = @"Meguri Fixture A (renamed)";
+            say(@"retitle A");
+        },
+        ^{
+            [windows[@"B"] miniaturize:nil];
+            say(@"minimize B");
+        },
+        ^{
+            [windows[@"B"] deminiaturize:nil];
+            say(@"restore B");
+        },
+        ^{
+            make_window(@"C", NSMakeRect(x + 170, y + 120, 260, 160));
+        },
+        ^{
+            // 60 moves at about 144 Hz, like a drag.
+            NSWindow *c = windows[@"C"];
+            __block int n = 0;
+            busy = YES;
+            say(@"burst C start");
+            [NSTimer scheduledTimerWithTimeInterval:1.0 / 144
+                                            repeats:YES
+                                              block:^(NSTimer *t) {
+                                                  NSPoint o = c.frame.origin;
+                                                  [c setFrameOrigin:NSMakePoint(o.x - 2, o.y)];
+                                                  if (++n == 60) {
+                                                      [t invalidate];
+                                                      busy = NO;
+                                                      say(@"burst C end");
+                                                  }
+                                              }];
+        },
+        ^{
+            destroy_window(@"C");
+        },
+    ];
+}
+
+// Window kinds and visibility changes, one per step, for the SkyLight probe
+// (docs/research/probes/m15). Nothing here changes Spaces or goes fullscreen.
+static NSArray<void (^)(void)> *kinds_script(CGFloat x, CGFloat y) {
+    return @[
+        ^{
+            make_window(@"A", NSMakeRect(x, y, 300, 200));
+            NSWindowStyleMask fixed = STANDARD & ~NSWindowStyleMaskResizable;
+            make_styled(@"F", NSMakeRect(x + 340, y, 240, 160), fixed);
+        },
+        ^{
+            NSWindowStyleMask utility = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                        NSWindowStyleMaskUtilityWindow |
+                                        NSWindowStyleMaskNonactivatingPanel;
+            make_panel(@"P", NSMakeRect(x + 340, y + 200, 200, 120), utility, YES);
+        },
+        ^{
+            NSWindowStyleMask plain =
+                NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable;
+            make_panel(@"Q", NSMakeRect(x + 560, y + 200, 200, 120), plain, NO);
+        },
+        ^{
+            NSWindow *a = windows[@"A"];
+            NSRect f = a.frame;
+            NSWindow *k = [[NSWindow alloc]
+                initWithContentRect:NSMakeRect(NSMaxX(f) - 130, NSMinY(f) + 10, 120, 60)
+                          styleMask:NSWindowStyleMaskBorderless
+                            backing:NSBackingStoreBuffered
+                              defer:NO];
+            k.backgroundColor = NSColor.systemTealColor;
+            // Shown by attaching it, so it is never a top-level window on screen.
+            record(@"K", k);
+            [a addChildWindow:k ordered:NSWindowAbove];
+            say(@"attach K to A");
+        },
+        ^{
+            NSWindow *s = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 220, 90)
+                                                      styleMask:NSWindowStyleMaskTitled
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO];
+            s.releasedWhenClosed = NO;
+            windows[@"S"] = s;
+            // Said first: beginSheet returns only after the opening animation.
+            say(@"sheet S wid=%ld on A", (long)s.windowNumber);
+            [windows[@"A"] beginSheet:s completionHandler:nil];
+        },
+        ^{
+            [windows[@"A"] endSheet:windows[@"S"]];
+            [windows removeObjectForKey:@"S"];
+            say(@"end sheet S");
+        },
+        ^{
+            windows[@"A"].level = NSFloatingWindowLevel;
+            say(@"level A floating");
+        },
+        ^{
+            windows[@"A"].level = NSNormalWindowLevel;
+            say(@"level A normal");
+        },
+        ^{
+            windows[@"A"].alphaValue = 0;
+            say(@"alpha A 0");
+        },
+        ^{
+            windows[@"A"].alphaValue = 1;
+            say(@"alpha A 1");
+        },
+        ^{
+            [windows[@"Q"] orderOut:nil];
+            say(@"order out Q");
+        },
+        ^{
+            [windows[@"Q"] orderFrontRegardless];
+            say(@"order in Q");
+        },
+        ^{
+            [windows[@"F"] miniaturize:nil];
+            say(@"minimize F");
+        },
+        ^{
+            [windows[@"F"] deminiaturize:nil];
+            say(@"restore F");
+        },
+        ^{
+            [NSApp hide:nil];
+            say(@"hide app");
+        },
+        ^{
+            [NSApp unhideWithoutActivation];
+            say(@"unhide app");
+        },
+        ^{
+            windows[@"A"].title = @"Meguri Fixture A (renamed)";
+            say(@"retitle A");
+        },
+        ^{
+            // Native tabs: T joins A's tab group in the background. Selecting T orders A
+            // out, and selecting A again orders T out.
+            NSWindow *a = windows[@"A"];
+            a.tabbingMode = NSWindowTabbingModePreferred;
+            NSWindow *t = [[NSWindow alloc] initWithContentRect:NSMakeRect(x, y, 300, 200)
+                                                      styleMask:STANDARD
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO];
+            t.tabbingMode = NSWindowTabbingModePreferred;
+            t.title = @"Meguri Fixture T";
+            t.releasedWhenClosed = NO;
+            windows[@"T"] = t;
+            [a addTabbedWindow:t ordered:NSWindowAbove];
+            say(@"tab T wid=%ld into A", (long)t.windowNumber);
+        },
+        ^{
+            windows[@"A"].tabGroup.selectedWindow = windows[@"T"];
+            say(@"select tab T");
+        },
+        ^{
+            windows[@"A"].tabGroup.selectedWindow = windows[@"A"];
+            say(@"select tab A");
+        },
+        ^{
+            close_window(@"T");
+        },
+        ^{
+            close_window(@"K");
+        },
+        ^{
+            close_window(@"P");
+        },
+        ^{
+            close_window(@"Q");
+        },
+    ];
+}
+
+// Windows to lay out: three resizable ones, then a fixed-size one that floats; one
+// leaves and comes back, one is destroyed.
+static NSArray<void (^)(void)> *tile_script(CGFloat x, CGFloat y) {
+    return @[
+        ^{
+            make_window(@"A", NSMakeRect(x, y, 300, 200));
+        },
+        ^{
+            make_window(@"B", NSMakeRect(x + 60, y + 40, 300, 200));
+        },
+        ^{
+            make_window(@"C", NSMakeRect(x + 120, y + 80, 300, 200));
+        },
+        ^{
+            NSWindowStyleMask fixed = STANDARD & ~NSWindowStyleMaskResizable;
+            make_styled(@"F", NSMakeRect(x + 180, y + 120, 200, 120), fixed);
+        },
+        ^{
+            [windows[@"B"] miniaturize:nil];
+            say(@"minimize B");
+        },
+        ^{
+            [windows[@"B"] deminiaturize:nil];
+            say(@"restore B");
+        },
+        ^{
+            destroy_window(@"C");
+        },
+    ];
+}
+
+static NSArray<void (^)(void)> *probe_script(CGFloat x, CGFloat y) {
+    return @[
+        ^{
+            make_window(@"A", NSMakeRect(x, y, 300, 200));
+        },
+    ];
+}
+
+static void print_frames(void) {
+    CGFloat top = NSScreen.screens.firstObject.frame.size.height;
+    for (NSString *name in [windows.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        NSRect f = windows[name].frame;
+        say(@"frame %@ wid=%ld %g,%g %gx%g", name, (long)windows[name].windowNumber, f.origin.x,
+            top - NSMaxY(f), f.size.width, f.size.height);
+    }
+}
+
+static dispatch_source_t on_signal(int number, void (^handler)(void)) {
+    signal(number, SIG_IGN);
+    dispatch_source_t source =
+        dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, number, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(source, handler);
+    dispatch_resume(source);
+    return source;
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        started = [NSDate date];
+        windows = [NSMutableDictionary dictionary];
+        double step = 0.3;
+        BOOL hold = NO;
+        NSString *scenario = @"basic";
+        for (int i = 1; i < argc; i++) {
+            if (!strcmp(argv[i], "--hold")) {
+                hold = YES;
+            } else if (!strcmp(argv[i], "--step-ms") && i + 1 < argc) {
+                step = atof(argv[++i]) / 1000.0;
+            } else if (!strcmp(argv[i], "--scenario") && i + 1 < argc) {
+                scenario = @(argv[++i]);
+            } else {
+                fprintf(stderr,
+                        "usage: %s [--scenario basic|kinds|tile|probe] [--step-ms N] [--hold]\n",
+                        argv[0]);
+                return 2;
+            }
+        }
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        say(@"pid=%d", getpid());
+
+        // Bottom-right corner of the main screen, clear of the Dock.
+        NSRect area = NSScreen.mainScreen.visibleFrame;
+        CGFloat x = NSMaxX(area) - 700, y = NSMinY(area) + 40;
+
+        NSDictionary<NSString *, NSArray<void (^)(void)> *> *scripts = @{
+            @"basic" : basic_script(x, y),
+            @"kinds" : kinds_script(x, y),
+            @"tile" : tile_script(x, y),
+            @"probe" : probe_script(x, y),
+        };
+        NSArray<void (^)(void)> *script = scripts[scenario];
+        if (!script) {
+            fprintf(stderr, "unknown scenario %s\n", scenario.UTF8String);
+            return 2;
+        }
+        dispatch_source_t frames = on_signal(SIGUSR1, ^{
+            print_frames();
+        });
+        dispatch_source_t stall = on_signal(SIGUSR2, ^{
+            say(@"stall start");
+            usleep(200000);
+            say(@"stall end");
+        });
+        (void)frames;
+        (void)stall;
+
+        __block NSUInteger next = 0;
+        [NSTimer scheduledTimerWithTimeInterval:step
+                                        repeats:YES
+                                          block:^(NSTimer *t) {
+                                              if (busy) {
+                                                  return;
+                                              }
+                                              if (next < script.count) {
+                                                  script[next++]();
+                                                  return;
+                                              }
+                                              [t invalidate];
+                                              say(@"script done");
+                                              if (!hold) {
+                                                  for (NSWindow *w in windows.allValues) {
+                                                      [w close];
+                                                  }
+                                                  say(@"exit");
+                                                  exit(0);
+                                              }
+                                          }];
+        [NSApp run];
+    }
+    return 0;
+}
