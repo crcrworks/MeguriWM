@@ -936,11 +936,13 @@ impl Tiling {
 
     /// Notes the size of windows seen for the first time, the one their app gave
     /// them, as the size they float at ([`Tiling::float_sizes`]); forgets closed
-    /// ones.
+    /// ones. A size too small to float at ([`floats_at`]) is not noted: the window's
+    /// next one is.
     fn note_float_sizes(&mut self, world: &World) {
         self.float_sizes.retain(|id, _| world.window(*id).is_some());
         for w in world.windows() {
             if !self.float_sizes.contains_key(&w.id)
+                && floats_at(w.frame.size)
                 && matches!(world.manage(w.id), Some(Manage::Tile | Manage::Float(_)))
                 && self.in_scope(world, w.pid)
             {
@@ -1190,7 +1192,7 @@ impl Tiling {
                         self.tiled.remove(&subject);
                     }
                     if let Some(t) = self.targets.iter().find(|t| t.id == subject) {
-                        let frame = self.floated_frame(window, t.frame);
+                        let frame = self.floated_frame(world, window, t.frame);
                         if frame != window.frame {
                             self.resize_floating(subject, frame);
                         }
@@ -1202,8 +1204,14 @@ impl Tiling {
                         self.tiled.insert(subject);
                     }
                     // Its size is kept for the next time it floats; where it is, not.
-                    let size = self.resized.get(&subject).map_or(window.frame, |r| r.frame);
-                    self.float_sizes.insert(subject, size.size);
+                    let size = self
+                        .resized
+                        .get(&subject)
+                        .map_or(window.frame, |r| r.frame)
+                        .size;
+                    if floats_at(size) {
+                        self.float_sizes.insert(subject, size);
+                    }
                 } else {
                     return Effect::None;
                 }
@@ -1249,11 +1257,13 @@ impl Tiling {
     /// tile: at the size it floats at ([`Tiling::float_sizes`]) around the centre
     /// of its tile. Floating at about the size of its tile (less than 5 points off
     /// on both axes) would not show it floated, so it is 10 points larger. A window
-    /// that cannot be resized floats at its own size.
+    /// that cannot be resized floats at its own size. Unlike Hyprland, it is kept in
+    /// the visible frame of its display ([`kept_in`]): apps push a window out of the
+    /// menu bar back below it, which would leave it short of its target.
     ///
     /// The tile is its target, not its frame: a tile a move just let go of is only
     /// shown at its tile yet, and is still at the frame it was picked up at.
-    fn floated_frame(&self, window: &Window, tile: Rect) -> Rect {
+    fn floated_frame(&self, world: &World, window: &Window, tile: Rect) -> Rect {
         let size = if window.tags.has(WindowTags::TILE_CAPABLE) {
             let saved = self
                 .float_sizes
@@ -1273,12 +1283,16 @@ impl Tiling {
             window.frame.size
         };
         let c = tile.center();
-        Rect::new(
-            c.x - size.width / 2.0,
-            c.y - size.height / 2.0,
+        let frame = Rect::new(
+            (c.x - size.width / 2.0).round(),
+            (c.y - size.height / 2.0).round(),
             size.width,
             size.height,
-        )
+        );
+        match display_of(world.displays(), tile) {
+            Some(d) => kept_in(frame, d.visible),
+            None => frame,
+        }
     }
 
     /// Resizes `subject` by `dx` and `dy` points. A tile moves the dividers next to
@@ -1941,6 +1955,34 @@ fn grown_along(start: f64, length: f64, delta: f64, low: f64, high: f64) -> (f64
     (at, new)
 }
 
+/// Whether a window can float at `size`: at least 5 points on each axis, as Hyprland
+/// takes a last floating size. A smaller one (a window not drawn yet) would float
+/// out of sight.
+fn floats_at(size: Size) -> bool {
+    size.width >= 5.0 && size.height >= 5.0
+}
+
+/// `frame` moved into `visible`, and shrunk to it where it is larger.
+fn kept_in(frame: Rect, visible: Rect) -> Rect {
+    let along = |start: f64, length: f64, low: f64, high: f64| {
+        let length = length.min(high - low);
+        (start.min(high - length).max(low), length)
+    };
+    let (x, width) = along(
+        frame.origin.x,
+        frame.size.width,
+        visible.origin.x,
+        visible.max_x(),
+    );
+    let (y, height) = along(
+        frame.origin.y,
+        frame.size.height,
+        visible.origin.y,
+        visible.max_y(),
+    );
+    Rect::new(x, y, width, height)
+}
+
 /// The target of a window at `frame` that is parked on `display`:
 /// its corner ([`park`]), or where it is if it shows no more than a sliver anyway.
 /// Apps move a window parked by WindowServer up until its title bar is on the screen
@@ -2486,7 +2528,7 @@ mod tests {
         // It floats around its tile's centre, at the size its app opened it at.
         assert_eq!(
             frames(&mut t, &world),
-            [(1, VISIBLE), (2, Rect::new(602.5, 230.0, 300.0, 200.0))]
+            [(1, VISIBLE), (2, Rect::new(603.0, 230.0, 300.0, 200.0))]
         );
         assert_eq!(
             t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2))),
@@ -2954,7 +2996,7 @@ mod tests {
             Effect::Relayout
         );
         assert_eq!(world.window(WindowId(2)).unwrap().frame, RIGHT);
-        let floated = Rect::new(97.5, 230.0, 300.0, 200.0);
+        let floated = Rect::new(98.0, 230.0, 300.0, 200.0);
         assert_eq!(sorted(frames(&mut t, &world)), [(1, VISIBLE), (2, floated)]);
         assert!(!t.is_tiled(WindowId(2)));
         // Once there, it is left alone, as any floating window.
@@ -2979,7 +3021,7 @@ mod tests {
         toggle(&mut t, &world);
         assert_eq!(
             sorted(frames(&mut t, &world)),
-            [(1, VISIBLE), (2, Rect::new(602.5, 230.0, 300.0, 200.0))]
+            [(1, VISIBLE), (2, Rect::new(603.0, 230.0, 300.0, 200.0))]
         );
         settle(&mut t, &mut world);
         // Moved and resized by the user, then tiled: the layout places it.
@@ -2992,11 +3034,11 @@ mod tests {
         toggle(&mut t, &world);
         assert_eq!(
             sorted(frames(&mut t, &world)),
-            [(1, VISIBLE), (2, Rect::new(552.5, 180.0, 400.0, 300.0))]
+            [(1, VISIBLE), (2, Rect::new(553.0, 180.0, 400.0, 300.0))]
         );
         settle(&mut t, &mut world);
         // Tiled at about the size of its tile: it floats 10 points larger, or the
-        // float would not show.
+        // float would not show; no taller than the visible frame, and in it.
         open_with(
             &mut world,
             2,
@@ -3009,7 +3051,76 @@ mod tests {
         toggle(&mut t, &world);
         assert_eq!(
             sorted(frames(&mut t, &world)),
-            [(1, VISIBLE), (2, Rect::new(501.5, 26.5, 502.0, 607.0))]
+            [(1, VISIBLE), (2, Rect::new(498.0, 30.0, 502.0, 600.0))]
+        );
+    }
+
+    /// A tile floats in the visible frame: one taller than its tile, in the top
+    /// half, does not go above it.
+    #[test]
+    fn a_floated_tile_stays_in_the_visible_frame() {
+        let mut world = world();
+        let mut t = tiling();
+        open_at(&mut world, 1, Rect::new(100.0, 100.0, 300.0, 200.0));
+        t.update(&world);
+        open_at(&mut world, 2, Rect::new(100.0, 100.0, 500.0, 500.0));
+        t.update(&world);
+        open_at(&mut world, 3, Rect::new(100.0, 100.0, 300.0, 200.0));
+        t.update(&world);
+        settle(&mut t, &mut world);
+        // 1 | (2 over 3): 2's tile is (505, 30, 495, 295), centred at (752.5, 177.5).
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
+        let floated = frames(&mut t, &world)
+            .into_iter()
+            .find(|(id, _)| *id == 2)
+            .map(|(_, f)| f);
+        assert_eq!(floated, Some(Rect::new(500.0, 30.0, 500.0, 500.0)));
+    }
+
+    /// Tiled again before it got to the size it was resized to: that size is the
+    /// one kept.
+    #[test]
+    fn a_tile_floats_at_the_size_it_was_resized_to_before_it_got_there() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        settle(&mut t, &mut world);
+        let toggle = |t: &mut Tiling, world: &World| {
+            t.command(world, Command::Float(Toggle::Toggle), Some(WindowId(2)))
+        };
+        toggle(&mut t, &world);
+        settle(&mut t, &mut world);
+        t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(2)));
+        toggle(&mut t, &world);
+        settle(&mut t, &mut world);
+        toggle(&mut t, &world);
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(578.0, 205.0, 350.0, 250.0))]
+        );
+    }
+
+    /// A window first seen with no size (not drawn yet) floats at the first size it
+    /// is seen at after, and no size is saved until then.
+    #[test]
+    fn a_size_too_small_to_float_at_is_not_kept() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1]);
+        open_at(&mut world, 2, Rect::new(100.0, 100.0, 0.0, 0.0));
+        t.update(&world);
+        let kept = saved(&t, &world).windows;
+        assert!(
+            kept.iter()
+                .any(|w| w.id == WindowId(2) && w.float.is_none())
+        );
+        open_at(&mut world, 2, Rect::new(100.0, 100.0, 300.0, 200.0));
+        t.update(&world);
+        settle(&mut t, &mut world);
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(603.0, 230.0, 300.0, 200.0))]
         );
     }
 
@@ -3040,7 +3151,7 @@ mod tests {
         t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
         assert_eq!(
             sorted(frames(&mut t, &world)),
-            [(1, VISIBLE), (2, Rect::new(627.5, 255.0, 250.0, 150.0))]
+            [(1, VISIBLE), (2, Rect::new(628.0, 255.0, 250.0, 150.0))]
         );
     }
 
@@ -3058,7 +3169,7 @@ mod tests {
         again.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
         assert_eq!(
             sorted(frames(&mut again, &world)),
-            [(1, VISIBLE), (2, Rect::new(602.5, 230.0, 300.0, 200.0))]
+            [(1, VISIBLE), (2, Rect::new(603.0, 230.0, 300.0, 200.0))]
         );
     }
 
