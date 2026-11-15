@@ -175,6 +175,13 @@ impl Store {
         }
     }
 
+    pub fn float(&self, key: &str) -> f64 {
+        match self.get(key) {
+            Some(Value::Float(v)) => *v,
+            other => panic!("{key} is not a float: {other:?}"),
+        }
+    }
+
     pub fn str(&self, key: &str) -> &str {
         match self.get(key) {
             Some(Value::Str(v)) => v,

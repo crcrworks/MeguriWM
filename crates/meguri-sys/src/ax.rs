@@ -60,6 +60,15 @@ pub mod attr {
         position = "AXPosition";
         size = "AXSize";
         enhanced_user_interface = "AXEnhancedUserInterface";
+        main = "AXMain";
+    }
+}
+
+/// Action names.
+pub mod action {
+    use super::*;
+    cf_strings! {
+        raise = "AXRaise";
     }
 }
 
@@ -274,6 +283,12 @@ impl Element {
 
     pub fn set_bool(&self, name: &CFString, value: bool) -> Result<()> {
         self.set(name, CFBoolean::new(value))
+    }
+
+    /// Performs an action (`action::raise`, ...).
+    pub fn perform(&self, action: &CFString) -> Result<()> {
+        // SAFETY: plain call on live objects.
+        AxError::check(unsafe { self.0.perform_action(action) })
     }
 
     /// Sets the window size. The app re-lays out and keeps the top-left corner of

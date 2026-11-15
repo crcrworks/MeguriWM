@@ -37,6 +37,8 @@ const RETRY_GIVE_UP: Duration = Duration::from_secs(5);
 
 enum Command {
     Rescan,
+    ReadFocus,
+    Raise(WindowId),
     Resize(WindowId, Rect),
     Stop,
 }
@@ -79,6 +81,21 @@ impl AppHandle {
     /// switch: `AXWindows` only lists windows on the active Spaces).
     pub fn rescan(&self) {
         self.mailbox.send(Command::Rescan);
+    }
+
+    /// Asks the thread to read which window of the app has focus and report it
+    /// (`FocusedWindowChanged`, also when it did not change): after the app is
+    /// activated, the core's is the one it had when last in front until then.
+    pub fn read_focus(&self) {
+        self.mailbox.send(Command::ReadFocus);
+    }
+
+    /// Asks the thread to make `id` the app's main window and raise it (AX
+    /// `AXMain`, `AXRaise`, as yabai and rift do): within an app already in front,
+    /// WindowServer's focus alone does not change its key window. Only the last of
+    /// the raises queued is carried out.
+    pub fn raise(&self, id: WindowId) {
+        self.mailbox.send(Command::Raise(id));
     }
 
     /// Asks the thread to give the window `frame`'s size. The window must already be
@@ -277,9 +294,13 @@ impl AppThread {
             return;
         };
         let mut resizes: Vec<(WindowId, Rect)> = Vec::new();
+        let mut read_focus = false;
+        let mut raise = None;
         for command in mailbox.take() {
             match command {
                 Command::Rescan => self.attach_all(),
+                Command::ReadFocus => read_focus = true,
+                Command::Raise(id) => raise = Some(id),
                 Command::Resize(id, frame) => match resizes.iter_mut().find(|(w, _)| *w == id) {
                     Some(queued) => queued.1 = frame,
                     None => resizes.push((id, frame)),
@@ -290,6 +311,21 @@ impl AppThread {
                     }
                     return;
                 }
+            }
+        }
+        if let Some(id) = raise {
+            // An element the app has since replaced is invalid; look it up again once.
+            if self.raise(id) == Err(AxError::INVALID_ELEMENT) {
+                self.forget_element(id);
+                let _ = self.raise(id);
+            }
+        }
+        if read_focus {
+            // Unread (the app does not answer), the core keeps waiting: its next
+            // focus notice confirms the focus instead.
+            if let Ok(element) = self.app.element(attr::focused_window()) {
+                let id = element.and_then(|e| e.window_id()).map(WindowId);
+                self.send(Event::FocusedWindowChanged { pid: self.pid, id });
             }
         }
         if !resizes.is_empty() {
@@ -354,6 +390,34 @@ impl AppThread {
             attr::size(),
             element.set_size(CGSize::new(frame.size.width, frame.size.height)),
         )
+    }
+
+    /// Makes `id` the main window and raises it, which makes it key in an app in
+    /// front. Returns the raise's error, after warning about anything but an
+    /// invalid element.
+    fn raise(&mut self, id: WindowId) -> ax::Result<()> {
+        if !self.elements.contains_key(&id) {
+            self.attach_all();
+        }
+        let Some(element) = self.elements.get(&id) else {
+            warn(
+                self.pid,
+                format_args!("window {id}: no AX element to raise"),
+            );
+            return Ok(());
+        };
+        // Not every app lets it be set; the raise still makes it key.
+        let _ = element.set_bool(attr::main(), true);
+        let result = element.perform(ax::action::raise());
+        if let Err(e) = result
+            && e != AxError::INVALID_ELEMENT
+        {
+            warn(
+                self.pid,
+                format_args!("window {id}: {}: {e}", ax::action::raise()),
+            );
+        }
+        result
     }
 
     fn forget_element(&mut self, id: WindowId) {

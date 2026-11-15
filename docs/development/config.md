@@ -82,6 +82,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `general.layout` | `dwindle` 以外は効果なし（通知が出る） |
 | `animations.enabled` | false でアニメーションなし |
 | `misc.disable_autoreload` | true で自動リロードしない |
+| `input.follow_mouse`、`input.follow_mouse_threshold`、`input.mouse_refocus`、`input.follow_mouse_shrink`、`input.float_switch_override_focus` | ポインタの下のウィンドウへのフォーカス（[tiling.md](tiling.md#マウスに従うフォーカス)）。`follow_mouse = 3` は、クリックでフォーカスが移るのを止められないので、通知が出る |
 | `meguriwm.super` | MeguriWM だけのキー。`"option"`（既定）か `"command"`。`SUPER` の意味を決める（[キー文字列](#キー文字列)） |
 
 - `meguriwm.super` は `hl.config({ meguriwm = { super = "command" } })` と書く。Hyprland はこのキーを知らないので、同じファイルを Hyprland で読むと、このキーだけがエラーとして記録される（ほかの設定は効く）。両方で使うなら、MeguriWM 用のファイルに書き、共通の部分を `require` する。
@@ -202,7 +203,7 @@ cargo run -- config check [--config <ファイル>]      # 設定を確かめる
 ```
 
 - `config check` は、設定の Lua を実行して、設定値とバインドを集め、エラーと通知を出し、最後に `<ファイル>: <n> errors, <m> bindings` を出す。`hl.exec_cmd`、バインド、タイマー、イベントは実行しない。設定の Lua のコードそのもの（`os.execute`、`io` など）は実行する。エラーがあれば終了コード 1 で終わる。WindowServer にも Dock にも触らないので、権限なしで動く。
-- `run --no-keys` でも設定は読む（隙間、ボーダー、アニメーション、タイマー、イベント）。キーとマウスのタップを作らないので、バインドは働かない。
+- `run --no-keys` でも設定は読む（隙間、ボーダー、アニメーション、タイマー、イベント）。キーとマウスのタップを作らないので、バインドも、マウスに従うフォーカスも働かない。
 - `--commands-stdin` のコマンドは残す。文法は [tiling.md](tiling.md#使い方) にある。`resize` は `resize <x> <y> [wid]` で、向きは `window.resize({ x, y, relative = true })` と同じである。
 
 Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通すと、16 個のエラーになった。どれも macOS の名前への書き直し（矢印、`mouse:272`/`mouse:273`、音量や明るさのキー）である。ウィンドウのルール、モニタ、ジェスチャー、`decoration` の値などは効果なし、`window.close`・`window.pseudo`・`layout`・`workspace.toggle_special`・スクロールのバインドなどは外した、と通知される。残りの 25 個のバインドが動く。

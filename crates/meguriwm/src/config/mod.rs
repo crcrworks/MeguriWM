@@ -18,7 +18,7 @@ mod watch;
 use crate::{core::Inbox, run::warn};
 use keymap::{Keymap, Tap};
 use lua::{Config, Host, Notices, Source};
-use meguri_core::{Animation, Color, Command, Gaps, Sides, Style};
+use meguri_core::{Animation, Color, Command, FollowMouse, FollowSettings, Gaps, Sides, Style};
 use meguri_sys::input::Modifiers;
 use std::{
     cell::{Cell, RefCell},
@@ -34,7 +34,7 @@ use std::{
 pub const DEFAULT: &str = include_str!("default.lua");
 
 /// The keys of `hl.config` MeguriWM acts on.
-pub const USED: [&str; 9] = [
+pub const USED: [&str; 14] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.border_size",
@@ -44,6 +44,11 @@ pub const USED: [&str; 9] = [
     "animations.enabled",
     "misc.disable_autoreload",
     "meguriwm.super",
+    "input.follow_mouse",
+    "input.follow_mouse_threshold",
+    "input.mouse_refocus",
+    "input.follow_mouse_shrink",
+    "input.float_switch_override_focus",
 ];
 
 /// What MeguriWM takes from a config.
@@ -57,6 +62,8 @@ pub struct Settings {
     pub autoreload: bool,
     /// What `SUPER` stands for.
     pub sup: Modifiers,
+    /// What moving the pointer focuses.
+    pub follow: FollowSettings,
 }
 
 /// Command-line options that override the config.
@@ -110,6 +117,10 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
         let moves = leaf("windowsMove");
         let fades = leaf("border");
         let width = store.int("general.border_size") as f64;
+        let mode = FollowMouse::from_number(store.int("input.follow_mouse"));
+        if mode == FollowMouse::Separate {
+            note("input.follow_mouse = 3 (a click still focuses, as macOS has it)".into());
+        }
         Settings {
             gaps: Gaps {
                 inner: sides(store.gap("general.gaps_in")),
@@ -130,6 +141,13 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 Modifiers::COMMAND
             } else {
                 Modifiers::OPTION
+            },
+            follow: FollowSettings {
+                mode,
+                threshold: store.float("input.follow_mouse_threshold"),
+                refocus: store.bool("input.mouse_refocus"),
+                shrink: store.int("input.follow_mouse_shrink") as f64,
+                float_switch: store.int("input.float_switch_override_focus") as u8,
             },
         }
     })
@@ -677,6 +695,7 @@ mod tests {
                 animation: Some(Animation::default()),
                 autoreload: true,
                 sup: Modifiers::OPTION,
+                follow: FollowSettings::default(),
             }
         );
     }
@@ -736,6 +755,41 @@ mod tests {
             Overrides::default(),
         );
         assert_eq!(s.animation, None);
+    }
+
+    #[test]
+    fn following_the_mouse_takes_hyprland_s_keys() {
+        let (s, notices) = settings_of(
+            r#"
+            hl.config({
+                input = {
+                    follow_mouse = "detached",
+                    follow_mouse_threshold = 12.5,
+                    mouse_refocus = false,
+                    follow_mouse_shrink = 8,
+                    float_switch_override_focus = 2,
+                },
+            })
+            "#,
+            Overrides::default(),
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(
+            s.follow,
+            FollowSettings {
+                mode: FollowMouse::Detached,
+                threshold: 12.5,
+                refocus: false,
+                shrink: 8.0,
+                float_switch: 2,
+            }
+        );
+        let (s, notices) = settings_of(
+            "hl.config({ input = { follow_mouse = 3 } })",
+            Overrides::default(),
+        );
+        assert_eq!(s.follow.mode, FollowMouse::Separate);
+        assert_eq!(notices[lua::NO_EFFECT].len(), 1, "{notices:?}");
     }
 
     #[test]

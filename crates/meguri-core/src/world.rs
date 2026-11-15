@@ -27,6 +27,10 @@ pub struct App {
     pub info: AppInfo,
     pub observation: Observation,
     pub focused_window: Option<WindowId>,
+    /// `focused_window` was read or reported since the app was last activated. On
+    /// activation it is the window focused when the app was last in front, which the
+    /// activation may be changing (a click on another window of the app).
+    pub focus_confirmed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -188,6 +192,14 @@ impl World {
         self.windows.contains_key(&id).then_some(id)
     }
 
+    /// Whether [`World::focused_window`] was read or reported since its app was
+    /// activated ([`App::focus_confirmed`]). False with no app in front.
+    pub fn focus_confirmed(&self) -> bool {
+        self.frontmost
+            .and_then(|pid| self.apps.get(&pid))
+            .is_some_and(|a| a.focus_confirmed)
+    }
+
     /// Takes the windows to read: tracked ones that changed, and candidates.
     pub fn take_reads(&mut self) -> Reads {
         let titles = !self.candidates.is_empty() | std::mem::take(&mut self.title_reads);
@@ -267,6 +279,7 @@ impl World {
                             info: app,
                             observation: Observation::Pending,
                             focused_window: None,
+                            focus_confirmed: false,
                         },
                     );
                     // Apps running at startup are covered by the listing that the
@@ -292,7 +305,12 @@ impl World {
                     self.frontmost = None;
                 }
             }
-            Event::AppActivated(pid) => self.frontmost = Some(pid),
+            Event::AppActivated(pid) => {
+                self.frontmost = Some(pid);
+                if let Some(app) = self.apps.get_mut(&pid) {
+                    app.focus_confirmed = false;
+                }
+            }
             Event::AppHidden(pid) | Event::AppShown(pid) => {
                 let hidden = matches!(event, Event::AppHidden(_));
                 if let Some(app) = self.apps.get_mut(&pid)
@@ -306,6 +324,7 @@ impl World {
                 if let Some(app) = self.apps.get_mut(&pid) {
                     app.observation = Observation::Ready;
                     app.focused_window = focused;
+                    app.focus_confirmed = true;
                 }
             }
             Event::AppObservationFailed { pid, reason } => {
@@ -331,6 +350,7 @@ impl World {
             Event::FocusedWindowChanged { pid, id } => {
                 if let Some(app) = self.apps.get_mut(&pid) {
                     app.focused_window = id;
+                    app.focus_confirmed = true;
                 }
             }
             Event::Server { notice, id } => match notice {

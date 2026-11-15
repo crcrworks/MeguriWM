@@ -194,6 +194,12 @@ pub struct Tiling {
     /// The focused window as the last update saw it. Focus moving to a window of a
     /// hidden workspace (the user switched to its app) shows that workspace.
     seen_focus: Option<WindowId>,
+    /// The focused window as the last update saw it with the focus confirmed
+    /// ([`World::focus_confirmed`]): the one a switch by focus goes from.
+    confirmed_focus: Option<WindowId>,
+    /// Windows MeguriWM asked to focus whose focus has not been seen yet, oldest
+    /// first ([`Tiling::focus_asked`]).
+    asked: Vec<WindowId>,
     /// Windows the last update parked.
     parked: BTreeSet<WindowId>,
     /// Workspaces shown since [`Tiling::take_switches`].
@@ -368,6 +374,8 @@ impl Tiling {
             drag: None,
             picked_up: None,
             seen_focus: None,
+            asked: Vec::new(),
+            confirmed_focus: None,
             parked: BTreeSet::new(),
             switches: Vec::new(),
             floated: BTreeSet::new(),
@@ -393,6 +401,24 @@ impl Tiling {
     /// Whether the app's windows may be placed.
     pub fn in_scope(&self, world: &World, pid: Pid) -> bool {
         world.app(pid).is_some_and(|a| self.scope.contains(&a.info))
+    }
+
+    /// MeguriWM asked the platform to focus `id` (for a command, a drag or the
+    /// pointer). Until its focus is seen, a switch may hide its workspace; its focus
+    /// then shows nothing back. The focus of the pointer and the keys asked for just
+    /// before a switch would otherwise bring the old workspace back for a moment.
+    pub fn focus_asked(&mut self, id: WindowId) {
+        self.asked.retain(|&a| a != id);
+        self.asked.push(id);
+        // At most a couple are under way; the oldest can only be stale.
+        if self.asked.len() > 4 {
+            self.asked.remove(0);
+        }
+    }
+
+    /// Focusing `id` failed: its focus is not coming.
+    pub fn focus_failed(&mut self, id: WindowId) {
+        self.asked.retain(|&a| a != id);
     }
 
     pub fn is_tiled(&self, id: WindowId) -> bool {
@@ -600,18 +626,41 @@ impl Tiling {
         {
             self.drag = None;
         }
+        // Right after an app is activated, its focused window is the one it had when
+        // last in front, until the app reports or MeguriWM reads the new one: a
+        // click on another window of it (or a focus asked for one) would otherwise
+        // show the workspace of the old one for a moment.
+        let confirmed = world.focus_confirmed();
         if let Some(f) = focused
+            && confirmed
             && let Some(ws) = self.workspace_of(f)
         {
             self.recent.insert(ws, f);
+            // The focus of a window asked for came: so did (or never will) that of
+            // the ones asked for before it, which the focus thread carries out in
+            // order, skipping all but the last waiting.
+            let asked = self.asked.iter().position(|&a| a == f);
+            if let Some(i) = asked {
+                self.asked.drain(..=i);
+            }
             // Focus moved there: the user switched to it (Cmd-Tab, the Dock), or its
-            // app activated it. A carried window goes where it is let go instead.
-            if focused != self.seen_focus
+            // app activated it. A carried window goes where it is let go instead. Not
+            // a window MeguriWM asked to focus, whose workspace was hidden since
+            // (the focus comes tens of milliseconds after it is asked for): the
+            // switch that hid it focused another window after it. Nor another window
+            // of the app of a window asked for, whose focus is still to come.
+            let pid = |id| world.window(id).map(|w| w.pid);
+            let pending = asked.is_some() || self.asked.iter().any(|&a| pid(a) == pid(f));
+            if focused != self.confirmed_focus
                 && self.shown(ws.space) != ws.number
                 && self.carrying() != Some(f)
+                && !pending
             {
                 self.show(ws);
             }
+        }
+        if confirmed {
+            self.confirmed_focus = focused;
         }
         self.seen_focus = focused;
         self.trees.retain(|_, t| !t.dwindle.is_empty());
@@ -1301,9 +1350,12 @@ impl Tiling {
         {
             self.floating.insert(id, to);
         }
+        // The focus asked for last counts: it may not have come yet.
         let leaving = world
             .focused_window()
-            .is_some_and(|f| self.workspace_of(f) == Some(from));
+            .into_iter()
+            .chain(self.asked.last().copied())
+            .any(|f| self.workspace_of(f) == Some(from));
         self.show(to);
         Effect::Switched(if leaving {
             self.preferred(world, to)
@@ -2729,6 +2781,147 @@ mod tests {
         assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
         assert_eq!(t.shown(SPACE), 1);
         assert_eq!(t.take_switches().len(), 2);
+    }
+
+    /// The focus of a window asked for before a switch hid its workspace comes
+    /// after the switch: it shows nothing back. The user's own switch to it still
+    /// does.
+    #[test]
+    fn a_focus_asked_for_before_a_switch_does_not_bring_its_workspace_back() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 1);
+        t.update(&world);
+        // The pointer asks for 2, and workspace 3 is shown before 2's focus comes.
+        t.focus_asked(WindowId(2));
+        assert_eq!(
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(3)), None),
+            Effect::Switched(None)
+        );
+        t.update(&world);
+        focus(&mut world, 2);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 3);
+        // Seen, it is no longer asked for: the user's switch back to it shows it.
+        focus(&mut world, 1);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 1);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(3)), None);
+        t.update(&world);
+        focus(&mut world, 2);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 1);
+        // A focus that failed is not waited for either.
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(4)), None);
+        t.update(&world);
+        t.focus_asked(WindowId(1));
+        t.focus_failed(WindowId(1));
+        focus(&mut world, 1);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 1);
+    }
+
+    /// A (one app) and B (another) are on workspace 1, C (B's app) on 2. Back on 1
+    /// with A focused, B's app is activated for B: until it says B has focus, its
+    /// focused window is still C, which must not show workspace 2. The user's own
+    /// switch to C's app (its focus confirmed as C) does.
+    #[test]
+    fn an_app_activated_for_another_window_does_not_show_its_old_one_s_workspace() {
+        let mut world = world();
+        let mut t = Tiling::new(
+            Scope::bundles([
+                "dev.meguri.fixture".to_owned(),
+                "com.example.other".to_owned(),
+            ]),
+            Settings {
+                gaps: GAPS,
+                area: None,
+                border: 0.0,
+            },
+        );
+        let activate = |world: &mut World, pid: i32, id: Option<u32>| {
+            world.apply(Event::AppActivated(Pid(pid)));
+            if let Some(id) = id {
+                world.apply(Event::FocusedWindowChanged {
+                    pid: Pid(pid),
+                    id: Some(WindowId(id)),
+                });
+            }
+        };
+        open(&mut world, 1, 20, STANDARD); // A
+        open(&mut world, 2, 10, STANDARD); // B
+        activate(&mut world, 20, Some(1));
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        t.update(&world);
+        open(&mut world, 3, 10, STANDARD); // C joins the workspace shown
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(2)).map(|w| w.number), Some(1));
+        assert_eq!(t.workspace_of(WindowId(3)).map(|w| w.number), Some(2));
+        // On 2, C is focused; back on 1, A is.
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        activate(&mut world, 10, Some(3));
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
+        activate(&mut world, 20, Some(1));
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 1);
+        // B is clicked: its app comes in front, still with C as its focused window.
+        activate(&mut world, 10, None);
+        assert_eq!(world.focused_window(), Some(WindowId(3)));
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 1);
+        world.apply(Event::FocusedWindowChanged {
+            pid: Pid(10),
+            id: Some(WindowId(2)),
+        });
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 1);
+        assert_eq!(
+            t.take_switches().iter().filter(|w| w.number == 2).count(),
+            1
+        );
+        // The user switches to the app with C as its key window: read, it shows 2.
+        activate(&mut world, 20, Some(1));
+        t.update(&world);
+        world.apply(Event::FocusedWindowChanged {
+            pid: Pid(10),
+            id: Some(WindowId(3)),
+        });
+        activate(&mut world, 10, None);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 1);
+        world.apply(Event::FocusedWindowChanged {
+            pid: Pid(10),
+            id: Some(WindowId(3)),
+        });
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 2);
+    }
+
+    /// With focus asked for a window but not come yet, a switch away from its
+    /// workspace moves the focus as if it had come.
+    #[test]
+    fn a_switch_counts_the_focus_asked_for_last() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        t.update(&world);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 2);
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
+        t.update(&world);
+        // The world still has 2 focused (hidden); 1 was asked for.
+        t.focus_asked(WindowId(1));
+        assert_eq!(
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
+            Effect::Switched(Some(WindowId(2)))
+        );
     }
 
     #[test]

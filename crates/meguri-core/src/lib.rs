@@ -8,7 +8,9 @@ pub mod animation;
 pub mod border;
 pub mod event;
 pub mod geometry;
+pub mod hover;
 pub mod layout;
+pub mod stacking;
 pub mod tiling;
 pub mod workspace;
 pub mod world;
@@ -20,7 +22,9 @@ pub use event::{
     WindowId, WindowTags,
 };
 pub use geometry::{Point, Rect, Size};
+pub use hover::{FollowMouse, FollowSettings, Hover, Hovered};
 pub use layout::{Direction, Dwindle, Gaps, Sides};
+pub use stacking::{Stacked, floats_to_raise};
 pub use tiling::{
     Command, Effect, Grab, PointerSource, Scope, Settings, Target, Tiling, Toggle, Workspace,
     WorkspaceRef,

@@ -1,7 +1,8 @@
-//! Session event taps for key presses and for drags with a mouse button.
-//! Their callbacks run on the run loop of the thread that installed them; they decide
-//! at once whether to swallow the event, so they must not block (no AX, no IPC, no
-//! WindowServer calls: WindowServer waits for the tap).
+//! Session event taps for key presses, for drags with a mouse button, and (listening
+//! only) for moves of the pointer. Their callbacks run on the run loop of the thread
+//! that installed them; the first two decide at once whether to swallow the event, so
+//! they must not block (no AX, no IPC, no WindowServer calls: WindowServer waits for
+//! the tap).
 
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGPoint, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
@@ -454,6 +455,82 @@ unsafe extern "C-unwind" fn on_mouse(
             std::ptr::null_mut()
         }
     }
+}
+
+/// Hands on a move of the pointer with no button held: where it went (global
+/// top-left points), and the window WindowServer found under it (0 for none). It
+/// runs in the tap's callback.
+pub type MoveHandler = Box<dyn FnMut(CGPoint, u32) + Send>;
+
+struct MoveState {
+    handler: MoveHandler,
+    port: Option<CFRetained<CFMachPort>>,
+}
+
+/// Installs a listen-only tap for moves of the pointer with no button held, on the
+/// current thread's run loop, for the rest of the process. It sits where
+/// WindowServer has annotated the events with the window under the pointer, so
+/// finding that window costs no call; and being listen-only, no event waits for it.
+/// Fails without Accessibility (or Input Monitoring) access.
+pub fn install_move_tap(handler: MoveHandler) -> Result<(), String> {
+    let state = Box::into_raw(Box::new(MoveState {
+        handler,
+        port: None,
+    }));
+    // SAFETY: `state` is leaked, so it outlives the tap; the callback is below.
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::AnnotatedSessionEventTap,
+            CGEventTapPlacement::TailAppendEventTap,
+            CGEventTapOptions::ListenOnly,
+            1u64 << CGEventType::MouseMoved.0,
+            Some(on_move),
+            state.cast(),
+        )
+    };
+    let Some(port) = port else {
+        // SAFETY: the tap was not created, so nothing else holds `state`.
+        drop(unsafe { Box::from_raw(state) });
+        return Err("CGEventTapCreate failed (Accessibility access missing?)".into());
+    };
+    let source = CFMachPort::new_run_loop_source(None, Some(&port), 0)
+        .ok_or("CFMachPortCreateRunLoopSource failed")?;
+    let run_loop = CFRunLoop::current().ok_or("no run loop")?;
+    // SAFETY: live run loop and source; the mode is a CF constant.
+    unsafe { run_loop.add_source(Some(&source), kCFRunLoopCommonModes) };
+    CGEvent::tap_enable(&port, true);
+    // SAFETY: callbacks only run on this thread's run loop, which is not running yet.
+    unsafe { (*state).port = Some(port) };
+    Ok(())
+}
+
+unsafe extern "C-unwind" fn on_move(
+    _proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    info: *mut c_void,
+) -> *mut CGEvent {
+    // SAFETY: `info` is the leaked `MoveState`; callbacks of one run loop never
+    // overlap.
+    let state = unsafe { &mut *info.cast::<MoveState>() };
+    if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
+        if let Some(port) = &state.port {
+            CGEvent::tap_enable(port, true);
+        }
+        return event.as_ptr();
+    }
+    if kind != CGEventType::MouseMoved {
+        return event.as_ptr();
+    }
+    // SAFETY: the tap passes a live event for the duration of the call.
+    let e = unsafe { event.as_ref() };
+    let at = CGEvent::location(Some(e));
+    let under =
+        CGEvent::integer_value_field(Some(e), CGEventField::MouseEventWindowUnderMousePointer);
+    let under = u32::try_from(under).unwrap_or(0);
+    // A panic must not unwind into the event system.
+    let _ = catch_unwind(AssertUnwindSafe(|| (state.handler)(at, under)));
+    event.as_ptr()
 }
 
 /// Whether the left mouse button is held (a drag may be in progress). Reads the

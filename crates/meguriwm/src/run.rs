@@ -144,7 +144,7 @@ pub fn run(options: Options) -> Result<()> {
             meguri_sys::input::pointer().map(|p| Point { x: p.x, y: p.y })
         })),
     }
-    let tiler = Tiler::new(
+    let mut tiler = Tiler::new(
         tiling,
         Placer::new(dock, animation),
         keys_active.clone(),
@@ -152,6 +152,8 @@ pub fn run(options: Options) -> Result<()> {
         screen,
         border,
     );
+    tiler.set_follow(settings.follow);
+    let follows = tiler.follows.clone();
     let cid = skylight::main_connection();
     let printer = Printer::new(
         debug::Mode::Watch,
@@ -191,6 +193,7 @@ pub fn run(options: Options) -> Result<()> {
             inbox.clone(),
             keys_active,
             left_ours,
+            follows,
             config.tap.clone(),
             config.tx.clone(),
         )

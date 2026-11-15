@@ -352,6 +352,7 @@ fn action_line(out: &mut String, action: &Action) {
             }
         ),
         Action::Workspace(ws) => write!(out, "workspace {} space={}", ws.number, ws.space.0),
+        Action::FollowedMouse(id) => write!(out, "follow-mouse focus {id}"),
         Action::FocusFailed { id, reason } => write!(out, "focus! {id}: {reason}"),
         Action::DragBegan(grab, Some(id)) => write!(out, "drag {} begin {id}", grab_name(*grab)),
         Action::DragBegan(grab, None) => write!(out, "drag {} begin none", grab_name(*grab)),

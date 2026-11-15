@@ -7,7 +7,8 @@
 //! never waits for a binding to run: commands go to the core, Lua functions to the
 //! config thread. The mouse tap takes the presses that a binding of
 //! `window.drag()` (move) or `window.resize()` takes, and gives a plain click back
-//! to the app.
+//! to the app. A third tap only listens to the pointer's moves, for focusing the
+//! window under it (`input.follow_mouse`).
 
 use crate::{
     config::{
@@ -79,11 +80,13 @@ fn run(tap: &mut Tap, fire: &[usize], inbox: &Inbox, to_config: &mpsc::Sender<co
 /// a key held from before still comes up as it went down. Drags go to the core
 /// whatever app is frontmost: the window under the pointer decides. `left_ours` is
 /// set while the left button is down for a drag of the tap's
-/// ([`input::install_drag_tap`]).
+/// ([`input::install_drag_tap`]). The pointer's moves go to the core while
+/// `follows` is set (the config lets moving the pointer focus).
 pub fn spawn_keys(
     inbox: Arc<Inbox>,
     active: Arc<AtomicBool>,
     left_ours: Arc<AtomicBool>,
+    follows: Arc<AtomicBool>,
     tap: Arc<Mutex<Tap>>,
     to_config: mpsc::Sender<config::Msg>,
 ) -> Result<(), String> {
@@ -108,6 +111,12 @@ pub fn spawn_keys(
                 lock(&filter_tap).grab(number(button), modifiers).is_some()
             });
             let point = |p: CGPoint| Point { x: p.x, y: p.y };
+            let pointer = inbox.clone();
+            let moves = Box::new(move |at: CGPoint, under: u32| {
+                if follows.load(Ordering::Relaxed) {
+                    pointer.pointer(point(at), under);
+                }
+            });
             let drags = Box::new(move |drag| match drag {
                 MouseDrag::Press(button, modifiers, at) => {
                     let grab = lock(&tap).grab(number(button), modifiers);
@@ -120,6 +129,14 @@ pub fn spawn_keys(
             });
             let installed = input::install_key_tap(handler)
                 .and_then(|()| input::install_drag_tap(takes, left_ours, drags));
+            // Without it, only focus following the pointer is lost.
+            if installed.is_ok()
+                && let Err(e) = input::install_move_tap(moves)
+            {
+                crate::run::warn(format_args!(
+                    "no tap for the pointer's moves ({e}); focus does not follow it"
+                ));
+            }
             let ok = installed.is_ok();
             let _ = ready_tx.send(installed);
             if ok {

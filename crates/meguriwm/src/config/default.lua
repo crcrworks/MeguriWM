@@ -14,6 +14,15 @@ hl.config({
         layout = "dwindle",
     },
     animations = { enabled = true },
+    input = {
+        -- Moving the pointer focuses the window under it; 0 turns that off, but for
+        -- going between a tile and a floating window (float_switch_override_focus).
+        follow_mouse                = 1,
+        follow_mouse_threshold      = 0, -- points the pointer must go first
+        mouse_refocus               = true,
+        follow_mouse_shrink         = 0, -- points in from the edges of unfocused windows
+        float_switch_override_focus = 1, -- with follow_mouse 0: focus on going between tiles and floating windows
+    },
 })
 
 hl.animation({ leaf = "global", enabled = true, speed = 8, bezier = "default" })

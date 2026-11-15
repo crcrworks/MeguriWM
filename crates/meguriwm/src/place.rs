@@ -710,27 +710,36 @@ impl Placer {
     }
 
     /// Brings `id` to the front of its level, with its companion right above it, in
-    /// one transaction: Hyprland raises the window a drag picks up, and focusing it
-    /// does not ([`meguri_sys::process::focus_window`] makes it key where it is among
-    /// the windows). A window no longer on screen by then (minimized, or hidden with
-    /// its app) is left out by the bridge, so nothing waits for the answer.
+    /// one transaction: Hyprland raises the window a drag picks up.
+    /// [`meguri_sys::process::focus_window`] makes it key, but may leave it where it
+    /// is among the windows of an app already in front. A window no longer on screen
+    /// by then (minimized, or hidden with its app) is left out by the bridge, so
+    /// nothing waits for the answer.
     pub fn raise(&mut self, id: WindowId, companion: Option<Companion>) {
-        if !self.up || !self.raises {
+        self.raise_all(&[(id, companion)]);
+    }
+
+    /// Brings `windows` to the front in that order (the last ends up in front), each
+    /// with its companion right above it, in one transaction ([`Placer::raise`]).
+    pub fn raise_all(&mut self, windows: &[(WindowId, Option<Companion>)]) {
+        if !self.up || !self.raises || windows.is_empty() {
             return;
         }
         let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
         updates.clear();
-        updates.push(WindowUpdate {
-            window: id.0,
-            move_to: None,
-            show: Show::Raise,
-        });
-        if let Some(c) = companion {
+        for &(id, companion) in windows {
             updates.push(WindowUpdate {
-                window: c.window,
+                window: id.0,
                 move_to: None,
-                show: Show::Over { window: id.0 },
+                show: Show::Raise,
             });
+            if let Some(c) = companion {
+                updates.push(WindowUpdate {
+                    window: c.window,
+                    move_to: None,
+                    show: Show::Over { window: id.0 },
+                });
+            }
         }
         let batch = self.batch();
         self.send(Request::Update {

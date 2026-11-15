@@ -204,7 +204,11 @@ animations) and these bindings, which act while an app in scope is frontmost:
 and runs no binding, timer or event (its own Lua code, os.execute included, does
 run), and prints its errors and what in it has no effect in MeguriWM.
 --no-animations places windows at once and --no-borders draws no borders, whatever the
-config says; --no-keys turns the key and mouse bindings off.
+config says; --no-keys turns the key and mouse bindings off, and focus following the
+pointer.
+Moving the pointer focuses the window under it, as Hyprland's input.follow_mouse = 1
+(the default) does; input.follow_mouse = 0 turns that off (but for going between a tile
+and a floating window, unless input.float_switch_override_focus = 0 too).
 A new window splits the focused tile, or the tile nearest the pointer, and takes the half
 of it on the pointer's side (Hyprland's dwindle); --pointer uses that point instead of the
 pointer, for tests.
