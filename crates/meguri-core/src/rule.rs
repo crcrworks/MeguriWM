@@ -6,7 +6,7 @@
 //!
 //! The grammar is Hyprland's `WorkspaceFilter.cpp`. What MeguriWM lacks is still
 //! parsed, and matches as Hyprland's would with none of it: there are no special or
-//! named workspaces, no pinned windows, no groups and no fullscreen. A monitor
+//! named workspaces, no groups and no fullscreen. A monitor
 //! (`m[…]`) never matches ([`Filter::names_monitor`]).
 
 use crate::layout::{Gaps, Sides};
@@ -66,16 +66,24 @@ pub struct Facts {
     pub number: u8,
     pub tiled: usize,
     pub floating: usize,
+    /// Of the floating ones, the pinned ones.
+    pub pinned: usize,
 }
 
 impl Facts {
     /// The windows a `w[…]` statement counts. Every window of a workspace is
     /// visible in Hyprland's sense (one parked with its workspace is not hidden, as
-    /// a window on a workspace not shown is not in Hyprland), none is pinned, and
-    /// there are no groups.
+    /// a window on a workspace not shown is not in Hyprland), and there are no
+    /// groups. Only floating windows are pinned, so no tile counts with `p`.
     fn count(&self, count: Count) -> usize {
-        if count.pinned || count.groups {
+        if count.groups {
             return 0;
+        }
+        if count.pinned {
+            return match count.tiled {
+                Some(true) => 0,
+                _ => self.pinned,
+            };
         }
         match count.tiled {
             Some(true) => self.tiled,
@@ -368,6 +376,7 @@ mod tests {
             number,
             tiled,
             floating,
+            pinned: 0,
         }
     }
 
@@ -385,10 +394,23 @@ mod tests {
         assert!(matches("w[v2-4]", ws));
         assert!(!matches("w[1]", ws));
         assert!(!matches("w[tv2]", ws));
-        // No pinned windows and no groups.
+        // None of them pinned, and no groups.
         assert!(matches("w[p0]", ws));
         assert!(!matches("w[g1]", ws));
         assert!(matches("w[0]", facts(1, 0, 0)));
+    }
+
+    #[test]
+    fn pinned_windows_are_floating_ones() {
+        let ws = Facts {
+            pinned: 1,
+            ..facts(1, 1, 2)
+        };
+        assert!(matches("w[p1]", ws));
+        assert!(matches("w[fp1]", ws));
+        assert!(matches("w[tp0]", ws));
+        assert!(!matches("w[p2]", ws));
+        assert!(matches("w[f2]", ws));
     }
 
     #[test]

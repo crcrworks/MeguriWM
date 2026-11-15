@@ -27,7 +27,7 @@ pub use geometry::{Point, Rect, Size};
 pub use hover::{FollowMouse, FollowSettings, Hover, Hovered};
 pub use layout::{Direction, Dwindle, Gaps, Shape, Sides};
 pub use rule::{Filter, GapRule};
-pub use stacking::{Stacked, floats_to_raise};
+pub use stacking::{Layer, Stacked, floats_to_raise};
 pub use tiling::{
     Command, Effect, Grab, PointerSource, Scope, Settings, Target, Tiling, Toggle, Workspace,
     WorkspaceRef,

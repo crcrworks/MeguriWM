@@ -408,6 +408,9 @@ pub fn command_label(command: Command) -> String {
         Command::Float(Toggle::Toggle) => "toggle-float".to_owned(),
         Command::Float(Toggle::On) => "float".to_owned(),
         Command::Float(Toggle::Off) => "tile".to_owned(),
+        Command::Pin(Toggle::Toggle) => "toggle-pin".to_owned(),
+        Command::Pin(Toggle::On) => "pin".to_owned(),
+        Command::Pin(Toggle::Off) => "unpin".to_owned(),
         Command::Workspace(to) => format!("workspace-{}", workspace_label(to)),
         Command::MoveToWorkspace { to, follow: true } => {
             format!("movetoworkspace-{}", workspace_label(to))

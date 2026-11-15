@@ -1,41 +1,61 @@
-//! Floating windows stay in front of tiles, as in Hyprland, where they always are.
-//! macOS brings a window forward when it is clicked or its app is activated, so a
-//! tile can come in front of a floating window; [`floats_to_raise`] finds the
-//! floating windows to bring forward again.
+//! Floating windows stay in front of tiles, and pinned windows in front of the other
+//! floating ones, as in Hyprland, where they always are. macOS brings a window
+//! forward when it is clicked or its app is activated, so a tile can come in front of
+//! a floating window (or a floating window in front of a pinned one);
+//! [`floats_to_raise`] finds the windows to bring forward again.
+//!
+//! Only windows of the same window level are compared: one of a higher level (an
+//! app's "always on top") stays in front of every window of a lower one, and raising
+//! cannot bring one in front of it.
 
 use crate::{event::WindowId, geometry::Rect};
+
+/// Where a window belongs in front to back order, back first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Layer {
+    Tile,
+    Floating,
+    Pinned,
+}
 
 /// A window in scope on screen, as stacking sees it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Stacked {
     pub id: WindowId,
     pub frame: Rect,
-    pub floating: bool,
+    pub layer: Layer,
+    /// Its window level in WindowServer (0 for normal windows).
+    pub level: i32,
 }
 
-/// The floating windows to bring to the front, back to front (raising them in that
-/// order keeps the order among them). `order` is every window in scope on screen,
-/// front to back. A floating window behind a tile that overlaps it is raised; so is
-/// a floating window in front of one raised that overlaps it, which would otherwise
-/// go behind it. The others stay where they are: raising brings a window in front
-/// of other apps' windows too.
+/// The windows to bring to the front, in the order to raise them (raising them in
+/// that order keeps the order among those of a layer, and puts the pinned ones last).
+/// `order` is every window in scope on screen, front to back. A floating or pinned
+/// window behind a window of the same level and a lower layer that overlaps it is
+/// raised; so is one of the same level in
+/// front of one raised that overlaps it, if it is of the same layer or a higher one,
+/// since it would otherwise go behind it. The others stay where they are: raising
+/// brings a window in front of other apps' windows too.
 pub fn floats_to_raise(order: &[Stacked]) -> Vec<WindowId> {
     let mut raise = vec![false; order.len()];
     for (i, w) in order.iter().enumerate() {
-        raise[i] = w.floating
-            && order[..i]
-                .iter()
-                .any(|t| !t.floating && t.frame.intersects(&w.frame));
+        raise[i] = order[..i]
+            .iter()
+            .any(|t| t.level == w.level && t.layer < w.layer && t.frame.intersects(&w.frame));
     }
-    // A floating window in front of one raised may need raising in turn.
+    // A window in front of one raised may need raising in turn.
     loop {
         let mut more = false;
         for i in 0..order.len() {
-            if raise[i] || !order[i].floating {
+            if raise[i] || order[i].layer == Layer::Tile {
                 continue;
             }
-            if (i + 1..order.len()).any(|j| raise[j] && order[j].frame.intersects(&order[i].frame))
-            {
+            if (i + 1..order.len()).any(|j| {
+                raise[j]
+                    && order[j].level == order[i].level
+                    && order[j].layer <= order[i].layer
+                    && order[j].frame.intersects(&order[i].frame)
+            }) {
                 raise[i] = true;
                 more = true;
             }
@@ -44,13 +64,16 @@ pub fn floats_to_raise(order: &[Stacked]) -> Vec<WindowId> {
             break;
         }
     }
-    order
+    let mut out: Vec<(Layer, WindowId)> = order
         .iter()
         .zip(&raise)
         .rev()
         .filter(|&(_, &r)| r)
-        .map(|(w, _)| w.id)
-        .collect()
+        .map(|(w, _)| (w.layer, w.id))
+        .collect();
+    // Stable: back to front within a layer.
+    out.sort_by_key(|&(layer, _)| layer);
+    out.into_iter().map(|(_, id)| id).collect()
 }
 
 #[cfg(test)]
@@ -58,10 +81,23 @@ mod tests {
     use super::*;
 
     fn w(id: u32, x: f64, floating: bool) -> Stacked {
+        at(
+            id,
+            x,
+            if floating {
+                Layer::Floating
+            } else {
+                Layer::Tile
+            },
+        )
+    }
+
+    fn at(id: u32, x: f64, layer: Layer) -> Stacked {
         Stacked {
             id: WindowId(id),
             frame: Rect::new(x, 0.0, 100.0, 100.0),
-            floating,
+            layer,
+            level: 0,
         }
     }
 
@@ -99,5 +135,79 @@ mod tests {
         // One that overlaps none raised stays.
         let order = [w(5, 400.0, true), w(1, 0.0, false), w(2, 30.0, true)];
         assert_eq!(floats_to_raise(&order), ids(&[2]));
+    }
+
+    #[test]
+    fn pinned_windows_stay_in_front_of_floating_ones() {
+        // Floating 2 came in front of pinned 1; tile 3 is behind both.
+        let order = [
+            at(2, 50.0, Layer::Floating),
+            at(1, 0.0, Layer::Pinned),
+            at(3, 0.0, Layer::Tile),
+        ];
+        assert_eq!(floats_to_raise(&order), ids(&[1]));
+        // A tile in front of both: the floating one is raised first, then the pinned
+        // one, so it ends in front.
+        let order = [
+            at(3, 0.0, Layer::Tile),
+            at(1, 30.0, Layer::Pinned),
+            at(2, 60.0, Layer::Floating),
+        ];
+        assert_eq!(floats_to_raise(&order), ids(&[2, 1]));
+        // A floating window in front of a pinned one raised stays where it is: it
+        // need not come in front of it, overlapping or not.
+        let order = [
+            at(2, 400.0, Layer::Floating),
+            at(3, 0.0, Layer::Tile),
+            at(1, 30.0, Layer::Pinned),
+        ];
+        assert_eq!(floats_to_raise(&order), ids(&[1]));
+        let order = [
+            at(2, 50.0, Layer::Floating),
+            at(3, 0.0, Layer::Tile),
+            at(1, 30.0, Layer::Pinned),
+        ];
+        assert_eq!(floats_to_raise(&order), ids(&[1]));
+        // In order, nothing moves.
+        let order = [
+            at(1, 0.0, Layer::Pinned),
+            at(2, 50.0, Layer::Floating),
+            at(3, 0.0, Layer::Tile),
+        ];
+        assert!(floats_to_raise(&order).is_empty());
+    }
+
+    #[test]
+    fn a_pinned_window_in_front_of_one_raised_goes_along() {
+        // Pinned 1 is in front of tile 3, which is in front of floating 2; 1 overlaps
+        // 2, which is raised, so 1 is raised after it.
+        let order = [
+            at(1, 30.0, Layer::Pinned),
+            at(3, 0.0, Layer::Tile),
+            at(2, 60.0, Layer::Floating),
+        ];
+        assert_eq!(floats_to_raise(&order), ids(&[2, 1]));
+    }
+
+    #[test]
+    fn windows_of_another_level_are_left_alone() {
+        // A floating window always on top (level 3) in front of pinned 1: raising 1
+        // could not bring it in front, so it is not raised.
+        let order = [
+            Stacked {
+                level: 3,
+                ..at(2, 50.0, Layer::Floating)
+            },
+            at(1, 0.0, Layer::Pinned),
+        ];
+        assert!(floats_to_raise(&order).is_empty());
+        let order = [
+            at(3, 0.0, Layer::Tile),
+            Stacked {
+                level: 3,
+                ..at(2, 50.0, Layer::Floating)
+            },
+        ];
+        assert!(floats_to_raise(&order).is_empty());
     }
 }

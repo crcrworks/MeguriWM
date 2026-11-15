@@ -641,7 +641,7 @@ const FACTORIES: [(&str, Option<Factory>); 53] = [
     ("window.tag", None),
     ("window.clear_tags", None),
     ("window.toggle_swallow", None),
-    ("window.pin", None),
+    ("window.pin", Some(window_pin)),
     ("window.bring_to_top", None),
     ("window.alter_zorder", None),
     ("window.set_prop", None),
@@ -862,6 +862,17 @@ fn window_float(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         Dsp::Command(Command::Float(toggle(t.as_ref()))),
         "float",
     )
+}
+
+fn window_pin(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.window.pin", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let t = table_arg(&args);
+    if t.as_ref().is_some_and(|t| !field(t, "window").is_nil()) {
+        return unsupported(lua, WINDOW_SELECTORS, "pin");
+    }
+    dispatcher(lua, Dsp::Command(Command::Pin(toggle(t.as_ref()))), "pin")
 }
 
 fn window_move(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
@@ -2603,7 +2614,7 @@ mod tests {
             config.notices(&super::super::USED)
         );
         let keymap = config.keymap(1, Modifiers::OPTION);
-        assert_eq!(keymap.binds.len(), 8 + 1 + 2 + 20 + 2);
+        assert_eq!(keymap.binds.len(), 8 + 2 + 2 + 20 + 2);
         let first = &keymap.binds[0];
         assert_eq!(first.mods, Modifiers::OPTION);
         assert_eq!(first.trigger, Trigger::Key(0x04));
@@ -2620,6 +2631,16 @@ mod tests {
         assert_eq!(
             resize.action,
             Action::Dsp(Dsp::Command(Command::Resize { x: 150, y: 150 }))
+        );
+        let pin = keymap
+            .binds
+            .iter()
+            .find(|b| b.trigger == Trigger::Key(0x23))
+            .unwrap();
+        assert_eq!(pin.mods, Modifiers::OPTION);
+        assert_eq!(
+            pin.action,
+            Action::Dsp(Dsp::Command(Command::Pin(Toggle::Toggle)))
         );
         let ten = keymap
             .binds
@@ -2730,6 +2751,7 @@ mod tests {
             hl.bind("SUPER + e", hl.dsp.window.drag())
             hl.bind("SUPER + f", hl.dsp.focus({ workspace = "e+1" }))
             hl.bind("SUPER + g", hl.dsp.window.move({ workspace = 11 }))
+            hl.bind("SUPER + h", hl.dsp.window.pin({ window = "class:x" }))
             hl.monitor({ output = "DP-1" }):set_enabled(false)
             assert(hl.get_active_window() == nil)
             "#,
@@ -2739,7 +2761,13 @@ mod tests {
         assert_eq!(keymap.binds.len(), 1);
         assert_eq!(keymap.binds[0].trigger, Trigger::Key(0x02));
         let notices = config.notices(&super::super::USED);
-        assert_eq!(notices[LEFT_OUT].len(), 6, "{notices:?}");
+        assert_eq!(notices[LEFT_OUT].len(), 7, "{notices:?}");
+        assert!(
+            notices[LEFT_OUT]
+                .iter()
+                .any(|n| n.contains("window selectors")),
+            "{notices:?}"
+        );
         assert!(notices[NO_EFFECT].contains("hl.monitor"), "{notices:?}");
         assert!(notices[NO_EFFECT].contains("the transparent option of hl.bind"));
     }

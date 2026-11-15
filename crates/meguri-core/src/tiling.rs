@@ -78,8 +78,15 @@ pub struct Settings {
 pub enum Command {
     Focus(Direction),
     Swap(Direction),
-    /// Floats the subject, or tiles it, as Hyprland's `float({ action })`.
+    /// Floats the subject, or tiles it, as Hyprland's `float({ action })`. Tiling a
+    /// pinned window unpins it.
     Float(Toggle),
+    /// Pins the floating subject, or unpins it, as Hyprland's `pin({ action })`: a
+    /// pinned window goes along to every workspace shown on its Space, is never
+    /// parked (not even in a hidden workspace it was moved to), and stays in front
+    /// of the other floating windows. Either way it joins the workspace shown on its
+    /// Space. Tiles cannot be pinned.
+    Pin(Toggle),
     /// Shows this workspace on the Space of the subject: with an area, the Space of
     /// its display.
     Workspace(WorkspaceRef),
@@ -212,6 +219,10 @@ pub struct Tiling {
     /// Tileable windows the user floated, and floating ones the user tiled.
     floated: BTreeSet<WindowId>,
     tiled: BTreeSet<WindowId>,
+    /// Pinned windows: floating ones (or ones away from their workspace) that go
+    /// along to the workspace shown on their Space and are never parked
+    /// ([`Command::Pin`]).
+    pinned: BTreeSet<WindowId>,
     targets: Vec<Target>,
     pointer: Pointer,
     /// Windows of the session taken up ([`Tiling::resume`]) not seen yet: each
@@ -395,6 +406,7 @@ impl Tiling {
             switches: Vec::new(),
             floated: BTreeSet::new(),
             tiled: BTreeSet::new(),
+            pinned: BTreeSet::new(),
             targets: Vec::new(),
             pointer: Pointer(Box::new(|| None)),
             saved: BTreeMap::new(),
@@ -441,6 +453,16 @@ impl Tiling {
 
     pub fn is_tiled(&self, id: WindowId) -> bool {
         self.placed.contains_key(&id)
+    }
+
+    /// Whether `id` is pinned ([`Command::Pin`]).
+    pub fn is_pinned(&self, id: WindowId) -> bool {
+        self.pinned.contains(&id)
+    }
+
+    /// The pinned windows.
+    pub fn pinned(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.pinned.iter().copied()
     }
 
     /// Whether the last update parked `id`: its workspace is hidden.
@@ -508,6 +530,7 @@ impl Tiling {
                 workspace,
                 choice,
                 restore: self.restore.get(&id).map(|r| r.frame),
+                pinned: self.pinned.contains(&id),
             });
         }
         session.windows.extend(
@@ -594,6 +617,9 @@ impl Tiling {
                     self.tiled.insert(id);
                 }
                 None => {}
+            }
+            if saved.pinned {
+                self.pinned.insert(id);
             }
             if let Some(frame) = saved.restore
                 && hidden(w.frame, world.displays())
@@ -719,6 +745,11 @@ impl Tiling {
             number: ws.number,
             tiled: self.placed.values().filter(|&&w| w == ws).count(),
             floating: self.floating.values().filter(|&&w| w == ws).count(),
+            pinned: self
+                .floating
+                .iter()
+                .filter(|&(id, &w)| w == ws && self.pinned.contains(id))
+                .count(),
         };
         rule::gaps(&self.settings.rules, self.settings.gaps, &facts)
     }
@@ -789,6 +820,7 @@ impl Tiling {
         // shape are where it has them, then goes in as it would anyway.
         let mut strangers = Vec::new();
         for id in new {
+            self.pinned.remove(&id);
             let ws = match self.floating.remove(&id) {
                 Some(ws) => ws,
                 None => {
@@ -831,6 +863,9 @@ impl Tiling {
         let (floating, away) = (&self.floating, &self.away);
         self.restore
             .retain(|id, _| floating.contains_key(id) || away.contains_key(id));
+        // Only floating windows stay pinned, as in Hyprland: one tiled is unpinned.
+        self.pinned
+            .retain(|id| floating.contains_key(id) || away.contains_key(id));
         self.resized.retain(|id, _| floating.contains_key(id));
         // A window carried by a move that left (closed, minimized, out of scope)
         // ends the move.
@@ -847,8 +882,14 @@ impl Tiling {
         let confirmed = world.focus_confirmed();
         if let Some(f) = focused
             && confirmed
-            && let Some(ws) = self.workspace_of(f)
+            && let Some(mut ws) = self.workspace_of(f)
         {
+            // A pinned window focused in a hidden workspace (it shows anyway) joins
+            // the one shown, as Hyprland's does, rather than showing its own.
+            if self.pinned.contains(&f) && self.shown(ws.space) != ws.number {
+                ws.number = self.shown(ws.space);
+                self.floating.insert(f, ws);
+            }
             self.recent.insert(ws, f);
             // The focus of a window asked for came: so did (or never will) that of
             // the ones asked for before it, which the focus thread carries out in
@@ -951,7 +992,8 @@ impl Tiling {
                     continue;
                 };
                 let in_corner = hidden(w.frame, displays);
-                if ws.number == number {
+                // A pinned window shows whatever workspace it is in, as in Hyprland.
+                if ws.number == number || self.pinned.contains(&id) {
                     // Back to where it was while it is still in its corner; then it is
                     // left alone.
                     let Some(r) = self.restore.get_mut(&id) else {
@@ -1144,6 +1186,36 @@ impl Tiling {
                     self.tiled.insert(subject);
                 } else {
                     return Effect::None;
+                }
+                if !tiled {
+                    self.pinned.remove(&subject);
+                }
+                Effect::Relayout
+            }
+            Command::Pin(toggle) => {
+                // Only a floating window qualifies, as in Hyprland; not a tile a move
+                // carries, which floats only until it is let go.
+                if !self.floating.contains_key(&subject) || self.carried_tile() == Some(subject) {
+                    return Effect::None;
+                }
+                let pinned = self.pinned.contains(&subject);
+                let pin = match toggle {
+                    Toggle::Toggle => !pinned,
+                    Toggle::On => true,
+                    Toggle::Off => false,
+                };
+                if pin == pinned {
+                    return Effect::None;
+                }
+                if pin {
+                    self.pinned.insert(subject);
+                } else {
+                    self.pinned.remove(&subject);
+                }
+                // Either way it joins the workspace shown, as Hyprland's `pinWindow`
+                // does: unpinned in a hidden one, it would be parked at once.
+                if let Some(ws) = self.floating.get_mut(&subject) {
+                    ws.number = self.shown.get(&ws.space).copied().unwrap_or(1);
                 }
                 Effect::Relayout
             }
@@ -1589,13 +1661,20 @@ impl Tiling {
         {
             self.floating.insert(id, to);
         }
-        // The focus asked for last counts: it may not have come yet.
-        let leaving = world
-            .focused_window()
-            .into_iter()
-            .chain(self.asked.last().copied())
-            .any(|f| self.workspace_of(f) == Some(from));
         self.show(to);
+        // The focus asked for last counts: it may not have come yet. A pinned window
+        // stays shown, and keeps the focus (as in Hyprland, where it has it at once).
+        let latest = self
+            .asked
+            .last()
+            .copied()
+            .or_else(|| world.focused_window());
+        let leaving = !latest.is_some_and(|f| self.pinned.contains(&f))
+            && world
+                .focused_window()
+                .into_iter()
+                .chain(self.asked.last().copied())
+                .any(|f| self.workspace_of(f) == Some(from));
         Effect::Switched(if leaving {
             self.preferred(world, to)
         } else {
@@ -1603,7 +1682,23 @@ impl Tiling {
         })
     }
 
+    /// Shows `ws` on its Space. The pinned windows of the workspace shown there
+    /// before go along, as Hyprland's do; so do those that are away from it, which
+    /// come back to the one shown then.
     fn show(&mut self, ws: Workspace) {
+        let from = Workspace {
+            space: ws.space,
+            number: self.shown(ws.space),
+        };
+        if from != ws {
+            for id in &self.pinned {
+                if let Some(w) = self.floating.get_mut(id).or_else(|| self.away.get_mut(id))
+                    && *w == from
+                {
+                    *w = ws;
+                }
+            }
+        }
         self.shown.insert(ws.space, ws.number);
         self.switches.push(ws);
     }
@@ -3438,6 +3533,320 @@ mod tests {
         open_with(&mut world, 1, WindowTags::DOCUMENT, float);
         assert_eq!(frames(&mut t, &world), []);
         assert!(!t.is_parked(WindowId(1)));
+    }
+
+    fn ws(number: u8) -> Option<Workspace> {
+        Some(Workspace {
+            space: SPACE,
+            number,
+        })
+    }
+
+    #[test]
+    fn a_pinned_window_goes_along_to_every_workspace_shown_and_keeps_the_focus() {
+        let mut world = world();
+        let mut t = tiling();
+        let float = Rect::new(600.0, 100.0, 300.0, 200.0);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, float);
+        tiles(&mut t, &mut world, &[2]);
+        settle(&mut t, &mut world);
+        focus(&mut world, 1);
+        t.update(&world);
+        // Tiles do not pin.
+        assert_eq!(
+            t.command(&world, Command::Pin(Toggle::Toggle), Some(WindowId(2))),
+            Effect::None
+        );
+        assert_eq!(
+            t.command(&world, Command::Pin(Toggle::Off), None),
+            Effect::None
+        );
+        assert_eq!(
+            t.command(&world, Command::Pin(Toggle::Toggle), None),
+            Effect::Relayout
+        );
+        assert!(t.is_pinned(WindowId(1)));
+        assert_eq!(
+            t.command(&world, Command::Pin(Toggle::On), None),
+            Effect::None
+        );
+        // Switching leaves it where it is, focused; the tile is parked.
+        assert_eq!(
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
+            Effect::Switched(None)
+        );
+        assert_eq!(t.workspace_of(WindowId(1)), ws(2));
+        let targets = frames(&mut t, &world);
+        assert!(targets.iter().all(|(id, _)| *id == 2), "{targets:?}");
+        assert!(!t.is_parked(WindowId(1)));
+        assert!(t.is_parked(WindowId(2)));
+        t.command(&world, Command::Workspace(WorkspaceRef::Relative(3)), None);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(5));
+        // Unpinned, it stays in the workspace it is in.
+        t.command(&world, Command::Pin(Toggle::Toggle), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(5));
+        assert!(frames(&mut t, &world).contains(&(1, PARKED)));
+    }
+
+    #[test]
+    fn tiling_a_pinned_window_unpins_it() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1]);
+        float_at(&mut t, &mut world, 1, Rect::new(600.0, 100.0, 300.0, 200.0));
+        t.command(&world, Command::Pin(Toggle::On), Some(WindowId(1)));
+        assert!(t.is_pinned(WindowId(1)));
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(1)));
+        t.update(&world);
+        assert!(t.is_tiled(WindowId(1)));
+        assert!(!t.is_pinned(WindowId(1)));
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(1));
+    }
+
+    const FLOAT: Rect = Rect::new(600.0, 100.0, 300.0, 200.0);
+
+    /// Opens the floating window 1 at [`FLOAT`] and pins it.
+    fn pinned_window(t: &mut Tiling, world: &mut World) {
+        open_with(world, 1, WindowTags::DOCUMENT, FLOAT);
+        t.update(world);
+        assert_eq!(
+            t.command(world, Command::Pin(Toggle::On), Some(WindowId(1))),
+            Effect::Relayout
+        );
+    }
+
+    fn silently(n: u8) -> Command {
+        Command::MoveToWorkspace {
+            to: WorkspaceRef::Number(n),
+            follow: false,
+        }
+    }
+
+    #[test]
+    fn a_pinned_window_moved_to_a_hidden_workspace_stays_shown_there() {
+        // As in Hyprland: it shows whatever workspace it is in, and stops going along.
+        let mut world = world();
+        let mut t = tiling();
+        pinned_window(&mut t, &mut world);
+        t.command(&world, silently(3), Some(WindowId(1)));
+        assert_eq!(frames(&mut t, &world), []);
+        assert!(!t.is_parked(WindowId(1)));
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        assert_eq!(frames(&mut t, &world), []);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(3));
+        // Unpinned, it joins the workspace shown rather than being parked.
+        t.command(&world, Command::Pin(Toggle::Off), Some(WindowId(1)));
+        assert_eq!(t.workspace_of(WindowId(1)), ws(2));
+        assert_eq!(frames(&mut t, &world), []);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
+        assert_eq!(frames(&mut t, &world), [(1, PARKED)]);
+    }
+
+    #[test]
+    fn a_pinned_window_away_from_a_hidden_workspace_comes_back_to_it() {
+        let mut world = world();
+        let mut t = tiling();
+        pinned_window(&mut t, &mut world);
+        t.command(&world, silently(3), Some(WindowId(1)));
+        t.update(&world);
+        let minimized = WindowTags::DOCUMENT | WindowTags::MINIATURIZED;
+        open_with(&mut world, 1, minimized, FLOAT);
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, FLOAT);
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(3));
+        assert!(t.is_pinned(WindowId(1)) && !t.is_parked(WindowId(1)));
+        // One away from the workspace shown went along with it.
+        t.command(&world, Command::Pin(Toggle::Off), Some(WindowId(1)));
+        t.command(&world, Command::Pin(Toggle::On), Some(WindowId(1)));
+        open_with(&mut world, 1, minimized, FLOAT);
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(5)), None);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, FLOAT);
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(5));
+    }
+
+    #[test]
+    fn a_pinned_window_focused_in_a_hidden_workspace_joins_the_one_shown() {
+        let mut world = world();
+        let mut t = tiling();
+        pinned_window(&mut t, &mut world);
+        t.command(&world, silently(3), Some(WindowId(1)));
+        t.update(&world);
+        focus(&mut world, 1);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 1);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(1));
+    }
+
+    #[test]
+    fn a_pinned_window_goes_along_when_focus_shows_another_workspace() {
+        let mut world = world();
+        let mut t = tiling();
+        pinned_window(&mut t, &mut world);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, silently(2), Some(WindowId(2)));
+        t.update(&world);
+        focus(&mut world, 2);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 2);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(2));
+    }
+
+    #[test]
+    fn a_pinned_window_asked_to_be_focused_keeps_the_focus_through_a_switch() {
+        let mut world = world();
+        let mut t = tiling();
+        pinned_window(&mut t, &mut world);
+        open(&mut world, 2, 10, STANDARD);
+        open(&mut world, 3, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, silently(2), Some(WindowId(3)));
+        focus(&mut world, 2);
+        t.update(&world);
+        // The pointer asks for the pinned window; the switch comes before its focus.
+        t.focus_asked(WindowId(1));
+        assert_eq!(
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
+            Effect::Switched(None)
+        );
+    }
+
+    #[test]
+    fn a_pinned_window_moved_with_its_workspace_shown_keeps_the_focus() {
+        let mut world = world();
+        let mut t = tiling();
+        pinned_window(&mut t, &mut world);
+        focus(&mut world, 1);
+        t.update(&world);
+        let follow = Command::MoveToWorkspace {
+            to: WorkspaceRef::Number(4),
+            follow: true,
+        };
+        assert_eq!(t.command(&world, follow, None), Effect::Switched(None));
+        assert_eq!(t.workspace_of(WindowId(1)), ws(4));
+        assert!(t.is_pinned(WindowId(1)));
+    }
+
+    #[test]
+    fn a_pinned_window_goes_along_only_on_its_own_space() {
+        let mut world = World::new();
+        let display = |id, x, space| Display {
+            id: DisplayId(id),
+            bounds: Rect::new(x, 0.0, 1000.0, 630.0),
+            visible: Rect::new(x, 30.0, 1000.0, 600.0),
+            current_space: Some(SpaceId(space)),
+            scale: 1.0,
+        };
+        world.apply(Event::DisplaysChanged(vec![
+            display(1, 0.0, 7),
+            display(2, 1000.0, 8),
+        ]));
+        launch_fixture(&mut world);
+        let mut t = tiling();
+        open_with(
+            &mut world,
+            1,
+            WindowTags::DOCUMENT,
+            Rect::new(1200.0, 100.0, 300.0, 200.0),
+        );
+        open_at(&mut world, 2, Rect::new(100.0, 100.0, 300.0, 200.0));
+        t.update(&world);
+        t.command(&world, Command::Pin(Toggle::On), Some(WindowId(1)));
+        // A switch on the other Space leaves it.
+        t.command(
+            &world,
+            Command::Workspace(WorkspaceRef::Number(2)),
+            Some(WindowId(2)),
+        );
+        let on = |number| {
+            Some(Workspace {
+                space: SpaceId(8),
+                number,
+            })
+        };
+        assert_eq!(t.workspace_of(WindowId(1)), on(1));
+        t.command(
+            &world,
+            Command::Workspace(WorkspaceRef::Number(3)),
+            Some(WindowId(1)),
+        );
+        assert_eq!(t.workspace_of(WindowId(1)), on(3));
+    }
+
+    #[test]
+    fn workspace_rules_count_the_pinned_windows() {
+        let mut world = world();
+        let rule = GapRule {
+            filter: crate::Filter::parse("w[p1]").unwrap(),
+            inner: None,
+            outer: Some(crate::layout::Sides {
+                top: 0.0,
+                right: 300.0,
+                bottom: 0.0,
+                left: 300.0,
+            }),
+        };
+        let mut t = Tiling::new(
+            Scope::bundles(["dev.meguri.fixture".to_owned()]),
+            Settings {
+                gaps: GAPS,
+                rules: vec![rule],
+                area: None,
+                border: 0.0,
+            },
+        );
+        pinned_window(&mut t, &mut world);
+        open(&mut world, 2, 10, STANDARD);
+        let narrow = [(2, Rect::new(300.0, 30.0, 400.0, 600.0))];
+        assert_eq!(frames(&mut t, &world), narrow);
+        // The tile goes to workspace 2, then the pinned window follows it there.
+        t.command(&world, silently(2), Some(WindowId(2)));
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        assert_eq!(frames(&mut t, &world), narrow);
+        t.command(&world, Command::Pin(Toggle::Off), Some(WindowId(1)));
+        assert_eq!(frames(&mut t, &world), [(2, VISIBLE)]);
+    }
+
+    #[test]
+    fn a_pinned_window_coming_back_joins_the_workspace_shown() {
+        let mut world = world();
+        let mut t = tiling();
+        let float = Rect::new(600.0, 100.0, 300.0, 200.0);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, float);
+        t.update(&world);
+        t.command(&world, Command::Pin(Toggle::On), Some(WindowId(1)));
+        open_with(
+            &mut world,
+            1,
+            WindowTags::DOCUMENT | WindowTags::MINIATURIZED,
+            float,
+        );
+        t.update(&world);
+        assert!(t.is_pinned(WindowId(1)));
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, float);
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(2));
+        assert!(t.is_pinned(WindowId(1)));
+        // Saved and taken up, it is still pinned.
+        let session = t.session(&world);
+        assert!(
+            session
+                .windows
+                .iter()
+                .any(|w| w.id == WindowId(1) && w.pinned)
+        );
+        let mut again = tiling();
+        again.resume(session);
+        again.update(&world);
+        assert!(again.is_pinned(WindowId(1)));
     }
 
     #[test]

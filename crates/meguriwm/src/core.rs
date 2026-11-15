@@ -20,9 +20,9 @@ use crate::{
     session::Saver,
 };
 use meguri_core::{
-    Change, Command, Effect, Event, FollowSettings, Grab, Hover, Hovered, Manage, Observation, Pid,
-    Point, Reads, Rect, ServerNotice, ServerWindow, Stacked, Style, Tiling, WindowId, WindowTags,
-    Workspace, World, floats_to_raise, workspace::hidden,
+    Change, Command, Effect, Event, FollowSettings, Grab, Hover, Hovered, Layer, Manage,
+    Observation, Pid, Point, Reads, Rect, ServerNotice, ServerWindow, Stacked, Style, Tiling,
+    WindowId, WindowTags, Workspace, World, floats_to_raise, workspace::hidden,
 };
 use meguri_sys::{
     display, input, overlay, process,
@@ -1435,11 +1435,14 @@ impl Core {
         );
     }
 
-    /// Brings the floating windows a tile came in front of to the front again, as
-    /// Hyprland always has them. Looked at when a tile was raised, shown again or
-    /// moved to a Space (a click, a focus, its app activated), a tile's frame
-    /// changed, a window came, a window was floated or tiled, a drag ended (a tile
-    /// carried was raised), or the world was first synced; that reads the windows' order from
+    /// Brings the floating windows a tile came in front of to the front again, and
+    /// the pinned windows a floating one came in front of, as Hyprland always has
+    /// them. Looked at when a tile was raised, shown again or moved to a Space (a
+    /// click, a focus, its app activated), a tile's frame changed, a window came, a
+    /// window was floated, tiled, pinned or unpinned, a drag ended (a tile carried was
+    /// raised), or the world was first synced; while a window is pinned, also when a
+    /// floating window was raised or its frame changed (one coming back with its
+    /// workspace may be in front of it). That reads the windows' order from
     /// WindowServer once. Not while a drag goes on, or when stopping.
     fn keep_floats_in_front(
         &mut self,
@@ -1456,17 +1459,44 @@ impl Core {
         // overlap a floating window; not while the left button is held for an app's
         // drag, which moves it at every event.
         let dragged = tiler.press().is_some();
-        let looked_at = restack.iter().any(|&id| tiling.is_tiled(id))
+        // With a window pinned, a floating window may come in front of it, or it
+        // behind one: when one of them was raised or moved over the other. Others
+        // cannot get out of order, and are not looked at.
+        let pinned: Vec<Rect> = tiling
+            .pinned()
+            .filter_map(|id| world.window(id).map(|w| w.frame))
+            .collect();
+        let near_pinned = |id: WindowId| {
+            if pinned.is_empty() || tiling.is_tiled(id) || tiling.workspace_of(id).is_none() {
+                return false;
+            }
+            let Some(frame) = world.window(id).map(|w| w.frame) else {
+                return false;
+            };
+            if tiling.is_pinned(id) {
+                world.windows().any(|o| {
+                    o.id != id
+                        && !tiling.is_tiled(o.id)
+                        && !tiling.is_pinned(o.id)
+                        && tiling.workspace_of(o.id).is_some()
+                        && o.frame.intersects(&frame)
+                })
+            } else {
+                pinned.iter().any(|p| p.intersects(&frame))
+            }
+        };
+        let below = |id: WindowId| tiling.is_tiled(id) || near_pinned(id);
+        let looked_at = restack.iter().any(|&id| below(id))
             || changes.iter().any(|c| match c {
                 Change::WindowAdded(_) | Change::Synced => true,
-                Change::WindowFrame(id) => tiling.is_tiled(*id) && !dragged,
+                Change::WindowFrame(id) => below(*id) && !dragged,
                 _ => false,
             })
             || actions.iter().any(|a| {
                 matches!(
                     a,
                     Action::Command {
-                        command: Command::Float(_),
+                        command: Command::Float(_) | Command::Pin(_),
                         effect: Effect::Relayout,
                         ..
                     } | Action::DragEnded(..)
@@ -1489,16 +1519,24 @@ impl Core {
             {
                 return None;
             }
+            let layer = if tiling.is_tiled(id) {
+                Layer::Tile
+            } else if tiling.is_pinned(id) {
+                Layer::Pinned
+            } else {
+                Layer::Floating
+            };
             Some(Stacked {
                 id,
                 frame: w.frame,
-                floating: !tiling.is_tiled(id),
+                layer,
+                level: w.level,
             })
         };
         // Only a floating window needs a tile to be raised over it.
         if !world
             .windows()
-            .any(|w| in_scope(w.id).is_some_and(|s| s.floating))
+            .any(|w| in_scope(w.id).is_some_and(|s| s.layer != Layer::Tile))
         {
             return;
         }

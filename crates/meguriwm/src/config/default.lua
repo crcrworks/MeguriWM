@@ -41,6 +41,8 @@ for _, d in ipairs({ { "h", "left" }, { "j", "down" }, { "k", "up" }, { "l", "ri
 end
 
 hl.bind(mod .. " + SHIFT + Space", hl.dsp.window.float({ action = "toggle" }))
+-- A pinned window goes along to every workspace shown; only floating windows pin.
+hl.bind(mod .. " + P", hl.dsp.window.pin({ action = "toggle" }))
 
 -- As in Hyprland, positive values move the dividers next to the window right and
 -- down: Equal grows a window on the left or at the top, Minus one on the right or at

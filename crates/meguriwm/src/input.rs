@@ -158,7 +158,7 @@ pub enum Line {
 }
 
 /// Parses `focus|swap <left|right|up|down> [window]`, `float [toggle|on|off]
-/// [window]`, `workspace <1-10|+N|-N> [window]`, `movetoworkspace <1-10|+N|-N>
+/// [window]`, `pin [toggle|on|off] [window]`, `workspace <1-10|+N|-N> [window]`, `movetoworkspace <1-10|+N|-N>
 /// [window]` (and `movetoworkspacesilent`, which stays), `resize <x> <y> [window]`
 /// (as Hyprland's `resize({ x, y, relative = true })`: positive values move the
 /// split to the right and down), or `drag <left|right> <press|move|release> <x> <y>`
@@ -226,7 +226,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
     let command = match verb {
         "focus" => Command::Focus(direction(words.next())?),
         "swap" => Command::Swap(direction(words.next())?),
-        "float" => {
+        "float" | "pin" => {
             let action = match words.peek() {
                 Some(&"toggle") => Some(Toggle::Toggle),
                 Some(&"on") => Some(Toggle::On),
@@ -236,7 +236,12 @@ pub fn parse(line: &str) -> Result<Line, String> {
             if action.is_some() {
                 words.next();
             }
-            Command::Float(action.unwrap_or(Toggle::Toggle))
+            let action = action.unwrap_or(Toggle::Toggle);
+            if verb == "pin" {
+                Command::Pin(action)
+            } else {
+                Command::Float(action)
+            }
         }
         "workspace" => Command::Workspace(workspace(words.next())?),
         "movetoworkspace" | "movetoworkspacesilent" => Command::MoveToWorkspace {
@@ -249,8 +254,8 @@ pub fn parse(line: &str) -> Result<Line, String> {
         },
         other => {
             return Err(format!(
-                "unknown command {other:?}; use focus, swap, float, workspace, movetoworkspace, \
-                 movetoworkspacesilent, resize or drag"
+                "unknown command {other:?}; use focus, swap, float, pin, workspace, \
+                 movetoworkspace, movetoworkspacesilent, resize or drag"
             ));
         }
     };
@@ -311,6 +316,14 @@ mod tests {
         assert_eq!(
             parse("float on 7"),
             Ok(Line::Command(Command::Float(Toggle::On), Some(WindowId(7))))
+        );
+        assert_eq!(
+            parse("pin off 7"),
+            Ok(Line::Command(Command::Pin(Toggle::Off), Some(WindowId(7))))
+        );
+        assert_eq!(
+            parse("pin"),
+            Ok(Line::Command(Command::Pin(Toggle::Toggle), None))
         );
         assert_eq!(
             parse("float 7"),

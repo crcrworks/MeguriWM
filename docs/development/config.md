@@ -99,7 +99,7 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 ```
 
 - 条件（`workspace`）の文法は Hyprland と同じ（[rules.md §3.1](../research/hyprland-lua-config/rules.md#31-ワークスペース条件の文法)）。番号（`3`）、`r[A-B]`、`w[…]`、`s[…]`、`n[…]`、`f[…]` を読み、文はすべて成り立つときに当たる。実装は `meguri-core/src/rule.rs` にある。
-- `w[…]` はワークスペースのウィンドウを数える。`t` はタイル、`f` は浮動のウィンドウだけを数える。最小化した、アプリを隠した、などで管理から外れたウィンドウは数えない。隠れたワークスペースのウィンドウも数える（Hyprland でも、表示していないワークスペースのウィンドウは hidden ではない）。`v` は付けても同じ数になる。MeguriWM にはピン留めもグループもないので、`p` か `g` を付けると 0 個と数える。
+- `w[…]` はワークスペースのウィンドウを数える。`t` はタイル、`f` は浮動のウィンドウだけを数える。最小化した、アプリを隠した、などで管理から外れたウィンドウは数えない。隠れたワークスペースのウィンドウも数える（Hyprland でも、表示していないワークスペースのウィンドウは hidden ではない）。`v` は付けても同じ数になる。`p` はピン留めしたウィンドウだけを数える。ピン留めできるのは浮動のウィンドウだけなので、`t` と一緒なら 0 個である。MeguriWM にはグループがないので、`g` を付けると 0 個と数える。
 - MeguriWM には、名前付きのワークスペースも、スペシャルワークスペースも、全画面もない。そのため `name:X`、素の名前、`special` は当たらず、`s[false]`、`n[false]`、`f[-1]` はいつも成り立つ。ワークスペースの名前はその番号なので、`n[s:1]` は 1 や 10 に当たる。`m[…]`（モニタ）は、当たらない条件として扱い、通知を出す。
 - 当たったルールを、作った順に重ねる。設定したフィールドだけ上書きし、後のルールが勝つ。どのルールも設定しないものは、`general.gaps_in` と `general.gaps_out` のままになる。Hyprland と同じく、条件はウィンドウが出入りするたびに照合し直す。新しいタイルをどのウィンドウの、どちらの半分に入れるかは、そのタイルを数える前の隙間で決める（Hyprland の dwindle が、前回の配置の箱で決めるのと同じ）。入れた後の配置は、そのタイルを数えた隙間で行う。
 - 同じ条件の文字列で、有効なルールがあれば、そのルールに重ねて、同じハンドルを返す（Hyprland と同じ）。
@@ -151,6 +151,7 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 | `window.move({ workspace, follow })` | フォーカスのあるウィンドウを、そのワークスペースへ移す。`follow = false` なら表示は変えない（旧 `movetoworkspacesilent`） |
 | `window.swap({ direction })` | その方向のウィンドウと入れ替える |
 | `window.float({ action })` | 浮動化を切り替える。`action` は `toggle`（既定）、`enable`/`on`、`disable`/`off` |
+| `window.pin({ action })` | ピン留めを切り替える（[workspace.md](workspace.md#ピン留め)）。`action` は `float` と同じ。浮動のウィンドウだけが対象で、タイルでは何もしない（Hyprland は `Window does not qualify to be pinned` の警告を出すが、ここでは出さない） |
 | `window.resize({ x, y, relative = true })` | フォーカスのあるウィンドウをリサイズする。向きは Hyprland と同じで、正の値はタイルの境界を右（下）へ動かす。右や下にあるタイルは正の値で縮む。浮動のウィンドウは中心を保って `x` だけ広く、`y` だけ高くなる（[tiling.md](tiling.md#リサイズ)）。`relative = true` のない絶対の指定は外す |
 | `window.drag()`、`window.resize()`（引数なし） | マウスのボタンに付けたとき、ポインタの下のウィンドウを動かす / サイズを変える（[tiling.md](tiling.md#マウスでの移動)） |
 | `exec_cmd(cmd)` | コマンドを起動する |
