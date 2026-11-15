@@ -57,7 +57,7 @@ BUNDLE = "dev.meguri.fixture"
 # The layout rectangle, gaps as in meguri_core::Gaps::default(), and the border width
 # of meguri_core::Style::default().
 AREA_W, AREA_H, MARGIN = 700, 500, 20
-OUTER, INNER = 8, 8
+OUTER, INNER = 20, 5
 # Points a `resize` command grows a window by.
 RESIZE = 50
 BORDER = 1
@@ -345,15 +345,30 @@ def rounded(v):
     return math.floor(v + 0.5)
 
 
-def split(rect, shift=0):
-    """Two halves along the longer side, with the inner gap (Dwindle::layout); the
-    first one `shift` points longer (its divider moved by a resize)."""
-    x, y, w, h = rect
+def split(box, shift=0):
+    """The boxes of the two halves of `box`, along its longer side (Dwindle::layout);
+    the first one `shift` points longer (its divider moved by a resize)."""
+    x, y, w, h = box
     if w >= h:
-        first = rounded((w - INNER) * 0.5 + shift)
-        return (x, y, first, h), (x + first + INNER, y, w - first - INNER, h)
-    first = rounded((h - INNER) * 0.5 + shift)
-    return (x, y, w, first), (x, y + first + INNER, w, h - first - INNER)
+        first = w * 0.5 + shift
+        return (x, y, first, h), (x + first, y, w - first, h)
+    first = h * 0.5 + shift
+    return (x, y, w, first), (x, y + first, w, h - first)
+
+
+def share(box, work):
+    """What a window with this box gets in the area `work` (the layout area less the
+    outer gap): its sides rounded, less the inner gap on the sides off the border of
+    `work` (Hyprland's gaps_in)."""
+    def gap(side, border):
+        return 0 if abs(side - border) < 2 else INNER
+    x, y, w, h = box
+    wx, wy, ww, wh = work
+    x0 = rounded(x) + gap(x, wx)
+    y0 = rounded(y) + gap(y, wy)
+    x1 = rounded(x + w) - gap(x + w, wx + ww)
+    y1 = rounded(y + h) - gap(y + h, wy + wh)
+    return (x0, y0, x1 - x0, y1 - y0)
 
 
 def grown(rect, by):
@@ -428,6 +443,11 @@ def main():
     top_right, bottom_right = split(right)
     # The second window grown by a resize: the divider moves towards the first.
     narrow_left, wide_right = split(inset, -RESIZE)
+    left, right, top_right, bottom_right, narrow_left, wide_right = (
+        share(b, inset) for b in (left, right, top_right, bottom_right, narrow_left, wide_right))
+    # New windows split the tile nearest this point, and take its second half (right or
+    # bottom): the point is in the bottom right corner of the area.
+    pointer = (area[0] + area[2] - 1, area[1] + area[3] - 1)
     # What the tiles get: their share less the border.
     border = 0 if args.no_borders else BORDER
     inset, left, right, top_right, bottom_right, narrow_left, wide_right = (
@@ -436,6 +456,7 @@ def main():
 
     wm = subprocess.Popen(
         [MEGURIWM, "run", "--manage", BUNDLE, "--area", ",".join(map(str, area)),
+         "--pointer", ",".join(map(str, pointer)),
          "--no-keys", "--commands-stdin", "--redact"]
         + (["--no-animations"] if args.no_animations else [])
         + (["--no-borders"] if args.no_borders else []),

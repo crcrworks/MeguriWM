@@ -22,7 +22,7 @@ use crate::{
     observe::{server, workspace},
     place::Placer,
 };
-use meguri_core::{Animation, Pid, Rect, Scope, Settings, Style, Tiling};
+use meguri_core::{Animation, Pid, Point, Rect, Scope, Settings, Style, Tiling};
 use meguri_dock::{BUILD_ID, DockBridge, DockClient, Error, Preflight, Result, SudoMode};
 use meguri_sys::{ax, signal::Termination, skylight};
 use objc2::MainThreadMarker;
@@ -66,6 +66,9 @@ pub struct Options {
     /// Bundle ids of the apps not to tile, when `manage` is empty.
     pub exclude: Vec<String>,
     pub area: Option<Rect>,
+    /// Where new windows are inserted as if the pointer were, instead of the real
+    /// pointer. For tests, so the layout does not depend on the mouse.
+    pub pointer: Option<Point>,
     pub keys: bool,
     pub commands_stdin: bool,
     pub redact: bool,
@@ -107,19 +110,26 @@ pub fn run(options: Options) -> Result<()> {
     };
     let border = (!options.no_borders).then(Style::default);
     let keys_active = Arc::new(AtomicBool::new(false));
+    let mut tiling = Tiling::new(
+        if options.manage.is_empty() {
+            Scope::all(options.exclude, Pid(std::process::id() as i32))
+        } else {
+            Scope::bundles(options.manage)
+        },
+        Settings {
+            area: options.area,
+            border: border.map_or(0.0, |b| b.width),
+            ..Settings::default()
+        },
+    );
+    match options.pointer {
+        Some(at) => tiling.set_pointer(Box::new(move || Some(at))),
+        None => tiling.set_pointer(Box::new(|| {
+            meguri_sys::input::pointer().map(|p| Point { x: p.x, y: p.y })
+        })),
+    }
     let tiler = Tiler::new(
-        Tiling::new(
-            if options.manage.is_empty() {
-                Scope::all(options.exclude, Pid(std::process::id() as i32))
-            } else {
-                Scope::bundles(options.manage)
-            },
-            Settings {
-                area: options.area,
-                border: border.map_or(0.0, |b| b.width),
-                ..Settings::default()
-            },
-        ),
+        tiling,
         Placer::new(dock, animation),
         keys_active.clone(),
         screen,
@@ -187,12 +197,22 @@ fn connect_dock() -> Result<DockClient> {
 }
 
 /// Parses `x,y,w,h` (global top-left points).
-pub fn parse_area(s: &str) -> Option<Rect> {
-    let v: Vec<f64> = s
-        .split(',')
+/// `x,y` in points.
+pub fn parse_point(s: &str) -> Option<Point> {
+    match numbers(s)?[..] {
+        [x, y] => Some(Point { x, y }),
+        _ => None,
+    }
+}
+
+fn numbers(s: &str) -> Option<Vec<f64>> {
+    s.split(',')
         .map(|p| p.trim().parse().ok().filter(|v: &f64| v.is_finite()))
-        .collect::<Option<_>>()?;
-    match v[..] {
+        .collect()
+}
+
+pub fn parse_area(s: &str) -> Option<Rect> {
+    match numbers(s)?[..] {
         [x, y, w, h] if w > 0.0 && h > 0.0 => Some(Rect::new(x, y, w, h)),
         _ => None,
     }
@@ -218,6 +238,14 @@ mod tests {
             "0,0,10,-1",
         ] {
             assert_eq!(parse_area(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn points_need_two_finite_numbers() {
+        assert_eq!(parse_point(" -5,7.5"), Some(Point { x: -5.0, y: 7.5 }));
+        for bad in ["", "1", "1,2,3", "nan,0", "0,-inf"] {
+            assert_eq!(parse_point(bad), None, "{bad:?}");
         }
     }
 }

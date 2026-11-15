@@ -365,14 +365,19 @@ fn right_button_down() -> bool {
     )
 }
 
+/// Where the pointer is (global top-left points).
+pub fn pointer() -> Option<objc2_core_foundation::CGPoint> {
+    let event = CGEvent::new(None)?;
+    Some(CGEvent::location(Some(&event)))
+}
+
 /// Where the pointer is (global top-left points) while the left button is held, or
 /// `None` while it is not. The pointer is read only while the button is held.
 pub fn left_button_press() -> Option<objc2_core_foundation::CGPoint> {
     if !left_button_down() {
         return None;
     }
-    let event = CGEvent::new(None)?;
-    Some(CGEvent::location(Some(&event)))
+    pointer()
 }
 
 #[cfg(test)]

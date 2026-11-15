@@ -97,6 +97,14 @@ fn run() -> Result<()> {
                             ))
                         })?);
                     }
+                    "--pointer" => {
+                        let at = value(flags.next(), flag)?;
+                        options.pointer = Some(run::parse_point(at).ok_or_else(|| {
+                            meguri_dock::Error::Precondition(format!(
+                                "--pointer takes x,y in points, got {at:?}"
+                            ))
+                        })?);
+                    }
                     "--no-keys" => options.keys = false,
                     "--commands-stdin" => options.commands_stdin = true,
                     "--no-animations" => options.no_animations = true,
@@ -149,7 +157,8 @@ fn help() {
 
   meguriwm doctor
   meguriwm run [--manage <bundle-id>]... [--exclude <bundle-id>]... [--area x,y,w,h]
-               [--no-keys] [--commands-stdin] [--no-animations] [--no-borders] [--redact]
+               [--pointer x,y] [--no-keys] [--commands-stdin] [--no-animations]
+               [--no-borders] [--redact]
   meguriwm debug windows [--redact]
   meguriwm debug watch [--redact]
   meguriwm dock prepare
@@ -168,6 +177,9 @@ lays out in that rectangle instead of the display's visible frame. Windows anima
 place (Hyprland's default, 800 ms) unless --no-animations is given, and have Hyprland's
 default borders (1 pt, white around the focused window, grey around the others) unless
 --no-borders is.
+A new window splits the focused tile, or the tile nearest the pointer, and takes the half
+of it on the pointer's side (Hyprland's dwindle); --pointer uses that point instead of the
+pointer, for tests.
 Every Space has 10 workspaces; the windows of the hidden ones are parked in a corner
 of their display, one point left on it, and put back when `run` stops.
 --commands-stdin reads `focus|swap <left|right|up|down> [window]`, `float [window]`,

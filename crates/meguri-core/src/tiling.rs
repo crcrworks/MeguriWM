@@ -119,9 +119,19 @@ pub struct Workspace {
 #[derive(Debug, Default)]
 struct Tree {
     dwindle: Dwindle,
-    /// Where the next window goes: the window of the tree inserted or focused last,
-    /// whichever came later. Once that one has left, the last window in layout order.
-    anchor: Option<WindowId>,
+}
+
+/// Reads where the pointer is now (global top-left points), if it can.
+pub type PointerSource = Box<dyn FnMut() -> Option<Point> + Send>;
+
+/// The pointer, read when a window is inserted: it splits the window under it when
+/// no window of the tree is active, and the new window takes its side of the split.
+struct Pointer(PointerSource);
+
+impl std::fmt::Debug for Pointer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pointer")
+    }
 }
 
 #[derive(Debug)]
@@ -161,6 +171,7 @@ pub struct Tiling {
     floated: BTreeSet<WindowId>,
     tiled: BTreeSet<WindowId>,
     targets: Vec<Target>,
+    pointer: Pointer,
     // Reused per update.
     frames: Vec<(WindowId, Rect)>,
     others: Vec<Rect>,
@@ -285,9 +296,17 @@ impl Tiling {
             floated: BTreeSet::new(),
             tiled: BTreeSet::new(),
             targets: Vec::new(),
+            pointer: Pointer(Box::new(|| None)),
             frames: Vec::new(),
             others: Vec::new(),
         }
+    }
+
+    /// Where to read the pointer from when a window is inserted. Without one, a new
+    /// window splits the last window in layout order when no window of the tree is
+    /// active, and takes the second half.
+    pub fn set_pointer(&mut self, source: PointerSource) {
+        self.pointer = Pointer(source);
     }
 
     pub fn scope(&self) -> &Scope {
@@ -399,8 +418,9 @@ impl Tiling {
     /// every tiled window of a shown workspace, of every floating one coming back
     /// with its workspace, and the parked frame of every window of the other
     /// workspaces, on current Spaces. Windows that stopped being tileable (closed,
-    /// minimized, hidden, floated) leave their tree; new ones are inserted next to
-    /// the focused window of the shown tree of their Space, and ones that left
+    /// minimized, hidden, floated) leave their tree; new ones are inserted by
+    /// splitting the active window, or the one closest to the pointer, of the shown
+    /// tree of their Space, and ones that left
     /// without closing into their own workspace's tree.
     pub fn update(&mut self, world: &World) -> &[Target] {
         self.floated.retain(|id| world.window(*id).is_some());
@@ -418,9 +438,6 @@ impl Tiling {
             };
             if let Some(tree) = self.trees.get_mut(&ws) {
                 tree.dwindle.remove(id);
-                if tree.anchor == Some(id) {
-                    tree.anchor = None;
-                }
             }
             // A tile floated stays in its workspace, and so does one that is away.
             if self.wants_float(world, id) {
@@ -449,6 +466,13 @@ impl Tiling {
             .map(|w| w.id)
             .filter(|id| !self.placed.contains_key(id) && self.wants_tile(world, *id))
             .collect();
+        // New windows split the active window. macOS focuses a window as it opens,
+        // so when the focused window is one of them, the active window is the one
+        // focused before (Hyprland focuses a new window after it is inserted).
+        let active = match focused {
+            Some(f) if new.contains(&f) => self.seen_focus,
+            f => f,
+        };
         for id in new {
             let ws = match self.floating.remove(&id) {
                 Some(ws) => ws,
@@ -462,13 +486,7 @@ impl Tiling {
                     ws
                 }
             };
-            let tree = self.trees.entry(ws).or_default();
-            let near = focused
-                .filter(|f| tree.dwindle.contains(*f))
-                .or(tree.anchor);
-            tree.dwindle.insert(id, near);
-            tree.anchor = Some(id);
-            self.placed.insert(id, ws);
+            self.insert(world, ws, id, active);
         }
         let new: Vec<(WindowId, Rect)> = world
             .windows()
@@ -492,11 +510,6 @@ impl Tiling {
             && let Some(ws) = self.workspace_of(f)
         {
             self.recent.insert(ws, f);
-            if let Some(tree) = self.trees.get_mut(&ws)
-                && tree.dwindle.contains(f)
-            {
-                tree.anchor = Some(f);
-            }
             // Focus moved there: the user switched to it (Cmd-Tab, the Dock), or its
             // app activated it.
             if focused != self.seen_focus && self.shown(ws.space) != ws.number {
@@ -507,6 +520,22 @@ impl Tiling {
         self.trees.retain(|_, t| !t.dwindle.is_empty());
         self.lay_out(world);
         &self.targets
+    }
+
+    /// Inserts the tile `id` into the tree of `ws`, splitting `active` if it is
+    /// there, else the window closest to the pointer ([`Dwindle::insert`]).
+    fn insert(&mut self, world: &World, ws: Workspace, id: WindowId, active: Option<WindowId>) {
+        let area = self.area_of(world, ws.space);
+        let tree = self.trees.entry(ws).or_default();
+        // The pointer decides nothing for the first window, or off the layout.
+        let pointer = match area {
+            Some(_) if !tree.dwindle.is_empty() => (self.pointer.0)(),
+            _ => None,
+        };
+        let area = area.unwrap_or_default();
+        tree.dwindle
+            .insert(id, active, pointer, area, self.settings.gaps);
+        self.placed.insert(id, ws);
     }
 
     /// Computes the targets on every current Space.
@@ -978,8 +1007,9 @@ impl Tiling {
             })
     }
 
-    /// Moves `subject` to workspace `number` of its Space (into its tree next to the
-    /// window inserted or focused there last, when tiled), then shows it.
+    /// Moves `subject` to workspace `number` of its Space, then shows it. A tile
+    /// splits the window of that tree closest to the pointer: the active window is
+    /// the subject itself, as in Hyprland's `movetoworkspace`.
     fn move_to(&mut self, world: &World, subject: WindowId, number: u8) -> Effect {
         let Some(from) = self.workspace_of(subject) else {
             return Effect::None;
@@ -994,15 +1024,8 @@ impl Tiling {
         if self.placed.contains_key(&subject) {
             if let Some(tree) = self.trees.get_mut(&from) {
                 tree.dwindle.remove(subject);
-                if tree.anchor == Some(subject) {
-                    tree.anchor = None;
-                }
             }
-            let tree = self.trees.entry(to).or_default();
-            let near = tree.anchor;
-            tree.dwindle.insert(subject, near);
-            tree.anchor = Some(subject);
-            self.placed.insert(subject, to);
+            self.insert(world, to, subject, None);
         } else {
             self.floating.insert(subject, to);
         }
@@ -1163,7 +1186,7 @@ mod tests {
     const STANDARD: u64 = WindowTags::DOCUMENT | WindowTags::TILE_CAPABLE;
     const VISIBLE: Rect = Rect::new(0.0, 30.0, 1000.0, 600.0);
     const GAPS: Gaps = Gaps {
-        inner: 10.0,
+        inner: 5.0,
         outer: 0.0,
     };
 
@@ -1454,6 +1477,57 @@ mod tests {
         assert_eq!(frame(1), Rect::new(0.0, 30.0, 495.0, 295.0));
         assert_eq!(frame(3), Rect::new(0.0, 335.0, 495.0, 295.0));
         assert_eq!(frame(2), Rect::new(505.0, 30.0, 495.0, 600.0));
+    }
+
+    #[test]
+    fn a_window_focused_as_it_opens_splits_the_one_focused_before() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        t.set_pointer(Box::new(|| Some(Point { x: 600.0, y: 100.0 })));
+        focus(&mut world, 2);
+        t.update(&world);
+        // 3 opens focused: it splits 2, the active window before it, on the side of
+        // the pointer (2 is taller than wide, the pointer above its middle).
+        open(&mut world, 3, 10, STANDARD);
+        focus(&mut world, 3);
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [
+                (1, Rect::new(0.0, 30.0, 495.0, 600.0)),
+                (2, Rect::new(505.0, 335.0, 495.0, 295.0)),
+                (3, Rect::new(505.0, 30.0, 495.0, 295.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_an_active_tile_a_new_window_splits_the_one_by_the_pointer() {
+        let mut world = world();
+        let mut t = tiling();
+        t.set_pointer(Box::new(|| Some(Point { x: 900.0, y: 600.0 })));
+        tiles(&mut t, &mut world, &[1, 2, 3]);
+        // Nothing focused: 3 (bottom right) is under the pointer, and the new window
+        // takes its right half.
+        open(&mut world, 4, 10, STANDARD);
+        let after = sorted(frames(&mut t, &world));
+        assert_eq!(after[2], (3, Rect::new(505.0, 335.0, 240.0, 295.0)));
+        assert_eq!(after[3], (4, Rect::new(755.0, 335.0, 245.0, 295.0)));
+        // A window moved to another workspace is the active one itself: it splits
+        // the window by the pointer there, on the pointer's side.
+        focus(&mut world, 1);
+        t.update(&world);
+        t.command(&world, Command::MoveToWorkspace(2), Some(WindowId(1)));
+        focus(&mut world, 2);
+        t.update(&world);
+        t.command(&world, Command::MoveToWorkspace(2), Some(WindowId(2)));
+        assert_eq!(
+            sorted(frames(&mut t, &world))[..2],
+            [
+                (1, Rect::new(0.0, 30.0, 495.0, 600.0)),
+                (2, Rect::new(505.0, 30.0, 495.0, 600.0)),
+            ]
+        );
     }
 
     #[test]
@@ -1780,28 +1854,30 @@ mod tests {
         assert_eq!(
             sorted(frames(&mut t, &world))[2..],
             [
-                (3, Rect::new(505.0, 335.0, 243.0, 295.0)),
-                (4, Rect::new(758.0, 335.0, 242.0, 295.0)),
+                (3, Rect::new(505.0, 335.0, 240.0, 295.0)),
+                (4, Rect::new(755.0, 335.0, 245.0, 295.0)),
             ]
         );
         assert!(t.begin_drag(&world, WindowId(3), at(550.0, 400.0)));
-        t.drag_to(&world, at(450.0, 400.0));
+        // Not as far as 450: the box of 2 over (3 | 4) would turn square, and split
+        // side by side.
+        t.drag_to(&world, at(460.0, 400.0));
         assert_eq!(
             sorted(frames(&mut t, &world)),
             [
-                (1, Rect::new(0.0, 30.0, 395.0, 600.0)),
-                (2, Rect::new(405.0, 30.0, 595.0, 295.0)),
-                (3, Rect::new(405.0, 335.0, 343.0, 295.0)),
-                (4, Rect::new(758.0, 335.0, 242.0, 295.0)),
+                (1, Rect::new(0.0, 30.0, 405.0, 600.0)),
+                (2, Rect::new(415.0, 30.0, 585.0, 295.0)),
+                (3, Rect::new(415.0, 335.0, 330.0, 295.0)),
+                (4, Rect::new(755.0, 335.0, 245.0, 295.0)),
             ]
         );
-        t.drag_to(&world, at(450.0, 300.0));
+        t.drag_to(&world, at(460.0, 300.0));
         assert_eq!(
             sorted(frames(&mut t, &world))[1..],
             [
-                (2, Rect::new(405.0, 30.0, 595.0, 195.0)),
-                (3, Rect::new(405.0, 235.0, 343.0, 395.0)),
-                (4, Rect::new(758.0, 235.0, 242.0, 395.0)),
+                (2, Rect::new(415.0, 30.0, 585.0, 195.0)),
+                (3, Rect::new(415.0, 235.0, 330.0, 395.0)),
+                (4, Rect::new(755.0, 235.0, 245.0, 395.0)),
             ]
         );
     }
