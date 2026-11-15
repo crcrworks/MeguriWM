@@ -11,7 +11,7 @@
 
 use crate::border::outset;
 use crate::event::{ActivationPolicy, AppInfo, Display, Pid, SpaceId, WindowId, WindowTags};
-use crate::geometry::{Point, Rect};
+use crate::geometry::{Point, Rect, Size};
 use crate::layout::{Direction, Dwindle, Gaps, neighbor};
 use crate::workspace::{self, hidden, park};
 use crate::world::{Manage, Window, World};
@@ -158,8 +158,10 @@ pub struct Tiling {
     /// Floating windows resized by a command or a drag, and the frame they were
     /// given.
     resized: BTreeMap<WindowId, Resized>,
-    /// A resize with the mouse in progress.
+    /// A move or a resize with the mouse in progress.
     drag: Option<Drag>,
+    /// The window a move picked up since [`Tiling::take_picked_up`].
+    picked_up: Option<WindowId>,
     /// The focused window as the last update saw it. Focus moving to a window of a
     /// hidden workspace (the user switched to its app) shows that workspace.
     seen_focus: Option<WindowId>,
@@ -198,14 +200,59 @@ struct Resized {
     seen_frame: bool,
 }
 
+/// What a drag with the mouse does: Hyprland's `movewindow` and `resizewindow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grab {
+    Move,
+    Resize,
+}
+
+/// A drag with the mouse in progress.
+#[derive(Clone, Copy, Debug)]
+enum Drag {
+    Resize(Resizing),
+    Move(Moving),
+}
+
 /// A resize with the mouse: the sides of the window `sides` (left or right, then up
 /// or down) follow the pointer from `from`.
 #[derive(Clone, Copy, Debug)]
-struct Drag {
+struct Resizing {
     id: WindowId,
     from: Point,
     sides: [Direction; 2],
     kind: Dragged,
+}
+
+/// A move with the mouse, as Hyprland's `movewindow`. Nothing changes until the
+/// pointer moves; then the window is picked up and follows the pointer at its own
+/// size. A tile leaves its tree meanwhile (the others close up) and floats, and goes
+/// back into a tree where it is let go.
+#[derive(Clone, Copy, Debug)]
+struct Moving {
+    id: WindowId,
+    /// Where the pointer was pressed, then where it last went.
+    at: Point,
+    /// Where the pointer holds the window once it is picked up, from the window's
+    /// top-left corner: a tile at its centre (Hyprland's `drag_center_window`), a
+    /// floating window where it was pressed.
+    grab: Option<Point>,
+    /// It was a tile when pressed.
+    tile: bool,
+}
+
+impl Moving {
+    /// Where the window is carried to: held at the pointer, at its size `size`.
+    /// Whole points. `None` until it is picked up.
+    fn frame(&self, size: Size) -> Option<Rect> {
+        let grab = self.grab?;
+        Some(Rect::new(
+            (self.at.x - grab.x).round(),
+            (self.at.y - grab.y).round(),
+            size.width,
+            size.height,
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -290,6 +337,7 @@ impl Tiling {
             restore: BTreeMap::new(),
             resized: BTreeMap::new(),
             drag: None,
+            picked_up: None,
             seen_focus: None,
             parked: BTreeSet::new(),
             switches: Vec::new(),
@@ -351,6 +399,10 @@ impl Tiling {
     }
 
     fn wants_tile(&self, world: &World, id: WindowId) -> bool {
+        // A tile carried by a move floats until it is let go.
+        if self.carried_tile() == Some(id) {
+            return false;
+        }
         let Some(w) = world.window(id) else {
             return false;
         };
@@ -486,7 +538,7 @@ impl Tiling {
                     ws
                 }
             };
-            self.insert(world, ws, id, active);
+            self.insert(world, ws, id, active, None);
         }
         let new: Vec<(WindowId, Rect)> = world
             .windows()
@@ -506,13 +558,24 @@ impl Tiling {
         self.restore
             .retain(|id, _| floating.contains_key(id) || away.contains_key(id));
         self.resized.retain(|id, _| floating.contains_key(id));
+        // A window carried by a move that left (closed, minimized, out of scope)
+        // ends the move.
+        if self
+            .carrying()
+            .is_some_and(|id| !self.floating.contains_key(&id))
+        {
+            self.drag = None;
+        }
         if let Some(f) = focused
             && let Some(ws) = self.workspace_of(f)
         {
             self.recent.insert(ws, f);
             // Focus moved there: the user switched to it (Cmd-Tab, the Dock), or its
-            // app activated it.
-            if focused != self.seen_focus && self.shown(ws.space) != ws.number {
+            // app activated it. A carried window goes where it is let go instead.
+            if focused != self.seen_focus
+                && self.shown(ws.space) != ws.number
+                && self.carrying() != Some(f)
+            {
                 self.show(ws);
             }
         }
@@ -523,13 +586,21 @@ impl Tiling {
     }
 
     /// Inserts the tile `id` into the tree of `ws`, splitting `active` if it is
-    /// there, else the window closest to the pointer ([`Dwindle::insert`]).
-    fn insert(&mut self, world: &World, ws: Workspace, id: WindowId, active: Option<WindowId>) {
+    /// there, else the window closest to the pointer ([`Dwindle::insert`]): at `at`,
+    /// or where the pointer source reads it.
+    fn insert(
+        &mut self,
+        world: &World,
+        ws: Workspace,
+        id: WindowId,
+        active: Option<WindowId>,
+        at: Option<Point>,
+    ) {
         let area = self.area_of(world, ws.space);
         let tree = self.trees.entry(ws).or_default();
         // The pointer decides nothing for the first window, or off the layout.
         let pointer = match area {
-            Some(_) if !tree.dwindle.is_empty() => (self.pointer.0)(),
+            Some(_) if !tree.dwindle.is_empty() => at.or_else(|| (self.pointer.0)()),
             _ => None,
         };
         let area = area.unwrap_or_default();
@@ -538,11 +609,13 @@ impl Tiling {
         self.placed.insert(id, ws);
     }
 
-    /// Computes the targets on every current Space.
+    /// Computes the targets on every current Space. A window carried by a move is
+    /// where the pointer holds it, and never parked: it goes where it is let go.
     fn lay_out(&mut self, world: &World) {
         self.targets.clear();
         self.parked.clear();
         let displays = world.displays();
+        let carried = self.carried(world);
         let mut back = Vec::new();
         for (d, space, area) in self.surfaces(displays) {
             let number = self.shown(space);
@@ -571,7 +644,7 @@ impl Tiling {
                 }
             }
             for (&id, &ws) in &self.floating {
-                if ws.space != space {
+                if ws.space != space || carried.is_some_and(|(c, _)| c == id) {
                     continue;
                 }
                 let Some(w) = world.window(id) else {
@@ -631,6 +704,15 @@ impl Tiling {
         }
         for id in back {
             self.restore.remove(&id);
+        }
+        if let Some((id, frame)) = carried
+            && let Some(w) = world.window(id)
+        {
+            self.targets.push(Target {
+                id,
+                pid: w.pid,
+                frame,
+            });
         }
     }
 
@@ -721,6 +803,23 @@ impl Tiling {
                     } else {
                         self.tiled.remove(&subject);
                     }
+                    // It floats where its tile is, at its own size: around the tile's
+                    // centre, as in Hyprland. That is its frame, unless it is only
+                    // shown at its tile yet: a tile a move just let go of keeps the
+                    // frame it was picked up at until it is sent there. (A window that
+                    // keeps its size, fixed or at a minimum, is at its tile's origin.)
+                    if let Some(t) = self.targets.iter().find(|t| t.id == subject)
+                        && t.frame.origin != window.frame.origin
+                    {
+                        let (c, size) = (t.frame.center(), window.frame.size);
+                        let frame = Rect::new(
+                            c.x - size.width / 2.0,
+                            c.y - size.height / 2.0,
+                            size.width,
+                            size.height,
+                        );
+                        self.resize_floating(subject, frame);
+                    }
                 } else if tileable {
                     self.floated.remove(&subject);
                 } else if floating {
@@ -806,19 +905,60 @@ impl Tiling {
         );
     }
 
-    /// Starts resizing `id` with the mouse, pressed at `at`, as Hyprland's
-    /// `resizewindow`: the sides of the window in the quarter of it that holds `at`
-    /// follow the pointer ([`Tiling::drag_to`]). Tiles, and the floating windows a
-    /// resize command would act on, can be dragged; parked windows and windows out
-    /// of scope cannot. Returns whether a drag started. A drag in progress ends.
-    pub fn begin_drag(&mut self, world: &World, id: WindowId, at: Point) -> bool {
-        self.drag = None;
+    /// Starts a drag of `id` with the mouse, pressed at `at`. A drag in progress ends
+    /// first ([`Tiling::end_drag`]). Parked windows and windows out of scope cannot
+    /// be dragged. Returns whether a drag started.
+    ///
+    /// - [`Grab::Move`], as Hyprland's `movewindow`: once the pointer moves, the
+    ///   window follows it ([`Tiling::drag_to`]). Tiles and the floating windows in
+    ///   scope (fixed-size ones too) can be moved, but not one on its way back from
+    ///   its corner.
+    /// - [`Grab::Resize`], as Hyprland's `resizewindow`: the sides of the window in
+    ///   the quarter of it that holds `at` follow the pointer. Tiles, and the
+    ///   floating windows a resize command would act on, can be resized.
+    pub fn begin_drag(&mut self, world: &World, grab: Grab, id: WindowId, at: Point) -> bool {
+        self.end_drag(world);
         let Some(w) = world.window(id) else {
             return false;
         };
         if !self.in_scope(world, w.pid) || self.is_parked(id) {
             return false;
         }
+        match grab {
+            Grab::Move => self.begin_move(world, id, at),
+            Grab::Resize => self.begin_resize(world, id, at),
+        }
+    }
+
+    fn begin_move(&mut self, world: &World, id: WindowId, at: Point) -> bool {
+        let laid_out = |ws: &Workspace| self.area_of(world, ws.space).is_some();
+        let tile = if let Some(ws) = self.placed.get(&id) {
+            if !laid_out(ws) {
+                return false;
+            }
+            true
+        } else if let Some(ws) = self.floating.get(&id) {
+            let on_the_way = self.restore.contains_key(&id)
+                || world
+                    .window(id)
+                    .is_none_or(|w| hidden(w.frame, world.displays()));
+            if !laid_out(ws) || on_the_way {
+                return false;
+            }
+            false
+        } else {
+            return false;
+        };
+        self.drag = Some(Drag::Move(Moving {
+            id,
+            at,
+            grab: None,
+            tile,
+        }));
+        true
+    }
+
+    fn begin_resize(&mut self, world: &World, id: WindowId, at: Point) -> bool {
         let c = self.frame_of(world, id).center();
         let sides = [
             if at.x < c.x {
@@ -846,31 +986,137 @@ impl Tiling {
         } else {
             return false;
         };
-        self.drag = Some(Drag {
+        self.drag = Some(Drag::Resize(Resizing {
             id,
             from: at,
             sides,
             kind,
-        });
+        }));
         true
     }
 
-    /// The window being resized with the mouse.
-    pub fn dragging(&self) -> Option<WindowId> {
-        self.drag.map(|d| d.id)
+    /// The window being dragged with the mouse, and how.
+    pub fn dragging(&self) -> Option<(WindowId, Grab)> {
+        self.drag.map(|d| match d {
+            Drag::Resize(r) => (r.id, Grab::Resize),
+            Drag::Move(m) => (m.id, Grab::Move),
+        })
     }
 
-    /// Moves the sides being dragged by the pointer's travel since the press, now
-    /// at `at`. A tile moves the splits that make those sides, and keeps its other
+    /// The window a move has picked up and carries: it is laid out where the pointer
+    /// has it, and the press only holds it.
+    pub fn carrying(&self) -> Option<WindowId> {
+        match self.drag {
+            Some(Drag::Move(m)) if m.grab.is_some() => Some(m.id),
+            _ => None,
+        }
+    }
+
+    /// The tile a move has picked up: it floats until it is let go.
+    fn carried_tile(&self) -> Option<WindowId> {
+        match self.drag {
+            Some(Drag::Move(m)) if m.tile && m.grab.is_some() => Some(m.id),
+            _ => None,
+        }
+    }
+
+    /// The window a move carries and where it is ([`Moving::frame`]).
+    fn carried(&self, world: &World) -> Option<(WindowId, Rect)> {
+        let Some(Drag::Move(m)) = self.drag else {
+            return None;
+        };
+        let w = world.window(m.id)?;
+        Some((m.id, m.frame(w.frame.size)?))
+    }
+
+    /// The window a move picked up since the last call: Hyprland focuses (and
+    /// raises) the window it drags.
+    pub fn take_picked_up(&mut self) -> Option<WindowId> {
+        self.picked_up.take()
+    }
+
+    /// Follows the pointer, now at `at`, with the drag in progress.
+    ///
+    /// A move picks its window up at the first call. A tile leaves its tree then.
+    /// The window follows the pointer, held where it was picked up, and belongs to
+    /// the workspace shown on the Space of its display meanwhile, as in Hyprland.
+    /// The move ends if its window is gone, parked, or left its tree or workspace
+    /// before it was picked up.
+    ///
+    /// A resize moves the sides being dragged by the pointer's travel since the
+    /// press. A tile moves the splits that make those sides, and keeps its other
     /// sides where they were; a side on the border of the area has no split, so
     /// the opposite side moves instead (as in Hyprland). A floating window keeps its
     /// other sides, and no side comes closer than [`MIN_FLOATING`] to the opposite
     /// one. The drag ends if its window is gone, parked, or no longer tiled in the
     /// same workspace (or floating).
     pub fn drag_to(&mut self, world: &World, at: Point) -> Effect {
-        let Some(drag) = self.drag else {
+        match self.drag {
+            Some(Drag::Resize(r)) => self.resize_to(world, r, at),
+            Some(Drag::Move(m)) => self.move_to_pointer(world, m, at),
+            None => Effect::None,
+        }
+    }
+
+    fn move_to_pointer(&mut self, world: &World, mut m: Moving, at: Point) -> Effect {
+        let id = m.id;
+        let still = if m.grab.is_some() || !m.tile {
+            self.floating.contains_key(&id)
+        } else {
+            self.placed.contains_key(&id)
+        };
+        let Some(w) = world
+            .window(id)
+            .filter(|_| still && !self.parked.contains(&id))
+        else {
+            self.drag = None;
             return Effect::None;
         };
+        if m.grab.is_none() {
+            let f = w.frame;
+            m.grab = Some(if m.tile {
+                Point {
+                    x: f.size.width / 2.0,
+                    y: f.size.height / 2.0,
+                }
+            } else {
+                Point {
+                    x: m.at.x - f.origin.x,
+                    y: m.at.y - f.origin.y,
+                }
+            });
+            if m.tile
+                && let Some(ws) = self.placed.remove(&id)
+            {
+                if let Some(tree) = self.trees.get_mut(&ws) {
+                    tree.dwindle.remove(id);
+                }
+                self.floating.insert(id, ws);
+            }
+            self.picked_up = Some(id);
+        }
+        m.at = at;
+        self.drag = Some(Drag::Move(m));
+        if let Some(frame) = m.frame(w.frame.size)
+            && let Some(ws) = self.workspace_at(world, frame)
+        {
+            self.floating.insert(id, ws);
+        }
+        Effect::Relayout
+    }
+
+    /// The workspace shown where `frame` is: on the current Space of its display
+    /// ([`display_of`]), if that Space is laid out.
+    fn workspace_at(&self, world: &World, frame: Rect) -> Option<Workspace> {
+        let space = Self::space_of(world, frame)?;
+        self.area_of(world, space)?;
+        Some(Workspace {
+            space,
+            number: self.shown(space),
+        })
+    }
+
+    fn resize_to(&mut self, world: &World, drag: Resizing, at: Point) -> Effect {
         let travel = [at.x - drag.from.x, at.y - drag.from.y];
         let id = drag.id;
         match drag.kind {
@@ -924,9 +1170,36 @@ impl Tiling {
         }
     }
 
-    /// Ends the drag in progress; returns its window.
-    pub fn end_drag(&mut self) -> Option<WindowId> {
-        self.drag.take().map(|d| d.id)
+    /// Ends the drag in progress; returns its window and how it was dragged.
+    ///
+    /// A move that carries its window puts it down where the pointer last went
+    /// ([`Tiling::drag_to`]), in the workspace shown on the Space of the display it
+    /// is over (else the one it was in). A tile goes back into that tree: it splits
+    /// the window closest to the pointer and takes the half on the pointer's side, as
+    /// Hyprland's dwindle drops a window (the active window is the one dragged). A
+    /// floating window is placed where it was let go ([`Resized`]).
+    pub fn end_drag(&mut self, world: &World) -> Option<(WindowId, Grab)> {
+        let m = match self.drag.take()? {
+            Drag::Resize(r) => return Some((r.id, Grab::Resize)),
+            Drag::Move(m) => m,
+        };
+        let done = Some((m.id, Grab::Move));
+        let (Some(w), Some(&home)) = (world.window(m.id), self.floating.get(&m.id)) else {
+            return done;
+        };
+        let Some(frame) = m.frame(w.frame.size) else {
+            return done;
+        };
+        let ws = self.workspace_at(world, frame).unwrap_or(home);
+        if m.tile && self.wants_tile(world, m.id) {
+            self.floating.remove(&m.id);
+            self.insert(world, ws, m.id, None, Some(m.at));
+        } else {
+            self.floating.insert(m.id, ws);
+            self.resize_floating(m.id, frame);
+        }
+        self.recent.insert(ws, m.id);
+        done
     }
 
     /// Shows workspace `number` of the Space the command acts on.
@@ -964,7 +1237,8 @@ impl Tiling {
 
     /// Shows `to` on its Space. If the focused window was in the workspace hidden
     /// for it, focus goes to the window `to` focused last, else its first tile, else
-    /// one of its floating windows; with `to` empty, it stays.
+    /// one of its floating windows; with `to` empty, it stays. A window carried by a
+    /// move goes along (as Hyprland's follows the pointer to the workspace shown).
     fn switch_to(&mut self, world: &World, to: Workspace) -> Effect {
         let from = Workspace {
             space: to.space,
@@ -972,6 +1246,11 @@ impl Tiling {
         };
         if from == to {
             return Effect::None;
+        }
+        if let Some(id) = self.carrying()
+            && self.floating.get(&id) == Some(&from)
+        {
+            self.floating.insert(id, to);
         }
         let leaving = world
             .focused_window()
@@ -1025,7 +1304,7 @@ impl Tiling {
             if let Some(tree) = self.trees.get_mut(&from) {
                 tree.dwindle.remove(subject);
             }
-            self.insert(world, to, subject, None);
+            self.insert(world, to, subject, None, None);
         } else {
             self.floating.insert(subject, to);
         }
@@ -1584,10 +1863,12 @@ mod tests {
         open(&mut world, 1, 10, STANDARD);
         open(&mut world, 2, 10, STANDARD);
         let both = frames(&mut t, &world);
+        settle(&mut t, &mut world);
         assert_eq!(
             t.command(&world, Command::ToggleFloat, Some(WindowId(2))),
             Effect::Relayout
         );
+        // It floats at its frame, which is its tile.
         assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
         assert_eq!(
             t.command(&world, Command::ToggleFloat, Some(WindowId(2))),
@@ -1601,6 +1882,7 @@ mod tests {
             Effect::Relayout
         );
         assert_eq!(frames(&mut t, &world).len(), 3);
+        settle(&mut t, &mut world);
         assert_eq!(
             t.command(&world, Command::ToggleFloat, Some(WindowId(3))),
             Effect::Relayout
@@ -1687,8 +1969,7 @@ mod tests {
         let mut t = tiling();
         let at = Rect::new(600.0, 100.0, 300.0, 200.0);
         open_with(&mut world, 1, STANDARD, at);
-        t.update(&world);
-        t.command(&world, Command::ToggleFloat, Some(WindowId(1)));
+        float_at(&mut t, &mut world, 1, at);
         assert_eq!(frames(&mut t, &world), []);
         assert_eq!(
             t.command(&world, Command::Resize(50), Some(WindowId(1))),
@@ -1739,9 +2020,7 @@ mod tests {
         let at = Rect::new(600.0, 100.0, 300.0, 200.0);
         open_with(&mut world, 1, WindowTags::DOCUMENT, at);
         open_with(&mut world, 2, STANDARD, at);
-        t.update(&world);
-        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
-        t.update(&world);
+        float_at(&mut t, &mut world, 2, at);
         assert_eq!(
             t.command(&world, Command::Resize(50), Some(WindowId(1))),
             Effect::None
@@ -1817,8 +2096,8 @@ mod tests {
         tiles(&mut t, &mut world, &[1, 2]);
         // In the upper left quarter of 2: its left side follows; its top is the
         // border of the area.
-        assert!(t.begin_drag(&world, WindowId(2), at(600.0, 100.0)));
-        assert_eq!(t.dragging(), Some(WindowId(2)));
+        assert!(t.begin_drag(&world, Grab::Resize, WindowId(2), at(600.0, 100.0)));
+        assert_eq!(t.dragging(), Some((WindowId(2), Grab::Resize)));
         assert_eq!(t.drag_to(&world, at(550.0, 90.0)), Effect::Relayout);
         assert_eq!(
             frames(&mut t, &world),
@@ -1834,10 +2113,10 @@ mod tests {
             Rect::new(0.0, 30.0, 595.0, 600.0)
         );
         assert_eq!(t.drag_to(&world, at(700.0, 100.0)), Effect::None);
-        assert_eq!(t.end_drag(), Some(WindowId(2)));
+        assert_eq!(t.end_drag(&world), Some((WindowId(2), Grab::Resize)));
         assert_eq!(t.drag_to(&world, at(800.0, 100.0)), Effect::None);
         // 1's left side is the border: its right side follows instead.
-        assert!(t.begin_drag(&world, WindowId(1), at(100.0, 100.0)));
+        assert!(t.begin_drag(&world, Grab::Resize, WindowId(1), at(100.0, 100.0)));
         t.drag_to(&world, at(50.0, 100.0));
         assert_eq!(
             frames(&mut t, &world)[0].1,
@@ -1858,7 +2137,7 @@ mod tests {
                 (4, Rect::new(755.0, 335.0, 245.0, 295.0)),
             ]
         );
-        assert!(t.begin_drag(&world, WindowId(3), at(550.0, 400.0)));
+        assert!(t.begin_drag(&world, Grab::Resize, WindowId(3), at(550.0, 400.0)));
         // Not as far as 450: the box of 2 over (3 | 4) would turn square, and split
         // side by side.
         t.drag_to(&world, at(460.0, 400.0));
@@ -1886,16 +2165,10 @@ mod tests {
     fn dragging_a_floating_window_moves_its_sides_down_to_a_minimum() {
         let mut world = world();
         let mut t = tiling();
-        open_with(
-            &mut world,
-            1,
-            STANDARD,
-            Rect::new(600.0, 100.0, 300.0, 200.0),
-        );
-        t.update(&world);
-        t.command(&world, Command::ToggleFloat, Some(WindowId(1)));
-        t.update(&world);
-        assert!(t.begin_drag(&world, WindowId(1), at(620.0, 120.0)));
+        let floated = Rect::new(600.0, 100.0, 300.0, 200.0);
+        open_with(&mut world, 1, STANDARD, floated);
+        float_at(&mut t, &mut world, 1, floated);
+        assert!(t.begin_drag(&world, Grab::Resize, WindowId(1), at(620.0, 120.0)));
         assert_eq!(t.drag_to(&world, at(570.0, 70.0)), Effect::Relayout);
         assert_eq!(
             frames(&mut t, &world),
@@ -1928,27 +2201,305 @@ mod tests {
         open(&mut world, 3, 10, STANDARD);
         t.update(&world);
         assert!(
-            !t.begin_drag(&world, WindowId(1), at(150.0, 150.0)),
+            !t.begin_drag(&world, Grab::Resize, WindowId(1), at(150.0, 150.0)),
             "out of scope"
         );
         assert!(
-            !t.begin_drag(&world, WindowId(2), at(650.0, 150.0)),
+            !t.begin_drag(&world, Grab::Resize, WindowId(2), at(650.0, 150.0)),
             "fixed size"
         );
         assert!(
-            !t.begin_drag(&world, WindowId(9), at(150.0, 150.0)),
+            !t.begin_drag(&world, Grab::Resize, WindowId(9), at(150.0, 150.0)),
             "unknown"
         );
-        assert!(t.begin_drag(&world, WindowId(3), at(150.0, 150.0)));
+        assert!(t.begin_drag(&world, Grab::Resize, WindowId(3), at(150.0, 150.0)));
         // A switch parks it: the drag ends.
         t.command(&world, Command::Workspace(2), None);
         t.update(&world);
         assert_eq!(t.drag_to(&world, at(300.0, 150.0)), Effect::None);
         assert_eq!(t.dragging(), None);
         assert!(
-            !t.begin_drag(&world, WindowId(3), at(150.0, 150.0)),
+            !t.begin_drag(&world, Grab::Resize, WindowId(3), at(150.0, 150.0)),
             "parked"
         );
+    }
+
+    /// Puts every window at its target, as the placer would.
+    /// Floats the tile `id` as the user does (it floats at its tile), then puts it
+    /// at `at`, as the user moving it there.
+    fn float_at(t: &mut Tiling, world: &mut World, id: u32, at: Rect) {
+        settle(t, world);
+        t.command(world, Command::ToggleFloat, Some(WindowId(id)));
+        t.update(world);
+        open_with(world, id, STANDARD, at);
+        t.update(world);
+    }
+
+    fn settle(t: &mut Tiling, world: &mut World) {
+        let targets = t.update(world).to_vec();
+        for target in targets {
+            let tags = world.window(target.id).unwrap().tags.0;
+            open_with(world, target.id.0, tags, target.frame);
+        }
+        t.update(world);
+    }
+
+    const LEFT: Rect = Rect::new(0.0, 30.0, 495.0, 600.0);
+    const RIGHT: Rect = Rect::new(505.0, 30.0, 495.0, 600.0);
+
+    #[test]
+    fn moving_a_tile_lifts_it_out_until_it_is_let_go_by_the_pointer() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        settle(&mut t, &mut world);
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(2), at(700.0, 300.0)));
+        assert_eq!(t.dragging(), Some((WindowId(2), Grab::Move)));
+        // Nothing changes until the pointer moves.
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, LEFT), (2, RIGHT)]);
+        assert_eq!(t.take_picked_up(), None);
+        // Picked up: 2 is held at its centre, at its own size; 1 takes the area.
+        assert_eq!(t.drag_to(&world, at(300.0, 330.0)), Effect::Relayout);
+        assert_eq!(t.take_picked_up(), Some(WindowId(2)));
+        assert!(!t.is_tiled(WindowId(2)));
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(53.0, 30.0, 495.0, 600.0))]
+        );
+        assert_eq!(t.drag_to(&world, at(310.0, 340.0)), Effect::Relayout);
+        assert_eq!(t.take_picked_up(), None);
+        assert_eq!(
+            frames(&mut t, &world)[1],
+            (2, Rect::new(63.0, 40.0, 495.0, 600.0))
+        );
+        // Let go over the left half of 1, which takes the area: 2 splits it there.
+        assert_eq!(t.end_drag(&world), Some((WindowId(2), Grab::Move)));
+        assert_eq!(t.dragging(), None);
+        assert!(t.is_tiled(WindowId(2)));
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, RIGHT), (2, LEFT)]);
+    }
+
+    #[test]
+    fn a_tile_let_go_splits_the_window_nearest_the_pointer_on_its_side() {
+        let mut world = world();
+        let mut t = tiling();
+        // 1 | (2 over 3).
+        tiles(&mut t, &mut world, &[1, 2, 3]);
+        settle(&mut t, &mut world);
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(1), at(200.0, 300.0)));
+        // Without 1, 2 | 3 side by side; let go over the lower half of 3 (taller
+        // than wide), 1 goes below it.
+        t.drag_to(&world, at(750.0, 500.0));
+        t.end_drag(&world);
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [
+                (1, Rect::new(505.0, 335.0, 495.0, 295.0)),
+                (2, LEFT),
+                (3, Rect::new(505.0, 30.0, 495.0, 295.0)),
+            ]
+        );
+    }
+
+    /// Floating a tile while it is carried lets it go first, as in Hyprland: it
+    /// joins the tree where the pointer is, and floats there, at its tile. Its
+    /// frame is still where it was picked up (only its look moved), so that is not
+    /// where it floats.
+    #[test]
+    fn floating_a_carried_tile_floats_it_where_it_was_let_go() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        settle(&mut t, &mut world);
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(2), at(700.0, 300.0)));
+        t.drag_to(&world, at(300.0, 330.0));
+        t.update(&world);
+        // What the core does on the command: the drag ends, then the float.
+        assert_eq!(t.end_drag(&world), Some((WindowId(2), Grab::Move)));
+        t.update(&world);
+        assert_eq!(
+            t.command(&world, Command::ToggleFloat, Some(WindowId(2))),
+            Effect::Relayout
+        );
+        assert_eq!(world.window(WindowId(2)).unwrap().frame, RIGHT);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, VISIBLE), (2, LEFT)]);
+        assert!(!t.is_tiled(WindowId(2)));
+        // Once there, it is left alone, as any floating window.
+        open_with(&mut world, 2, STANDARD, LEFT);
+        t.update(&world);
+        open_with(&mut world, 2, STANDARD, Rect::new(40.0, 50.0, 495.0, 600.0));
+        assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
+    }
+
+    /// A tile floated at its tile floats at its frame, with no target; so does one
+    /// at its tile's origin at another size (the app keeps it). One that is not
+    /// there yet floats around its tile's centre, at its own size.
+    #[test]
+    fn a_tile_floats_around_its_tile_at_its_own_size() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        settle(&mut t, &mut world);
+        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
+        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        settle(&mut t, &mut world);
+        let small = Rect::new(505.0, 30.0, 300.0, 200.0);
+        open_with(&mut world, 2, STANDARD, small);
+        t.update(&world);
+        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
+        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        settle(&mut t, &mut world);
+        open_with(
+            &mut world,
+            2,
+            STANDARD,
+            Rect::new(100.0, 100.0, 300.0, 200.0),
+        );
+        t.update(&world);
+        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(602.5, 230.0, 300.0, 200.0))]
+        );
+    }
+
+    #[test]
+    fn pressing_to_move_without_moving_changes_nothing() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        settle(&mut t, &mut world);
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(2), at(700.0, 300.0)));
+        assert_eq!(t.end_drag(&world), Some((WindowId(2), Grab::Move)));
+        assert_eq!(t.take_picked_up(), None);
+        assert!(t.is_tiled(WindowId(2)));
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, LEFT), (2, RIGHT)]);
+    }
+
+    #[test]
+    fn moving_a_floating_window_holds_it_where_pressed_and_leaves_it_where_let_go() {
+        let mut world = world();
+        let mut t = tiling();
+        // Fixed size: it floats, and still moves.
+        let float = Rect::new(600.0, 100.0, 300.0, 200.0);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, float);
+        t.update(&world);
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(1), at(650.0, 150.0)));
+        t.drag_to(&world, at(500.0, 250.0));
+        let moved = Rect::new(450.0, 200.0, 300.0, 200.0);
+        assert_eq!(frames(&mut t, &world), [(1, moved)]);
+        assert_eq!(t.end_drag(&world), Some((WindowId(1), Grab::Move)));
+        // Its target until it gets there, and while it stays.
+        assert_eq!(frames(&mut t, &world), [(1, moved)]);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, moved);
+        assert_eq!(frames(&mut t, &world), [(1, moved)]);
+        // Moved by someone else later: left alone.
+        open_with(&mut world, 1, WindowTags::DOCUMENT, float);
+        assert_eq!(frames(&mut t, &world), []);
+    }
+
+    #[test]
+    fn a_carried_window_goes_along_to_the_workspace_shown_and_keeps_the_focus() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        settle(&mut t, &mut world);
+        focus(&mut world, 2);
+        t.update(&world);
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(2), at(700.0, 300.0)));
+        t.drag_to(&world, at(500.0, 330.0));
+        assert_eq!(
+            t.command(&world, Command::Workspace(2), None),
+            Effect::Switched(None)
+        );
+        let parked = Rect::new(999.0, 629.0, 495.0, 600.0);
+        let carried = Rect::new(253.0, 30.0, 495.0, 600.0);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, parked), (2, carried)]);
+        assert!(!t.is_parked(WindowId(2)));
+        // Let go in workspace 2, empty so far: it takes the area.
+        t.end_drag(&world);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, parked), (2, VISIBLE)]);
+        assert_eq!(
+            t.workspace_of(WindowId(2)),
+            Some(Workspace {
+                space: SPACE,
+                number: 2
+            })
+        );
+    }
+
+    #[test]
+    fn a_carried_window_that_leaves_ends_the_move() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        settle(&mut t, &mut world);
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(2), at(700.0, 300.0)));
+        t.drag_to(&world, at(500.0, 330.0));
+        open_with(&mut world, 2, STANDARD | WindowTags::MINIATURIZED, RIGHT);
+        assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
+        assert_eq!(t.dragging(), None);
+        // Back, it rejoins its tree.
+        open_with(&mut world, 2, STANDARD, RIGHT);
+        assert_eq!(frames(&mut t, &world).len(), 2);
+        assert!(t.is_tiled(WindowId(2)));
+    }
+
+    #[test]
+    fn a_tile_let_go_over_another_display_joins_the_workspace_shown_there() {
+        let mut world = World::new();
+        let display = |id, x, space| Display {
+            id: DisplayId(id),
+            bounds: Rect::new(x, 0.0, 1000.0, 630.0),
+            visible: Rect::new(x, 30.0, 1000.0, 600.0),
+            current_space: Some(SpaceId(space)),
+            scale: 1.0,
+        };
+        world.apply(Event::DisplaysChanged(vec![
+            display(1, 0.0, 7),
+            display(2, 1000.0, 8),
+        ]));
+        launch_fixture(&mut world);
+        let mut t = tiling();
+        open_at(&mut world, 1, Rect::new(100.0, 100.0, 300.0, 200.0));
+        t.update(&world);
+        open_at(&mut world, 2, Rect::new(200.0, 100.0, 300.0, 200.0));
+        settle(&mut t, &mut world);
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(2), at(700.0, 300.0)));
+        t.drag_to(&world, at(1500.0, 300.0));
+        t.end_drag(&world);
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(1000.0, 30.0, 1000.0, 600.0))]
+        );
+        assert_eq!(
+            t.workspace_of(WindowId(2)),
+            Some(Workspace {
+                space: SpaceId(8),
+                number: 1
+            })
+        );
+    }
+
+    #[test]
+    fn only_shown_windows_in_scope_can_be_moved() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 20, STANDARD);
+        open(&mut world, 3, 10, STANDARD);
+        t.update(&world);
+        for id in [1, 9] {
+            assert!(!t.begin_drag(&world, Grab::Move, WindowId(id), at(150.0, 150.0)));
+        }
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(3), at(150.0, 150.0)));
+        // Parked before it was picked up: the move ends, and it cannot start again.
+        t.command(&world, Command::Workspace(2), None);
+        t.update(&world);
+        assert_eq!(t.drag_to(&world, at(300.0, 150.0)), Effect::None);
+        assert_eq!(t.dragging(), None);
+        assert!(!t.begin_drag(&world, Grab::Move, WindowId(3), at(150.0, 150.0)));
     }
 
     /// Where `open` windows (300×200) park on the test display.

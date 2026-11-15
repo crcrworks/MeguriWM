@@ -7,7 +7,7 @@ use crate::{
     place::Placed,
 };
 use meguri_core::{
-    App, Change, Command, Direction, Display, Effect, FloatReason, IgnoreReason, Manage,
+    App, Change, Command, Direction, Display, Effect, FloatReason, Grab, IgnoreReason, Manage,
     Observation, Pid, Rect, Window, WindowId, World,
 };
 use meguri_dock::MoveStatus;
@@ -322,7 +322,15 @@ impl Printer {
     }
 }
 
-/// Tiling actions, one line each: `command …`, `workspace …`, `place …`,
+/// What a drag does, as the output names it.
+fn grab_name(grab: Grab) -> &'static str {
+    match grab {
+        Grab::Move => "move",
+        Grab::Resize => "resize",
+    }
+}
+
+/// Tiling actions, one line each: `command …`, `workspace …`, `drag …`, `place …`,
 /// `gave-up …`, `move! …`, `focus! …`.
 fn action_line(out: &mut String, action: &Action) {
     let _ = match action {
@@ -345,9 +353,9 @@ fn action_line(out: &mut String, action: &Action) {
         ),
         Action::Workspace(ws) => write!(out, "workspace {} space={}", ws.number, ws.space.0),
         Action::FocusFailed { id, reason } => write!(out, "focus! {id}: {reason}"),
-        Action::DragBegan(Some(id)) => write!(out, "drag begin {id}"),
-        Action::DragBegan(None) => write!(out, "drag begin none"),
-        Action::DragEnded(id) => write!(out, "drag end {id}"),
+        Action::DragBegan(grab, Some(id)) => write!(out, "drag {} begin {id}", grab_name(*grab)),
+        Action::DragBegan(grab, None) => write!(out, "drag {} begin none", grab_name(*grab)),
+        Action::DragEnded(id, grab) => write!(out, "drag {} end {id}", grab_name(*grab)),
         Action::Unparked(n) => write!(out, "stop unpark={n}"),
         Action::Placed(Placed::Sent {
             id,

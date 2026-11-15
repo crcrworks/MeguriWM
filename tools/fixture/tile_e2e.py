@@ -6,7 +6,8 @@ bottom-right corner of the primary display (--area), then the fixture's `tile`
 script, and after each step compares the frames AppKit reports for the fixture's
 windows (SIGUSR1) with the dwindle layout expected in that rectangle. Then it drives
 swap, float, resize and resize drags (as Option + the right mouse button sends them)
-through the command input. Windows animate (their look moves through their
+through the command input, and, with --focus, move drags (as Option + the left
+button sends them). Windows animate (their look moves through their
 WindowServer transform); while dragged, only their look follows the pointer, and the
 release takes them there at once. Once each step's animations end, every fixture
 window must be shown at its own frame again, which this reads with
@@ -14,9 +15,10 @@ SLSGetWindowTransform. --no-animations runs without them. Only the fixture's win
 move, which it checks on its own: the frames of every other window (read through
 `debug windows`, kept in memory, never printed) must be the same before and after.
 No window is focused unless --focus is given (focusing activates the fixture, which
-takes focus from the app you are using). --focus also moves the pointer over the
-fixture's windows for a moment, to check that the window under it is the fixture's
-window and not its border (which would take the clicks).
+takes focus from the app you are using; a move drag focuses the window it picks up,
+which must then be in front of the fixture's other windows). --focus also moves the
+pointer over the fixture's windows for a moment, to check that the window under it
+is the fixture's window and not its border (which would take the clicks).
 
 Then it switches workspaces: the windows of a hidden workspace must be parked with
 their top-left point in the bottom-right corner of the primary display (one point
@@ -474,6 +476,7 @@ def main():
 
     def check(name, ok, detail=""):
         checks.append((name, bool(ok), detail))
+        return bool(ok)
 
     def command(line):
         wm.stdin.write(line + "\n")
@@ -649,6 +652,8 @@ def main():
     lifts = []
     # Fixture windows not on screen (minimized).
     hidden = set()
+    # Output lines of the steps that move F with the mouse, which places it.
+    f_carried = []
     try:
         if not out.wait_for(r"^synced after", 15):
             sys.exit("run did not sync within 15 s: " + " | ".join(err.lines))
@@ -737,10 +742,10 @@ def main():
                     break
             before = {m: bounds(fx.wid[m]) for m in expected}
             mark = len(out.lines)
-            command(f"drag press {px} {py}")
+            command(f"drag right press {px} {py}")
             if by != (0, 0):
                 for i in (1, 2, 3):
-                    command(f"drag move {px + by[0] * i / 3} {py + by[1] * i / 3}")
+                    command(f"drag right move {px + by[0] * i / 3} {py + by[1] * i / 3}")
                     time.sleep(0.03)
                 time.sleep(0.2)
                 during = {m: bounds(fx.wid[m]) for m in expected}
@@ -771,11 +776,11 @@ def main():
                             for m in expected:
                                 follow(name, m)
                             time.sleep(0.01)
-            command(f"drag release {px + by[0]} {py + by[1]}")
+            command(f"drag right release {px + by[0]} {py + by[1]}")
             layout(name, expected, moves=False, held=True)
             wid = fx.wid[n]
-            began = out.wait_for(r"^\s+drag begin (\S+)$", 1, mark)
-            ended = out.wait_for(r"^\s+drag end (\S+)$", 1, mark)
+            began = out.wait_for(r"^\s+drag resize begin (\S+)$", 1, mark)
+            ended = out.wait_for(r"^\s+drag resize end (\S+)$", 1, mark)
             order = on_screen()
             order = order[:order.index(wid)] if wid in order else order
             front = [o for o in order if owner(o) != wm.pid and (b := bounds(o))
@@ -797,6 +802,112 @@ def main():
              {"B": left, "A": right})
         check("floating window kept its frame through the commands",
               same(fx.frames().get("F"), f_frame), f"{fx.frames().get('F')} != {f_frame}")
+
+        # Option + left drags move a window, sent as the mouse tap sends them. Picking
+        # a window up focuses it, as Hyprland does, which activates the fixture: these
+        # run with --focus only. A tile picked up floats, held at its centre at its own
+        # size, and the others close up; let go, it splits the tile under the pointer
+        # and takes the half on the pointer's side. A floating window is held where it
+        # was pressed. With animations, only the carried window's look follows the
+        # pointer; let go, it moves from there to its place.
+        def exposed(n):
+            """The point of fixture window `n` nearest its centre that no other window
+            covers (the press must find `n` there), on a grid of 5% steps; None if it
+            is covered all over."""
+            wid = fx.wid[n]
+            x, y, w, h = bounds(wid)
+            order = on_screen()
+            front = order[:order.index(wid)] if wid in order else order
+            front = [b for o in front if owner(o) != wm.pid and (b := bounds(o))]
+            grid = sorted(((u / 20, v / 20) for u in range(1, 20) for v in range(1, 20)),
+                          key=lambda p: abs(p[0] - 0.5) + abs(p[1] - 0.5))
+            for u, v in grid:
+                px, py = x + w * u, y + h * v
+                if not any(b[0] <= px < b[0] + b[2] and b[1] <= py < b[1] + b[3]
+                           for b in front):
+                    return px, py
+            return None
+
+        def carry(name, n, to, tile, others, expected):
+            """Presses fixture window `n`, moves the pointer to `to` in three moves and
+            lets it go there. While `n` is carried, the windows in `others` get to their
+            frames there, and `n` is held where the pointer has it: at its centre if
+            it is a `tile`, else where it was pressed."""
+            wid = fx.wid[n]
+            pressed = exposed(n)
+            if not check(f"{name}: a point of {n} is uncovered", pressed,
+                         "other windows cover it; if you moved one, run again"):
+                return
+            px, py = pressed
+            before = bounds(wid)
+            x, y, w, h = before
+            grab = (w / 2, h / 2) if tile else (px - x, py - y)
+            held = (to[0] - grab[0], to[1] - grab[1], w, h)
+            mark = len(out.lines)
+            command(f"drag left press {px} {py}")
+            for i in (1, 2, 3):
+                command(f"drag left move {px + (to[0] - px) * i / 3} {py + (to[1] - py) * i / 3}")
+                time.sleep(0.03)
+            deadline = time.monotonic() + SETTLE_S + LOOK_S
+            while (not all(same(bounds(fx.wid[m]), f) for m, f in others.items())
+                   and time.monotonic() < deadline):
+                time.sleep(0.02)
+            got = {m: bounds(fx.wid[m]) for m in others}
+            check(f"{name}: the others are placed while it is carried",
+                  all(same(got[m], others[m]) for m in others), f"{got} != {others}")
+            names = {w: m for m, w in fx.wid.items()}
+            front = [names[o] for o in on_screen() if o in names]
+            check(f"{name}: it is in front of the fixture's other windows",
+                  front[:1] == [n], f"front to back: {front}")
+            if args.no_animations:
+                deadline = time.monotonic() + 1.5
+                while not same(bounds(wid), held) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                check(f"{name}: it follows the pointer", same(bounds(wid), held),
+                      f"{bounds(wid)} != {held}")
+            else:
+                seen = look(wid)
+                check(f"{name}: it keeps its frame while carried", same(bounds(wid), before),
+                      f"{bounds(wid)} != {before}")
+                check(f"{name}: and is shown where the pointer holds it",
+                      seen and same(seen[0], held), f"{seen and seen[0]} != {held}")
+                if shown_elsewhere(wid) and name not in away:
+                    away.append(name)
+                if not args.no_borders:
+                    for _ in range(5):
+                        follow(name, n)
+                        time.sleep(0.01)
+            command(f"drag left release {to[0]} {to[1]}")
+            layout(name, expected)
+            if n == "F":
+                f_carried.append(range(mark, len(out.lines)))
+            began = out.wait_for(r"^\s+drag move begin (\S+)$", 1, mark)
+            ended = out.wait_for(r"^\s+drag move end (\S+)$", 1, mark)
+            check(f"{name}: the move is {n}'s",
+                  began and ended and began[1] == ended[1] == str(wid),
+                  f"began {began and began[1]}, ended {ended and ended[1]}, pressed at "
+                  f"{px:.0f},{py:.0f}; if a window covered {n} there, run again")
+
+        if args.focus:
+            # F first: picking the tiles up raises them over it. It keeps the point
+            # it was pressed at under the pointer.
+            shifted = (f_frame[0] - 40, f_frame[1] - 30, f_frame[2], f_frame[3])
+            for name, by, want in (("a floating window goes where it is let go",
+                                    (-40, -30), shifted),
+                                   ("a floating window let go where it was goes back",
+                                    (40, 30), f_frame)):
+                at = exposed("F") or (0, 0)
+                carry(name, "F", (at[0] + by[0], at[1] + by[1]), False,
+                      {"B": left, "A": right}, {"F": want, "B": left, "A": right})
+
+            def on_left_of(frame):
+                return (frame[0] + frame[2] / 4, frame[1] + frame[3] / 2)
+
+            # A from the right onto the left of B: B takes the area while A is carried.
+            carry("a tile let go over the left of the other takes the left", "A",
+                  on_left_of(left), True, {"B": inset}, {"A": left, "B": right})
+            carry("the other tile let go there takes the left back", "B", on_left_of(left),
+                  True, {"A": inset}, {"B": left, "A": right})
 
         # Workspaces. Nothing is focused (the fixture is not frontmost), so focus
         # stays where it is.
@@ -967,7 +1078,9 @@ def main():
     check("only fixture windows were placed", places and all(int(w) in managed for w, _ in places),
           f"{len(places)} placements")
     f_wid = fx.wid.get("F") if fx else None
-    before_workspaces = "\n".join(lines[:workspaces]) if workspaces else text
+    before_workspaces = "\n".join(
+        line for i, line in enumerate(lines[:workspaces] if workspaces else lines)
+        if not any(i in r for r in f_carried))
     after_workspaces = "\n".join(lines[workspaces:]) if workspaces else ""
     f_places = [(int(x), int(y)) for w, x, y in re.findall(
         r"^\s+place (\d+) \((-?\d+),(-?\d+) ", after_workspaces, re.M) if int(w) == f_wid]

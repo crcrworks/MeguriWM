@@ -151,6 +151,7 @@ fn help() {
     bindings.push("    alt-1 .. alt-0   workspace-1 .. workspace-10".to_owned());
     bindings
         .push("    alt-shift-1 .. alt-shift-0  movetoworkspace-1 .. movetoworkspace-10".to_owned());
+    bindings.push("    alt-leftdrag     move the window under the pointer".to_owned());
     bindings.push("    alt-rightdrag    resize the window under the pointer".to_owned());
     println!(
         "MeguriWM
@@ -184,8 +185,9 @@ Every Space has 10 workspaces; the windows of the hidden ones are parked in a co
 of their display, one point left on it, and put back when `run` stops.
 --commands-stdin reads `focus|swap <left|right|up|down> [window]`, `float [window]`,
 `workspace <1-10> [window]`, `movetoworkspace <1-10> [window]`, `resize <points> [window]`
-and `drag <press|move|release> <x> <y>` lines. Key and mouse bindings (off with --no-keys;
-key bindings act while an app in scope is frontmost, the mouse one over any window):
+and `drag <left|right> <press|move|release> <x> <y>` lines. Key and mouse bindings (off
+with --no-keys; key bindings act while an app in scope is frontmost, the mouse ones over
+any window):
 {}",
         bindings.join("\n")
     );

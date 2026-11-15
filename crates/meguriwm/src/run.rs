@@ -110,6 +110,7 @@ pub fn run(options: Options) -> Result<()> {
     };
     let border = (!options.no_borders).then(Style::default);
     let keys_active = Arc::new(AtomicBool::new(false));
+    let left_ours = Arc::new(AtomicBool::new(false));
     let mut tiling = Tiling::new(
         if options.manage.is_empty() {
             Scope::all(options.exclude, Pid(std::process::id() as i32))
@@ -132,6 +133,7 @@ pub fn run(options: Options) -> Result<()> {
         tiling,
         Placer::new(dock, animation),
         keys_active.clone(),
+        left_ours.clone(),
         screen,
         border,
     );
@@ -169,7 +171,7 @@ pub fn run(options: Options) -> Result<()> {
         .map_err(|e| Error::Precondition(format!("signal thread: {e}")))?;
     server::register(cid, inbox.clone()).map_err(Error::Precondition)?;
     if options.keys {
-        input::spawn_keys(inbox.clone(), keys_active).map_err(Error::Precondition)?;
+        input::spawn_keys(inbox.clone(), keys_active, left_ours).map_err(Error::Precondition)?;
     }
     if options.commands_stdin {
         input::spawn_stdin(inbox.clone())

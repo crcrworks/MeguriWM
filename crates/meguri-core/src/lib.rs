@@ -21,7 +21,9 @@ pub use event::{
 };
 pub use geometry::{Point, Rect, Size};
 pub use layout::{Direction, Dwindle, Gaps};
-pub use tiling::{Command, Effect, PointerSource, Scope, Settings, Target, Tiling, Workspace};
+pub use tiling::{
+    Command, Effect, Grab, PointerSource, Scope, Settings, Target, Tiling, Workspace,
+};
 pub use world::{
     App, Change, FloatReason, IgnoreReason, Manage, Observation, Reads, Window, World,
 };

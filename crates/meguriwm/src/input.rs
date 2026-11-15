@@ -3,13 +3,14 @@
 //!
 //! The key tap only matches the bound combinations, and only while an app in scope
 //! is frontmost; every other key passes through untouched, and no key is ever
-//! logged. The mouse tap takes drags of the right button with Option held
-//! ([`DRAG_MODIFIERS`]), and gives a plain click back to the app.
+//! logged. The mouse tap takes drags with Option held ([`DRAG_MODIFIERS`]): of the
+//! left button to move a window, of the right one to resize it. It gives a plain
+//! click back to the app.
 
 use crate::core::{Drag, Inbox};
-use meguri_core::{Command, Direction, Point, WindowId};
+use meguri_core::{Command, Direction, Grab, Point, WindowId};
 use meguri_sys::{
-    input::{self, KeyPress, Modifiers, RightDrag},
+    input::{self, Button, KeyPress, Modifiers, MouseDrag},
     thread::{Qos, set_current_qos},
 };
 use objc2_core_foundation::{CFRunLoop, CGPoint};
@@ -42,9 +43,18 @@ const OPTION_SHIFT: Modifiers = Modifiers::OPTION.with(Modifiers::SHIFT);
 /// Points Option + = grows the focused window by, and Option + - shrinks it.
 const RESIZE_STEP: i32 = 150;
 
-/// Held with the right mouse button, a drag resizes the window under the pointer
-/// (Hyprland's `bindm = SUPER, mouse:273, resizewindow`).
+/// Held with the left mouse button, a drag moves the window under the pointer, and
+/// with the right one resizes it (Hyprland's `bindm = SUPER, mouse:272,
+/// movewindow` and `bindm = SUPER, mouse:273, resizewindow`).
 pub const DRAG_MODIFIERS: Modifiers = OPTION;
+
+/// What a drag with `button` does.
+pub fn grab(button: Button) -> Grab {
+    match button {
+        Button::Left => Grab::Move,
+        Button::Right => Grab::Resize,
+    }
+}
 
 /// The built-in bindings: Option + h/j/k/l moves focus, Option + Shift + h/j/k/l
 /// swaps, Option + Shift + Space toggles floating, Option + - and = shrink and grow
@@ -129,10 +139,15 @@ pub fn repeats(command: Command) -> bool {
 /// in scope is frontmost, kept by the core), bound keys are swallowed and run their
 /// command; holding one down repeats only the commands that [`repeats`]. Otherwise
 /// every key passes through, so MeguriWM takes no shortcut away from the other apps
-/// (Option + L types @ on some layouts). Drags of the right button with
-/// [`DRAG_MODIFIERS`] go to the core whatever app is frontmost: the window under
-/// the pointer decides.
-pub fn spawn_keys(inbox: Arc<Inbox>, active: Arc<AtomicBool>) -> Result<(), String> {
+/// (Option + L types @ on some layouts). Drags with [`DRAG_MODIFIERS`] go to the
+/// core whatever app is frontmost: the window under the pointer decides.
+/// `left_ours` is set while the left button is down for a drag of the tap's
+/// ([`input::install_drag_tap`]).
+pub fn spawn_keys(
+    inbox: Arc<Inbox>,
+    active: Arc<AtomicBool>,
+    left_ours: Arc<AtomicBool>,
+) -> Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name("meguri-input".into())
@@ -152,13 +167,13 @@ pub fn spawn_keys(inbox: Arc<Inbox>, active: Arc<AtomicBool>) -> Result<(), Stri
             let point = |p: CGPoint| Point { x: p.x, y: p.y };
             let drags = Box::new(move |drag| {
                 inbox.drag(match drag {
-                    RightDrag::Press(at) => Drag::Press(point(at)),
-                    RightDrag::Move(at) => Drag::Move(point(at)),
-                    RightDrag::Release { at, .. } => Drag::Release(point(at)),
+                    MouseDrag::Press(button, at) => Drag::Press(grab(button), point(at)),
+                    MouseDrag::Move(at) => Drag::Move(point(at)),
+                    MouseDrag::Release { at, .. } => Drag::Release(point(at)),
                 });
             });
             let installed = input::install_key_tap(handler)
-                .and_then(|()| input::install_right_drag_tap(DRAG_MODIFIERS, drags));
+                .and_then(|()| input::install_drag_tap(DRAG_MODIFIERS, left_ours, drags));
             let ok = installed.is_ok();
             let _ = ready_tx.send(installed);
             if ok {
@@ -182,13 +197,18 @@ pub enum Line {
 /// Parses `focus|swap <left|right|up|down> [window]`, `float [window]`,
 /// `workspace <1-10> [window]`, `movetoworkspace <1-10> [window]`,
 /// `resize <points> [window]` (negative points shrink), or
-/// `drag <press|move|release> <x> <y>` (as Option + the right mouse button does at
-/// that point). Without a window id the command acts on the focused window (a
-/// workspace is shown on its Space).
+/// `drag <left|right> <press|move|release> <x> <y>` (as Option + that mouse button
+/// does at that point: the left one moves, the right one resizes). Without a window
+/// id the command acts on the focused window (a workspace is shown on its Space).
 pub fn parse(line: &str) -> Result<Line, String> {
     let mut words = line.split_whitespace();
     let verb = words.next().ok_or("empty command")?;
     if verb == "drag" {
+        let button = match words.next() {
+            Some("left") => Button::Left,
+            Some("right") => Button::Right,
+            other => return Err(format!("expected left or right, got {other:?}")),
+        };
         let phase = words.next();
         let mut coordinate = || {
             let word = words.next();
@@ -201,7 +221,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
             y: coordinate()?,
         };
         let drag = match phase {
-            Some("press") => Drag::Press(point),
+            Some("press") => Drag::Press(grab(button), point),
             Some("move") => Drag::Move(point),
             Some("release") => Drag::Release(point),
             other => return Err(format!("expected press, move or release, got {other:?}")),
@@ -380,11 +400,21 @@ mod tests {
             Ok(Line::Command(Command::Resize(50), None))
         );
         assert_eq!(
-            parse("drag press 10.5 -20"),
-            Ok(Line::Drag(Drag::Press(Point { x: 10.5, y: -20.0 })))
+            parse("drag right press 10.5 -20"),
+            Ok(Line::Drag(Drag::Press(
+                Grab::Resize,
+                Point { x: 10.5, y: -20.0 }
+            )))
         );
         assert_eq!(
-            parse("drag release 3 4"),
+            parse("drag left press 1 2"),
+            Ok(Line::Drag(Drag::Press(
+                Grab::Move,
+                Point { x: 1.0, y: 2.0 }
+            )))
+        );
+        assert_eq!(
+            parse("drag left release 3 4"),
             Ok(Line::Drag(Drag::Release(Point { x: 3.0, y: 4.0 })))
         );
         assert_eq!(
@@ -407,11 +437,13 @@ mod tests {
             "resize 1.5",
             "resize 50 42 1",
             "drag",
-            "drag hold 1 2",
-            "drag press 1",
-            "drag move x 2",
-            "drag release 1 2 3",
-            "drag press nan 2",
+            "drag press 1 2",
+            "drag middle press 1 2",
+            "drag left hold 1 2",
+            "drag left press 1",
+            "drag right move x 2",
+            "drag right release 1 2 3",
+            "drag left press nan 2",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

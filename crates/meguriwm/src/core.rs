@@ -2,7 +2,7 @@
 //! windows on the current Spaces and re-reads the windows that changed from
 //! WindowServer. When tiling is on, it then runs commands, lays out and places the
 //! windows ([`Tiler`]), draws their borders ([`crate::border`]), covers windows
-//! resized at the end of a drag with stand-ins ([`crate::cover`]), and while windows
+//! resized at the end of a resize drag with stand-ins ([`crate::cover`]), and while windows
 //! move or borders fade, shows a frame of them for every display frame ([`clock`]).
 //! It never calls AX, so no app can stall it.
 
@@ -15,11 +15,12 @@ use crate::{
         app::AppHandle,
         runloop::{Mailbox, Timer, Waker},
     },
-    place::{Follow, Placed, Placer},
+    place::{Companions, Follow, Placed, Placer},
 };
 use meguri_core::{
-    Change, Command, Effect, Event, Manage, Observation, Pid, Point, Reads, Rect, ServerNotice,
-    ServerWindow, Style, Tiling, WindowId, WindowTags, Workspace, World, workspace::hidden,
+    Change, Command, Effect, Event, Grab, Manage, Observation, Pid, Point, Reads, Rect,
+    ServerNotice, ServerWindow, Style, Tiling, WindowId, WindowTags, Workspace, World,
+    workspace::hidden,
 };
 use meguri_sys::{
     display, input, overlay, process,
@@ -70,7 +71,7 @@ enum Input {
         command: Command,
         subject: Option<WindowId>,
     },
-    /// A resize drag (Option + the right mouse button).
+    /// A drag with the mouse: Option + the left button moves, the right one resizes.
     Drag(Drag),
     /// An app thread finished resizing a window to `frame`.
     Resized {
@@ -83,18 +84,27 @@ enum Input {
     Border(border::Reply),
     /// The stand-in thread answered.
     Cover(cover::Reply),
+    /// The focus thread could not focus a window.
+    FocusFailed {
+        id: WindowId,
+        reason: String,
+    },
+    /// The focus thread focused a window it was to report ([`Tiler::focus_and_raise`]).
+    Focused {
+        id: WindowId,
+    },
     /// Stop: put the parked windows back, then exit with `code`.
     Quit {
         code: i32,
     },
 }
 
-/// A resize with the mouse: the window under the press has its sides nearest the
-/// press follow the pointer until the release ([`Tiling::begin_drag`]). Points are
-/// global top-left.
+/// A drag with the mouse: the window under the press follows the pointer until the
+/// release, moved or resized as the press grabbed it ([`Tiling::begin_drag`]).
+/// Points are global top-left.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drag {
-    Press(Point),
+    Press(Grab, Point),
     Move(Point),
     Release(Point),
 }
@@ -130,7 +140,7 @@ impl Inbox {
         });
     }
 
-    /// Sends a step of a resize drag. Ignored unless tiling is on.
+    /// Sends a step of a drag. Ignored unless tiling is on.
     pub fn drag(&self, drag: Drag) {
         self.0.send(Stamped {
             at: Instant::now(),
@@ -173,6 +183,24 @@ impl Inbox {
             at: Instant::now(),
             source: Source::Platform,
             input: Input::Cover(reply),
+        });
+    }
+
+    /// The focus thread focused `id`, as it was to report.
+    pub fn focused(&self, id: WindowId) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::Focused { id },
+        });
+    }
+
+    /// The focus thread could not focus `id`.
+    pub fn focus_failed(&self, id: WindowId, reason: String) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::FocusFailed { id, reason },
         });
     }
 
@@ -258,11 +286,11 @@ pub enum Action {
     Workspace(Workspace),
     /// Stopping: the parked windows put back where their workspace has them.
     Unparked(usize),
-    /// A resize drag began on this window, or found none to resize under the press.
-    DragBegan(Option<WindowId>),
-    /// The resize drag of this window ended.
-    DragEnded(WindowId),
-    /// Focusing a window (after a focus command) failed.
+    /// A drag began on this window, or found none to move or resize under the press.
+    DragBegan(Grab, Option<WindowId>),
+    /// The drag of this window ended.
+    DragEnded(WindowId, Grab),
+    /// Focusing a window (after a focus command, or picked up by a move) failed.
     FocusFailed {
         id: WindowId,
         reason: String,
@@ -299,6 +327,15 @@ pub struct Tiler {
     dragged_at: Option<Instant>,
     /// A drag's step was laid out in this batch: its frame goes out with it.
     show_drag: bool,
+    /// Set by the drag tap while the left button is down for a press it swallowed
+    /// (a move, or a press during another drag), until the button comes up: the
+    /// placer is not to take it for an app's drag and hold its sends back.
+    left_ours: Arc<AtomicBool>,
+    /// The focus thread; without it, windows are focused on the core thread.
+    focuser: Option<Focuser>,
+    /// The window raised as it was picked up, whose focus the focus thread is to
+    /// report: it is raised again then ([`Tiler::focus_and_raise`]).
+    reraise: Option<WindowId>,
     /// Stopping: where the parked windows go, and the exit code.
     stopping: Option<(Vec<meguri_core::Target>, i32)>,
     /// The screen whose display link the frame clock becomes, when windows animate.
@@ -314,6 +351,7 @@ impl Tiler {
         tiling: Tiling,
         placer: Placer,
         keys_active: Arc<AtomicBool>,
+        left_ours: Arc<AtomicBool>,
         screen: Option<Screen>,
         border: Option<Style>,
     ) -> Self {
@@ -325,6 +363,9 @@ impl Tiler {
             drag_to: None,
             dragged_at: None,
             show_drag: false,
+            left_ours,
+            focuser: None,
+            reraise: None,
             stopping: None,
             screen,
             border,
@@ -340,7 +381,15 @@ impl Tiler {
 
     /// Lays out the drag's last pointer position, if one is waiting and it is time
     /// (or `now` regardless, for the release). Returns whether the layout changed.
-    fn follow_drag(&mut self, world: &World, now: Instant, regardless: bool) -> bool {
+    /// A window a move picks up is focused (and so raised), as in Hyprland.
+    fn follow_drag(
+        &mut self,
+        world: &World,
+        now: Instant,
+        regardless: bool,
+        companions: &impl Companions,
+        actions: &mut Vec<Action>,
+    ) -> bool {
         let Some(at) = self.drag_to else {
             return false;
         };
@@ -349,7 +398,93 @@ impl Tiler {
         }
         self.drag_to = None;
         self.dragged_at = Some(now);
-        self.tiling.drag_to(world, at) == Effect::Relayout
+        let relayout = self.tiling.drag_to(world, at) == Effect::Relayout;
+        // Hyprland focuses and raises the window it drags.
+        if let Some(id) = self.tiling.take_picked_up() {
+            self.focus_and_raise(world, id, companions, actions);
+        }
+        relayout
+    }
+
+    /// Focuses `id`, on the focus thread if there is one. A failure goes to the
+    /// output. That makes it key, but a window of the app already in front stays
+    /// where it is among the windows ([`Tiler::focus_and_raise`] brings it forward).
+    fn focus(&mut self, world: &World, id: WindowId, actions: &mut Vec<Action>) {
+        self.reraise = None;
+        self.request_focus(world, id, false, actions);
+    }
+
+    /// Focuses `id` and brings it to the front, with its companion right above it
+    /// ([`Placer::raise`]). The raise goes out at once, and again once the focus
+    /// thread has focused it: an app brought to the front may stack its windows
+    /// meanwhile. Not again if another focus came first, or once the window is no
+    /// longer carried.
+    fn focus_and_raise(
+        &mut self,
+        world: &World,
+        id: WindowId,
+        companions: &impl Companions,
+        actions: &mut Vec<Action>,
+    ) {
+        if self.request_focus(world, id, true, actions) {
+            self.reraise = Some(id);
+        } else {
+            self.reraise = None;
+        }
+        self.placer.raise(id, companions.companion(id));
+    }
+
+    /// The focus thread focused `id`, as [`Tiler::focus_and_raise`] asked.
+    fn focused(&mut self, id: WindowId, companions: &impl Companions) {
+        if self.reraise == Some(id) {
+            self.reraise = None;
+            if self.tiling.carrying() == Some(id) {
+                self.placer.raise(id, companions.companion(id));
+            }
+        }
+    }
+
+    /// Focuses `id` on the focus thread, which reports it if `report`; returns
+    /// whether it went there. Without the thread, focuses it here (the report would
+    /// come before anything else, so there is none).
+    fn request_focus(
+        &self,
+        world: &World,
+        id: WindowId,
+        report: bool,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        let Some(w) = world.window(id) else {
+            return false;
+        };
+        if self
+            .focuser
+            .as_ref()
+            .is_some_and(|f| f.0.send((w.pid, id, report)).is_ok())
+        {
+            return true;
+        }
+        if let Err(reason) = process::focus_window(w.pid.0, id.0) {
+            actions.push(Action::FocusFailed { id, reason });
+        }
+        false
+    }
+
+    /// Ends the drag in progress, if any.
+    fn end_drag(&mut self, world: &World, actions: &mut Vec<Action>) -> Option<(WindowId, Grab)> {
+        self.drag_to = None;
+        self.dragged_at = None;
+        let (id, grab) = self.tiling.end_drag(world)?;
+        actions.push(Action::DragEnded(id, grab));
+        Some((id, grab))
+    }
+
+    /// The pointer while the left button is held for someone else's drag.
+    fn press(&self) -> Option<Point> {
+        if self.left_ours.load(Ordering::Acquire) {
+            return None;
+        }
+        input::left_button_press().map(|p| Point { x: p.x, y: p.y })
     }
 
     /// Pids of the running apps in scope: the only ones whose windows are placed.
@@ -366,6 +501,60 @@ impl Tiler {
         }
         pids.sort_unstable();
         pids
+    }
+}
+
+/// How the placer follows the drags after a batch ([`Follow`]): `dragging` and
+/// `carrying` are the drag in progress, `released` the one the batch ended. A
+/// resize drag is only shown until it ends; then the windows go there at once. A
+/// move shows the window it carries, and the window it lets go of goes to its target
+/// from where it is shown, also when a drag began in the same batch (the second
+/// value).
+fn follow(
+    dragging: Option<(WindowId, Grab)>,
+    carrying: Option<WindowId>,
+    released: Option<(WindowId, Grab)>,
+) -> (Follow, Option<WindowId>) {
+    let follow = match (dragging, carrying) {
+        (_, Some(id)) => Follow::Move(id),
+        (Some((_, Grab::Resize)), _) => Follow::Drag,
+        (Some((_, Grab::Move)), None) => Follow::No,
+        (None, _) => match released {
+            Some((_, Grab::Resize)) => Follow::Release,
+            _ => Follow::No,
+        },
+    };
+    let dropped = released.and_then(|(id, grab)| (grab == Grab::Move).then_some(id));
+    (follow, dropped)
+}
+
+/// Focuses windows off the core thread: activating an app that is not frontmost
+/// takes tens of milliseconds (`process::focus_window`; 30 ms for the fixture, 1 to
+/// 5 ms once it is frontmost), in which the core would show no frame. Only the last
+/// of the requests waiting is carried out. Failures come back through the inbox,
+/// and so does the focus of a request to report it.
+struct Focuser(mpsc::Sender<(Pid, WindowId, bool)>);
+
+impl Focuser {
+    fn spawn(inbox: Arc<Inbox>) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel::<(Pid, WindowId, bool)>();
+        thread::Builder::new()
+            .name("meguri-focus".into())
+            .spawn(move || {
+                set_current_qos(Qos::UserInteractive);
+                while let Ok(mut next) = rx.recv() {
+                    while let Ok(later) = rx.try_recv() {
+                        next = later;
+                    }
+                    let (pid, id, report) = next;
+                    match process::focus_window(pid.0, id.0) {
+                        Ok(()) if report => inbox.focused(id),
+                        Ok(()) => {}
+                        Err(reason) => inbox.focus_failed(id, reason),
+                    }
+                }
+            })?;
+        Ok(Self(tx))
     }
 }
 
@@ -499,6 +688,12 @@ fn run(
         if let Some(tiler) = &mut (*core).tiler {
             if let Err(e) = tiler.placer.start(inbox.clone()) {
                 eprintln!("meguriwm: could not start the Dock bridge thread: {e}");
+            }
+            match Focuser::spawn(inbox.clone()) {
+                Ok(focuser) => tiler.focuser = Some(focuser),
+                Err(e) => eprintln!(
+                    "meguriwm: could not start the focus thread ({e}); windows are focused on the core thread"
+                ),
             }
             if tiler.placer.animates() {
                 match tiler.screen.take() {
@@ -637,6 +832,19 @@ impl Core {
                                 tiler.placer.cover_failed(id, ask);
                             }
                         }
+                    }
+                }
+                Input::FocusFailed { id, reason } => {
+                    if let Some(tiler) = self.tiler.as_mut()
+                        && tiler.reraise == Some(id)
+                    {
+                        tiler.reraise = None;
+                    }
+                    actions.push(Action::FocusFailed { id, reason });
+                }
+                Input::Focused { id } => {
+                    if let Some(tiler) = self.tiler.as_mut() {
+                        tiler.focused(id, &self.borders);
                     }
                 }
                 Input::Quit { code } => {
@@ -793,6 +1001,7 @@ impl Core {
             relayout = false;
         }
         let mut stale = false;
+        let mut released = None;
         for (command, subject) in commands {
             // A command acts on what the ones before it in this batch left: a window a
             // switch just parked takes none.
@@ -800,13 +1009,20 @@ impl Core {
                 tiler.tiling.update(&self.world);
                 stale = false;
             }
+            // Floating or tiling a window ends its drag first, as in Hyprland.
+            if command == Command::ToggleFloat
+                && let Some(ended) = tiler.end_drag(&self.world, actions)
+            {
+                released = Some(ended);
+                tiler.tiling.update(&self.world);
+            }
             let effect = tiler.tiling.command(&self.world, command, subject);
             actions.push(Action::Command {
                 command,
                 subject,
                 effect,
             });
-            let focus = match effect {
+            let to_focus = match effect {
                 Effect::Relayout | Effect::Switched(None) => {
                     relayout = true;
                     stale = true;
@@ -820,51 +1036,54 @@ impl Core {
                 Effect::Focus(id) => Some(id),
                 Effect::None => None,
             };
-            if let Some(id) = focus
-                && let Some(w) = self.world.window(id)
-                && let Err(reason) = process::focus_window(w.pid.0, id.0)
-            {
-                actions.push(Action::FocusFailed { id, reason });
+            if let Some(id) = to_focus {
+                tiler.focus(&self.world, id, actions);
             }
         }
-        let mut released = false;
         for &drag in drags {
             if stale {
                 tiler.tiling.update(&self.world);
                 stale = false;
             }
             match drag {
-                Drag::Press(at) => {
-                    if let Some(id) = tiler.tiling.end_drag() {
-                        actions.push(Action::DragEnded(id));
+                Drag::Press(grab, at) => {
+                    if let Some(ended) = tiler.end_drag(&self.world, actions) {
+                        released = Some(ended);
+                        tiler.tiling.update(&self.world);
                     }
-                    tiler.drag_to = None;
-                    tiler.dragged_at = None;
                     let own = std::process::id() as i32;
                     let began = skylight::window_at(cid, CGPoint::new(at.x, at.y), own)
                         .map(WindowId)
-                        .filter(|&id| tiler.tiling.begin_drag(&self.world, id, at));
-                    actions.push(Action::DragBegan(began));
+                        .filter(|&id| tiler.tiling.begin_drag(&self.world, grab, id, at));
+                    actions.push(Action::DragBegan(grab, began));
                 }
                 Drag::Move(at) => tiler.drag_to = Some(at),
                 Drag::Release(at) => {
                     if tiler.tiling.dragging().is_some() {
                         tiler.drag_to = Some(at);
-                        if tiler.follow_drag(&self.world, Instant::now(), true) {
+                        if tiler.follow_drag(
+                            &self.world,
+                            Instant::now(),
+                            true,
+                            &self.borders,
+                            actions,
+                        ) {
                             relayout = true;
                             stale = true;
                         }
                     }
-                    tiler.drag_to = None;
-                    tiler.dragged_at = None;
-                    if let Some(id) = tiler.tiling.end_drag() {
-                        actions.push(Action::DragEnded(id));
-                        released = true;
+                    if let Some(ended) = tiler.end_drag(&self.world, actions) {
+                        released = Some(ended);
+                        // A window let go of joins its tree or workspace there.
+                        if ended.1 == Grab::Move {
+                            relayout = true;
+                            stale = true;
+                        }
                     }
                 }
             }
         }
-        if tiler.follow_drag(&self.world, Instant::now(), false) {
+        if tiler.follow_drag(&self.world, Instant::now(), false, &self.borders, actions) {
             relayout = true;
         }
         // The bridge shows the borders and stand-ins too.
@@ -879,16 +1098,10 @@ impl Core {
                 .into_iter()
                 .map(Action::Workspace),
         );
-        // A drag is only shown until it ends; then the windows go there at once.
-        let follow = if tiler.tiling.dragging().is_some() {
-            Follow::Drag
-        } else if released {
-            Follow::Release
-        } else {
-            Follow::No
-        };
+        let (follow, dropped) = follow(tiler.tiling.dragging(), tiler.tiling.carrying(), released);
         let targets = tiler.tiling.targets();
         let mut placed = Vec::new();
+        let press = tiler.press();
         tiler.placer.apply(
             &self.world,
             targets,
@@ -896,11 +1109,13 @@ impl Core {
             &self.apps,
             Instant::now(),
             follow,
+            dropped,
+            press,
             &mut placed,
         );
         actions.extend(placed.into_iter().map(Action::Placed));
         // Show a drag's step now rather than at the next display frame.
-        tiler.show_drag = follow == Follow::Drag;
+        tiler.show_drag = matches!(follow, Follow::Drag | Follow::Move(_));
         Some(begin.elapsed())
     }
 
@@ -947,13 +1162,10 @@ impl Core {
         let Some(tiler) = &mut self.tiler else {
             return;
         };
-        let press = input::left_button_press().map(|p| Point { x: p.x, y: p.y });
+        let press = tiler.press();
         let world = &self.world;
         let frame = |id| world.window(id).map(|w: &meguri_core::Window| w.frame);
-        match &mut self.borders {
-            Some(borders) => tiler.placer.frame(at, press, frame, borders),
-            None => tiler.placer.frame(at, press, frame, &mut ()),
-        }
+        tiler.placer.frame(at, press, frame, &mut self.borders);
     }
 
     /// Hands the stand-in thread what the placer asked of it, and the apps the
@@ -1350,6 +1562,161 @@ mod tests {
     use super::*;
     use meguri_core::{ActivationPolicy, AppInfo};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+    /// A tiler with one tile (window 1 of app 10) on a display, with what it asks of
+    /// its focus thread and bridge thread.
+    struct Rig {
+        tiler: Tiler,
+        world: World,
+        focuses: mpsc::Receiver<(Pid, WindowId, bool)>,
+        requests: mpsc::Receiver<bridge::Request>,
+    }
+
+    fn carrying_tiler() -> Rig {
+        use meguri_core::{
+            Display, DisplayId, Event, Rect, Scope, ServerWindow, Settings, SpaceId,
+        };
+        let mut world = World::new();
+        world.apply(Event::DisplaysChanged(vec![Display {
+            id: DisplayId(1),
+            bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
+            visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
+            current_space: Some(SpaceId(7)),
+            scale: 1.0,
+        }]));
+        world.apply(Event::AppLaunched {
+            app: AppInfo {
+                pid: Pid(10),
+                bundle_id: Some("dev.meguri.fixture".into()),
+                name: "Fixture".into(),
+                policy: ActivationPolicy::Regular,
+                hidden: false,
+            },
+            initial: true,
+        });
+        world.apply(Event::InitialAppsListed);
+        world.apply(Event::ServerWindows {
+            windows: vec![ServerWindow {
+                id: WindowId(1),
+                pid: Pid(10),
+                bounds: Rect::new(0.0, 30.0, 1000.0, 600.0),
+                level: 0,
+                alpha: 1.0,
+                parent: None,
+                tags: WindowTags(STANDARD),
+                on_screen: true,
+                title: None,
+            }],
+            titles: true,
+        });
+        let tiling = Tiling::new(
+            Scope::bundles(["dev.meguri.fixture".to_owned()]),
+            Settings::default(),
+        );
+        let (bridge, requests) = mpsc::channel();
+        let mut tiler = Tiler::new(
+            tiling,
+            Placer::linked(bridge),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            None,
+        );
+        let (focus, focuses) = mpsc::channel();
+        tiler.focuser = Some(Focuser(focus));
+        tiler.tiling.update(&world);
+        Rig {
+            tiler,
+            world,
+            focuses,
+            requests,
+        }
+    }
+
+    fn raised(requests: &mpsc::Receiver<bridge::Request>) -> Vec<u32> {
+        requests
+            .try_iter()
+            .filter_map(|r| match r {
+                bridge::Request::Update { updates, .. } => Some(updates),
+                _ => None,
+            })
+            .flatten()
+            .filter(|u| u.show == meguri_dock::Show::Raise)
+            .map(|u| u.window)
+            .collect()
+    }
+
+    /// The window a move picks up is focused and raised at once, and raised again
+    /// once the focus thread has focused it, if it is still carried and no other
+    /// focus came first.
+    #[test]
+    fn a_window_picked_up_is_raised_again_once_it_is_focused() {
+        let Rig {
+            mut tiler,
+            world,
+            focuses,
+            requests,
+        } = carrying_tiler();
+        let id = WindowId(1);
+        let mut actions = Vec::new();
+        assert!(
+            tiler
+                .tiling
+                .begin_drag(&world, Grab::Move, id, Point { x: 500.0, y: 300.0 })
+        );
+        tiler.drag_to = Some(Point { x: 400.0, y: 300.0 });
+        tiler.follow_drag(&world, Instant::now(), true, &(), &mut actions);
+        assert_eq!(tiler.tiling.carrying(), Some(id));
+        assert_eq!(focuses.try_recv(), Ok((Pid(10), id, true)));
+        assert_eq!(raised(&requests), [1]);
+        tiler.focused(id, &());
+        assert_eq!(raised(&requests), [1]);
+        // Once only.
+        tiler.focused(id, &());
+        assert!(raised(&requests).is_empty());
+        // Another focus came first: nothing more.
+        tiler.reraise = Some(id);
+        tiler.focus(&world, id, &mut actions);
+        assert_eq!(focuses.try_recv(), Ok((Pid(10), id, false)));
+        tiler.focused(id, &());
+        assert!(raised(&requests).is_empty());
+        // Let go of meanwhile: nothing more.
+        tiler.reraise = Some(id);
+        tiler.end_drag(&world, &mut actions);
+        tiler.focused(id, &());
+        assert!(raised(&requests).is_empty());
+        assert!(
+            actions
+                .iter()
+                .all(|a| !matches!(a, Action::FocusFailed { .. }))
+        );
+    }
+
+    #[test]
+    fn drags_are_followed_and_a_window_let_go_goes_on_whatever_began_since() {
+        let (a, b) = (WindowId(1), WindowId(2));
+        let moving = Some((a, Grab::Move));
+        let resizing = Some((a, Grab::Resize));
+        assert_eq!(follow(None, None, None), (Follow::No, None));
+        // A move pressed and not picked up yet holds nothing; picked up, it is shown.
+        assert_eq!(follow(moving, None, None), (Follow::No, None));
+        assert_eq!(follow(moving, Some(a), None), (Follow::Move(a), None));
+        assert_eq!(follow(resizing, None, None), (Follow::Drag, None));
+        assert_eq!(
+            follow(None, None, Some((a, Grab::Resize))),
+            (Follow::Release, None)
+        );
+        assert_eq!(
+            follow(None, None, Some((a, Grab::Move))),
+            (Follow::No, Some(a))
+        );
+        // Let go of and pressed again in one batch (or a lost release before the
+        // next press): the window let go of still goes from where it is shown.
+        let dropped = Some((b, Grab::Move));
+        assert_eq!(follow(moving, None, dropped), (Follow::No, Some(b)));
+        assert_eq!(follow(moving, Some(a), dropped), (Follow::Move(a), Some(b)));
+        assert_eq!(follow(resizing, None, dropped), (Follow::Drag, Some(b)));
+    }
 
     const STANDARD: u64 = WindowTags::DOCUMENT | WindowTags::TILE_CAPABLE;
 

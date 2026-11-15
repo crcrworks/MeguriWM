@@ -57,13 +57,13 @@ constructor による暗黙の起動は行わない。`meguri_dock_start()` は�
   - transaction の経路は失敗を返さない。`SLSTransactionMoveWindowWithGroup` は戻り値がなく、`SLSTransactionCommit` の戻り値は CGError ではなかった（ポインタのような値。2026-11-15、macOS 26.2）。そのため、VERIFY がなければ、WindowServer が動かせなかったウィンドウも 0（移動）になる。`run` は常に VERIFY を付ける。
   - 読み戻しに `SLSGetWindowBounds` は使えない。移動を要求した接続で読むと、WindowServer が動かさなかったときでも、要求した位置を返す。`SLSWindowQueryWindows` と `CGWindowListCreateDescriptionFromArray` は、実際の位置を返す（[probes/m2/readback.m](../research/probes/m2/readback.m)）。
 - `UPDATE (5)`: ウィンドウを動かし、見た目（transform）を変える。アニメーションに使う（[animation.md](animation.md)）。body は、flags（4、VERIFY だけ）、件数（4、1〜256）、各ウィンドウ 60 bytes。各ウィンドウは、wid（4）、操作（4）、上に置くウィンドウ（4）、新しい左上の x・y、見せる矩形の x・y・幅・高さ（各 8）。応答は `MOVE` と同じ。
-  - 操作は bit の組み合わせ。MOVE（1）は新しい左上へ動かす。SHOW（2）は、bounds を変えずに、見せる矩形に表示する。RESET（4）は、今の位置の transform（`[1 0 0 1 | -x -y]`）に戻す。ABOVE（8）は、上に置くウィンドウ（0 は不可）のすぐ上に、そのウィンドウ自身の level で出す。OUT（16）は画面から外す。ABOVE と OUT は、クライアントの代役（[animation.md](animation.md#代役)）を、それが覆うウィンドウの変更と同じ transaction で出し入れするためにある。RESET は MOVE・SHOW と組み合わせない。ABOVE は SHOW と一緒にだけ（MOVE は付けてもよい）、OUT は RESET | OUT としてだけ使える。操作が 0、未知の bit、これら以外の組み合わせ、上に置くウィンドウが 0 の ABOVE は、要求全体をエラーにして切断する。
-  - MOVE と SHOW は、`MOVE` と同じく管理対象のプロセスのウィンドウだけに効く。RESET（RESET | OUT も）は、この接続が SHOW したウィンドウなら、所有者が管理対象から外れた後も受け付ける。
+  - 操作は bit の組み合わせ。MOVE（1）は新しい左上へ動かす。SHOW（2）は、bounds を変えずに、見せる矩形に表示する。RESET（4）は、今の位置の transform（`[1 0 0 1 | -x -y]`）に戻す。ABOVE（8）は、上に置くウィンドウ（0 は不可）のすぐ上に、そのウィンドウ自身の level で出す。OUT（16）は画面から外す。RAISE（32）は、ウィンドウをその level の最前面へ出す（`SLSTransactionOrderWindow(tx, wid, 1, 0)`）。ABOVE と OUT は、クライアントの代役（[animation.md](animation.md#代役)）を、それが覆うウィンドウの変更と同じ transaction で出し入れするためにある。ABOVE は単独でも使え、そのときは transform を変えずに並べ替えるだけになる（前面へ出したウィンドウのすぐ上へボーダーを付けていく）。RAISE は、移動のドラッグで持ち上げたウィンドウを前面へ出すためにある（[tiling.md](tiling.md#マウスでの移動)）。RESET は MOVE・SHOW と組み合わせない。ABOVE は RESET と組み合わせない（SHOW と MOVE は付けてもよい）。OUT は RESET | OUT としてだけ、RAISE は単独でだけ使える。操作が 0、未知の bit、これら以外の組み合わせ、上に置くウィンドウが 0 の ABOVE は、要求全体をエラーにして切断する。
+  - MOVE・SHOW・RAISE は、`MOVE` と同じく管理対象のプロセスのウィンドウだけに効く。RESET（RESET | OUT も）は、この接続が SHOW したウィンドウなら、所有者が管理対象から外れた後も受け付ける。
   - ABOVE と OUT は、さらに、接続してきたプロセス自身のウィンドウにだけ効く。ほかのウィンドウは 1（拒否）にする。接続してきたプロセスの pid は、接続を受け付けたときに `LOCAL_PEERPID` で読む。管理対象のアプリのウィンドウを、画面から外したり並べ替えたりはできない。
-  - SHOW と RESET のウィンドウは、`SLSWindowQueryWindows` 1 回でまとめて読む。そこに現れなかったウィンドウだけを、もう 1 回読む（応答が、まだあるウィンドウを落とすことがあるため）。2 回とも現れなかったウィンドウと、大きさが 0 のウィンドウは 2（未適用）にする。SHOW の矩形の幅・高さが正の有限値でなければ 1（拒否）にする。
+  - SHOW・RESET・RAISE のウィンドウは、`SLSWindowQueryWindows` 1 回でまとめて読む。そこに現れなかったウィンドウだけを、もう 1 回読む（応答が、まだあるウィンドウを落とすことがあるため）。2 回とも現れなかったウィンドウと、大きさが 0 のウィンドウは 2（未適用）にする。RAISE は大きさを見ない代わりに、読んだ属性（`SLSWindowIteratorGetAttributes`）で画面上にある（bit 1）ときだけ適用し、ないときは 2（未適用）にする。最小化した、アプリごと隠した、画面から外したウィンドウを、前面へ出すつもりで画面に戻さないためである（並べ替えは、画面にないウィンドウを画面に出す）。SHOW の矩形の幅・高さが正の有限値でなければ 1（拒否）にする。
   - 「消えたか」の判定に `SLSGetWindowOwner` は使えない。別の接続が transform を設定したウィンドウは、所有者が解放した後も、200ms たっても所有者を返し続けた（テスト用のホストで確認。2026-11-15、macOS 26.2）。どの接続も触っていないウィンドウなら、解放の直後からエラー 1000 を返す。
   - SHOW の transform は `[sx 0 0 sy | -vx·sx -vy·sy]`。sx・sy は、読んだ実際の幅・高さを矩形の幅・高さで割った値である。transform は画面の点をウィンドウ内の点に写すので、ウィンドウの実際の左上には依らない。
-  - 全件を 1 つの transaction に入れる。移動をすべて先に、transform を次に、ABOVE と OUT を最後に入れる。移動は transform もずらすため、逆にすると、見せる位置がずれる。commit の後、VERIFY なら移動を `MOVE` と同じく読み戻す。
+  - 全件を 1 つの transaction に入れる。移動をすべて先に、transform を次に、ABOVE・OUT・RAISE を最後に入れる。移動は transform もずらすため、逆にすると、見せる位置がずれる。並べ替えは要求の順に入れるので、RAISE したウィンドウの後に、その上へ ABOVE するボーダーを置けば、ボーダーはウィンドウのすぐ上に残る。commit の後、VERIFY なら移動を `MOVE` と同じく読み戻す。
   - RESET の transform は、transaction の前に読んだ位置から作る。読んでから commit までにウィンドウが動くと（アプリが動かしたなど）、その移動が transform もずらすので、古い位置の transform が残ってしまう。そのため、commit の後に RESET したウィンドウをもう 1 回読み、位置が変わっていたものだけ、新しい位置の transform を設定し直す（もう 1 つの transaction）。
   - 接続ごとに、SHOW して RESET していないウィンドウを 256 件まで覚える。それを超える SHOW は 1（拒否）にする。RESET が適用されるか、上の 2 回の読み取りでウィンドウが消えたとわかると、枠が空く。**接続が閉じたら、覚えているウィンドウをすべて、その時点の位置の transform に戻す**（1 つの transaction。上と同じく、commit の後にもう 1 回読んで直す）。クライアントが異常終了しても、ウィンドウが別の場所に見えたまま残らない。
 
@@ -128,7 +128,7 @@ cargo run -- doctor
 - 9 本目の接続はすぐに閉じられ、1 本閉じると新しい接続を受け付ける。
 - VERIFY 付きの移動の状態は、テストプロセスが問い合わせで読んだ実際の位置と一致する。テスト用のホストは Dock ではないので、WindowServer はその移動を適用しない。そのため、transaction でも DIRECT でも 2（未適用）になる。移動できた場合の一致は、実際の Dock で `move_resize` が確かめる（下記）。
 - 未知の flags（bit 3）は拒否される。
-- `UPDATE`: 接続した直後は何も管理していないので拒否される。大きさ 0 の矩形と NaN の座標は拒否される。VERIFY 付きの移動は、テスト用のホストでは 2（未適用）になる。SHOW したウィンドウは、所有者を管理対象から外した後も RESET でき、RESET した後は（もう見せていないので）拒否される。消えたウィンドウは 2（未適用）。RESET と移動の組み合わせ、操作 0、未知の操作、SHOW のない ABOVE、ABOVE と OUT の組み合わせ、RESET | OUT 以外の OUT（OUT だけ、SHOW | OUT、MOVE | RESET | OUT）、上に置くウィンドウが 0 の ABOVE は、要求全体をエラーにして切断する。テストプロセスのウィンドウを、別のウィンドウの上に出して（ABOVE）から片付ける（RESET と OUT）と、どちらも 0 になる。別のプロセス（テストのバイナリを子プロセスとして動かす）がテストプロセスを管理して、そのウィンドウに送ると、SHOW と RESET は 0、ABOVE と RESET | OUT は 1（拒否）になる。transform が実際に適用されるかは、Dock でないテスト用のホストでは確かめられないので、状態だけを確かめる（適用は実際の Dock で `transform` のプローブが確かめる）。
+- `UPDATE`: 接続した直後は何も管理していないので拒否される。大きさ 0 の矩形と NaN の座標は拒否される。VERIFY 付きの移動は、テスト用のホストでは 2（未適用）になる。SHOW したウィンドウは、所有者を管理対象から外した後も RESET でき、RESET した後は（もう見せていないので）拒否される。消えたウィンドウは 2（未適用）。RESET と移動の組み合わせ、操作 0、未知の操作、RESET と ABOVE・OUT と ABOVE の組み合わせ、RESET | OUT 以外の OUT（OUT だけ、SHOW | OUT、MOVE | RESET | OUT）、ほかの bit と組み合わせた RAISE、上に置くウィンドウが 0 の ABOVE（単独でも）は、要求全体をエラーにして切断する。テストプロセスのウィンドウを、別のウィンドウの上に出して（ABOVE）から片付ける（RESET と OUT）と、どちらも 0 になる。単独の ABOVE も 0 になる。画面に出したことのないウィンドウの RAISE は 2（未適用）、テストプロセスが自分の接続で画面に出した（order in）後は 0 になる。別のプロセス（テストのバイナリを子プロセスとして動かす）がテストプロセスを管理して、画面に出したそのウィンドウに送ると、SHOW・RAISE・RESET は 0、ABOVE（SHOW 付きも単独も）と RESET | OUT は 1（拒否）になる。transform が実際に適用されるかは、Dock でないテスト用のホストでは確かめられないので、状態だけを確かめる（適用は実際の Dock で `transform` のプローブが確かめる）。
 - 別の場所に見せられるのは 256 枚までで、257 枚目は拒否される。同じウィンドウを見せ直しても枠は増えず、RESET すると枠が空く。見せていたウィンドウを解放すると、次の SHOW が 2（未適用）になり、枠が空く。
 - テストプロセスがウィンドウを解放した後は、自分の接続の問い合わせからも消えるまで待ってから、次の要求を送る。解放はメッセージで届くので、ほかの接続から見えなくなるのが遅れることがある（並列実行のときに、まれに起きた）。
 
@@ -210,3 +210,15 @@ ABOVE と OUT を、接続してきたプロセスのウィンドウだけに限
 |---|---|
 | `cargo test`（ネイティブテストを含む） | 全件合格。別のプロセスからの ABOVE と RESET \| OUT は 1（拒否）、SHOW と RESET は 0 |
 | `tools/fixture/tile_e2e.py` | アニメーションあり、`--no-animations`、`--no-borders`、各 1 回、すべて全項目合格 |
+
+### 持ち上げたウィンドウを前面へ（2026-11-15）
+
+`UPDATE` に RAISE を加え、ABOVE を単独でも使えるようにしたペイロードを、`dock stop` の後に入れ直した（build `6129e5200102bbb3`、capabilities `0x7`）。
+
+| 確認 | 結果 |
+|---|---|
+| `cargo test`（ネイティブテストを含む） | 全件合格。画面に出したことのないウィンドウの RAISE は 2（未適用）、テストプロセスが画面に出した後は 0。別のプロセスからの RAISE は 0、単独の ABOVE は 1（拒否）。ほかの bit と組み合わせた RAISE は切断される |
+| `tools/fixture/tile_e2e.py` | `--focus`、`--focus --no-animations`、`--focus --no-borders`、既定、各 1 回、すべて全項目合格。運んでいる間、持ち上げたウィンドウは fixture のウィンドウの最前面にあった。各手順の後、ボーダーはそれぞれのウィンドウのすぐ上にあった |
+
+- Dock の接続の transaction で、別のアプリ（fixture）のウィンドウを前面に出せた。yabai の `window --raise` も、Dock の中で `SLSOrderWindow(SLSMainConnectionID(), wid, 1, 0)` を呼ぶ。
+- その後、2 回とも読めなかったウィンドウの大きさと属性を読まないように直し（読んでいない値を比べていた。結果は使っていなかった）、`dock stop` の後に入れ直した（build `cbd6842bb058b8dd`）。`cargo test` は全件合格、`tile_e2e.py` は上の 4 通りとも全項目合格。

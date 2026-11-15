@@ -35,6 +35,7 @@ pub(crate) const UPDATE_SHOW: u32 = 2;
 pub(crate) const UPDATE_RESET: u32 = 4;
 pub(crate) const UPDATE_ABOVE: u32 = 8;
 pub(crate) const UPDATE_OUT: u32 = 16;
+pub(crate) const UPDATE_RAISE: u32 = 32;
 /// Most windows one connection may show elsewhere at a time (not reset since); the
 /// bridge refuses to show more and resets them all when the connection closes.
 pub const MAX_SHOWN: usize = 256;

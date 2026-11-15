@@ -50,6 +50,16 @@
 //! shown at them meanwhile instead of moving there, until they get there (or
 //! [`HOLD`] passes). Without animations they follow the drag with their frames.
 //!
+//! A window carried by a move drag ([`Follow::Move`]) is not sent either: it is only
+//! shown at its target, which follows the pointer at the window's own size, so only
+//! its look moves. The other windows are placed as without a drag, and the press of
+//! the drag holds nothing back (the caller gives none). When it is let go (the
+//! pass's `dropped`, whatever drag the same pass starts), it moves from where it is
+//! shown to its new target as any window does, or, let go where it floats, stays
+//! shown there until it gets there.
+//! Without animations, it follows the pointer with its frame. When it is picked up,
+//! it comes to the front with its companion right above it ([`Placer::raise`]).
+//!
 //! The app's resize then shows with the old scale until the reset: a frame too
 //! large or too small. With a stand-in thread ([`crate::cover`]), a picture of each
 //! window the drag holds is taken, and every frame from then on shows it over the
@@ -70,7 +80,6 @@ use meguri_core::{
     Animation, Motion, Pid, Point, Rect, Size, Target, WindowId, World, border, workspace::hidden,
 };
 use meguri_dock::{DockClient, MAX_SHOWN, Move, MoveStatus, Show, WindowUpdate};
-use meguri_sys::input;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, mpsc},
@@ -105,20 +114,33 @@ const HOLD: Duration = SETTLE;
 /// before would leave a hole (`docs/development/animation.md`).
 const COVER_SETTLE: Duration = Duration::from_millis(50);
 
-/// How a pass stands to a resize drag ([`Placer::apply`]).
+/// How a pass stands to a drag ([`Placer::apply`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Follow {
     #[default]
     No,
-    /// The drag goes on: windows are only shown at their targets.
+    /// A resize drag goes on: windows are only shown at their targets.
     Drag,
-    /// The drag just ended: windows go to their targets without a motion, shown
-    /// there until they get there.
+    /// The resize drag just ended: windows go to their targets without a motion,
+    /// shown there until they get there.
     Release,
+    /// A move drag carries this window: it is only shown at its target, and the
+    /// others are placed as without a drag.
+    Move(WindowId),
 }
 
-/// A window shown at a rectangle without a motion: while a drag resizes it, and
-/// after, until it gets there.
+impl Follow {
+    /// The window a move drag carries.
+    fn carried(self) -> Option<WindowId> {
+        match self {
+            Follow::Move(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// A window shown at a rectangle without a motion: while a drag resizes or carries
+/// it, and after, until it gets there.
 #[derive(Clone, Copy, Debug)]
 struct Held {
     rect: Rect,
@@ -216,6 +238,17 @@ impl Companions for () {
     }
 }
 
+/// The companions there are, if any.
+impl<C: Companions> Companions for Option<C> {
+    fn companion(&self, id: WindowId) -> Option<Companion> {
+        self.as_ref()?.companion(id)
+    }
+
+    fn settle(&mut self, id: WindowId, frame: Rect) -> bool {
+        self.as_mut().is_some_and(|c| c.settle(id, frame))
+    }
+}
+
 /// What a placement pass did, for the output.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Placed {
@@ -295,11 +328,15 @@ struct Schedule {
 
 impl Schedule {
     /// Decides the sends for `targets`. `frame` gives a window's current frame.
+    /// `carried` is a window shown where a drag carries it: nothing is sent to it
+    /// until it is let go.
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         &mut self,
         targets: &[Target],
         frame: impl Fn(WindowId) -> Option<Rect>,
         dragging: bool,
+        carried: Option<WindowId>,
         now: Instant,
         sends: &mut Vec<Order>,
         out: &mut Vec<Placed>,
@@ -308,6 +345,12 @@ impl Schedule {
             .retain(|id, _| targets.iter().any(|t| t.id == *id));
         self.drag_check = None;
         for t in targets {
+            if carried == Some(t.id) {
+                if let Some(s) = self.sent.get_mut(&t.id) {
+                    s.deadline = None;
+                }
+                continue;
+            }
             let Some(current) = frame(t.id) else {
                 if let Some(s) = self.sent.get_mut(&t.id) {
                     s.deadline = None;
@@ -467,6 +510,8 @@ pub struct Placer {
     /// The bridge is reachable; while not, nothing is planned and passes wait for
     /// [`Reply::Up`].
     up: bool,
+    /// The bridge can update windows, which a raise needs ([`Placer::raise`]).
+    raises: bool,
     /// A pass is due at once (the bridge came back).
     kick: bool,
     /// Pids last sent to the bridge thread.
@@ -477,11 +522,14 @@ pub struct Placer {
     in_flight: VecDeque<(u64, Vec<Order>)>,
     /// How windows animate; `None` places them at once.
     animation: Option<Animation>,
-    /// How this pass stands to a resize drag.
+    /// How this pass stands to a drag.
     follow: Follow,
+    /// The window a move drag let go of in this pass: it goes to its target from
+    /// where it is shown.
+    dropped: Option<WindowId>,
     motions: HashMap<WindowId, Motion>,
-    /// Windows shown at a rectangle while a drag resizes them, and after it until
-    /// they get there.
+    /// Windows shown at a rectangle while a drag resizes or carries them, and after
+    /// it until they get there.
     held: HashMap<WindowId, Held>,
     /// Windows shown elsewhere whose motion ended; the next frame resets them.
     resets: Vec<WindowId>,
@@ -533,13 +581,18 @@ impl Placer {
     /// `dock` must have passed [`bridge::check`], and, with an `animation`, be able
     /// to update windows ([`meguri_dock::DockInfo::can_update`]).
     pub fn new(dock: DockClient, animation: Option<Animation>) -> Self {
-        Self::with_link(Link::Ready(dock), animation)
+        let raises = dock.hello().can_update();
+        Self {
+            raises,
+            ..Self::with_link(Link::Ready(dock), animation)
+        }
     }
 
     fn with_link(link: Link, animation: Option<Animation>) -> Self {
         Self {
             link,
             up: true,
+            raises: true,
             kick: false,
             managed: None,
             schedule: Schedule::default(),
@@ -547,6 +600,7 @@ impl Placer {
             in_flight: VecDeque::new(),
             animation,
             follow: Follow::No,
+            dropped: None,
             motions: HashMap::new(),
             held: HashMap::new(),
             resets: Vec::new(),
@@ -577,6 +631,13 @@ impl Placer {
     #[cfg(test)]
     fn detached(animation: Option<Animation>) -> Self {
         Self::with_link(Link::Gone, animation)
+    }
+
+    /// A placer without animations whose bridge thread is `bridge`, for tests
+    /// elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) fn linked(bridge: mpsc::Sender<Request>) -> Self {
+        Self::with_link(Link::Running(bridge), None)
     }
 
     /// Starts the bridge thread, which replies through `inbox`.
@@ -640,6 +701,38 @@ impl Placer {
         self.next_batch
     }
 
+    /// Brings `id` to the front of its level, with its companion right above it, in
+    /// one transaction: Hyprland raises the window a drag picks up, and focusing it
+    /// does not ([`meguri_sys::process::focus_window`] makes it key where it is among
+    /// the windows). A window no longer on screen by then (minimized, or hidden with
+    /// its app) is left out by the bridge, so nothing waits for the answer.
+    pub fn raise(&mut self, id: WindowId, companion: Option<Companion>) {
+        if !self.up || !self.raises {
+            return;
+        }
+        let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
+        updates.clear();
+        updates.push(WindowUpdate {
+            window: id.0,
+            move_to: None,
+            show: Show::Raise,
+        });
+        if let Some(c) = companion {
+            updates.push(WindowUpdate {
+                window: c.window,
+                move_to: None,
+                show: Show::Over { window: id.0 },
+            });
+        }
+        let batch = self.batch();
+        self.send(Request::Update {
+            batch,
+            updates,
+            verify: false,
+            statuses,
+        });
+    }
+
     /// Sends the targets that windows have not reached. `pids` are the processes in
     /// scope; nothing outside them is ever moved (the bridge checks again).
     ///
@@ -647,9 +740,13 @@ impl Placer {
     /// others once the bridge reports their move ([`Placer::reply`]). With them,
     /// every window moves and is shown where it was, in one update; it is resized
     /// once that is back, and the frames ([`Placer::frame`]) take it to the target.
-    /// `follow` says how the pass stands to a resize drag: during one, windows are
+    /// `follow` says how the pass stands to a drag: during a resize, windows are
     /// only shown at their targets, and when it ends, they go there without a
-    /// motion, as Hyprland's follow a drag.
+    /// motion, as Hyprland's follow a drag; a move drag shows only the window it
+    /// carries. `dropped` is the window a move drag let go of since the last pass,
+    /// even if another drag began since. `press` is the pointer while the left
+    /// button is held for someone else's drag (an app's, or one of its windows'):
+    /// sends wait for its release.
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &mut self,
@@ -659,15 +756,18 @@ impl Placer {
         apps: &HashMap<Pid, AppHandle>,
         now: Instant,
         follow: Follow,
+        dropped: Option<WindowId>,
+        press: Option<Point>,
         out: &mut Vec<Placed>,
     ) {
-        let press = input::left_button_press().map(|p| Point { x: p.x, y: p.y });
         self.follow = follow;
+        self.dropped = dropped;
         self.apply_at(world, targets, pids, apps, now, press, out);
         self.follow = Follow::No;
+        self.dropped = None;
     }
 
-    /// [`Placer::apply`] with the pointer given while the left button is held.
+    /// [`Placer::apply`] with `self.follow` and `self.dropped` set.
     #[allow(clippy::too_many_arguments)]
     fn apply_at(
         &mut self,
@@ -688,12 +788,18 @@ impl Placer {
         }
         let mut sends = std::mem::take(&mut self.sends);
         sends.clear();
-        // A drag shown by transforms holds every send back until it ends.
+        // A resize drag shown by transforms holds every send back until it ends; a
+        // move drag only the window it carries, while there is room to show it.
         let shows_drag = self.follow == Follow::Drag && self.animation.is_some();
+        // The carried window is shown with its companion.
+        let carried = self.follow.carried().filter(|id| {
+            self.animation.is_some() && (self.held.contains_key(id) || self.room_for(2))
+        });
         self.schedule.plan(
             targets,
             |id| world.window(id).map(|w| w.frame),
             press.is_some() || shows_drag,
+            carried,
             now,
             &mut sends,
             out,
@@ -705,7 +811,7 @@ impl Placer {
                         world.window(id).map(|w| w.frame)
                     });
                 }
-                self.hold(world, targets, now);
+                self.hold(world, targets, carried, now);
                 self.steer(targets, &sends, &animation, now, |id| {
                     world.window(id).map(|w| w.frame)
                 });
@@ -791,7 +897,12 @@ impl Placer {
     /// there); once it ends, the held windows are let go of, and are shown at their
     /// own frames again once they get there ([`Placer::frame`]). Windows that left
     /// the targets are shown at their own frames again.
-    fn hold(&mut self, world: &World, targets: &[Target], now: Instant) {
+    ///
+    /// The window a move drag carries (`carried`) is held at its target too, once
+    /// that leaves its frame, and the others are let go of. Let go itself, it moves
+    /// from where it is shown to its target, or, shown there already, is let go of
+    /// as a resized window is.
+    fn hold(&mut self, world: &World, targets: &[Target], carried: Option<WindowId>, now: Instant) {
         let resets = &mut self.resets;
         self.held.retain(|id, _| {
             let kept = targets.iter().any(|t| t.id == *id);
@@ -800,9 +911,42 @@ impl Placer {
             }
             kept
         });
+        if let Some(id) = carried
+            && let Some(t) = targets.iter().find(|t| t.id == id)
+        {
+            match self.held.get_mut(&id) {
+                Some(h) => {
+                    h.rect = t.frame;
+                    h.released = None;
+                }
+                None => {
+                    let moved = world
+                        .window(id)
+                        .is_some_and(|w| !w.frame.approx_eq(&t.frame, EPSILON));
+                    if moved && showable(t.frame) {
+                        self.show_held(id, t.frame, None);
+                    }
+                }
+            }
+        }
+        if let Some(id) = self.dropped
+            && let Some(t) = targets.iter().find(|t| t.id == id)
+            && let Some(h) = self.held.get(&id).filter(|h| h.released.is_none())
+            && !h.rect.approx_eq(&t.frame, EPSILON)
+            && showable(t.frame)
+        {
+            let from = h.rect;
+            self.held.remove(&id);
+            self.motions.insert(id, Motion::new(from, t.frame, now));
+            self.stats.started += 1;
+            self.began.get_or_insert(now);
+            self.last_frame = now;
+        }
         if self.follow != Follow::Drag {
-            for h in self.held.values_mut() {
-                h.released.get_or_insert(now);
+            for (id, h) in &mut self.held {
+                if carried != Some(*id) {
+                    h.released.get_or_insert(now);
+                }
             }
             return;
         }
@@ -1763,6 +1907,7 @@ mod tests {
                 targets,
                 |id| frames.get(&id).copied(),
                 dragging,
+                None,
                 now,
                 &mut sends,
                 &mut self.out,
@@ -1915,6 +2060,7 @@ mod tests {
             &[target(A, RIGHT), target(B, RIGHT)],
             |_| Some(FULL),
             false,
+            None,
             t0,
             &mut sends,
             &mut out,
@@ -2112,7 +2258,20 @@ mod tests {
 
     /// [`Placer::apply_at`] for app 10 with nothing held down, as `follow` says.
     fn pass(p: &mut Placer, w: &World, targets: &[Target], follow: Follow, at: Instant) {
+        pass_dropping(p, w, targets, follow, None, at);
+    }
+
+    /// A pass that a move drag's end let `dropped` go in.
+    fn pass_dropping(
+        p: &mut Placer,
+        w: &World,
+        targets: &[Target],
+        follow: Follow,
+        dropped: Option<WindowId>,
+        at: Instant,
+    ) {
         p.follow = follow;
+        p.dropped = dropped;
         p.apply_at(
             w,
             targets,
@@ -2123,6 +2282,7 @@ mod tests {
             &mut Vec::new(),
         );
         p.follow = Follow::No;
+        p.dropped = None;
     }
 
     fn shows(updates: &[WindowUpdate]) -> Vec<(u32, Show)> {
@@ -2299,6 +2459,199 @@ mod tests {
         assert!(!p.shown_elsewhere(A));
     }
 
+    #[test]
+    fn a_carried_window_is_only_shown_where_the_pointer_has_it_and_goes_on_from_there() {
+        let (mut p, rx) = animated();
+        let w = world(&[(A, LEFT), (B, RIGHT)]);
+        let frames = |id| w.window(id).map(|x| x.frame);
+        let t0 = Instant::now();
+        // B is picked up: A takes the area as any window goes there; B is only shown
+        // where the pointer has it.
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        let targets = [target(A, FULL), target(B, carried)];
+        pass(&mut p, &w, &targets, Follow::Move(B), t0);
+        let (batch, updates, verify) = update(&rx);
+        assert!(verify);
+        assert_eq!(shows(&updates), [(A.0, show_at(LEFT))]);
+        answer(&mut p, batch, updates, moved(1), t0);
+        assert!(p.motions.contains_key(&A) && !p.motions.contains_key(&B));
+        assert!(p.shown_elsewhere(B));
+        p.frame(t0, None, frames, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert!(shows(&updates).contains(&(B.0, show_at(carried))));
+        assert!(updates.iter().all(|u| u.move_to.is_none()));
+        answer(&mut p, batch, updates, moved(2), t0);
+
+        // It follows the pointer; nothing is sent to it.
+        let t1 = t0 + ms(7);
+        let further = Rect::new(200.0, 60.0, 500.0, 400.0);
+        pass(
+            &mut p,
+            &w,
+            &[target(A, FULL), target(B, further)],
+            Follow::Move(B),
+            t1,
+        );
+        assert!(rx.try_recv().is_err());
+        p.frame(t1, None, frames, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert!(shows(&updates).contains(&(B.0, show_at(further))));
+        answer(&mut p, batch, updates, moved(2), t1);
+
+        // Let go of over the left of A: it goes into its tile from where it is shown.
+        pass_dropping(
+            &mut p,
+            &w,
+            &[target(A, RIGHT), target(B, LEFT)],
+            Follow::No,
+            Some(B),
+            t1,
+        );
+        let (batch, updates, _) = update(&rx);
+        let b = updates.iter().find(|u| u.window == B.0).unwrap();
+        assert_eq!(b.move_to, Some((LEFT.origin.x, LEFT.origin.y)));
+        assert_eq!(shown(b), further);
+        answer(&mut p, batch, updates, moved(2), t1);
+        assert!(p.motions.contains_key(&B) && !p.held.contains_key(&B));
+        p.frame(t1 + ms(400), None, frames, &mut ());
+        let (_, updates, _) = update(&rx);
+        let mid = shown(updates.iter().find(|u| u.window == B.0).unwrap());
+        assert!(
+            mid.origin.x > 0.0 && mid.origin.x < further.origin.x,
+            "{mid}"
+        );
+    }
+
+    #[test]
+    fn a_window_let_go_where_it_floats_is_shown_there_until_it_gets_there() {
+        let (mut p, rx) = animated();
+        let w = world(&[(A, LEFT)]);
+        let t0 = Instant::now();
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        pass(&mut p, &w, &[target(A, carried)], Follow::Move(A), t0);
+        assert!(rx.try_recv().is_err());
+        pass_dropping(&mut p, &w, &[target(A, carried)], Follow::No, Some(A), t0);
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(
+            updates,
+            [WindowUpdate {
+                window: A.0,
+                move_to: Some((carried.origin.x, carried.origin.y)),
+                show: show_at(carried),
+            }]
+        );
+        answer(&mut p, batch, updates, moved(1), t0);
+        assert!(p.motions.is_empty(), "no motion");
+        p.frame(t0, None, |_| Some(carried), &mut ());
+        let (_, updates, _) = update(&rx);
+        assert_eq!(shows(&updates), [(A.0, Show::Reset)]);
+    }
+
+    /// Let go of and another window picked up in the same pass (or a lost release
+    /// before the next press): the window let go of still goes from where it was
+    /// shown, and the other is carried.
+    #[test]
+    fn a_window_let_go_as_another_is_picked_up_goes_on_from_where_it_was_shown() {
+        let (mut p, rx) = animated();
+        let w = world(&[(A, LEFT), (B, RIGHT)]);
+        let frames = |id| w.window(id).map(|x| x.frame);
+        let t0 = Instant::now();
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        pass(
+            &mut p,
+            &w,
+            &[target(A, LEFT), target(B, carried)],
+            Follow::Move(B),
+            t0,
+        );
+        p.frame(t0, None, frames, &mut ());
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0);
+        let lifted = Rect::new(100.0, 60.0, 495.0, 600.0);
+        pass_dropping(
+            &mut p,
+            &w,
+            &[target(A, lifted), target(B, LEFT)],
+            Follow::Move(A),
+            Some(B),
+            t0,
+        );
+        let (_, updates, _) = update(&rx);
+        let b = updates.iter().find(|u| u.window == B.0).unwrap();
+        assert_eq!(b.move_to, Some((LEFT.origin.x, LEFT.origin.y)));
+        assert_eq!(shown(b), carried);
+        assert!(updates.iter().all(|u| u.window != A.0), "A is carried");
+        assert!(p.motions.contains_key(&B) && p.held.contains_key(&A));
+    }
+
+    /// The bridge shows a carried window only with room for its companion too.
+    #[test]
+    fn a_window_is_carried_by_its_look_only_with_room_for_its_companion() {
+        let (mut p, rx) = animated();
+        let w = world(&[(A, LEFT)]);
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        // All but one place taken.
+        p.resets
+            .extend((0..MAX_SHOWN as u32 - 1).map(|i| WindowId(5000 + i)));
+        pass(
+            &mut p,
+            &w,
+            &[target(A, carried)],
+            Follow::Move(A),
+            Instant::now(),
+        );
+        assert!(!p.held.contains_key(&A));
+        let (_, updates, verify) = update(&rx);
+        assert!(verify, "sent as without a drag");
+        assert_eq!(
+            updates[0].move_to,
+            Some((carried.origin.x, carried.origin.y))
+        );
+    }
+
+    #[test]
+    fn a_window_pressed_to_move_is_not_held_until_it_leaves_its_frame() {
+        let (mut p, rx) = animated();
+        let w = world(&[(A, LEFT)]);
+        pass(
+            &mut p,
+            &w,
+            &[target(A, LEFT)],
+            Follow::Move(A),
+            Instant::now(),
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(!p.animating());
+    }
+
+    #[test]
+    fn without_animations_a_carried_window_follows_with_its_frame() {
+        let (tx, rx) = mpsc::channel();
+        let mut p = Placer::with_link(Link::Running(tx), None);
+        p.managed = Some(vec![10]);
+        let w = world(&[(A, LEFT)]);
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        pass(
+            &mut p,
+            &w,
+            &[target(A, carried)],
+            Follow::Move(A),
+            Instant::now(),
+        );
+        let Ok(Request::Move { moves, .. }) = rx.try_recv() else {
+            panic!("not a move");
+        };
+        assert_eq!(
+            moves,
+            [Move {
+                window: A.0,
+                x: carried.origin.x,
+                y: carried.origin.y
+            }]
+        );
+        assert!(!p.shown_elsewhere(A));
+    }
+
     /// `world` on a display of 1100×500 points, whose corner parks windows at
     /// [`CORNER`].
     fn on_display(frames: &[(WindowId, Rect)]) -> World {
@@ -2429,6 +2782,40 @@ mod tests {
             self.settled.push((id, frame));
             id == A
         }
+    }
+
+    /// A window picked up comes to the front with its companion right above it, in
+    /// one update whose answer nothing waits for. Without a bridge that updates,
+    /// nothing goes.
+    #[test]
+    fn a_raise_brings_the_window_forward_with_its_companion() {
+        let (mut p, rx) = animated();
+        p.raise(A, Rings::default().companion(A));
+        let (batch, updates, verify) = update(&rx);
+        assert!(!verify);
+        assert_eq!(
+            shows(&updates),
+            [(A.0, Show::Raise), (RING, Show::Over { window: A.0 })]
+        );
+        assert!(updates.iter().all(|u| u.move_to.is_none()));
+        let mut out = Vec::new();
+        let statuses = vec![MoveStatus::NotApplied, MoveStatus::Moved];
+        p.reply(
+            Reply::Updated {
+                batch,
+                updates,
+                statuses,
+            },
+            &HashMap::new(),
+            Instant::now(),
+            &mut out,
+        );
+        assert!(out.is_empty() && !p.animating() && p.in_flight.is_empty());
+        p.raise(B, None);
+        assert_eq!(shows(&update(&rx).1), [(B.0, Show::Raise)]);
+        p.raises = false;
+        p.raise(A, None);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

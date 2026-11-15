@@ -33,8 +33,8 @@ _Static_assert(sizeof(MG_BUILD_ID) <= MG_BUILD_ID_SIZE + 1, "build ID fits proto
 _Static_assert(MG_MAX_REPLY >= MG_HELLO_SIZE, "reply buffer fits HELLO");
 typedef struct {
     int fd;
-    // The process that connected. Only its own windows are ordered (UPDATE ABOVE,
-    // OUT).
+    // The process that connected. Only its own windows are ordered above others or
+    // out (UPDATE ABOVE, OUT).
     pid_t peer;
     // Bytes of `in` received so far, and how many the current request needs: the
     // header, then the header plus the body it announces.
@@ -61,8 +61,8 @@ typedef struct {
     bool running;
 } Server;
 // SkyLight entry points, resolved at start. Window moves are offered only when all
-// but `transaction_transform` resolve (MG_CAP_MOVE); UPDATE needs that one too
-// (MG_CAP_UPDATE).
+// but `iterator_attributes`, `transaction_transform` and `transaction_order` resolve
+// (MG_CAP_MOVE); UPDATE needs those too (MG_CAP_UPDATE).
 typedef struct {
     int (*window_owner)(int cid, uint32_t wid, int *owner);
     int (*connection_pid)(int cid, pid_t *pid);
@@ -81,6 +81,7 @@ typedef struct {
     bool (*iterator_advance)(CFTypeRef iterator);
     uint32_t (*iterator_wid)(CFTypeRef iterator);
     CGRect (*iterator_bounds)(CFTypeRef iterator);
+    uint64_t (*iterator_attributes)(CFTypeRef iterator);
     // The window's transform maps screen points to its own: translate(-x, -y) for a
     // window shown at its bounds.
     void (*transaction_transform)(CFTypeRef tx, uint32_t wid, int, int, CGAffineTransform t);
@@ -214,9 +215,11 @@ static uint32_t handle_manage(Client *c, uint32_t length) {
     return MG_OK;
 }
 // Reads windows in one query, on this connection (so after anything it committed
-// before), and calls `each` for every window WindowServer returns. A window that is
-// gone is not returned. Returns false when the query itself failed.
-static bool read_windows(NSArray *wids, void (^each)(uint32_t wid, CGRect bounds)) {
+// before), and calls `each` for every window WindowServer returns, with its
+// attributes when they resolved (else 0). A window that is gone is not returned.
+// Returns false when the query itself failed.
+static bool read_windows(NSArray *wids,
+                         void (^each)(uint32_t wid, CGRect bounds, uint64_t attributes)) {
     if (!wids.count)
         return true;
     CFTypeRef query = sky.query(server.cid, (__bridge CFArrayRef)wids, 0);
@@ -225,7 +228,8 @@ static bool read_windows(NSArray *wids, void (^each)(uint32_t wid, CGRect bounds
         // Read before the first advance, as rift does: some replies look empty otherwise.
         sky.iterator_count(iterator);
         while (sky.iterator_advance(iterator))
-            each(sky.iterator_wid(iterator), sky.iterator_bounds(iterator));
+            each(sky.iterator_wid(iterator), sky.iterator_bounds(iterator),
+                 sky.iterator_attributes ? sky.iterator_attributes(iterator) : 0);
         CFRelease(iterator);
     }
     if (query)
@@ -246,7 +250,8 @@ static void verify_moves(const uint8_t *entries, uint32_t count, uint32_t stride
     if (!wids.count)
         return;
     bool found[MG_MAX_MOVES] = {false}, *f = found;
-    read_windows(wids, ^(uint32_t wid, CGRect bounds) {
+    read_windows(wids, ^(uint32_t wid, CGRect bounds, uint64_t attributes) {
+        (void)attributes;
         for (uint32_t i = 0; i < count; i++) {
             const uint8_t *e = entries + i * stride;
             if (status[i] == MG_OK && (!moving || moving[i]) && mg_u32(e) == wid &&
@@ -296,7 +301,8 @@ static void redo_moved_resets(const uint32_t *wids, const CGRect *before, uint32
     for (uint32_t i = 0; i < n; i++)
         [read addObject:@(wids[i])];
     __block CFTypeRef tx = NULL;
-    read_windows(read, ^(uint32_t wid, CGRect r) {
+    read_windows(read, ^(uint32_t wid, CGRect r, uint64_t attributes) {
+        (void)attributes;
         for (uint32_t i = 0; i < n; i++) {
             if (wids[i] != wid)
                 continue;
@@ -332,7 +338,8 @@ static void restore_shown(Client *c) {
                 uint32_t reset[MG_MAX_SHOWN], *rs = reset;
                 CGRect before[MG_MAX_SHOWN], *bs = before;
                 __block uint32_t n = 0;
-                read_windows(wids, ^(uint32_t wid, CGRect bounds) {
+                read_windows(wids, ^(uint32_t wid, CGRect bounds, uint64_t attributes) {
+                    (void)attributes;
                     if (n == MG_MAX_SHOWN)
                         return;
                     sky.transaction_transform(tx, wid, 0, 0, own_transform(bounds));
@@ -357,7 +364,8 @@ static void restore_shown(Client *c) {
 // and no longer counts as shown. A client may always reset what it showed, also
 // after its owner left the managed set. ABOVE and OUT order windows after every
 // transform, so that a stand-in comes in or goes with the change it covers; only
-// windows of the client's own process are ordered.
+// windows of the client's own process are ordered so. RAISE brings a managed window
+// to the front, read as for SHOW, and only if that read finds it on screen.
 static uint32_t handle_update(Client *c, uint32_t length) {
     const uint8_t *b = c->in + MG_HEADER_SIZE;
     if (length < 8)
@@ -367,20 +375,23 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         (flags & ~MG_MOVE_VERIFY))
         return MG_BAD_REQUEST;
     const uint8_t *entries = b + 8;
-    uint32_t all =
-        MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_ABOVE | MG_UPDATE_OUT;
+    uint32_t all = MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_ABOVE |
+                   MG_UPDATE_OUT | MG_UPDATE_RAISE;
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
         uint32_t op = mg_u32(e + 4);
         if (!op || (op & ~all) ||
             ((op & MG_UPDATE_RESET) && (op & (MG_UPDATE_MOVE | MG_UPDATE_SHOW))) ||
-            ((op & MG_UPDATE_ABOVE) && (!(op & MG_UPDATE_SHOW) || !mg_u32(e + 8))) ||
-            ((op & MG_UPDATE_OUT) && op != (MG_UPDATE_RESET | MG_UPDATE_OUT)))
+            ((op & MG_UPDATE_ABOVE) && ((op & MG_UPDATE_RESET) || !mg_u32(e + 8))) ||
+            ((op & MG_UPDATE_OUT) && op != (MG_UPDATE_RESET | MG_UPDATE_OUT)) ||
+            ((op & MG_UPDATE_RAISE) && op != MG_UPDATE_RAISE))
             return MG_BAD_REQUEST;
     }
     uint32_t status[MG_MAX_MOVES], ops[MG_MAX_MOVES];
     bool moving[MG_MAX_MOVES], found[MG_MAX_MOVES] = {false}, *f = found;
     CGRect bounds[MG_MAX_MOVES], *bs = bounds;
+    uint64_t attributes[MG_MAX_MOVES] = {0}, *as = attributes;
+    const uint32_t reads = MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_RAISE;
     NSMutableArray *read = [NSMutableArray array];
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
@@ -401,14 +412,15 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         status[i] = valid && allowed ? MG_OK : MG_MOVE_REFUSED;
         if (status[i] == MG_OK && (op & MG_UPDATE_SHOW) && !add_shown(c, wid))
             status[i] = MG_MOVE_REFUSED;
-        if (status[i] == MG_OK && (op & (MG_UPDATE_SHOW | MG_UPDATE_RESET)))
+        if (status[i] == MG_OK && (op & reads))
             [read addObject:@(wid)];
     }
-    void (^take)(uint32_t, CGRect) = ^(uint32_t wid, CGRect r) {
+    void (^take)(uint32_t, CGRect, uint64_t) = ^(uint32_t wid, CGRect r, uint64_t a) {
         for (uint32_t i = 0; i < count; i++)
             if (mg_u32(entries + i * MG_UPDATE_ENTRY) == wid) {
                 f[i] = true;
                 bs[i] = r;
+                as[i] = a;
             }
     };
     read_windows(read, take);
@@ -417,18 +429,25 @@ static uint32_t handle_update(Client *c, uint32_t length) {
     // connection gave a transform still has one after its owner released it.)
     NSMutableArray *missed = [NSMutableArray array];
     for (uint32_t i = 0; i < count; i++)
-        if (status[i] == MG_OK && (ops[i] & (MG_UPDATE_SHOW | MG_UPDATE_RESET)) && !found[i])
+        if (status[i] == MG_OK && (ops[i] & reads) && !found[i])
             [missed addObject:@(mg_u32(entries + i * MG_UPDATE_ENTRY))];
     if (missed.count)
         read_windows(missed, take);
     for (uint32_t i = 0; i < count; i++) {
-        bool reads = ops[i] & (MG_UPDATE_SHOW | MG_UPDATE_RESET);
-        if (status[i] == MG_OK && reads &&
-            (!found[i] || bounds[i].size.width <= 0 || bounds[i].size.height <= 0)) {
+        if (status[i] != MG_OK || !(ops[i] & reads))
+            continue;
+        // Gone: what was read for it is not there.
+        if (!found[i]) {
             status[i] = MG_MOVE_NOT_APPLIED;
-            if (!found[i])
-                forget_shown(c, mg_u32(entries + i * MG_UPDATE_ENTRY));
+            forget_shown(c, mg_u32(entries + i * MG_UPDATE_ENTRY));
+            continue;
         }
+        // A raise needs the window on screen; a show or reset needs its size.
+        bool applies = ops[i] == MG_UPDATE_RAISE
+                           ? (attributes[i] & MG_ATTRIBUTE_ON_SCREEN) != 0
+                           : bounds[i].size.width > 0 && bounds[i].size.height > 0;
+        if (!applies)
+            status[i] = MG_MOVE_NOT_APPLIED;
     }
     CFTypeRef tx = sky.transaction(server.cid);
     if (!tx)
@@ -467,6 +486,8 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             sky.transaction_order(tx, mg_u32(e), 1, mg_u32(e + 8));
         else if (ops[i] & MG_UPDATE_OUT)
             sky.transaction_order(tx, mg_u32(e), 0, 0);
+        else if (ops[i] & MG_UPDATE_RAISE)
+            sky.transaction_order(tx, mg_u32(e), 1, 0);
     }
     sky.commit(tx, 0);
     CFRelease(tx);
@@ -726,6 +747,7 @@ static void resolve_skylight(void) {
         .iterator_advance = dlsym(RTLD_DEFAULT, "SLSWindowIteratorAdvance"),
         .iterator_wid = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetWindowID"),
         .iterator_bounds = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetBounds"),
+        .iterator_attributes = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetAttributes"),
         .transaction_transform = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowTransform"),
         .transaction_order = dlsym(RTLD_DEFAULT, "SLSTransactionOrderWindow"),
     };
@@ -733,7 +755,8 @@ static void resolve_skylight(void) {
                sky.transaction_move && sky.commit && sky.reassociate && sky.query &&
                sky.query_windows && sky.iterator_count && sky.iterator_advance &&
                sky.iterator_wid && sky.iterator_bounds;
-    can_update = can_move && sky.transaction_transform && sky.transaction_order;
+    can_update = can_move && sky.iterator_attributes && sky.transaction_transform &&
+                 sky.transaction_order;
 }
 static int start_locked(void) {
     if (server.running)

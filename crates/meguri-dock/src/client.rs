@@ -57,6 +57,15 @@ pub enum Show {
     /// As [`Show::Reset`], and order it out: a stand-in taken away. May not be
     /// combined with a move. Refused for a window of another process.
     Away,
+    /// Keep its transform and bring it to the front of its level: a window a drag
+    /// picks up. Only while it is on screen: one that is not (minimized, hidden with
+    /// its app, ordered out) stays out ([`MoveStatus::NotApplied`]). May not be
+    /// combined with a move.
+    Raise,
+    /// Keep its transform and order it right above `window` (not 0) at its own
+    /// level, after the windows before it in the update: a border brought along with
+    /// the window it is around. Refused for a window of another process.
+    Over { window: u32 },
 }
 
 /// One window of an [`DockClient::update`].
@@ -269,16 +278,19 @@ impl DockClient {
                 protocol::MAX_MOVES
             )));
         }
-        if updates
-            .iter()
-            .any(|u| u.move_to.is_some() && matches!(u.show, Show::Reset | Show::Away))
-        {
-            return Err(Error::Protocol("a reset cannot move the window".into()));
+        if updates.iter().any(|u| {
+            u.move_to.is_some() && matches!(u.show, Show::Reset | Show::Away | Show::Raise)
+        }) {
+            return Err(Error::Protocol(
+                "a reset or a raise cannot move the window".into(),
+            ));
         }
-        if updates
-            .iter()
-            .any(|u| matches!(u.show, Show::Above { window: 0, .. }))
-        {
+        if updates.iter().any(|u| {
+            matches!(
+                u.show,
+                Show::Above { window: 0, .. } | Show::Over { window: 0 }
+            )
+        }) {
             return Err(Error::Protocol("a window is ordered above window 0".into()));
         }
         let flags = if verify { protocol::MOVE_VERIFY } else { 0 };
@@ -309,6 +321,8 @@ impl DockClient {
                     [x, y, width, height],
                 ),
                 Show::Away => (protocol::UPDATE_RESET | protocol::UPDATE_OUT, 0, [0.0; 4]),
+                Show::Raise => (protocol::UPDATE_RAISE, 0, [0.0; 4]),
+                Show::Over { window } => (protocol::UPDATE_ABOVE, window, [0.0; 4]),
             };
             let ops = show
                 | if u.move_to.is_some() {
@@ -317,7 +331,9 @@ impl DockClient {
                     0
                 };
             if ops == 0 {
-                return Err(Error::Protocol("an update must move, show or reset".into()));
+                return Err(Error::Protocol(
+                    "an update must move, show, reset or order the window".into(),
+                ));
             }
             self.body.extend_from_slice(&u.window.to_be_bytes());
             self.body.extend_from_slice(&ops.to_be_bytes());

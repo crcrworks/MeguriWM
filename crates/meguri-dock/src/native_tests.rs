@@ -160,6 +160,7 @@ unsafe extern "C" {
     fn SLSMainConnectionID() -> i32;
     fn SLSNewWindow(cid: i32, kind: i32, x: f32, y: f32, region: *const u8, wid: *mut u32) -> i32;
     fn SLSReleaseWindow(cid: i32, wid: u32) -> i32;
+    fn SLSOrderWindow(cid: i32, wid: u32, order: i32, relative: u32) -> i32;
     fn CGSNewRegionWithRect(rect: *const CgRect, region: *mut *const u8) -> i32;
     fn SLSWindowQueryWindows(cid: i32, windows: *const u8, flags: u32) -> *const u8;
     fn SLSWindowQueryResultCopyWindows(query: *const u8) -> *const u8;
@@ -187,7 +188,8 @@ struct Bounds {
     height: f64,
 }
 
-/// An invisible window of this test process, never ordered in.
+/// An invisible window of this test process, off screen and not ordered in unless
+/// [`OwnWindow::order_in`] says so.
 struct OwnWindow(u32);
 impl OwnWindow {
     fn new() -> Self {
@@ -207,6 +209,15 @@ impl OwnWindow {
     }
 }
 impl OwnWindow {
+    /// Orders the window in (it stays off every display, 1 point wide and empty).
+    fn order_in(&self) {
+        // SAFETY: our own window.
+        assert_eq!(
+            unsafe { SLSOrderWindow(SLSMainConnectionID(), self.0, 1, 0) },
+            0
+        );
+    }
+
     /// The window's origin as WindowServer has it. A query, not SLSGetWindowBounds,
     /// which returns what a connection asked for rather than where the window is.
     fn origin(&self) -> (f64, f64) {
@@ -519,6 +530,21 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
     };
     client.update(&[away], false, &mut statuses).unwrap();
     assert_eq!(statuses, [MoveStatus::Moved]);
+    // A raise needs the window on screen: one never ordered in stays out. A window
+    // ordered above another needs no show.
+    let raise = WindowUpdate {
+        show: Show::Raise,
+        ..reset(wid)
+    };
+    let over = WindowUpdate {
+        show: Show::Over { window: 1 },
+        ..reset(wid)
+    };
+    client.update(&[raise, over], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::NotApplied, MoveStatus::Moved]);
+    own.order_in();
+    client.update(&[raise], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
     client
         .update(&[show(wid, -150.0, 2.0)], false, &mut statuses)
         .unwrap();
@@ -540,19 +566,24 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
         ),
         Err(Error::Protocol(_))
     ));
-    // Above window 0, above without a show or with an out, out without a reset or
-    // with a show.
+    // Above window 0, above with a reset or an out, out without a reset or with a
+    // show, a raise with anything else.
     for (ops, above) in [
         (0u32, 0u32),
-        (32, 0),
+        (64, 0),
         (4 | 1, 0),
         (4 | 2, 0),
         (2 | 8, 0),
-        (8, 1),
+        (8, 0),
+        (4 | 8, 1),
         (8 | 16, 1),
         (16, 0),
         (2 | 16, 0),
         (1 | 4 | 16, 0),
+        (32 | 1, 0),
+        (32 | 2, 0),
+        (32 | 8, 1),
+        (32 | 4, 0),
     ] {
         let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1];
         body.extend_from_slice(&wid.to_be_bytes());
@@ -577,12 +608,15 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
     client.info().unwrap();
 }
 
-/// A client orders only its own windows: another process that manages this one may
-/// show and reset its window, but not bring it over a window or order it out.
+/// A client orders only its own windows above others: another process that manages
+/// this one may show, raise and reset its window, but not bring it over a window or
+/// order it out.
 #[test]
 fn a_client_orders_only_windows_of_its_own_process() {
     let host = Host::start();
     let own = OwnWindow::new();
+    // On screen, so that the raise applies.
+    own.order_in();
     let out = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -601,7 +635,7 @@ fn a_client_orders_only_windows_of_its_own_process() {
         .lines()
         .find_map(|l| l.split_once("other client: ").map(|(_, s)| s))
         .unwrap_or_else(|| panic!("no statuses from the other client: {stdout}"));
-    assert_eq!(statuses, "[Moved, Refused, Refused, Moved]");
+    assert_eq!(statuses, "[Moved, Refused, Refused, Moved, Refused, Moved]");
 }
 
 const OTHER_SOCKET: &str = "MEGURI_TEST_OTHER_SOCKET";
@@ -642,9 +676,17 @@ fn other_client() {
         show: Show::Away,
         ..shown
     };
+    let raise = WindowUpdate {
+        show: Show::Raise,
+        ..shown
+    };
+    let over = WindowUpdate {
+        show: Show::Over { window: 1 },
+        ..shown
+    };
     let mut all = Vec::new();
     let mut statuses = Vec::new();
-    for update in [shown, above, away, reset(window)] {
+    for update in [shown, above, away, raise, over, reset(window)] {
         client.update(&[update], false, &mut statuses).unwrap();
         all.extend_from_slice(&statuses);
     }

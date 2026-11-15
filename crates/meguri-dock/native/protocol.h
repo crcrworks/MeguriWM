@@ -43,8 +43,9 @@
 // ops (4), the window to order it above (4), then the new origin x, y and the visual
 // rectangle x, y, width, height (8 each, IEEE 754 bits). All of it goes into one
 // transaction, every move before every transform, and every transform before every
-// order: a move shifts the window's transform along with it. The reply is as for
-// MOVE.
+// order: a move shifts the window's transform along with it. Orders go in the order
+// of the entries, so a window raised comes before one ordered above it. The reply is
+// as for MOVE.
 #define MG_UPDATE_ENTRY 60u
 // Moves the window to the new origin.
 #define MG_UPDATE_MOVE 1u
@@ -54,12 +55,20 @@
 // Gives the window back the transform of its own bounds. Not with MOVE or SHOW.
 #define MG_UPDATE_RESET 4u
 // Orders the window right above the window given in the entry (not 0), at its own
-// level: a stand-in of this client over the window it stands in for. Only with SHOW,
-// and only for a window of the client's own process.
+// level: a stand-in of this client over the window it stands in for (with SHOW), or
+// a border brought along with the window it is around (alone). Not with RESET, and
+// only for a window of the client's own process.
 #define MG_UPDATE_ABOVE 8u
 // Orders the window out: a stand-in taken away. Only as RESET | OUT, and only for a
 // window of the client's own process.
 #define MG_UPDATE_OUT 16u
+// Orders the window to the front of its level: a window a drag picks up. Only on its
+// own, and only while the window is on screen: one that is not (minimized, hidden
+// with its app, ordered out) is not ordered in, and reports MG_MOVE_NOT_APPLIED. The
+// window is read in the same request, as for SHOW.
+#define MG_UPDATE_RAISE 32u
+// SLSWindowIteratorGetAttributes: set while the window is on screen.
+#define MG_ATTRIBUTE_ON_SCREEN 2u
 // Windows one client has shown elsewhere and not reset (a window stays until a
 // reset applies or it is gone); reset when the client goes away.
 #define MG_MAX_SHOWN 256u
