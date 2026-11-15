@@ -223,6 +223,11 @@ pub struct Tiling {
     /// along to the workspace shown on their Space and are never parked
     /// ([`Command::Pin`]).
     pinned: BTreeSet<WindowId>,
+    /// The size each window in scope floats at when a tile of it is floated, as
+    /// Hyprland's `m_lastFloatingSize`: the size its app gave it when it was first
+    /// seen, then the size it had when it was last tiled from floating. Only the
+    /// size is kept; it floats around the centre of its tile.
+    float_sizes: BTreeMap<WindowId, Size>,
     targets: Vec<Target>,
     pointer: Pointer,
     /// Windows of the session taken up ([`Tiling::resume`]) not seen yet: each
@@ -407,6 +412,7 @@ impl Tiling {
             floated: BTreeSet::new(),
             tiled: BTreeSet::new(),
             pinned: BTreeSet::new(),
+            float_sizes: BTreeMap::new(),
             targets: Vec::new(),
             pointer: Pointer(Box::new(|| None)),
             saved: BTreeMap::new(),
@@ -531,6 +537,7 @@ impl Tiling {
                 choice,
                 restore: self.restore.get(&id).map(|r| r.frame),
                 pinned: self.pinned.contains(&id),
+                float: self.float_sizes.get(&id).copied(),
             });
         }
         session.windows.extend(
@@ -620,6 +627,9 @@ impl Tiling {
             }
             if saved.pinned {
                 self.pinned.insert(id);
+            }
+            if let Some(size) = saved.float {
+                self.float_sizes.insert(id, size);
             }
             if let Some(frame) = saved.restore
                 && hidden(w.frame, world.displays())
@@ -769,6 +779,7 @@ impl Tiling {
         if !self.saved.is_empty() {
             self.take_up_saved(world);
         }
+        self.note_float_sizes(world);
         let gone: Vec<WindowId> = self
             .placed
             .keys()
@@ -921,6 +932,21 @@ impl Tiling {
         self.trees.retain(|_, t| !t.dwindle.is_empty());
         self.lay_out(world);
         &self.targets
+    }
+
+    /// Notes the size of windows seen for the first time, the one their app gave
+    /// them, as the size they float at ([`Tiling::float_sizes`]); forgets closed
+    /// ones.
+    fn note_float_sizes(&mut self, world: &World) {
+        self.float_sizes.retain(|id, _| world.window(*id).is_some());
+        for w in world.windows() {
+            if !self.float_sizes.contains_key(&w.id)
+                && matches!(world.manage(w.id), Some(Manage::Tile | Manage::Float(_)))
+                && self.in_scope(world, w.pid)
+            {
+                self.float_sizes.insert(w.id, w.frame.size);
+            }
+        }
     }
 
     /// Inserts the tile `id` into the tree of `ws`, splitting `active` if it is
@@ -1163,27 +1189,21 @@ impl Tiling {
                     } else {
                         self.tiled.remove(&subject);
                     }
-                    // It floats where its tile is, at its own size: around the tile's
-                    // centre, as in Hyprland. That is its frame, unless it is only
-                    // shown at its tile yet: a tile a move just let go of keeps the
-                    // frame it was picked up at until it is sent there. (A window that
-                    // keeps its size, fixed or at a minimum, is at its tile's origin.)
-                    if let Some(t) = self.targets.iter().find(|t| t.id == subject)
-                        && t.frame.origin != window.frame.origin
-                    {
-                        let (c, size) = (t.frame.center(), window.frame.size);
-                        let frame = Rect::new(
-                            c.x - size.width / 2.0,
-                            c.y - size.height / 2.0,
-                            size.width,
-                            size.height,
-                        );
-                        self.resize_floating(subject, frame);
+                    if let Some(t) = self.targets.iter().find(|t| t.id == subject) {
+                        let frame = self.floated_frame(window, t.frame);
+                        if frame != window.frame {
+                            self.resize_floating(subject, frame);
+                        }
                     }
-                } else if tileable {
-                    self.floated.remove(&subject);
-                } else if floating {
-                    self.tiled.insert(subject);
+                } else if tileable || floating {
+                    if tileable {
+                        self.floated.remove(&subject);
+                    } else {
+                        self.tiled.insert(subject);
+                    }
+                    // Its size is kept for the next time it floats; where it is, not.
+                    let size = self.resized.get(&subject).map_or(window.frame, |r| r.frame);
+                    self.float_sizes.insert(subject, size.size);
                 } else {
                     return Effect::None;
                 }
@@ -1223,6 +1243,42 @@ impl Tiling {
             Command::Resize { x, y } => self.resize(world, subject, f64::from(x), f64::from(y)),
             Command::Workspace(_) => unreachable!("handled above"),
         }
+    }
+
+    /// Where the tile `window`, laid out at `tile`, floats, as Hyprland floats a
+    /// tile: at the size it floats at ([`Tiling::float_sizes`]) around the centre
+    /// of its tile. Floating at about the size of its tile (less than 5 points off
+    /// on both axes) would not show it floated, so it is 10 points larger. A window
+    /// that cannot be resized floats at its own size.
+    ///
+    /// The tile is its target, not its frame: a tile a move just let go of is only
+    /// shown at its tile yet, and is still at the frame it was picked up at.
+    fn floated_frame(&self, window: &Window, tile: Rect) -> Rect {
+        let size = if window.tags.has(WindowTags::TILE_CAPABLE) {
+            let saved = self
+                .float_sizes
+                .get(&window.id)
+                .copied()
+                .unwrap_or(window.frame.size);
+            let close = |a: f64, b: f64| (a - b).abs() < 5.0;
+            if close(saved.width, tile.size.width) && close(saved.height, tile.size.height) {
+                Size {
+                    width: saved.width + 10.0,
+                    height: saved.height + 10.0,
+                }
+            } else {
+                saved
+            }
+        } else {
+            window.frame.size
+        };
+        let c = tile.center();
+        Rect::new(
+            c.x - size.width / 2.0,
+            c.y - size.height / 2.0,
+            size.width,
+            size.height,
+        )
     }
 
     /// Resizes `subject` by `dx` and `dy` points. A tile moves the dividers next to
@@ -2427,8 +2483,11 @@ mod tests {
             t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2))),
             Effect::Relayout
         );
-        // It floats at its frame, which is its tile.
-        assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
+        // It floats around its tile's centre, at the size its app opened it at.
+        assert_eq!(
+            frames(&mut t, &world),
+            [(1, VISIBLE), (2, Rect::new(602.5, 230.0, 300.0, 200.0))]
+        );
         assert_eq!(
             t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2))),
             Effect::Relayout
@@ -2798,12 +2857,12 @@ mod tests {
     }
 
     /// Puts every window at its target, as the placer would.
-    /// Floats the tile `id` as the user does (it floats at its tile), then puts it
-    /// at `at`, as the user moving it there.
+    /// Floats the tile `id` as the user does (it floats around its tile), then puts
+    /// it at `at`, as the user moving it there.
     fn float_at(t: &mut Tiling, world: &mut World, id: u32, at: Rect) {
         settle(t, world);
         t.command(world, Command::Float(Toggle::Toggle), Some(WindowId(id)));
-        t.update(world);
+        settle(t, world);
         open_with(world, id, STANDARD, at);
         t.update(world);
     }
@@ -2875,7 +2934,7 @@ mod tests {
     }
 
     /// Floating a tile while it is carried lets it go first, as in Hyprland: it
-    /// joins the tree where the pointer is, and floats there, at its tile. Its
+    /// joins the tree where the pointer is, and floats there, around its tile. Its
     /// frame is still where it was picked up (only its look moved), so that is not
     /// where it floats.
     #[test]
@@ -2895,45 +2954,110 @@ mod tests {
             Effect::Relayout
         );
         assert_eq!(world.window(WindowId(2)).unwrap().frame, RIGHT);
-        assert_eq!(sorted(frames(&mut t, &world)), [(1, VISIBLE), (2, LEFT)]);
+        let floated = Rect::new(97.5, 230.0, 300.0, 200.0);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, VISIBLE), (2, floated)]);
         assert!(!t.is_tiled(WindowId(2)));
         // Once there, it is left alone, as any floating window.
-        open_with(&mut world, 2, STANDARD, LEFT);
+        open_with(&mut world, 2, STANDARD, floated);
         t.update(&world);
-        open_with(&mut world, 2, STANDARD, Rect::new(40.0, 50.0, 495.0, 600.0));
+        open_with(&mut world, 2, STANDARD, Rect::new(40.0, 50.0, 300.0, 200.0));
         assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
     }
 
-    /// A tile floated at its tile floats at its frame, with no target; so does one
-    /// at its tile's origin at another size (the app keeps it). One that is not
-    /// there yet floats around its tile's centre, at its own size.
+    /// A tile floats around its tile's centre, as in Hyprland: the first time at
+    /// the size its app opened it at, then at the size it had when it was last
+    /// tiled from floating. Only the size is kept, not where it floated.
     #[test]
-    fn a_tile_floats_around_its_tile_at_its_own_size() {
+    fn a_tile_floats_around_its_tile_at_the_size_it_last_floated_at() {
         let mut world = world();
         let mut t = tiling();
         tiles(&mut t, &mut world, &[1, 2]);
         settle(&mut t, &mut world);
-        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
-        assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
-        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
+        let toggle = |t: &mut Tiling, world: &World| {
+            t.command(world, Command::Float(Toggle::Toggle), Some(WindowId(2)))
+        };
+        toggle(&mut t, &world);
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(602.5, 230.0, 300.0, 200.0))]
+        );
         settle(&mut t, &mut world);
-        let small = Rect::new(505.0, 30.0, 300.0, 200.0);
-        open_with(&mut world, 2, STANDARD, small);
+        // Moved and resized by the user, then tiled: the layout places it.
+        open_with(&mut world, 2, STANDARD, Rect::new(40.0, 60.0, 400.0, 300.0));
         t.update(&world);
-        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
-        assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
-        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
+        toggle(&mut t, &world);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, LEFT), (2, RIGHT)]);
         settle(&mut t, &mut world);
+        // Floated again: at that size, around its tile's centre.
+        toggle(&mut t, &world);
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(552.5, 180.0, 400.0, 300.0))]
+        );
+        settle(&mut t, &mut world);
+        // Tiled at about the size of its tile: it floats 10 points larger, or the
+        // float would not show.
         open_with(
             &mut world,
             2,
             STANDARD,
-            Rect::new(100.0, 100.0, 300.0, 200.0),
+            Rect::new(503.0, 32.0, 492.0, 597.0),
+        );
+        t.update(&world);
+        toggle(&mut t, &world);
+        settle(&mut t, &mut world);
+        toggle(&mut t, &world);
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(501.5, 26.5, 502.0, 607.0))]
+        );
+    }
+
+    /// A window that cannot be resized, tiled by the user, floats around its
+    /// tile's centre at its own size.
+    #[test]
+    fn a_fixed_size_tile_floats_at_its_own_size() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1]);
+        open_with(
+            &mut world,
+            2,
+            WindowTags::DOCUMENT,
+            Rect::new(600.0, 100.0, 300.0, 200.0),
+        );
+        t.update(&world);
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
+        settle(&mut t, &mut world);
+        // Its app keeps it at its size, at the tile's origin.
+        open_with(
+            &mut world,
+            2,
+            WindowTags::DOCUMENT,
+            Rect::new(505.0, 30.0, 250.0, 150.0),
         );
         t.update(&world);
         t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
         assert_eq!(
             sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(627.5, 255.0, 250.0, 150.0))]
+        );
+    }
+
+    /// The size a window floats at is saved with the session.
+    #[test]
+    fn the_size_a_window_floats_at_comes_back_with_the_session() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        settle(&mut t, &mut world);
+        let mut again = tiling();
+        again.resume(saved(&t, &world));
+        again.update(&world);
+        // Its frame is its tile now; it floats at the size its app opened it at.
+        again.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
+        assert_eq!(
+            sorted(frames(&mut again, &world)),
             [(1, VISIBLE), (2, Rect::new(602.5, 230.0, 300.0, 200.0))]
         );
     }

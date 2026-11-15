@@ -1,8 +1,9 @@
 //! What `run` saves of its workspaces when it stops, and takes up again when it
 //! starts: the workspace each Space shows, the workspace of every window in scope,
 //! the shape of every tree (where each tile is, and the ratio of each split), where
-//! floating windows of hidden workspaces go back to, the windows the user floated
-//! or tiled, and the pinned ones ([`crate::tiling::Tiling::session`], [`crate::tiling::Tiling::resume`]).
+//! floating windows of hidden workspaces go back to, the size each window floats at,
+//! the windows the user floated or tiled, and the pinned ones
+//! ([`crate::tiling::Tiling::session`], [`crate::tiling::Tiling::resume`]).
 //!
 //! Windows are known by their window number and the process that owns it: both stay
 //! while the app runs, so a session carries over a restart of MeguriWM, not of the
@@ -17,6 +18,7 @@
 //! boot <id>
 //! shown <space> <number>
 //! window <id> <pid> <space> <number> [floated|tiled] [pinned] [restore <x> <y> <w> <h>]
+//!     [float <w> <h>]
 //! recent <space> <number> <id>
 //! tree <space> <number> <shape>
 //! ```
@@ -25,7 +27,7 @@
 //! parts, and `w<id>` for a window.
 
 use crate::event::{Pid, SpaceId, WindowId};
-use crate::geometry::Rect;
+use crate::geometry::{Rect, Size};
 use crate::layout::Shape;
 use crate::tiling::Workspace;
 use crate::workspace::COUNT;
@@ -58,6 +60,8 @@ pub struct SavedWindow {
     pub restore: Option<Rect>,
     /// It is pinned ([`crate::tiling::Command::Pin`]).
     pub pinned: bool,
+    /// The size it floats at when it is next floated.
+    pub float: Option<Size>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +101,9 @@ impl Session {
                     " restore {} {} {} {}",
                     r.origin.x, r.origin.y, r.size.width, r.size.height
                 );
+            }
+            if let Some(s) = w.float {
+                let _ = write!(out, " float {} {}", s.width, s.height);
             }
             out.push('\n');
         }
@@ -145,6 +152,7 @@ impl Session {
                         choice: None,
                         restore: None,
                         pinned: false,
+                        float: None,
                     };
                     while let Some(word) = words.next() {
                         match word {
@@ -159,6 +167,15 @@ impl Session {
                                 };
                                 let (x, y, w, h) = (n()?, n()?, n()?, n()?);
                                 window.restore = Some(Rect::new(x, y, w, h));
+                            }
+                            "float" => {
+                                let mut n = || {
+                                    parse::<f64>(words.next())
+                                        .filter(|v| v.is_finite() && *v > 0.0)
+                                        .ok_or_else(bad)
+                                };
+                                let (width, height) = (n()?, n()?);
+                                window.float = Some(Size { width, height });
                             }
                             _ => return Err(bad()),
                         }
@@ -266,6 +283,7 @@ mod tests {
                     choice: None,
                     restore: None,
                     pinned: false,
+                    float: None,
                 },
                 SavedWindow {
                     id: WindowId(12),
@@ -274,6 +292,10 @@ mod tests {
                     choice: Some(Choice::Floated),
                     restore: Some(Rect::new(-3.5, 40.0, 300.0, 200.25)),
                     pinned: true,
+                    float: Some(Size {
+                        width: 640.0,
+                        height: 480.5,
+                    }),
                 },
                 SavedWindow {
                     id: WindowId(13),
@@ -282,6 +304,7 @@ mod tests {
                     choice: Some(Choice::Tiled),
                     restore: None,
                     pinned: false,
+                    float: None,
                 },
             ],
             recent: vec![(ws(7, 2), WindowId(13))],
@@ -309,7 +332,9 @@ mod tests {
         let session = sample();
         let text = session.write();
         assert!(text.contains("tree 7 2 s0.3333333333333333 w11 s0.5 w13 w14\n"));
-        assert!(text.contains("window 12 10 7 1 floated pinned restore -3.5 40 300 200.25\n"));
+        assert!(text.contains(
+            "window 12 10 7 1 floated pinned restore -3.5 40 300 200.25 float 640 480.5\n"
+        ));
         assert_eq!(Session::parse(&text), Ok(session));
     }
 
@@ -325,6 +350,8 @@ mod tests {
             format!("{good}window 1 2 7 1 restore 0 0 nan 5\n"),
             format!("{good}window 1 2 7 1 restore 0 0 5\n"),
             format!("{good}window 1 2 7 1 sideways\n"),
+            format!("{good}window 1 2 7 1 float 300\n"),
+            format!("{good}window 1 2 7 1 float 0 200\n"),
             format!("{good}tree 7 1 s0.5 w1\n"),
             format!("{good}tree 7 1 w1 w2\n"),
             format!("{good}tree 7 1 sinf w1 w2\n"),
