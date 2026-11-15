@@ -2,6 +2,7 @@ mod border;
 mod bridge;
 mod clock;
 mod core;
+mod cover;
 mod debug;
 mod input;
 mod observe;
@@ -142,6 +143,7 @@ fn help() {
     bindings.push("    alt-1 .. alt-0   workspace-1 .. workspace-10".to_owned());
     bindings
         .push("    alt-shift-1 .. alt-shift-0  movetoworkspace-1 .. movetoworkspace-10".to_owned());
+    bindings.push("    alt-rightdrag    resize the window under the pointer".to_owned());
     println!(
         "MeguriWM
 
@@ -161,16 +163,17 @@ No security settings or scripting additions are installed.
 
 `run` tiles the windows of every regular app but the ones named with --exclude, or, with
 --manage, of the apps named that way only. It needs the Dock bridge of this build, and
-injects it (asking sudo for the helper) when Dock has none or another build's. Key
-bindings act while an app in scope is frontmost. --area lays out in that rectangle instead of
-the display's visible frame. Windows animate into place (Hyprland's default, 800 ms)
-unless --no-animations is given, and have Hyprland's default borders (1 pt, white
-around the focused window, grey around the others) unless --no-borders is.
+injects it (asking sudo for the helper) when Dock has none or another build's. --area
+lays out in that rectangle instead of the display's visible frame. Windows animate into
+place (Hyprland's default, 800 ms) unless --no-animations is given, and have Hyprland's
+default borders (1 pt, white around the focused window, grey around the others) unless
+--no-borders is.
 Every Space has 10 workspaces; the windows of the hidden ones are parked in a corner
 of their display, one point left on it, and put back when `run` stops.
 --commands-stdin reads `focus|swap <left|right|up|down> [window]`, `float [window]`,
-`workspace <1-10> [window]` and `movetoworkspace <1-10> [window]` lines. Key bindings
-(off with --no-keys):
+`workspace <1-10> [window]`, `movetoworkspace <1-10> [window]`, `resize <points> [window]`
+and `drag <press|move|release> <x> <y>` lines. Key and mouse bindings (off with --no-keys;
+key bindings act while an app in scope is frontmost, the mouse one over any window):
 {}",
         bindings.join("\n")
     );

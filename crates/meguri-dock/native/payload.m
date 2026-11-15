@@ -33,6 +33,9 @@ _Static_assert(sizeof(MG_BUILD_ID) <= MG_BUILD_ID_SIZE + 1, "build ID fits proto
 _Static_assert(MG_MAX_REPLY >= MG_HELLO_SIZE, "reply buffer fits HELLO");
 typedef struct {
     int fd;
+    // The process that connected. Only its own windows are ordered (UPDATE ABOVE,
+    // OUT).
+    pid_t peer;
     // Bytes of `in` received so far, and how many the current request needs: the
     // header, then the header plus the body it announces.
     size_t received, needed, sent, reply_size;
@@ -81,6 +84,7 @@ typedef struct {
     // The window's transform maps screen points to its own: translate(-x, -y) for a
     // window shown at its bounds.
     void (*transaction_transform)(CFTypeRef tx, uint32_t wid, int, int, CGAffineTransform t);
+    void (*transaction_order)(CFTypeRef tx, uint32_t wid, int order, uint32_t relative);
 } Sky;
 static Server server = {.fd = -1};
 static Sky sky;
@@ -181,6 +185,14 @@ static bool may_move(Client *c, uint32_t wid) {
     if (c->verified_count < MG_VERIFIED)
         c->verified_count++;
     return true;
+}
+// Whether the client's own process owns the window: a client orders its stand-ins in
+// and out, never another app's windows.
+static bool owned_by_peer(const Client *c, uint32_t wid) {
+    int owner = 0;
+    pid_t pid = 0;
+    return !sky.window_owner(server.cid, wid, &owner) && !sky.connection_pid(owner, &pid) &&
+           pid > 0 && pid == c->peer;
 }
 static uint32_t handle_manage(Client *c, uint32_t length) {
     const uint8_t *b = c->in + MG_HEADER_SIZE;
@@ -343,7 +355,9 @@ static void restore_shown(Client *c) {
 // read the ones it missed once more; a window neither query returns, or one returned
 // without a size, is not applied (MG_MOVE_NOT_APPLIED). One neither returns is gone
 // and no longer counts as shown. A client may always reset what it showed, also
-// after its owner left the managed set.
+// after its owner left the managed set. ABOVE and OUT order windows after every
+// transform, so that a stand-in comes in or goes with the change it covers; only
+// windows of the client's own process are ordered.
 static uint32_t handle_update(Client *c, uint32_t length) {
     const uint8_t *b = c->in + MG_HEADER_SIZE;
     if (length < 8)
@@ -353,10 +367,15 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         (flags & ~MG_MOVE_VERIFY))
         return MG_BAD_REQUEST;
     const uint8_t *entries = b + 8;
-    uint32_t all = MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET;
+    uint32_t all =
+        MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_ABOVE | MG_UPDATE_OUT;
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t op = mg_u32(entries + i * MG_UPDATE_ENTRY + 4);
-        if (!op || (op & ~all) || ((op & MG_UPDATE_RESET) && op != MG_UPDATE_RESET))
+        const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
+        uint32_t op = mg_u32(e + 4);
+        if (!op || (op & ~all) ||
+            ((op & MG_UPDATE_RESET) && (op & (MG_UPDATE_MOVE | MG_UPDATE_SHOW))) ||
+            ((op & MG_UPDATE_ABOVE) && (!(op & MG_UPDATE_SHOW) || !mg_u32(e + 8))) ||
+            ((op & MG_UPDATE_OUT) && op != (MG_UPDATE_RESET | MG_UPDATE_OUT)))
             return MG_BAD_REQUEST;
     }
     uint32_t status[MG_MAX_MOVES], ops[MG_MAX_MOVES];
@@ -369,14 +388,16 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         moving[i] = op & MG_UPDATE_MOVE;
         bool valid = true;
         if (op & MG_UPDATE_MOVE)
-            valid = isfinite(mg_f64(e + 8)) && isfinite(mg_f64(e + 16));
+            valid = isfinite(mg_f64(e + 12)) && isfinite(mg_f64(e + 20));
         if (op & MG_UPDATE_SHOW) {
-            double w = mg_f64(e + 40), h = mg_f64(e + 48);
-            valid = valid && isfinite(mg_f64(e + 24)) && isfinite(mg_f64(e + 32)) && isfinite(w) &&
+            double w = mg_f64(e + 44), h = mg_f64(e + 52);
+            valid = valid && isfinite(mg_f64(e + 28)) && isfinite(mg_f64(e + 36)) && isfinite(w) &&
                     isfinite(h) && w > 0 && h > 0;
         }
-        bool allowed =
-            op == MG_UPDATE_RESET ? is_shown(c, wid) || may_move(c, wid) : may_move(c, wid);
+        bool allowed = (op & ~MG_UPDATE_OUT) == MG_UPDATE_RESET ? is_shown(c, wid) || may_move(c, wid)
+                                                                : may_move(c, wid);
+        if (op & (MG_UPDATE_ABOVE | MG_UPDATE_OUT))
+            allowed = allowed && owned_by_peer(c, wid);
         status[i] = valid && allowed ? MG_OK : MG_MOVE_REFUSED;
         if (status[i] == MG_OK && (op & MG_UPDATE_SHOW) && !add_shown(c, wid))
             status[i] = MG_MOVE_REFUSED;
@@ -417,7 +438,7 @@ static uint32_t handle_update(Client *c, uint32_t length) {
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
         if (status[i] == MG_OK && (ops[i] & MG_UPDATE_MOVE))
-            sky.transaction_move(tx, mg_u32(e), (CGPoint){mg_f64(e + 8), mg_f64(e + 16)});
+            sky.transaction_move(tx, mg_u32(e), (CGPoint){mg_f64(e + 12), mg_f64(e + 20)});
     }
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
@@ -427,9 +448,9 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         if (ops[i] & MG_UPDATE_SHOW) {
             // Screen point (x, y) of the visual rectangle maps to the window's (0, 0),
             // and its far corner to the window's size.
-            double sx = bounds[i].size.width / mg_f64(e + 40);
-            double sy = bounds[i].size.height / mg_f64(e + 48);
-            CGAffineTransform t = {sx, 0, 0, sy, -mg_f64(e + 24) * sx, -mg_f64(e + 32) * sy};
+            double sx = bounds[i].size.width / mg_f64(e + 44);
+            double sy = bounds[i].size.height / mg_f64(e + 52);
+            CGAffineTransform t = {sx, 0, 0, sy, -mg_f64(e + 28) * sx, -mg_f64(e + 36) * sy};
             sky.transaction_transform(tx, wid, 0, 0, t);
         } else if (ops[i] & MG_UPDATE_RESET) {
             sky.transaction_transform(tx, wid, 0, 0, own_transform(bounds[i]));
@@ -438,11 +459,20 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             reset_bounds[resets++] = bounds[i];
         }
     }
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
+        if (status[i] != MG_OK)
+            continue;
+        if (ops[i] & MG_UPDATE_ABOVE)
+            sky.transaction_order(tx, mg_u32(e), 1, mg_u32(e + 8));
+        else if (ops[i] & MG_UPDATE_OUT)
+            sky.transaction_order(tx, mg_u32(e), 0, 0);
+    }
     sky.commit(tx, 0);
     CFRelease(tx);
     redo_moved_resets(reset, reset_bounds, resets);
     if (flags & MG_MOVE_VERIFY)
-        verify_moves(entries, count, MG_UPDATE_ENTRY, 8, moving, status);
+        verify_moves(entries, count, MG_UPDATE_ENTRY, 12, moving, status);
     uint8_t *out = c->reply + MG_HEADER_SIZE;
     mg_put32(out, count);
     for (uint32_t i = 0; i < count; i++)
@@ -551,13 +581,16 @@ static void accept_clients(void) {
             return;
         uid_t uid;
         gid_t gid;
+        pid_t peer = 0;
+        socklen_t peer_size = sizeof(peer);
         int slot = -1;
         for (int i = 0; i < MG_CLIENTS; i++)
             if (clients[i].fd < 0) {
                 slot = i;
                 break;
             }
-        if (slot < 0 || getpeereid(fd, &uid, &gid) || uid != server.identity.uid) {
+        if (slot < 0 || getpeereid(fd, &uid, &gid) || uid != server.identity.uid ||
+            getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peer, &peer_size) || peer <= 0) {
             close(fd);
             continue;
         }
@@ -569,6 +602,7 @@ static void accept_clients(void) {
         }
         reset_client(&clients[slot]);
         clients[slot].fd = fd;
+        clients[slot].peer = peer;
         clients[slot].activity = now();
     }
 }
@@ -693,12 +727,13 @@ static void resolve_skylight(void) {
         .iterator_wid = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetWindowID"),
         .iterator_bounds = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetBounds"),
         .transaction_transform = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowTransform"),
+        .transaction_order = dlsym(RTLD_DEFAULT, "SLSTransactionOrderWindow"),
     };
     can_move = sky.window_owner && sky.connection_pid && sky.move && sky.transaction &&
                sky.transaction_move && sky.commit && sky.reassociate && sky.query &&
                sky.query_windows && sky.iterator_count && sky.iterator_advance &&
                sky.iterator_wid && sky.iterator_bounds;
-    can_update = can_move && sky.transaction_transform;
+    can_update = can_move && sky.transaction_transform && sky.transaction_order;
 }
 static int start_locked(void) {
     if (server.running)

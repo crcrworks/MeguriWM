@@ -10,11 +10,11 @@
 //! app but the excluded ones, or only the apps named explicitly.
 
 use crate::border::outset;
-use crate::event::{ActivationPolicy, AppInfo, Display, Pid, SpaceId, WindowId};
-use crate::geometry::Rect;
+use crate::event::{ActivationPolicy, AppInfo, Display, Pid, SpaceId, WindowId, WindowTags};
+use crate::geometry::{Point, Rect};
 use crate::layout::{Direction, Dwindle, Gaps, neighbor};
 use crate::workspace::{self, hidden, park};
-use crate::world::{Manage, World};
+use crate::world::{Manage, Window, World};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Apps whose windows may be laid out.
@@ -80,6 +80,10 @@ pub enum Command {
     /// Moves the subject to this workspace of its Space and shows it there, as
     /// Hyprland's `movetoworkspace` does.
     MoveToWorkspace(u8),
+    /// Grows the subject by this many points on each axis it can (shrinks it when
+    /// negative), as Hyprland's `resizeactive`: a tile moves the dividers next to
+    /// it ([`Dwindle::resize`]), a floating window grows about its centre.
+    Resize(i32),
 }
 
 /// What the platform layer has to do after [`Tiling::command`].
@@ -141,6 +145,11 @@ pub struct Tiling {
     /// Where floating windows were when their workspace was hidden; they go back
     /// there when it is shown again.
     restore: BTreeMap<WindowId, Restore>,
+    /// Floating windows resized by a command or a drag, and the frame they were
+    /// given.
+    resized: BTreeMap<WindowId, Resized>,
+    /// A resize with the mouse in progress.
+    drag: Option<Drag>,
     /// The focused window as the last update saw it. Focus moving to a window of a
     /// hidden workspace (the user switched to its app) shows that workspace.
     seen_focus: Option<WindowId>,
@@ -166,6 +175,96 @@ struct Restore {
     seen_parked: bool,
 }
 
+/// The frame a floating window was resized to. It stays the window's target while
+/// the window heads there and stays (so its motion runs to the end), and is dropped
+/// once something else moves or resizes it: after the window has been seen at the
+/// frame, any change; after it has been seen at its origin, a move. An app that
+/// keeps the window at another size (its minimum) leaves the target in place.
+#[derive(Clone, Copy, Debug)]
+struct Resized {
+    frame: Rect,
+    seen_origin: bool,
+    seen_frame: bool,
+}
+
+/// A resize with the mouse: the sides of the window `sides` (left or right, then up
+/// or down) follow the pointer from `from`.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    id: WindowId,
+    from: Point,
+    sides: [Direction; 2],
+    kind: Dragged,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Dragged {
+    /// A tile of `workspace`, and where the sides of its share were when the drag
+    /// began, in the order of [`SIDES`] (none for a side on the border of the area).
+    Tile {
+        workspace: Workspace,
+        edges: [Option<f64>; 4],
+    },
+    /// A floating window and the frame it had.
+    Floating { frame: Rect },
+}
+
+const SIDES: [Direction; 4] = [
+    Direction::Left,
+    Direction::Right,
+    Direction::Up,
+    Direction::Down,
+];
+
+fn opposite(side: Direction) -> Direction {
+    match side {
+        Direction::Left => Direction::Right,
+        Direction::Right => Direction::Left,
+        Direction::Up => Direction::Down,
+        Direction::Down => Direction::Up,
+    }
+}
+
+/// `frame` with its sides `sides` moved by `travel` (across, then down), as Hyprland
+/// drags floating windows: the other sides stay, and the window keeps at least
+/// [`MIN_FLOATING`] on each axis. Whole points.
+fn dragged(frame: Rect, sides: [Direction; 2], travel: [f64; 2]) -> Rect {
+    let along = |start: f64, length: f64, from_start: bool, travel: f64| {
+        let new = if from_start {
+            length - travel
+        } else {
+            length + travel
+        }
+        .max(MIN_FLOATING.min(length));
+        let start = if from_start {
+            start + length - new
+        } else {
+            start
+        };
+        (start.round(), new.round())
+    };
+    let (x, width) = along(
+        frame.origin.x,
+        frame.size.width,
+        sides[0] == Direction::Left,
+        travel[0],
+    );
+    let (y, height) = along(
+        frame.origin.y,
+        frame.size.height,
+        sides[1] == Direction::Up,
+        travel[1],
+    );
+    Rect::new(x, y, width, height)
+}
+
+/// How close a frame must be to count as at its target, as for the placer.
+const AT_TARGET: f64 = 1.0;
+
+/// The smallest a floating window is shrunk to on each axis (Hyprland's
+/// `MIN_WINDOW_SIZE`). Apps keep their own minimum.
+const MIN_FLOATING: f64 = 20.0;
+
 impl Tiling {
     pub fn new(scope: Scope, settings: Settings) -> Self {
         Self {
@@ -178,6 +277,8 @@ impl Tiling {
             shown: BTreeMap::new(),
             recent: BTreeMap::new(),
             restore: BTreeMap::new(),
+            resized: BTreeMap::new(),
+            drag: None,
             seen_focus: None,
             parked: BTreeSet::new(),
             switches: Vec::new(),
@@ -253,23 +354,9 @@ impl Tiling {
             && !self.wants_tile(world, id)
     }
 
-    /// The current Space of the display a window is on: the one containing its
-    /// centre, else the one it overlaps most. A window on no display has none.
+    /// The current Space of the display a window is on ([`display_of`]).
     fn space_of(world: &World, frame: Rect) -> Option<SpaceId> {
-        let displays = world.displays();
-        let center = frame.center();
-        displays
-            .iter()
-            .find(|d| d.bounds.contains(center))
-            .or_else(|| {
-                displays
-                    .iter()
-                    .map(|d| (d, d.bounds.intersection(&frame).area()))
-                    .filter(|(_, overlap)| *overlap > 0.0)
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(d, _)| d)
-            })
-            .and_then(|d| d.current_space)
+        display_of(world.displays(), frame).and_then(|d| d.current_space)
     }
 
     /// The workspace a window that just appeared on `frame` joins: the one it left
@@ -400,6 +487,7 @@ impl Tiling {
         let (floating, away) = (&self.floating, &self.away);
         self.restore
             .retain(|id, _| floating.contains_key(id) || away.contains_key(id));
+        self.resized.retain(|id, _| floating.contains_key(id));
         if let Some(f) = focused
             && let Some(ws) = self.workspace_of(f)
         {
@@ -465,6 +553,17 @@ impl Tiling {
                     // Back to where it was while it is still in its corner; then it is
                     // left alone.
                     let Some(r) = self.restore.get_mut(&id) else {
+                        if let Some(r) = self.resized.get_mut(&id) {
+                            if r.follow(w.frame) {
+                                self.targets.push(Target {
+                                    id,
+                                    pid: w.pid,
+                                    frame: r.frame,
+                                });
+                            } else {
+                                self.resized.remove(&id);
+                            }
+                        }
                         continue;
                     };
                     if in_corner {
@@ -479,6 +578,7 @@ impl Tiling {
                     }
                     continue;
                 }
+                self.resized.remove(&id);
                 if in_corner {
                     if let Some(r) = self.restore.get_mut(&id) {
                         r.seen_parked = true;
@@ -602,8 +702,202 @@ impl Tiling {
                 Effect::Relayout
             }
             Command::MoveToWorkspace(number) => self.move_to(world, subject, number),
+            Command::Resize(delta) => self.resize(world, subject, f64::from(delta)),
             Command::Workspace(_) => unreachable!("handled above"),
         }
+    }
+
+    /// Grows `subject` by `delta` points on each axis it can. A tile moves the
+    /// dividers next to it in its tree, laid out where it is shown. A floating
+    /// window that can be resized (a tile floated by the user) gets a new target
+    /// about its centre; others, and those still on their way back from their
+    /// corner, stay.
+    fn resize(&mut self, world: &World, subject: WindowId, delta: f64) -> Effect {
+        if let Some(&ws) = self.placed.get(&subject) {
+            let Some(area) = self.area_of(world, ws.space) else {
+                return Effect::None;
+            };
+            let tree = self.trees.get_mut(&ws).expect("placed windows have a tree");
+            return if tree
+                .dwindle
+                .resize(subject, area, self.settings.gaps, delta)
+            {
+                Effect::Relayout
+            } else {
+                Effect::None
+            };
+        }
+        let Some(w) = self.resizable_floating(world, subject) else {
+            return Effect::None;
+        };
+        let Some(display) = display_of(world.displays(), w.frame) else {
+            return Effect::None;
+        };
+        // Repeated presses add up, even before the window has caught up.
+        let from = self.resized.get(&subject).map_or(w.frame, |r| r.frame);
+        let frame = grown(from, delta, display.visible);
+        if frame == from {
+            return Effect::None;
+        }
+        self.resize_floating(subject, frame);
+        Effect::Relayout
+    }
+
+    /// The rectangle the trees of `space` are laid out in, if it is laid out.
+    fn area_of(&self, world: &World, space: SpaceId) -> Option<Rect> {
+        self.surfaces(world.displays())
+            .into_iter()
+            .find(|(_, s, _)| *s == space)
+            .map(|(_, _, area)| area)
+    }
+
+    /// A floating window that can be resized: a resizable one (a tile floated by the
+    /// user) on a Space laid out, not on its way back from its corner.
+    fn resizable_floating<'w>(&self, world: &'w World, id: WindowId) -> Option<&'w Window> {
+        let w = world.window(id)?;
+        let ws = self.floating.get(&id)?;
+        // Only the Spaces laid out place floating windows.
+        let laid_out = self.area_of(world, ws.space).is_some();
+        (laid_out
+            && w.tags.has(WindowTags::TILE_CAPABLE)
+            && !self.restore.contains_key(&id)
+            && !hidden(w.frame, world.displays()))
+        .then_some(w)
+    }
+
+    /// Makes `frame` the target of the floating window `id` ([`Resized`]).
+    fn resize_floating(&mut self, id: WindowId, frame: Rect) {
+        self.resized.insert(
+            id,
+            Resized {
+                frame,
+                seen_origin: false,
+                seen_frame: false,
+            },
+        );
+    }
+
+    /// Starts resizing `id` with the mouse, pressed at `at`, as Hyprland's
+    /// `resizewindow`: the sides of the window in the quarter of it that holds `at`
+    /// follow the pointer ([`Tiling::drag_to`]). Tiles, and the floating windows a
+    /// resize command would act on, can be dragged; parked windows and windows out
+    /// of scope cannot. Returns whether a drag started. A drag in progress ends.
+    pub fn begin_drag(&mut self, world: &World, id: WindowId, at: Point) -> bool {
+        self.drag = None;
+        let Some(w) = world.window(id) else {
+            return false;
+        };
+        if !self.in_scope(world, w.pid) || self.is_parked(id) {
+            return false;
+        }
+        let c = self.frame_of(world, id).center();
+        let sides = [
+            if at.x < c.x {
+                Direction::Left
+            } else {
+                Direction::Right
+            },
+            if at.y < c.y {
+                Direction::Up
+            } else {
+                Direction::Down
+            },
+        ];
+        let kind = if let Some(&workspace) = self.placed.get(&id) {
+            let Some(area) = self.area_of(world, workspace.space) else {
+                return false;
+            };
+            let tree = &self.trees[&workspace].dwindle;
+            let edges = SIDES.map(|side| tree.edge(id, area, self.settings.gaps, side));
+            Dragged::Tile { workspace, edges }
+        } else if let Some(w) = self.resizable_floating(world, id) {
+            Dragged::Floating {
+                frame: self.resized.get(&id).map_or(w.frame, |r| r.frame),
+            }
+        } else {
+            return false;
+        };
+        self.drag = Some(Drag {
+            id,
+            from: at,
+            sides,
+            kind,
+        });
+        true
+    }
+
+    /// The window being resized with the mouse.
+    pub fn dragging(&self) -> Option<WindowId> {
+        self.drag.map(|d| d.id)
+    }
+
+    /// Moves the sides being dragged by the pointer's travel since the press, now
+    /// at `at`. A tile moves the splits that make those sides, and keeps its other
+    /// sides where they were; a side on the border of the area has no split, so
+    /// the opposite side moves instead (as in Hyprland). A floating window keeps its
+    /// other sides, and no side comes closer than [`MIN_FLOATING`] to the opposite
+    /// one. The drag ends if its window is gone, parked, or no longer tiled in the
+    /// same workspace (or floating).
+    pub fn drag_to(&mut self, world: &World, at: Point) -> Effect {
+        let Some(drag) = self.drag else {
+            return Effect::None;
+        };
+        let travel = [at.x - drag.from.x, at.y - drag.from.y];
+        let id = drag.id;
+        match drag.kind {
+            Dragged::Tile { workspace, edges } => {
+                let area = self.area_of(world, workspace.space);
+                let (Some(area), Some(tree)) = (area, self.trees.get_mut(&workspace)) else {
+                    self.drag = None;
+                    return Effect::None;
+                };
+                if self.placed.get(&id) != Some(&workspace) || self.parked.contains(&id) {
+                    self.drag = None;
+                    return Effect::None;
+                }
+                let gaps = self.settings.gaps;
+                let edge = |side| edges[SIDES.iter().position(|s| *s == side).unwrap_or(0)];
+                let mut changed = false;
+                for (side, travel) in drag.sides.into_iter().zip(travel) {
+                    let other = opposite(side);
+                    match (edge(side), edge(other)) {
+                        (Some(from), keep) => {
+                            changed |= tree.dwindle.set_edge(id, area, gaps, side, from + travel);
+                            // Moving a split further up moves the splits below it.
+                            if let Some(keep) = keep {
+                                changed |= tree.dwindle.set_edge(id, area, gaps, other, keep);
+                            }
+                        }
+                        (None, Some(from)) => {
+                            changed |= tree.dwindle.set_edge(id, area, gaps, other, from + travel);
+                        }
+                        (None, None) => {}
+                    }
+                }
+                if changed {
+                    Effect::Relayout
+                } else {
+                    Effect::None
+                }
+            }
+            Dragged::Floating { frame } => {
+                if self.resizable_floating(world, id).is_none() || self.parked.contains(&id) {
+                    self.drag = None;
+                    return Effect::None;
+                }
+                let frame = dragged(frame, drag.sides, travel);
+                if self.resized.get(&id).is_some_and(|r| r.frame == frame) {
+                    return Effect::None;
+                }
+                self.resize_floating(id, frame);
+                Effect::Relayout
+            }
+        }
+    }
+
+    /// Ends the drag in progress; returns its window.
+    pub fn end_drag(&mut self) -> Option<WindowId> {
+        self.drag.take().map(|d| d.id)
     }
 
     /// Shows workspace `number` of the Space the command acts on.
@@ -752,6 +1046,88 @@ impl Tiling {
         );
         out
     }
+}
+
+impl Resized {
+    /// Notes where the window is now; returns whether the frame is still its
+    /// target.
+    fn follow(&mut self, frame: Rect) -> bool {
+        let at_origin = (frame.origin.x - self.frame.origin.x).abs() <= AT_TARGET
+            && (frame.origin.y - self.frame.origin.y).abs() <= AT_TARGET;
+        if frame.approx_eq(&self.frame, AT_TARGET) {
+            self.seen_origin = true;
+            self.seen_frame = true;
+            return true;
+        }
+        if self.seen_frame || (self.seen_origin && !at_origin) {
+            return false;
+        }
+        self.seen_origin |= at_origin;
+        true
+    }
+}
+
+/// The display a window is on: the one containing its centre, else the one it
+/// overlaps most. A window on no display has none.
+fn display_of(displays: &[Display], frame: Rect) -> Option<&Display> {
+    let center = frame.center();
+    displays
+        .iter()
+        .find(|d| d.bounds.contains(center))
+        .or_else(|| {
+            displays
+                .iter()
+                .map(|d| (d, d.bounds.intersection(&frame).area()))
+                .filter(|(_, overlap)| *overlap > 0.0)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(d, _)| d)
+        })
+}
+
+/// `frame` grown by `delta` points on each axis about its centre (shrunk when
+/// negative), as Hyprland resizes floating windows. It grows no larger than
+/// `visible` (the visible frame of its display) and shrinks no smaller than
+/// [`MIN_FLOATING`], and a side that was inside `visible` stays inside. Whole points.
+fn grown(frame: Rect, delta: f64, visible: Rect) -> Rect {
+    let (x, width) = grown_along(
+        frame.origin.x,
+        frame.size.width,
+        delta,
+        visible.origin.x,
+        visible.max_x(),
+    );
+    let (y, height) = grown_along(
+        frame.origin.y,
+        frame.size.height,
+        delta,
+        visible.origin.y,
+        visible.max_y(),
+    );
+    Rect::new(x, y, width, height)
+}
+
+/// [`grown`] on one axis: the start and length of a span from `start`, `length`
+/// long, in a visible span from `low` to `high`.
+fn grown_along(start: f64, length: f64, delta: f64, low: f64, high: f64) -> (f64, f64) {
+    let new = if delta >= 0.0 {
+        (length + delta).min(length.max(high - low))
+    } else {
+        (length + delta).max(length.min(MIN_FLOATING))
+    };
+    if (new - length).abs() < 0.5 {
+        return (start, length);
+    }
+    let new = new.round();
+    let mut at = (start - (new - length) / 2.0).round();
+    if new > length {
+        if start >= low - AT_TARGET && at < low {
+            at = low;
+        }
+        if start + length <= high + AT_TARGET && at + new > high {
+            at = (high - new).max(low);
+        }
+    }
+    (at, new)
 }
 
 /// The target of a window at `frame` that is parked on `display`:
@@ -1188,6 +1564,314 @@ mod tests {
         assert_eq!(
             t.command(&world, Command::Swap(Direction::Up), Some(WindowId(2))),
             Effect::None
+        );
+    }
+
+    #[test]
+    fn resizing_a_tile_moves_the_dividers_next_to_it() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        assert_eq!(
+            t.command(&world, Command::Resize(50), Some(WindowId(1))),
+            Effect::None,
+            "alone, it fills the area"
+        );
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        assert_eq!(
+            t.command(&world, Command::Resize(50), Some(WindowId(1))),
+            Effect::Relayout
+        );
+        assert_eq!(
+            frames(&mut t, &world),
+            [
+                (1, Rect::new(0.0, 30.0, 545.0, 600.0)),
+                (2, Rect::new(555.0, 30.0, 445.0, 600.0)),
+            ]
+        );
+        // Shrinking the other window grows this one further.
+        assert_eq!(
+            t.command(&world, Command::Resize(-50), Some(WindowId(2))),
+            Effect::Relayout
+        );
+        assert_eq!(
+            frames(&mut t, &world)[0].1,
+            Rect::new(0.0, 30.0, 595.0, 600.0)
+        );
+        // Out of scope: nothing.
+        open(&mut world, 3, 20, STANDARD);
+        assert_eq!(
+            t.command(&world, Command::Resize(50), Some(WindowId(3))),
+            Effect::None
+        );
+    }
+
+    #[test]
+    fn resizing_a_floating_window_grows_it_about_its_centre_until_it_is_moved() {
+        let mut world = world();
+        let mut t = tiling();
+        let at = Rect::new(600.0, 100.0, 300.0, 200.0);
+        open_with(&mut world, 1, STANDARD, at);
+        t.update(&world);
+        t.command(&world, Command::ToggleFloat, Some(WindowId(1)));
+        assert_eq!(frames(&mut t, &world), []);
+        assert_eq!(
+            t.command(&world, Command::Resize(50), Some(WindowId(1))),
+            Effect::Relayout
+        );
+        let grown = Rect::new(575.0, 75.0, 350.0, 250.0);
+        assert_eq!(frames(&mut t, &world), [(1, grown)]);
+        // A second press before the window got there adds to the first.
+        t.command(&world, Command::Resize(50), Some(WindowId(1)));
+        let twice = Rect::new(550.0, 50.0, 400.0, 300.0);
+        assert_eq!(frames(&mut t, &world), [(1, twice)]);
+        // Moved there, then resized: the target stays while it is there.
+        open_with(
+            &mut world,
+            1,
+            STANDARD,
+            Rect::new(550.0, 50.0, 300.0, 200.0),
+        );
+        assert_eq!(frames(&mut t, &world), [(1, twice)]);
+        open_with(&mut world, 1, STANDARD, twice);
+        assert_eq!(frames(&mut t, &world), [(1, twice)]);
+        // Resized by the user afterwards: left alone, and the next press starts
+        // from there.
+        let dragged = Rect::new(550.0, 50.0, 420.0, 300.0);
+        open_with(&mut world, 1, STANDARD, dragged);
+        assert_eq!(frames(&mut t, &world), []);
+        t.command(&world, Command::Resize(-50), Some(WindowId(1)));
+        assert_eq!(
+            frames(&mut t, &world),
+            [(1, Rect::new(575.0, 75.0, 370.0, 250.0))]
+        );
+        // Kept at another size by its app, then moved by the user: left alone.
+        open_with(
+            &mut world,
+            1,
+            STANDARD,
+            Rect::new(575.0, 75.0, 400.0, 280.0),
+        );
+        assert_eq!(frames(&mut t, &world).len(), 1);
+        open_with(&mut world, 1, STANDARD, Rect::new(10.0, 40.0, 400.0, 280.0));
+        assert_eq!(frames(&mut t, &world), []);
+    }
+
+    #[test]
+    fn fixed_size_and_parked_floating_windows_are_not_resized() {
+        let mut world = world();
+        let mut t = tiling();
+        let at = Rect::new(600.0, 100.0, 300.0, 200.0);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, at);
+        open_with(&mut world, 2, STANDARD, at);
+        t.update(&world);
+        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        t.update(&world);
+        assert_eq!(
+            t.command(&world, Command::Resize(50), Some(WindowId(1))),
+            Effect::None
+        );
+        assert_eq!(
+            t.command(&world, Command::Resize(50), Some(WindowId(2))),
+            Effect::Relayout
+        );
+        // Hiding its workspace drops the resize: it comes back where it was.
+        t.command(&world, Command::Workspace(2), None);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, PARKED), (2, PARKED)]);
+        assert_eq!(
+            t.command(&world, Command::Resize(50), Some(WindowId(2))),
+            Effect::None
+        );
+        open_with(&mut world, 2, STANDARD, PARKED);
+        t.update(&world);
+        t.command(&world, Command::Workspace(1), None);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, PARKED);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, at), (2, at)]);
+        // On its way back from its corner: not yet.
+        assert_eq!(
+            t.command(&world, Command::Resize(50), Some(WindowId(2))),
+            Effect::None
+        );
+        open_with(&mut world, 2, STANDARD, at);
+        assert_eq!(frames(&mut t, &world), [(1, at)]);
+    }
+
+    #[test]
+    fn floating_windows_grow_within_the_visible_frame_and_shrink_to_a_minimum() {
+        // At the top-left corner: grows right and down.
+        assert_eq!(
+            grown(Rect::new(0.0, 30.0, 300.0, 200.0), 50.0, VISIBLE),
+            Rect::new(0.0, 30.0, 350.0, 250.0)
+        );
+        // No wider than the visible frame; a side already outside may stay so.
+        assert_eq!(
+            grown(Rect::new(100.0, 100.0, 990.0, 200.0), 50.0, VISIBLE),
+            Rect::new(95.0, 75.0, 1000.0, 250.0)
+        );
+        assert_eq!(
+            grown(Rect::new(0.0, 30.0, 1000.0, 600.0), 50.0, VISIBLE),
+            Rect::new(0.0, 30.0, 1000.0, 600.0)
+        );
+        assert_eq!(
+            grown(Rect::new(100.0, 100.0, 30.0, 300.0), -50.0, VISIBLE),
+            Rect::new(105.0, 125.0, 20.0, 250.0)
+        );
+        // Already smaller than the minimum: kept, fractions and all.
+        let small = Rect::new(100.5, 100.0, 10.0, 300.0);
+        assert_eq!(
+            grown(small, -50.0, VISIBLE),
+            Rect::new(100.5, 125.0, 10.0, 250.0)
+        );
+    }
+
+    fn tiles(t: &mut Tiling, world: &mut World, ids: &[u32]) {
+        for &id in ids {
+            open(world, id, 10, STANDARD);
+            t.update(world);
+        }
+    }
+
+    fn at(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    #[test]
+    fn dragging_a_tile_moves_the_sides_nearest_the_press() {
+        let mut world = world();
+        let mut t = tiling();
+        tiles(&mut t, &mut world, &[1, 2]);
+        // In the upper left quarter of 2: its left side follows; its top is the
+        // border of the area.
+        assert!(t.begin_drag(&world, WindowId(2), at(600.0, 100.0)));
+        assert_eq!(t.dragging(), Some(WindowId(2)));
+        assert_eq!(t.drag_to(&world, at(550.0, 90.0)), Effect::Relayout);
+        assert_eq!(
+            frames(&mut t, &world),
+            [
+                (1, Rect::new(0.0, 30.0, 445.0, 600.0)),
+                (2, Rect::new(455.0, 30.0, 545.0, 600.0)),
+            ]
+        );
+        // From where the press was, not from the last position.
+        t.drag_to(&world, at(700.0, 300.0));
+        assert_eq!(
+            frames(&mut t, &world)[0].1,
+            Rect::new(0.0, 30.0, 595.0, 600.0)
+        );
+        assert_eq!(t.drag_to(&world, at(700.0, 100.0)), Effect::None);
+        assert_eq!(t.end_drag(), Some(WindowId(2)));
+        assert_eq!(t.drag_to(&world, at(800.0, 100.0)), Effect::None);
+        // 1's left side is the border: its right side follows instead.
+        assert!(t.begin_drag(&world, WindowId(1), at(100.0, 100.0)));
+        t.drag_to(&world, at(50.0, 100.0));
+        assert_eq!(
+            frames(&mut t, &world)[0].1,
+            Rect::new(0.0, 30.0, 545.0, 600.0)
+        );
+    }
+
+    #[test]
+    fn dragging_one_side_of_a_tile_keeps_the_others_where_they_were() {
+        let mut world = world();
+        let mut t = tiling();
+        // 1 | 2 over (3 | 4).
+        tiles(&mut t, &mut world, &[1, 2, 3, 4]);
+        assert_eq!(
+            sorted(frames(&mut t, &world))[2..],
+            [
+                (3, Rect::new(505.0, 335.0, 243.0, 295.0)),
+                (4, Rect::new(758.0, 335.0, 242.0, 295.0)),
+            ]
+        );
+        assert!(t.begin_drag(&world, WindowId(3), at(550.0, 400.0)));
+        t.drag_to(&world, at(450.0, 400.0));
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [
+                (1, Rect::new(0.0, 30.0, 395.0, 600.0)),
+                (2, Rect::new(405.0, 30.0, 595.0, 295.0)),
+                (3, Rect::new(405.0, 335.0, 343.0, 295.0)),
+                (4, Rect::new(758.0, 335.0, 242.0, 295.0)),
+            ]
+        );
+        t.drag_to(&world, at(450.0, 300.0));
+        assert_eq!(
+            sorted(frames(&mut t, &world))[1..],
+            [
+                (2, Rect::new(405.0, 30.0, 595.0, 195.0)),
+                (3, Rect::new(405.0, 235.0, 343.0, 395.0)),
+                (4, Rect::new(758.0, 235.0, 242.0, 395.0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn dragging_a_floating_window_moves_its_sides_down_to_a_minimum() {
+        let mut world = world();
+        let mut t = tiling();
+        open_with(
+            &mut world,
+            1,
+            STANDARD,
+            Rect::new(600.0, 100.0, 300.0, 200.0),
+        );
+        t.update(&world);
+        t.command(&world, Command::ToggleFloat, Some(WindowId(1)));
+        t.update(&world);
+        assert!(t.begin_drag(&world, WindowId(1), at(620.0, 120.0)));
+        assert_eq!(t.drag_to(&world, at(570.0, 70.0)), Effect::Relayout);
+        assert_eq!(
+            frames(&mut t, &world),
+            [(1, Rect::new(550.0, 50.0, 350.0, 250.0))]
+        );
+        assert_eq!(t.drag_to(&world, at(570.0, 70.0)), Effect::None);
+        t.drag_to(&world, at(900.0, 400.0));
+        assert_eq!(
+            frames(&mut t, &world),
+            [(1, Rect::new(880.0, 280.0, 20.0, 20.0))]
+        );
+        // Tiled again mid-drag: the drag ends.
+        t.command(&world, Command::ToggleFloat, Some(WindowId(1)));
+        t.update(&world);
+        assert_eq!(t.drag_to(&world, at(600.0, 100.0)), Effect::None);
+        assert_eq!(t.dragging(), None);
+    }
+
+    #[test]
+    fn only_windows_a_resize_would_act_on_can_be_dragged() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 20, STANDARD);
+        open_with(
+            &mut world,
+            2,
+            WindowTags::DOCUMENT,
+            Rect::new(600.0, 100.0, 300.0, 200.0),
+        );
+        open(&mut world, 3, 10, STANDARD);
+        t.update(&world);
+        assert!(
+            !t.begin_drag(&world, WindowId(1), at(150.0, 150.0)),
+            "out of scope"
+        );
+        assert!(
+            !t.begin_drag(&world, WindowId(2), at(650.0, 150.0)),
+            "fixed size"
+        );
+        assert!(
+            !t.begin_drag(&world, WindowId(9), at(150.0, 150.0)),
+            "unknown"
+        );
+        assert!(t.begin_drag(&world, WindowId(3), at(150.0, 150.0)));
+        // A switch parks it: the drag ends.
+        t.command(&world, Command::Workspace(2), None);
+        t.update(&world);
+        assert_eq!(t.drag_to(&world, at(300.0, 150.0)), Effect::None);
+        assert_eq!(t.dragging(), None);
+        assert!(
+            !t.begin_drag(&world, WindowId(3), at(150.0, 150.0)),
+            "parked"
         );
     }
 

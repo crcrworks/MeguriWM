@@ -1,17 +1,18 @@
-//! Commands from the keyboard (fixed bindings, until configuration exists) and from a
-//! line-based input on stdin for tests and scripts.
+//! Commands from the keyboard and the mouse (fixed bindings, until configuration
+//! exists) and from a line-based input on stdin for tests and scripts.
 //!
 //! The key tap only matches the bound combinations, and only while an app in scope
 //! is frontmost; every other key passes through untouched, and no key is ever
-//! logged.
+//! logged. The mouse tap takes drags of the right button with Option held
+//! ([`DRAG_MODIFIERS`]), and gives a plain click back to the app.
 
-use crate::core::Inbox;
-use meguri_core::{Command, Direction, WindowId};
+use crate::core::{Drag, Inbox};
+use meguri_core::{Command, Direction, Point, WindowId};
 use meguri_sys::{
-    input::{self, KeyPress, Modifiers},
+    input::{self, KeyPress, Modifiers, RightDrag},
     thread::{Qos, set_current_qos},
 };
-use objc2_core_foundation::CFRunLoop;
+use objc2_core_foundation::{CFRunLoop, CGPoint};
 use std::{
     io::BufRead,
     sync::{
@@ -29,6 +30,8 @@ mod key {
     pub const K: u16 = 0x28;
     pub const L: u16 = 0x25;
     pub const SPACE: u16 = 0x31;
+    pub const MINUS: u16 = 0x1b;
+    pub const EQUAL: u16 = 0x18;
     /// 1 to 9, then 0.
     pub const DIGITS: [u16; 10] = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d];
 }
@@ -36,10 +39,17 @@ mod key {
 const OPTION: Modifiers = Modifiers::OPTION;
 const OPTION_SHIFT: Modifiers = Modifiers::OPTION.with(Modifiers::SHIFT);
 
+/// Points Option + = grows the focused window by, and Option + - shrinks it.
+const RESIZE_STEP: i32 = 150;
+
+/// Held with the right mouse button, a drag resizes the window under the pointer
+/// (Hyprland's `bindm = SUPER, mouse:273, resizewindow`).
+pub const DRAG_MODIFIERS: Modifiers = OPTION;
+
 /// The built-in bindings: Option + h/j/k/l moves focus, Option + Shift + h/j/k/l
-/// swaps, Option + Shift + Space toggles floating. The digits are bound as well
-/// ([`workspace_binding`]).
-pub const BINDINGS: [(&str, Modifiers, u16, Command); 9] = [
+/// swaps, Option + Shift + Space toggles floating, Option + - and = shrink and grow
+/// the window. The digits are bound as well ([`workspace_binding`]).
+pub const BINDINGS: [(&str, Modifiers, u16, Command); 11] = [
     ("alt-h", OPTION, key::H, Command::Focus(Direction::Left)),
     ("alt-j", OPTION, key::J, Command::Focus(Direction::Down)),
     ("alt-k", OPTION, key::K, Command::Focus(Direction::Up)),
@@ -74,6 +84,18 @@ pub const BINDINGS: [(&str, Modifiers, u16, Command); 9] = [
         key::SPACE,
         Command::ToggleFloat,
     ),
+    (
+        "alt-minus",
+        OPTION,
+        key::MINUS,
+        Command::Resize(-RESIZE_STEP),
+    ),
+    (
+        "alt-equal",
+        OPTION,
+        key::EQUAL,
+        Command::Resize(RESIZE_STEP),
+    ),
 ];
 
 /// The command bound to a key press. Modifiers must match exactly, so Option + Cmd +
@@ -97,11 +119,19 @@ pub fn workspace_binding(press: KeyPress) -> Option<Command> {
     }
 }
 
-/// Starts the key tap on its own thread. While `active` is set (an app in scope is
-/// frontmost, kept by the core), bound keys are swallowed and run their command;
-/// holding one down does not repeat it. Otherwise every key passes through, so
-/// MeguriWM takes no shortcut away from the other apps (Option + L types @ on some
-/// layouts).
+/// Whether holding the key down runs the command again with every repeat, as a
+/// Hyprland `binde` binding: only resizing does.
+pub fn repeats(command: Command) -> bool {
+    matches!(command, Command::Resize(_))
+}
+
+/// Starts the key and mouse taps on their own thread. While `active` is set (an app
+/// in scope is frontmost, kept by the core), bound keys are swallowed and run their
+/// command; holding one down repeats only the commands that [`repeats`]. Otherwise
+/// every key passes through, so MeguriWM takes no shortcut away from the other apps
+/// (Option + L types @ on some layouts). Drags of the right button with
+/// [`DRAG_MODIFIERS`] go to the core whatever app is frontmost: the window under
+/// the pointer decides.
 pub fn spawn_keys(inbox: Arc<Inbox>, active: Arc<AtomicBool>) -> Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -109,16 +139,26 @@ pub fn spawn_keys(inbox: Arc<Inbox>, active: Arc<AtomicBool>) -> Result<(), Stri
         .spawn(move || {
             // The tap delays every key press of the session until it returns.
             set_current_qos(Qos::UserInteractive);
+            let keys = inbox.clone();
             let handler = Box::new(move |press: KeyPress| match binding(press) {
                 Some(command) if active.load(Ordering::Relaxed) => {
-                    if !press.repeat {
-                        inbox.command(command, None);
+                    if !press.repeat || repeats(command) {
+                        keys.command(command, None);
                     }
                     true
                 }
                 _ => false,
             });
-            let installed = input::install_key_tap(handler);
+            let point = |p: CGPoint| Point { x: p.x, y: p.y };
+            let drags = Box::new(move |drag| {
+                inbox.drag(match drag {
+                    RightDrag::Press(at) => Drag::Press(point(at)),
+                    RightDrag::Move(at) => Drag::Move(point(at)),
+                    RightDrag::Release { at, .. } => Drag::Release(point(at)),
+                });
+            });
+            let installed = input::install_key_tap(handler)
+                .and_then(|()| input::install_right_drag_tap(DRAG_MODIFIERS, drags));
             let ok = installed.is_ok();
             let _ = ready_tx.send(installed);
             if ok {
@@ -131,12 +171,46 @@ pub fn spawn_keys(inbox: Arc<Inbox>, active: Arc<AtomicBool>) -> Result<(), Stri
         .map_err(|_| "input thread exited during setup".to_owned())?
 }
 
+/// A line of the command input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Line {
+    /// A command for this window, or for the focused one.
+    Command(Command, Option<WindowId>),
+    Drag(Drag),
+}
+
 /// Parses `focus|swap <left|right|up|down> [window]`, `float [window]`,
-/// `workspace <1-10> [window]` or `movetoworkspace <1-10> [window]`. Without a window
-/// id the command acts on the focused window (a workspace is shown on its Space).
-pub fn parse(line: &str) -> Result<(Command, Option<WindowId>), String> {
+/// `workspace <1-10> [window]`, `movetoworkspace <1-10> [window]`,
+/// `resize <points> [window]` (negative points shrink), or
+/// `drag <press|move|release> <x> <y>` (as Option + the right mouse button does at
+/// that point). Without a window id the command acts on the focused window (a
+/// workspace is shown on its Space).
+pub fn parse(line: &str) -> Result<Line, String> {
     let mut words = line.split_whitespace();
     let verb = words.next().ok_or("empty command")?;
+    if verb == "drag" {
+        let phase = words.next();
+        let mut coordinate = || {
+            let word = words.next();
+            word.and_then(|w| w.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("expected a coordinate, got {word:?}"))
+        };
+        let point = Point {
+            x: coordinate()?,
+            y: coordinate()?,
+        };
+        let drag = match phase {
+            Some("press") => Drag::Press(point),
+            Some("move") => Drag::Move(point),
+            Some("release") => Drag::Release(point),
+            other => return Err(format!("expected press, move or release, got {other:?}")),
+        };
+        if let Some(extra) = words.next() {
+            return Err(format!("unexpected {extra:?}"));
+        }
+        return Ok(Line::Drag(drag));
+    }
     let direction = |word: Option<&str>| match word {
         Some("left") => Ok(Direction::Left),
         Some("right") => Ok(Direction::Right),
@@ -160,9 +234,16 @@ pub fn parse(line: &str) -> Result<(Command, Option<WindowId>), String> {
         "float" => Command::ToggleFloat,
         "workspace" => Command::Workspace(number(words.next())?),
         "movetoworkspace" => Command::MoveToWorkspace(number(words.next())?),
+        "resize" => {
+            let word = words.next();
+            Command::Resize(
+                word.and_then(|w| w.parse().ok())
+                    .ok_or_else(|| format!("expected a number of points, got {word:?}"))?,
+            )
+        }
         other => {
             return Err(format!(
-                "unknown command {other:?}; use focus, swap, float, workspace or movetoworkspace"
+                "unknown command {other:?}; use focus, swap, float, workspace, movetoworkspace, resize or drag"
             ));
         }
     };
@@ -177,7 +258,7 @@ pub fn parse(line: &str) -> Result<(Command, Option<WindowId>), String> {
     if let Some(extra) = words.next() {
         return Err(format!("unexpected {extra:?}"));
     }
-    Ok((command, subject))
+    Ok(Line::Command(command, subject))
 }
 
 /// Reads commands from stdin, one per line, until it closes.
@@ -190,7 +271,8 @@ pub fn spawn_stdin(inbox: Arc<Inbox>) -> std::io::Result<()> {
                     continue;
                 }
                 match parse(&line) {
-                    Ok((command, subject)) => inbox.command(command, subject),
+                    Ok(Line::Command(command, subject)) => inbox.command(command, subject),
+                    Ok(Line::Drag(drag)) => inbox.drag(drag),
                     Err(e) => eprintln!("meguriwm: command: {e}"),
                 }
             }
@@ -230,6 +312,26 @@ mod tests {
             None
         );
         assert_eq!(binding(press(key::SPACE, OPTION)), None);
+        assert_eq!(
+            binding(press(key::EQUAL, OPTION)),
+            Some(Command::Resize(RESIZE_STEP))
+        );
+        assert_eq!(
+            binding(press(key::MINUS, OPTION)),
+            Some(Command::Resize(-RESIZE_STEP))
+        );
+        assert_eq!(binding(press(key::EQUAL, OPTION_SHIFT)), None);
+    }
+
+    #[test]
+    fn only_resizing_repeats_while_the_key_is_held() {
+        assert!(repeats(Command::Resize(RESIZE_STEP)));
+        for (_, _, _, command) in BINDINGS {
+            if !matches!(command, Command::Resize(_)) {
+                assert!(!repeats(command), "{command:?}");
+            }
+        }
+        assert!(!repeats(Command::Workspace(1)));
     }
 
     #[test]
@@ -249,17 +351,45 @@ mod tests {
     fn command_lines_parse_with_and_without_a_window() {
         assert_eq!(
             parse("swap left 42"),
-            Ok((Command::Swap(Direction::Left), Some(WindowId(42))))
+            Ok(Line::Command(
+                Command::Swap(Direction::Left),
+                Some(WindowId(42))
+            ))
         );
         assert_eq!(
             parse(" focus  up "),
-            Ok((Command::Focus(Direction::Up), None))
+            Ok(Line::Command(Command::Focus(Direction::Up), None))
         );
-        assert_eq!(parse("float"), Ok((Command::ToggleFloat, None)));
-        assert_eq!(parse("workspace 10"), Ok((Command::Workspace(10), None)));
+        assert_eq!(
+            parse("float"),
+            Ok(Line::Command(Command::ToggleFloat, None))
+        );
+        assert_eq!(
+            parse("workspace 10"),
+            Ok(Line::Command(Command::Workspace(10), None))
+        );
         assert_eq!(
             parse("movetoworkspace 2 42"),
-            Ok((Command::MoveToWorkspace(2), Some(WindowId(42))))
+            Ok(Line::Command(
+                Command::MoveToWorkspace(2),
+                Some(WindowId(42))
+            ))
+        );
+        assert_eq!(
+            parse("resize 50"),
+            Ok(Line::Command(Command::Resize(50), None))
+        );
+        assert_eq!(
+            parse("drag press 10.5 -20"),
+            Ok(Line::Drag(Drag::Press(Point { x: 10.5, y: -20.0 })))
+        );
+        assert_eq!(
+            parse("drag release 3 4"),
+            Ok(Line::Drag(Drag::Release(Point { x: 3.0, y: 4.0 })))
+        );
+        assert_eq!(
+            parse("resize -50 42"),
+            Ok(Line::Command(Command::Resize(-50), Some(WindowId(42))))
         );
         for bad in [
             "",
@@ -272,6 +402,16 @@ mod tests {
             "workspace 0",
             "workspace 11",
             "movetoworkspace x",
+            "resize",
+            "resize big",
+            "resize 1.5",
+            "resize 50 42 1",
+            "drag",
+            "drag hold 1 2",
+            "drag press 1",
+            "drag move x 2",
+            "drag release 1 2 3",
+            "drag press nan 2",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

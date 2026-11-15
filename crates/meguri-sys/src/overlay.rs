@@ -1,5 +1,6 @@
 //! Windows of this process, drawn with CoreGraphics and placed through SkyLight:
-//! the borders around managed windows.
+//! the borders around managed windows, and stand-ins that show a picture of a
+//! window over it ([`capture`]).
 //!
 //! They live on a SkyLight connection of their own ([`Overlays`]), so that holding
 //! back its screen updates while a window is reshaped and redrawn
@@ -12,7 +13,7 @@ use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGPoint,
     CGRect, CGSize,
 };
-use objc2_core_graphics::{CGContext, CGPath};
+use objc2_core_graphics::{CGContext, CGImage, CGPath, CGPreflightScreenCaptureAccess};
 use std::{ffi::c_void, ptr::NonNull};
 
 /// Window tags (`SLSSetWindowTags`), as JankyBorders sets them: bit 1 floats it above
@@ -25,6 +26,9 @@ const TAGS: u64 = (1 << 1) | (1 << 9);
 const SHADOW_DENSITY: &str = "com.apple.WindowShadowDensity";
 /// `kCGBackingStoreBuffered`.
 const BUFFERED: i32 = 2;
+/// `SLSHWCaptureWindowList` options, as yabai (b2dc8b4) captures a window for the
+/// proxy it animates.
+const CAPTURE_OPTIONS: u32 = (1 << 11) | (1 << 8);
 
 #[link(name = "SkyLight", kind = "framework")]
 unsafe extern "C" {
@@ -74,6 +78,39 @@ unsafe extern "C" {
     ) -> i32;
     fn SLSTransactionCommit(tx: &CFType, synchronous: i32) -> i32;
     fn SLSMoveWindowsToManagedSpace(cid: ConnectionId, windows: &CFArray, space: u64) -> i32;
+    fn SLSHWCaptureWindowList(
+        cid: ConnectionId,
+        windows: *const u32,
+        count: i32,
+        options: u32,
+    ) -> Option<NonNull<CFArray>>;
+}
+
+/// Whether this process may capture the screen (Screen Recording in System
+/// Settings), which [`capture`] needs.
+pub fn capture_allowed() -> bool {
+    CGPreflightScreenCaptureAccess()
+}
+
+/// A picture of window `wid` (any process's) as its buffer holds it: its own size
+/// at its display's scale, untouched by its transform, with its rounded corners
+/// transparent. About 8 ms for a 300 x 232 pt window (macOS 26.2).
+pub fn capture(cid: ConnectionId, wid: u32) -> Option<CFRetained<CGImage>> {
+    // SAFETY: one valid window id; the result is owned (+1).
+    let images = unsafe { SLSHWCaptureWindowList(cid, &wid, 1, CAPTURE_OPTIONS) }?;
+    // SAFETY: owned (+1); its items are type-checked below.
+    let images = unsafe { CFRetained::from_raw(images) };
+    // SAFETY: as above.
+    let images = unsafe { images.cast_unchecked::<CFType>() };
+    let first = images.get(0)?;
+    first.downcast::<CGImage>().ok()
+}
+
+/// The size in points of a picture taken on a display of scale `scale`.
+pub fn picture_size(image: &CGImage, scale: f64) -> Option<CGSize> {
+    let w = CGImage::width(Some(image)) as f64 / scale;
+    let h = CGImage::height(Some(image)) as f64 / scale;
+    (w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()).then(|| CGSize::new(w, h))
 }
 
 /// The shadow properties of a window without a shadow.
@@ -260,6 +297,21 @@ impl Overlay {
             self.frame = frame;
         }
         ok
+    }
+
+    /// Clears the overlay and draws `image` over all of it.
+    pub fn draw_image(&self, image: &CGImage) {
+        let all = CGRect::new(CGPoint::ZERO, self.frame.size);
+        let c = Some(&*self.context);
+        CGContext::clear_rect(c, all);
+        CGContext::draw_image(c, all, Some(image));
+        CGContext::flush(c);
+        // SAFETY: our own window; NULL flushes all of it. Thawing a window that is not
+        // frozen does nothing.
+        unsafe {
+            SLSFlushWindowContentRegion(self.cid, self.wid, std::ptr::null());
+            SLSWindowThaw(self.cid, self.wid);
+        }
     }
 
     /// Clears the overlay and draws `ring`.

@@ -40,18 +40,26 @@
 // How far (points) a window read back may be from its new origin and count as moved.
 #define MG_MOVE_TOLERANCE 1.0
 // UPDATE: flags (4, only MG_MOVE_VERIFY) + count (4, as MOVE) + count entries of wid (4),
-// ops (4), then the new origin x, y and the visual rectangle x, y, width, height (8
-// each, IEEE 754 bits). All of it goes into one transaction, every move before every
-// transform: a move shifts the window's transform along with it. The reply is as for
+// ops (4), the window to order it above (4), then the new origin x, y and the visual
+// rectangle x, y, width, height (8 each, IEEE 754 bits). All of it goes into one
+// transaction, every move before every transform, and every transform before every
+// order: a move shifts the window's transform along with it. The reply is as for
 // MOVE.
-#define MG_UPDATE_ENTRY 56u
+#define MG_UPDATE_ENTRY 60u
 // Moves the window to the new origin.
 #define MG_UPDATE_MOVE 1u
 // Shows the window at the visual rectangle (its transform), without changing its
 // bounds. The window's size is read in the same request.
 #define MG_UPDATE_SHOW 2u
-// Gives the window back the transform of its own bounds. Alone in its entry.
+// Gives the window back the transform of its own bounds. Not with MOVE or SHOW.
 #define MG_UPDATE_RESET 4u
+// Orders the window right above the window given in the entry (not 0), at its own
+// level: a stand-in of this client over the window it stands in for. Only with SHOW,
+// and only for a window of the client's own process.
+#define MG_UPDATE_ABOVE 8u
+// Orders the window out: a stand-in taken away. Only as RESET | OUT, and only for a
+// window of the client's own process.
+#define MG_UPDATE_OUT 16u
 // Windows one client has shown elsewhere and not reset (a window stays until a
 // reset applies or it is gone); reset when the client goes away.
 #define MG_MAX_SHOWN 256u

@@ -44,6 +44,19 @@ pub enum Show {
     /// Show it at its own bounds again (the transform of its current origin). May not
     /// be combined with a move.
     Reset,
+    /// As [`Show::At`], and order it right above `window` (not 0) at its own level, in
+    /// the same transaction: a stand-in of this client brought over the window it
+    /// stands in for. Refused for a window of another process.
+    Above {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        window: u32,
+    },
+    /// As [`Show::Reset`], and order it out: a stand-in taken away. May not be
+    /// combined with a move. Refused for a window of another process.
+    Away,
 }
 
 /// One window of an [`DockClient::update`].
@@ -236,8 +249,8 @@ impl DockClient {
         self.request(protocol::MOVE, 4 + moves.len() * 4)?;
         self.read_statuses(moves.len(), statuses)
     }
-    /// Moves windows and sets their transforms in one transaction: every move first,
-    /// then every transform, so they appear together. The payload reads the windows'
+    /// Moves windows, sets their transforms and orders them in one transaction: every
+    /// move first, then every transform, then every order, so they appear together. The payload reads the windows'
     /// sizes itself, right before. `verify` reads the moved windows back as for
     /// [`MoveOptions::verify`]. A window to show or reset that is gone reports
     /// [`MoveStatus::NotApplied`].
@@ -258,9 +271,15 @@ impl DockClient {
         }
         if updates
             .iter()
-            .any(|u| u.move_to.is_some() && u.show == Show::Reset)
+            .any(|u| u.move_to.is_some() && matches!(u.show, Show::Reset | Show::Away))
         {
             return Err(Error::Protocol("a reset cannot move the window".into()));
+        }
+        if updates
+            .iter()
+            .any(|u| matches!(u.show, Show::Above { window: 0, .. }))
+        {
+            return Err(Error::Protocol("a window is ordered above window 0".into()));
         }
         let flags = if verify { protocol::MOVE_VERIFY } else { 0 };
         self.body.clear();
@@ -269,15 +288,27 @@ impl DockClient {
             .extend_from_slice(&(updates.len() as u32).to_be_bytes());
         for u in updates {
             let (mx, my) = u.move_to.unwrap_or((0.0, 0.0));
-            let (show, [vx, vy, vw, vh]) = match u.show {
-                Show::Keep => (0, [0.0; 4]),
+            let (show, above, [vx, vy, vw, vh]) = match u.show {
+                Show::Keep => (0, 0, [0.0; 4]),
                 Show::At {
                     x,
                     y,
                     width,
                     height,
-                } => (protocol::UPDATE_SHOW, [x, y, width, height]),
-                Show::Reset => (protocol::UPDATE_RESET, [0.0; 4]),
+                } => (protocol::UPDATE_SHOW, 0, [x, y, width, height]),
+                Show::Reset => (protocol::UPDATE_RESET, 0, [0.0; 4]),
+                Show::Above {
+                    x,
+                    y,
+                    width,
+                    height,
+                    window,
+                } => (
+                    protocol::UPDATE_SHOW | protocol::UPDATE_ABOVE,
+                    window,
+                    [x, y, width, height],
+                ),
+                Show::Away => (protocol::UPDATE_RESET | protocol::UPDATE_OUT, 0, [0.0; 4]),
             };
             let ops = show
                 | if u.move_to.is_some() {
@@ -290,6 +321,7 @@ impl DockClient {
             }
             self.body.extend_from_slice(&u.window.to_be_bytes());
             self.body.extend_from_slice(&ops.to_be_bytes());
+            self.body.extend_from_slice(&above.to_be_bytes());
             for v in [mx, my, vx, vy, vw, vh] {
                 self.body.extend_from_slice(&v.to_bits().to_be_bytes());
             }

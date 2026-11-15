@@ -1,7 +1,8 @@
 //! The core thread: owns the [`World`], applies observations in batches, lists the
 //! windows on the current Spaces and re-reads the windows that changed from
 //! WindowServer. When tiling is on, it then runs commands, lays out and places the
-//! windows ([`Tiler`]), draws their borders ([`crate::border`]), and while windows
+//! windows ([`Tiler`]), draws their borders ([`crate::border`]), covers windows
+//! resized at the end of a drag with stand-ins ([`crate::cover`]), and while windows
 //! move or borders fade, shows a frame of them for every display frame ([`clock`]).
 //! It never calls AX, so no app can stall it.
 
@@ -9,25 +10,26 @@ use crate::{
     border::{self, Borders},
     bridge,
     clock::{Clock, Screen},
+    cover::{self, Covers},
     observe::{
         app::AppHandle,
         runloop::{Mailbox, Timer, Waker},
     },
-    place::{Placed, Placer},
+    place::{Follow, Placed, Placer},
 };
 use meguri_core::{
     Change, Command, Effect, Event, Manage, Observation, Pid, Point, Reads, Rect, ServerNotice,
     ServerWindow, Style, Tiling, WindowId, WindowTags, Workspace, World, workspace::hidden,
 };
 use meguri_sys::{
-    display, input, process,
+    display, input, overlay, process,
     skylight::{
         self, ATTRIBUTE_ON_SCREEN, ConnectionId, MAX_NOTIFICATION_WINDOWS, QUERY_TITLES, Query,
         WindowRecord,
     },
     thread::{Qos, set_current_qos},
 };
-use objc2_core_foundation::{CFRunLoop, CFRunLoopTimer};
+use objc2_core_foundation::{CFRunLoop, CFRunLoopTimer, CGPoint};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -41,6 +43,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// The least time between two layouts that follow a drag: a frame at 144 Hz. Hyprland
+/// paces drags by its fastest display; a mouse reports up to 1000 times a second.
+const DRAG_PACE: Duration = Duration::from_micros(6_944);
 
 /// Delay before retrying a WindowServer call that failed: one frame at 144 Hz,
 /// doubling per consecutive failure up to [`RETRY_MAX`]. Every batch honours it, so
@@ -64,6 +70,8 @@ enum Input {
         command: Command,
         subject: Option<WindowId>,
     },
+    /// A resize drag (Option + the right mouse button).
+    Drag(Drag),
     /// An app thread finished resizing a window to `frame`.
     Resized {
         id: WindowId,
@@ -73,10 +81,22 @@ enum Input {
     Bridge(bridge::Reply),
     /// The border thread answered.
     Border(border::Reply),
+    /// The stand-in thread answered.
+    Cover(cover::Reply),
     /// Stop: put the parked windows back, then exit with `code`.
     Quit {
         code: i32,
     },
+}
+
+/// A resize with the mouse: the window under the press has its sides nearest the
+/// press follow the pointer until the release ([`Tiling::begin_drag`]). Points are
+/// global top-left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Drag {
+    Press(Point),
+    Move(Point),
+    Release(Point),
 }
 
 struct Stamped {
@@ -110,6 +130,15 @@ impl Inbox {
         });
     }
 
+    /// Sends a step of a resize drag. Ignored unless tiling is on.
+    pub fn drag(&self, drag: Drag) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::Drag(drag),
+        });
+    }
+
     /// Reports, from the app observer with the given generation, that a resize asked
     /// for with [`AppHandle::resize`] was carried out (or failed).
     pub fn resized(&self, pid: Pid, generation: u64, id: WindowId, frame: Rect) {
@@ -135,6 +164,15 @@ impl Inbox {
             at: Instant::now(),
             source: Source::Platform,
             input: Input::Border(reply),
+        });
+    }
+
+    /// An answer of the stand-in thread.
+    pub fn cover(&self, reply: cover::Reply) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::Cover(reply),
         });
     }
 
@@ -220,6 +258,10 @@ pub enum Action {
     Workspace(Workspace),
     /// Stopping: the parked windows put back where their workspace has them.
     Unparked(usize),
+    /// A resize drag began on this window, or found none to resize under the press.
+    DragBegan(Option<WindowId>),
+    /// The resize drag of this window ended.
+    DragEnded(WindowId),
     /// Focusing a window (after a focus command) failed.
     FocusFailed {
         id: WindowId,
@@ -251,6 +293,12 @@ pub struct Tiler {
     pub keys_active: Arc<AtomicBool>,
     /// Commands that came before the initial sync; they run right after it.
     early: Vec<(Command, Option<WindowId>)>,
+    /// Where the pointer of the drag in progress went, until it is laid out.
+    drag_to: Option<Point>,
+    /// When a drag was last laid out.
+    dragged_at: Option<Instant>,
+    /// A drag's step was laid out in this batch: its frame goes out with it.
+    show_drag: bool,
     /// Stopping: where the parked windows go, and the exit code.
     stopping: Option<(Vec<meguri_core::Target>, i32)>,
     /// The screen whose display link the frame clock becomes, when windows animate.
@@ -274,22 +322,46 @@ impl Tiler {
             placer,
             keys_active,
             early: Vec::new(),
+            drag_to: None,
+            dragged_at: None,
+            show_drag: false,
             stopping: None,
             screen,
             border,
         }
     }
 
+    /// When the drag's last pointer position may be laid out: [`DRAG_PACE`] after
+    /// the one before, or `now` if there was none.
+    fn drag_wake(&self, now: Instant) -> Option<Instant> {
+        self.drag_to?;
+        Some(self.dragged_at.map_or(now, |at| at + DRAG_PACE))
+    }
+
+    /// Lays out the drag's last pointer position, if one is waiting and it is time
+    /// (or `now` regardless, for the release). Returns whether the layout changed.
+    fn follow_drag(&mut self, world: &World, now: Instant, regardless: bool) -> bool {
+        let Some(at) = self.drag_to else {
+            return false;
+        };
+        if !regardless && self.drag_wake(now).is_some_and(|wake| now < wake) {
+            return false;
+        }
+        self.drag_to = None;
+        self.dragged_at = Some(now);
+        self.tiling.drag_to(world, at) == Effect::Relayout
+    }
+
     /// Pids of the running apps in scope: the only ones whose windows are placed.
-    /// With borders, this process too: the bridge shows the borders along with
-    /// their windows.
-    fn pids(&self, world: &World, borders: bool) -> Vec<i32> {
+    /// With `own` (borders or stand-ins), this process too: the bridge shows those
+    /// along with their windows.
+    fn pids(&self, world: &World, own: bool) -> Vec<i32> {
         let mut pids: Vec<i32> = world
             .apps()
             .filter(|a| self.tiling.scope().contains(&a.info))
             .map(|a| a.info.pid.0)
             .collect();
-        if borders {
+        if own {
             pids.push(std::process::id() as i32);
         }
         pids.sort_unstable();
@@ -360,6 +432,7 @@ struct Core {
     spaces_warned: bool,
     tiler: Option<Tiler>,
     borders: Option<Borders>,
+    covers: Option<Covers>,
     /// Runs while windows animate or borders fade.
     clock: Option<Clock>,
     output: Box<dyn Output>,
@@ -403,6 +476,7 @@ fn run(
         spaces_warned: false,
         tiler,
         borders: None,
+        covers: None,
         clock: None,
         output,
     }));
@@ -439,6 +513,21 @@ fn run(
                         );
                         tiler.placer.stop_animating();
                     }
+                }
+            }
+            if tiler.placer.animates() {
+                if overlay::capture_allowed() {
+                    match Covers::spawn(cid, inbox.clone()) {
+                        Ok(covers) => {
+                            tiler.placer.enable_covers();
+                            (*core).covers = Some(covers);
+                        }
+                        Err(e) => eprintln!("meguriwm: no stand-ins: {e}"),
+                    }
+                } else {
+                    eprintln!(
+                        "meguriwm: no Screen Recording access; a window resized with the mouse may show at the wrong size for a frame when let go"
+                    );
                 }
             }
             if let Some(style) = tiler.border {
@@ -483,6 +572,7 @@ impl Core {
         let mut stale = 0;
         let mut changes = Vec::new();
         let mut commands = Vec::new();
+        let mut drags = Vec::new();
         let mut actions = Vec::new();
         let mut restack = Vec::new();
         let mut quit = None;
@@ -509,6 +599,7 @@ impl Core {
                     changes.extend(self.world.apply(event));
                 }
                 Input::Command { command, subject } => commands.push((command, subject)),
+                Input::Drag(drag) => drags.push(drag),
                 Input::Resized { id, frame } => {
                     if let Some(tiler) = &mut self.tiler {
                         tiler.placer.resized(id, frame, Instant::now());
@@ -531,6 +622,21 @@ impl Core {
                 Input::Border(reply) => {
                     if let Some(borders) = &mut self.borders {
                         borders.answer(reply);
+                    }
+                }
+                Input::Cover(reply) => {
+                    if let Some(tiler) = self.tiler.as_mut() {
+                        match reply {
+                            cover::Reply::Made { id, ask, stand_in } => {
+                                tiler.placer.cover_made(id, ask, stand_in);
+                            }
+                            cover::Reply::Failed { id, ask } => {
+                                if let Some(covers) = &mut self.covers {
+                                    covers.failed();
+                                }
+                                tiler.placer.cover_failed(id, ask);
+                            }
+                        }
                     }
                 }
                 Input::Quit { code } => {
@@ -570,11 +676,18 @@ impl Core {
             let second = self.read_server(again, begin, &mut changes);
             query = query.map(|q| q.and(second)).or(second);
         }
-        let layout = self.tile(&changes, commands, &mut actions);
+        let layout = self.tile(&changes, commands, &drags, &mut actions);
         let now = Instant::now();
-        if self.tiler.as_ref().is_some_and(|t| t.placer.frame_due(now)) {
+        if let Some(tiler) = self.tiler.as_mut()
+            && (std::mem::take(&mut tiler.show_drag)
+                || tiler.placer.frame_due(now)
+                || tiler
+                    .placer
+                    .held_resized(|id| self.world.window(id).map(|w| w.frame)))
+        {
             self.show_frame(now);
         }
+        self.flush_covers(now);
         self.update_borders(&restack, now);
         self.sync_clock();
         if let Some(tiler) = &self.tiler {
@@ -634,15 +747,18 @@ impl Core {
         crate::run::exit(code)
     }
 
-    /// Runs the commands, then lays out and places windows when something could have
-    /// changed the layout or a placement is due. Waits for the initial sync, so the
-    /// first layout sees every window; commands from before it wait too.
+    /// Runs the commands and drags, then lays out and places windows when something
+    /// could have changed the layout or a placement is due. Waits for the initial
+    /// sync, so the first layout sees every window; commands from before it wait
+    /// too (drags from before it are dropped).
     fn tile(
         &mut self,
         changes: &[Change],
         mut commands: Vec<(Command, Option<WindowId>)>,
+        drags: &[Drag],
         actions: &mut Vec<Action>,
     ) -> Option<Duration> {
+        let cid = self.cid;
         let tiler = self.tiler.as_mut()?;
         if !self.world.is_synced() {
             tiler.early.append(&mut commands);
@@ -661,10 +777,17 @@ impl Core {
                     | Change::WindowSkipped { .. }
             )
         });
-        if commands.is_empty() && !relayout && !due {
+        // Pointer moves alone wait for the drag's pace: a mouse reports up to 1000
+        // times a second, and the layout follows at most once a display frame.
+        let moves = commands.is_empty() && drags.iter().all(|d| matches!(d, Drag::Move(_)));
+        if moves && let Some(&Drag::Move(at)) = drags.last() {
+            tiler.drag_to = Some(at);
+        }
+        let drag_due = tiler.drag_wake(begin).is_some_and(|at| at <= begin);
+        if moves && !relayout && !due && !drag_due {
             return None;
         }
-        if !commands.is_empty() {
+        if !commands.is_empty() || !drags.is_empty() {
             // Commands act on the layout the user sees, so bring it up to date first.
             tiler.tiling.update(&self.world);
             relayout = false;
@@ -704,7 +827,48 @@ impl Core {
                 actions.push(Action::FocusFailed { id, reason });
             }
         }
-        let pids = tiler.pids(&self.world, self.borders.is_some());
+        let mut released = false;
+        for &drag in drags {
+            if stale {
+                tiler.tiling.update(&self.world);
+                stale = false;
+            }
+            match drag {
+                Drag::Press(at) => {
+                    if let Some(id) = tiler.tiling.end_drag() {
+                        actions.push(Action::DragEnded(id));
+                    }
+                    tiler.drag_to = None;
+                    tiler.dragged_at = None;
+                    let own = std::process::id() as i32;
+                    let began = skylight::window_at(cid, CGPoint::new(at.x, at.y), own)
+                        .map(WindowId)
+                        .filter(|&id| tiler.tiling.begin_drag(&self.world, id, at));
+                    actions.push(Action::DragBegan(began));
+                }
+                Drag::Move(at) => tiler.drag_to = Some(at),
+                Drag::Release(at) => {
+                    if tiler.tiling.dragging().is_some() {
+                        tiler.drag_to = Some(at);
+                        if tiler.follow_drag(&self.world, Instant::now(), true) {
+                            relayout = true;
+                            stale = true;
+                        }
+                    }
+                    tiler.drag_to = None;
+                    tiler.dragged_at = None;
+                    if let Some(id) = tiler.tiling.end_drag() {
+                        actions.push(Action::DragEnded(id));
+                        released = true;
+                    }
+                }
+            }
+        }
+        if tiler.follow_drag(&self.world, Instant::now(), false) {
+            relayout = true;
+        }
+        // The bridge shows the borders and stand-ins too.
+        let pids = tiler.pids(&self.world, self.borders.is_some() || self.covers.is_some());
         if relayout {
             tiler.tiling.update(&self.world);
         }
@@ -715,6 +879,14 @@ impl Core {
                 .into_iter()
                 .map(Action::Workspace),
         );
+        // A drag is only shown until it ends; then the windows go there at once.
+        let follow = if tiler.tiling.dragging().is_some() {
+            Follow::Drag
+        } else if released {
+            Follow::Release
+        } else {
+            Follow::No
+        };
         let targets = tiler.tiling.targets();
         let mut placed = Vec::new();
         tiler.placer.apply(
@@ -723,10 +895,21 @@ impl Core {
             &pids,
             &self.apps,
             Instant::now(),
+            follow,
             &mut placed,
         );
         actions.extend(placed.into_iter().map(Action::Placed));
+        // Show a drag's step now rather than at the next display frame.
+        tiler.show_drag = follow == Follow::Drag;
         Some(begin.elapsed())
+    }
+
+    /// When a waiting drag position is due, once the world is synced.
+    fn drag_wake(&self, now: Instant) -> Option<Instant> {
+        self.tiler
+            .as_ref()
+            .filter(|_| self.world.is_synced())
+            .and_then(|t| t.drag_wake(now))
     }
 
     fn placement_due(&self, now: Instant) -> bool {
@@ -739,6 +922,7 @@ impl Core {
             || self.world.has_pending_reads()
             || self.subscription.failed
             || self.placement_due(now)
+            || self.drag_wake(now).is_some_and(|at| at <= now)
             || self.tiler.as_ref().is_some_and(|t| t.placer.frame_due(now))
             || self
                 .borders
@@ -751,6 +935,7 @@ impl Core {
     /// display shows the frame.
     fn frame(&mut self, at: Instant) {
         self.show_frame(at);
+        self.flush_covers(Instant::now());
         if let Some(borders) = &mut self.borders {
             borders.tick(at);
         }
@@ -768,6 +953,23 @@ impl Core {
         match &mut self.borders {
             Some(borders) => tiler.placer.frame(at, press, frame, borders),
             None => tiler.placer.frame(at, press, frame, &mut ()),
+        }
+    }
+
+    /// Hands the stand-in thread what the placer asked of it, and the apps the
+    /// resizes that no longer wait for a stand-in.
+    fn flush_covers(&mut self, now: Instant) {
+        let Some(tiler) = &mut self.tiler else {
+            return;
+        };
+        tiler.placer.resize_unblocked(&self.apps, now);
+        let ops = tiler.placer.take_cover_ops();
+        if let Some(covers) = &mut self.covers
+            && !covers.send(ops)
+        {
+            self.covers = None;
+            tiler.placer.disable_covers();
+            tiler.placer.resize_unblocked(&self.apps, now);
         }
     }
 
@@ -821,6 +1023,9 @@ impl Core {
             .as_ref()
             .filter(|_| self.world.is_synced())
             .and_then(|t| t.placer.next_wake(now))
+            .into_iter()
+            .chain(self.drag_wake(now))
+            .min()
             .map(|at| at.saturating_duration_since(now));
         let frames = self
             .tiler

@@ -423,7 +423,7 @@ impl Companions for Borders {
 
 /// The scale of the display that holds the centre of `frame` (the first display's
 /// if none does).
-fn scale_at(world: &World, frame: Rect) -> f64 {
+pub(crate) fn scale_at(world: &World, frame: Rect) -> f64 {
     let displays = world.displays();
     displays
         .iter()

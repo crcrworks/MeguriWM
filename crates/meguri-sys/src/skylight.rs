@@ -3,7 +3,7 @@
 //! (`CGWindowListCopyWindowInfo`): see `docs/research/probes`.
 
 use objc2_core_foundation::{
-    CFArray, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGRect,
+    CFArray, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGPoint, CGRect,
 };
 use std::{ffi::c_void, ptr::NonNull};
 
@@ -105,6 +105,19 @@ unsafe extern "C" {
         selector: i32,
         windows: &CFArray,
     ) -> Option<NonNull<CFArray>>;
+    /// The window at `point`: the topmost with `direction` 1 and `below` 0, else
+    /// the next one under window `below` with `direction` -1 (yabai, rift).
+    fn SLSFindWindowAndOwner(
+        cid: ConnectionId,
+        below: i32,
+        direction: i32,
+        zero: i32,
+        point: *mut CGPoint,
+        window_point: *mut CGPoint,
+        wid: *mut u32,
+        owner: *mut ConnectionId,
+    ) -> i32;
+    fn SLSConnectionGetPID(cid: ConnectionId, pid: *mut i32) -> i32;
 }
 
 unsafe extern "C" {
@@ -298,6 +311,40 @@ pub fn list_windows(cid: ConnectionId, spaces: &[u64]) -> Option<Vec<u32>> {
             .filter_map(|id| u32::try_from(id).ok())
             .collect(),
     )
+}
+
+/// The topmost window at `point` (global top-left points) that process `skip` does
+/// not own. WindowServer finds windows that take no events too, such as the
+/// borders this process draws; they are passed over. At most 8 are.
+pub fn window_at(cid: ConnectionId, point: CGPoint, skip: i32) -> Option<u32> {
+    let (mut below, mut direction) = (0u32, 1);
+    for _ in 0..8 {
+        let (mut at, mut inside) = (point, CGPoint::new(0.0, 0.0));
+        let (mut wid, mut owner) = (0u32, 0);
+        // SAFETY: valid in and out pointers.
+        let err = unsafe {
+            SLSFindWindowAndOwner(
+                cid,
+                below as i32,
+                direction,
+                0,
+                &mut at,
+                &mut inside,
+                &mut wid,
+                &mut owner,
+            )
+        };
+        if err != 0 || wid == 0 {
+            return None;
+        }
+        let mut pid = 0;
+        // SAFETY: valid out-pointer.
+        if unsafe { SLSConnectionGetPID(owner, &mut pid) } != 0 || pid != skip {
+            return Some(wid);
+        }
+        (below, direction) = (wid, -1);
+    }
+    None
 }
 
 /// Whether WindowServer gives this process the titles of other apps' windows: it

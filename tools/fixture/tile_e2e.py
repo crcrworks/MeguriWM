@@ -5,8 +5,10 @@ Runs `meguriwm run --manage dev.meguri.fixture` confined to a rectangle in the
 bottom-right corner of the primary display (--area), then the fixture's `tile`
 script, and after each step compares the frames AppKit reports for the fixture's
 windows (SIGUSR1) with the dwindle layout expected in that rectangle. Then it drives
-swap and float through the command input. Windows animate (their look moves through
-their WindowServer transform); once each step's animations end, every fixture
+swap, float, resize and resize drags (as Option + the right mouse button sends them)
+through the command input. Windows animate (their look moves through their
+WindowServer transform); while dragged, only their look follows the pointer, and the
+release takes them there at once. Once each step's animations end, every fixture
 window must be shown at its own frame again, which this reads with
 SLSGetWindowTransform. --no-animations runs without them. Only the fixture's windows
 move, which it checks on its own: the frames of every other window (read through
@@ -38,6 +40,7 @@ Build first: cargo build && tools/fixture/build.sh
 
 import argparse
 import ctypes
+import math
 import os
 import re
 import signal
@@ -55,6 +58,8 @@ BUNDLE = "dev.meguri.fixture"
 # of meguri_core::Style::default().
 AREA_W, AREA_H, MARGIN = 700, 500, 20
 OUTER, INNER = 8, 8
+# Points a `resize` command grows a window by.
+RESIZE = 50
 BORDER = 1
 # How far an app may lift a parked window to keep its title bar on the screen (above
 # the Dock, when it is at the bottom, also by its height).
@@ -228,6 +233,15 @@ def look(wid):
     return (-tx / a, -ty / d, b[2] / a, b[3] / d), (b[2], b[3])
 
 
+def at_point_in(rect, frame):
+    """Whether `rect` is a point at the centre of `frame`, where meguriwm hides a window
+    under its stand-in."""
+    x, y, w, h = rect
+    fx, fy, fw, fh = frame
+    return (w <= 1.5 and h <= 1.5 and abs(x + w / 2 - fx - fw / 2) <= 1
+            and abs(y + h / 2 - fy - fh / 2) <= 1)
+
+
 def natural(t, frame):
     """Whether `t` shows a window at its own `frame`: a translation by its origin."""
     if t is None or frame is None:
@@ -326,14 +340,26 @@ def park(screen, visible, frame, others):
     return best
 
 
-def split(rect):
-    """Two halves along the longer side, with the inner gap (Dwindle::layout)."""
+def rounded(v):
+    """Rounded half away from zero, as Rust's f64::round (for v >= 0)."""
+    return math.floor(v + 0.5)
+
+
+def split(rect, shift=0):
+    """Two halves along the longer side, with the inner gap (Dwindle::layout); the
+    first one `shift` points longer (its divider moved by a resize)."""
     x, y, w, h = rect
     if w >= h:
-        first = round((w - INNER) * 0.5)
+        first = rounded((w - INNER) * 0.5 + shift)
         return (x, y, first, h), (x + first + INNER, y, w - first - INNER, h)
-    first = round((h - INNER) * 0.5)
+    first = rounded((h - INNER) * 0.5 + shift)
     return (x, y, w, first), (x, y + first + INNER, w, h - first - INNER)
+
+
+def grown(rect, by):
+    """A floating window resized by `by` about its centre, with room around it."""
+    x, y, w, h = rect
+    return (rounded(x - by / 2), rounded(y - by / 2), w + by, h + by)
 
 
 class Fixture:
@@ -400,10 +426,13 @@ def main():
     inset = (area[0] + OUTER, area[1] + OUTER, area[2] - 2 * OUTER, area[3] - 2 * OUTER)
     left, right = split(inset)
     top_right, bottom_right = split(right)
+    # The second window grown by a resize: the divider moves towards the first.
+    narrow_left, wide_right = split(inset, -RESIZE)
     # What the tiles get: their share less the border.
     border = 0 if args.no_borders else BORDER
-    inset, left, right, top_right, bottom_right = (
-        shrink(r, border) for r in (inset, left, right, top_right, bottom_right))
+    inset, left, right, top_right, bottom_right, narrow_left, wide_right = (
+        shrink(r, border)
+        for r in (inset, left, right, top_right, bottom_right, narrow_left, wide_right))
 
     wm = subprocess.Popen(
         [MEGURIWM, "run", "--manage", BUNDLE, "--area", ",".join(map(str, area)),
@@ -417,6 +446,10 @@ def main():
     )
     out, err = Lines(wm.stdout), Lines(wm.stderr)
     checks = []
+    # Whether windows resized at the end of a drag get stand-ins: meguriwm says so
+    # when it cannot (no Screen Recording access, or no thread for them), as it
+    # starts.
+    stand_ins = False
 
     def check(name, ok, detail=""):
         checks.append((name, bool(ok), detail))
@@ -433,6 +466,10 @@ def main():
     # Per step and moving window: samples of its border while it was shown elsewhere,
     # by what they found (see `follow`).
     following = {}
+    # Per step that ends a drag: samples of a window just resized by its app and
+    # still shown at the old scale, and of a window hidden under its stand-in (see
+    # `layout`).
+    rescaled, covered = {}, {}
     mine = []
 
     def follow(name, n):
@@ -503,18 +540,52 @@ def main():
             time.sleep(0.02)
         check(f"{name}: borders", not problems, "; ".join(problems))
 
-    def layout(name, expected, moves=True):
+    def stand_in_over(wid, point, frame):
+        """Whether a window of meguriwm is shown at `frame` right above `wid`, which is
+        shown at `point`. A sample where `wid` was shown again meanwhile counts."""
+        order = on_screen()
+        if look(wid) is None or look(wid)[0] != point:
+            return True
+        i = order.index(wid) if wid in order else 0
+        above = order[i - 1] if i > 0 else None
+        seen = above and owner(above) == wm.pid and look(above)
+        return bool(seen and same(seen[0], frame))
+
+    def layout(name, expected, moves=True, held=False):
         """After SETTLE_S, every named window is at its expected frame (None: any,
         checked by the caller). Within LOOK_S more, each is shown at its own frame:
         the animations ended.
         Meanwhile notes whether a window was seen away from its bounds (moving).
-        `moves`: whether the step moves a tile (else nothing may be seen moving)."""
+        `moves`: whether the step moves a tile (else nothing may be seen moving).
+        `held`: the step ends a drag, whose windows may be shown away from their
+        bounds, but only at their expected frames (they go there without moving), or
+        at a point under a stand-in of meguriwm shown there right above them, while
+        their apps resize them (`covered`). Without stand-ins (no Screen Recording
+        access), a sample right after the app resized a window to its target, before
+        meguriwm showed it at its own frame, scales the new size as the old one; those
+        are counted apart (`rescaled`)."""
         if moves:
             moving.append(name)
         end = time.monotonic() + SETTLE_S
         sample = not args.no_borders and not args.no_animations
+        astray = []
         while time.monotonic() < end:
-            if sample:
+            if held:
+                for n in expected:
+                    seen = look(fx.wid[n]) if shown_elsewhere(fx.wid[n]) else None
+                    if seen and at_point_in(seen[0], expected[n]):
+                        if not stand_in_over(fx.wid[n], seen[0], expected[n]):
+                            astray.append(f"{n} hidden without a stand-in over it")
+                        covered[name] = covered.get(name, 0) + 1
+                        continue
+                    if seen and not same(seen[0], expected[n]):
+                        if same(seen[1], expected[n][2:]):
+                            rescaled[name] = rescaled.get(name, 0) + 1
+                        else:
+                            astray.append(f"{n} at {tuple(round(v) for v in seen[0])}")
+                    if seen and sample:
+                        follow(name, n)
+            elif sample:
                 seen = [follow(name, n) for n in expected]
                 if any(seen) and name not in away:
                     away.append(name)
@@ -530,6 +601,12 @@ def main():
             if want is not None and not same(got.get(n), want)
         ]
         check(name, not bad, "; ".join(bad))
+        if held:
+            check(f"{name}: shown only at their targets on the way", not astray,
+                  "; ".join(astray[:5]))
+            if stand_ins:
+                check(f"{name}: never at the old scale once resized", not rescaled.get(name),
+                      f"{rescaled.get(name)} samples")
         deadline = time.monotonic() + LOOK_S
         while True:
             off = [n for n in expected if not natural(transform(fx.wid[n]), got.get(n))]
@@ -554,6 +631,7 @@ def main():
     try:
         if not out.wait_for(r"^synced after", 15):
             sys.exit("run did not sync within 15 s: " + " | ".join(err.lines))
+        stand_ins = not args.no_animations and not err.wait_for(r"no Screen Recording|no stand-ins", 0.3)
         fx = Fixture(args.step_ms)
         step_timeout = args.step_ms / 1000 + 3
 
@@ -586,6 +664,9 @@ def main():
         layout("swap left exchanges the two", {"B": left, "A": right})
         command(f"float {fx.wid['A']}")
         layout("floating a tile gives its space away", {"B": inset, "A": right})
+        command(f"resize {RESIZE} {fx.wid['A']}")
+        layout("resizing a floating window grows it about its centre",
+               {"B": inset, "A": grown(right, RESIZE)})
         command(f"float {fx.wid['A']}")
         layout("tiling it again splits the remaining one", {"B": left, "A": right})
         mark = len(out.lines)
@@ -604,6 +685,95 @@ def main():
             m = out.wait_for(r"^\s+anim motions=\d+ retargets=(\d+) .*", 2, mark)
             check("swapping back half way turns the motions around",
                   m and int(m[1]) >= 2 and not m[0].endswith(" cut"), m[0].strip() if m else "no anim")
+        # A is on the right: growing it moves the divider left, shrinking moves it back.
+        command(f"resize {RESIZE} {fx.wid['A']}")
+        layout("growing a tile moves the divider next to it", {"B": narrow_left, "A": wide_right})
+        command(f"resize -{RESIZE} {fx.wid['A']}")
+        layout("shrinking it moves the divider back", {"B": left, "A": right})
+        mark = len(out.lines)
+        command(f"resize {RESIZE} {fx.wid['F']}")
+        layout("resizing a fixed-size window changes nothing", {"B": left, "A": right},
+               moves=False)
+        check("resizing a fixed-size window reports none",
+              out.wait_for(rf"command resize\+{RESIZE} {fx.wid['F']} -> none$", 1, mark))
+
+        # Option + right drags, sent as the mouse tap sends them: the press picks the
+        # window WindowServer finds under it and the sides nearest the press, which
+        # follow the pointer at once (nothing animates). With animations, only the
+        # windows' look follows it, and the release takes them there.
+        def drag(name, n, corner, by, expected):
+            """Drags fixture window `n` from a point in its `corner` quadrant
+            ((-1 or 1, -1 or 1): left or right, top or bottom) by `by` points, in
+            three moves (none for (0, 0), a click). The point keeps clear of F."""
+            frames = fx.frames()
+            x, y, w, h = frames[n]
+            f = frames.get("F")
+            for fraction in (0.25, 0.1, 0.4):
+                px = x + w * (0.5 + corner[0] * (0.5 - fraction))
+                py = y + h * (0.5 + corner[1] * (0.5 - fraction))
+                if not f or not (f[0] - 2 <= px <= f[0] + f[2] + 2
+                                 and f[1] - 2 <= py <= f[1] + f[3] + 2):
+                    break
+            before = {m: bounds(fx.wid[m]) for m in expected}
+            mark = len(out.lines)
+            command(f"drag press {px} {py}")
+            if by != (0, 0):
+                for i in (1, 2, 3):
+                    command(f"drag move {px + by[0] * i / 3} {py + by[1] * i / 3}")
+                    time.sleep(0.03)
+                time.sleep(0.2)
+                during = {m: bounds(fx.wid[m]) for m in expected}
+                if args.no_animations:
+                    # Without transforms, the windows follow the drag themselves, as
+                    # fast as their app resizes them.
+                    deadline = time.monotonic() + 1.5
+                    while (not all(same(during[m], expected[m]) for m in expected)
+                           and time.monotonic() < deadline):
+                        time.sleep(0.02)
+                        during = {m: bounds(fx.wid[m]) for m in expected}
+                    check(f"{name}: the windows follow the pointer",
+                          all(same(during[m], expected[m]) for m in expected),
+                          f"{during} != {expected}")
+                else:
+                    # Only their look follows it: nothing is placed, no frame changes,
+                    # and each is shown at its target (with its border around it).
+                    looks = {m: look(fx.wid[m]) for m in expected}
+                    check(f"{name}: the windows keep their frames while dragged",
+                          all(same(during[m], before[m]) for m in expected)
+                          and not any(re.match(r"^\s+place ", l) for l in out.lines[mark:]),
+                          f"{during} != {before}")
+                    check(f"{name}: and are shown at their targets",
+                          all(looks[m] and same(looks[m][0], expected[m]) for m in expected),
+                          "; ".join(f"{m} at {looks[m] and looks[m][0]}" for m in expected))
+                    if not args.no_borders:
+                        for _ in range(5):
+                            for m in expected:
+                                follow(name, m)
+                            time.sleep(0.01)
+            command(f"drag release {px + by[0]} {py + by[1]}")
+            layout(name, expected, moves=False, held=True)
+            wid = fx.wid[n]
+            began = out.wait_for(r"^\s+drag begin (\S+)$", 1, mark)
+            ended = out.wait_for(r"^\s+drag end (\S+)$", 1, mark)
+            order = on_screen()
+            order = order[:order.index(wid)] if wid in order else order
+            front = [o for o in order if owner(o) != wm.pid and (b := bounds(o))
+                     and b[0] <= px < b[0] + b[2] and b[1] <= py < b[1] + b[3]]
+            check(f"{name}: the drag is {n}'s", began and ended and began[1] == ended[1] == str(wid),
+                  f"began {began and began[1]}, ended {ended and ended[1]}, {len(front)} other "
+                  f"windows in front of {n} at {px:.0f},{py:.0f}; if you moved one, run again")
+            if by == (0, 0):
+                check(f"{name}: places nothing",
+                      not any(re.match(r"^\s+place ", l) for l in out.lines[mark:]))
+
+        # A is on the right: from its top-left, the divider follows the pointer (the
+        # area's top has no split, so up and down change nothing).
+        drag("dragging a tile moves the divider nearest the press", "A", (-1, -1),
+             (-RESIZE, -30), {"B": narrow_left, "A": wide_right})
+        drag("dragging the other tile moves it back", "B", (1, 1), (RESIZE, 20),
+             {"B": left, "A": right})
+        drag("pressing without moving changes nothing", "A", (-1, -1), (0, 0),
+             {"B": left, "A": right})
         check("floating window kept its frame through the commands",
               same(fx.frames().get("F"), f_frame), f"{fx.frames().get('F')} != {f_frame}")
 
@@ -835,6 +1005,12 @@ def main():
         print(summary("animation run (first motion to last reset)", [float(a[5]) for a in anims]))
         print(summary("slowest frame round trip per run", [float(a[4]) for a in anims]))
         print(f"steps where a window was seen on its way: {len(away)} of {len(moving)} moving")
+    if covered:
+        print("samples hidden under a stand-in: "
+              + ", ".join(f"{k} {v}" for k, v in covered.items()))
+    if rescaled:
+        print("samples at the old scale right after the app resized: "
+              + ", ".join(f"{k} {v}" for k, v in rescaled.items()))
     if following:
         totals = {}
         for c in following.values():

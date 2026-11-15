@@ -345,6 +345,9 @@ fn action_line(out: &mut String, action: &Action) {
         ),
         Action::Workspace(ws) => write!(out, "workspace {} space={}", ws.number, ws.space.0),
         Action::FocusFailed { id, reason } => write!(out, "focus! {id}: {reason}"),
+        Action::DragBegan(Some(id)) => write!(out, "drag begin {id}"),
+        Action::DragBegan(None) => write!(out, "drag begin none"),
+        Action::DragEnded(id) => write!(out, "drag end {id}"),
         Action::Unparked(n) => write!(out, "stop unpark={n}"),
         Action::Placed(Placed::Sent {
             id,
@@ -396,6 +399,7 @@ pub fn command_label(command: Command) -> String {
         Command::ToggleFloat => "toggle-float".to_owned(),
         Command::Workspace(n) => format!("workspace-{n}"),
         Command::MoveToWorkspace(n) => format!("movetoworkspace-{n}"),
+        Command::Resize(points) => format!("resize{points:+}"),
     }
 }
 

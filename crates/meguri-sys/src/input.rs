@@ -1,8 +1,9 @@
-//! A session event tap for key presses. The callback runs on the run loop of the
-//! thread that installed the tap; it decides at once whether to swallow the event, so
-//! it must not block (no AX, no IPC).
+//! Session event taps for key presses and for drags with the right mouse button.
+//! Their callbacks run on the run loop of the thread that installed them; they decide
+//! at once whether to swallow the event, so they must not block (no AX, no IPC, no
+//! WindowServer calls: WindowServer waits for the tap).
 
-use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopCommonModes};
+use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, CGPoint, kCFRunLoopCommonModes};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
@@ -137,6 +138,215 @@ unsafe extern "C-unwind" fn on_event(
     }
 }
 
+/// A drag with the right mouse button, pressed with the bound modifiers. Points are
+/// global top-left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RightDrag {
+    Press(CGPoint),
+    /// The pointer moved with the button held.
+    Move(CGPoint),
+    /// The button came up. `clicked`: the pointer never went [`DRAG_SLOP`] from the
+    /// press, so the press and the release were handed on to the app after all (a
+    /// click, as for a context menu). A release that went missing (the tap was off
+    /// for a moment) is reported at the last point reported, unclicked, once the tap
+    /// sees the button up or another press.
+    Release {
+        at: CGPoint,
+        clicked: bool,
+    },
+}
+
+pub type DragHandler = Box<dyn FnMut(RightDrag) + Send>;
+
+/// How far (points) the pointer must go from a press before it drags: a click that
+/// shakes a little is still a click.
+pub const DRAG_SLOP: f64 = 3.0;
+
+struct DragState {
+    handler: DragHandler,
+    modifiers: Modifiers,
+    port: Option<CFRetained<CFMachPort>>,
+    /// A press of ours is down.
+    held: bool,
+    /// Where it was, and the last point reported since.
+    pressed_at: CGPoint,
+    last: CGPoint,
+    /// The press, held back until the button comes up.
+    press: Option<CFRetained<CGEvent>>,
+    /// The pointer went [`DRAG_SLOP`] from the press.
+    moved: bool,
+}
+
+/// Installs a tap for presses of the right mouse button with exactly `modifiers`
+/// held, on the current thread's run loop, for the rest of the process. Such a
+/// press, and the drag that follows until the button comes up, are swallowed and
+/// handed to `handler`, whatever window is under the pointer (the tap cannot ask
+/// WindowServer). A press released within [`DRAG_SLOP`] is handed on to the app
+/// then, press and release together, as yabai does, so a click still works. Fails
+/// without Accessibility (or Input Monitoring) access.
+pub fn install_right_drag_tap(modifiers: Modifiers, handler: DragHandler) -> Result<(), String> {
+    let state = Box::into_raw(Box::new(DragState {
+        handler,
+        modifiers,
+        port: None,
+        held: false,
+        pressed_at: CGPoint::ZERO,
+        last: CGPoint::ZERO,
+        press: None,
+        moved: false,
+    }));
+    let mask = [
+        CGEventType::RightMouseDown,
+        CGEventType::RightMouseDragged,
+        CGEventType::RightMouseUp,
+    ]
+    .iter()
+    .fold(0u64, |m, t| m | 1 << t.0);
+    // SAFETY: `state` is leaked, so it outlives the tap; the callback is below.
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            mask,
+            Some(on_mouse),
+            state.cast(),
+        )
+    };
+    let Some(port) = port else {
+        // SAFETY: the tap was not created, so nothing else holds `state`.
+        drop(unsafe { Box::from_raw(state) });
+        return Err("CGEventTapCreate failed (Accessibility access missing?)".into());
+    };
+    let source = CFMachPort::new_run_loop_source(None, Some(&port), 0)
+        .ok_or("CFMachPortCreateRunLoopSource failed")?;
+    let run_loop = CFRunLoop::current().ok_or("no run loop")?;
+    // SAFETY: live run loop and source; the mode is a CF constant.
+    unsafe { run_loop.add_source(Some(&source), kCFRunLoopCommonModes) };
+    CGEvent::tap_enable(&port, true);
+    // SAFETY: callbacks only run on this thread's run loop, which is not running yet.
+    unsafe { (*state).port = Some(port) };
+    Ok(())
+}
+
+/// What the right-drag tap does with an event.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Pass,
+    Swallow,
+    /// Swallow it, and hand on the held-back press and then this event.
+    GiveBack,
+}
+
+impl DragState {
+    /// Decides on an event of `kind` at `at`; `flags` are its modifier flags.
+    fn decide(&mut self, kind: CGEventType, at: CGPoint, flags: u64) -> Verdict {
+        let held = self.held;
+        match kind {
+            CGEventType::RightMouseDown if Modifiers::from_flags(flags) == self.modifiers => {
+                if held {
+                    self.lost();
+                }
+                self.held = true;
+                self.moved = false;
+                self.pressed_at = at;
+                self.last = at;
+                (self.handler)(RightDrag::Press(at));
+                Verdict::Swallow
+            }
+            // The app's press: ours lost its release.
+            CGEventType::RightMouseDown if held => {
+                self.lost();
+                Verdict::Pass
+            }
+            CGEventType::RightMouseDragged if held => {
+                let (dx, dy) = (at.x - self.pressed_at.x, at.y - self.pressed_at.y);
+                if !self.moved && dx.hypot(dy) < DRAG_SLOP {
+                    return Verdict::Swallow;
+                }
+                self.moved = true;
+                self.last = at;
+                (self.handler)(RightDrag::Move(at));
+                Verdict::Swallow
+            }
+            CGEventType::RightMouseUp if held => {
+                self.held = false;
+                let clicked = !self.moved;
+                (self.handler)(RightDrag::Release { at, clicked });
+                if clicked {
+                    Verdict::GiveBack
+                } else {
+                    self.press = None;
+                    Verdict::Swallow
+                }
+            }
+            _ => Verdict::Pass,
+        }
+    }
+
+    /// The release of our press went missing (the tap was off for a moment): the
+    /// drag ends where it was last reported, and the held-back press is dropped.
+    fn lost(&mut self) {
+        self.held = false;
+        self.press = None;
+        (self.handler)(RightDrag::Release {
+            at: self.last,
+            clicked: false,
+        });
+    }
+}
+
+unsafe extern "C-unwind" fn on_mouse(
+    proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    info: *mut c_void,
+) -> *mut CGEvent {
+    // SAFETY: `info` is the leaked `DragState`; callbacks of one run loop never
+    // overlap.
+    let state = unsafe { &mut *info.cast::<DragState>() };
+    if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
+        if let Some(port) = &state.port {
+            CGEvent::tap_enable(port, true);
+        }
+        // The release may have gone by while the tap was off. Read once it is on
+        // again: a release after that comes to the tap.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if state.held && !right_button_down() {
+                state.lost();
+            }
+        }));
+        return event.as_ptr();
+    }
+    // SAFETY: the tap passes a live event for the duration of the call.
+    let e = unsafe { event.as_ref() };
+    let at = CGEvent::location(Some(e));
+    let flags = CGEvent::flags(Some(e)).0;
+    // A panic must not unwind into the event system; let the event through.
+    let verdict =
+        catch_unwind(AssertUnwindSafe(|| state.decide(kind, at, flags))).unwrap_or(Verdict::Pass);
+    match verdict {
+        Verdict::Pass => event.as_ptr(),
+        Verdict::Swallow => {
+            if kind == CGEventType::RightMouseDown {
+                state.press = CGEvent::new_copy(Some(e));
+            }
+            std::ptr::null_mut()
+        }
+        Verdict::GiveBack => {
+            // SAFETY: `proxy` is this callback's; both events are live. Posted from
+            // the tap, they go on past it, in order.
+            unsafe {
+                if let Some(press) = state.press.take() {
+                    CGEvent::tap_post_event(proxy, Some(&press));
+                }
+                CGEvent::tap_post_event(proxy, Some(e));
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
 /// Whether the left mouse button is held (a drag may be in progress). Reads the
 /// combined session state, so it costs no IPC to any app.
 pub fn left_button_down() -> bool {
@@ -144,6 +354,14 @@ pub fn left_button_down() -> bool {
     CGEventSource::button_state(
         CGEventSourceStateID::CombinedSessionState,
         CGMouseButton::Left,
+    )
+}
+
+fn right_button_down() -> bool {
+    use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
+    CGEventSource::button_state(
+        CGEventSourceStateID::CombinedSessionState,
+        CGMouseButton::Right,
     )
 }
 
@@ -161,6 +379,160 @@ pub fn left_button_press() -> Option<objc2_core_foundation::CGPoint> {
 mod tests {
     use super::*;
     use objc2_core_graphics::CGEventSource;
+    use std::sync::{Arc, Mutex};
+
+    fn drag_state() -> (DragState, Arc<Mutex<Vec<RightDrag>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let state = DragState {
+            handler: Box::new(move |d| log.lock().unwrap().push(d)),
+            modifiers: Modifiers::OPTION,
+            port: None,
+            held: false,
+            pressed_at: CGPoint::ZERO,
+            last: CGPoint::ZERO,
+            press: None,
+            moved: false,
+        };
+        (state, seen)
+    }
+
+    #[test]
+    fn a_right_drag_with_the_modifiers_is_swallowed_and_reported() {
+        let (mut state, seen) = drag_state();
+        let option = CGEventFlags::MaskAlternate.0 | CGEventFlags::MaskAlphaShift.0;
+        let p = |x| CGPoint::new(x, 10.0);
+        assert_eq!(
+            state.decide(CGEventType::RightMouseDown, p(1.0), option),
+            Verdict::Swallow
+        );
+        // The modifiers may go while dragging. Within the slop, nothing moves.
+        assert_eq!(
+            state.decide(CGEventType::RightMouseDragged, p(2.0), 0),
+            Verdict::Swallow
+        );
+        assert_eq!(
+            state.decide(CGEventType::RightMouseDragged, p(5.0), 0),
+            Verdict::Swallow
+        );
+        assert_eq!(
+            state.decide(CGEventType::RightMouseDragged, p(4.0), 0),
+            Verdict::Swallow
+        );
+        assert_eq!(
+            state.decide(CGEventType::RightMouseUp, p(4.0), 0),
+            Verdict::Swallow
+        );
+        assert!(!state.held);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                RightDrag::Press(p(1.0)),
+                RightDrag::Move(p(5.0)),
+                RightDrag::Move(p(4.0)),
+                RightDrag::Release {
+                    at: p(4.0),
+                    clicked: false
+                },
+            ]
+        );
+        // Without a press of ours, the button is the app's.
+        assert_eq!(
+            state.decide(CGEventType::RightMouseDragged, p(4.0), option),
+            Verdict::Pass
+        );
+        assert_eq!(
+            state.decide(CGEventType::RightMouseUp, p(4.0), option),
+            Verdict::Pass
+        );
+    }
+
+    #[test]
+    fn other_modifiers_pass_and_a_click_is_given_back() {
+        let (mut state, seen) = drag_state();
+        let option_shift = CGEventFlags::MaskAlternate.0 | CGEventFlags::MaskShift.0;
+        let p = CGPoint::new(5.0, 5.0);
+        for flags in [0, option_shift, CGEventFlags::MaskCommand.0] {
+            assert_eq!(
+                state.decide(CGEventType::RightMouseDown, p, flags),
+                Verdict::Pass
+            );
+        }
+        assert_eq!(
+            state.decide(CGEventType::LeftMouseDown, p, CGEventFlags::MaskAlternate.0),
+            Verdict::Pass
+        );
+        assert!(seen.lock().unwrap().is_empty());
+        state.decide(
+            CGEventType::RightMouseDown,
+            p,
+            CGEventFlags::MaskAlternate.0,
+        );
+        // A shake within the slop is still a click.
+        let shaken = CGPoint::new(7.0, 6.0);
+        state.decide(CGEventType::RightMouseDragged, shaken, 0);
+        assert_eq!(
+            state.decide(
+                CGEventType::RightMouseUp,
+                shaken,
+                CGEventFlags::MaskAlternate.0
+            ),
+            Verdict::GiveBack
+        );
+        assert_eq!(
+            seen.lock().unwrap().last(),
+            Some(&RightDrag::Release {
+                at: shaken,
+                clicked: true
+            })
+        );
+    }
+
+    #[test]
+    fn a_lost_release_ends_the_drag_where_it_was_at_the_next_press() {
+        let (mut state, seen) = drag_state();
+        let option = CGEventFlags::MaskAlternate.0;
+        let p = |x| CGPoint::new(x, 10.0);
+        state.decide(CGEventType::RightMouseDown, p(1.0), option);
+        state.decide(CGEventType::RightMouseDragged, p(20.0), 0);
+        // The release went by while the tap was off; the app's next press ends the
+        // drag, and goes to the app with what follows.
+        assert_eq!(
+            state.decide(CGEventType::RightMouseDown, p(50.0), 0),
+            Verdict::Pass
+        );
+        assert!(!state.held);
+        assert_eq!(
+            state.decide(CGEventType::RightMouseDragged, p(60.0), 0),
+            Verdict::Pass
+        );
+        assert_eq!(
+            state.decide(CGEventType::RightMouseUp, p(60.0), 0),
+            Verdict::Pass
+        );
+        assert_eq!(
+            seen.lock().unwrap()[2..],
+            [RightDrag::Release {
+                at: p(20.0),
+                clicked: false
+            }]
+        );
+        // So does a press of ours, which starts a new drag.
+        state.decide(CGEventType::RightMouseDown, p(1.0), option);
+        state.decide(CGEventType::RightMouseDown, p(2.0), option);
+        assert!(state.held);
+        assert_eq!(
+            seen.lock().unwrap()[3..],
+            [
+                RightDrag::Press(p(1.0)),
+                RightDrag::Release {
+                    at: p(1.0),
+                    clicked: false
+                },
+                RightDrag::Press(p(2.0)),
+            ]
+        );
+    }
 
     #[test]
     fn key_presses_decode_keycode_modifiers_and_repeat() {

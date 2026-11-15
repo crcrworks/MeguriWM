@@ -29,10 +29,12 @@ pub const CAPABILITY_SKYLIGHT: u32 = 1;
 pub const CAPABILITY_MOVE: u32 = 2;
 /// HELLO capability: the payload resolved everything UPDATE needs.
 pub const CAPABILITY_UPDATE: u32 = 4;
-pub(crate) const UPDATE_ENTRY: usize = 56;
+pub(crate) const UPDATE_ENTRY: usize = 60;
 pub(crate) const UPDATE_MOVE: u32 = 1;
 pub(crate) const UPDATE_SHOW: u32 = 2;
 pub(crate) const UPDATE_RESET: u32 = 4;
+pub(crate) const UPDATE_ABOVE: u32 = 8;
+pub(crate) const UPDATE_OUT: u32 = 16;
 /// Most windows one connection may show elsewhere at a time (not reset since); the
 /// bridge refuses to show more and resets them all when the connection closes.
 pub const MAX_SHOWN: usize = 256;

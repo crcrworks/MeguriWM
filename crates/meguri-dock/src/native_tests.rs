@@ -500,6 +500,25 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
     // A window that is gone.
     client.manage(&[std::process::id() as i32]).unwrap();
     let wid = own.0;
+    // A stand-in brought over a window, and taken away.
+    let above = WindowUpdate {
+        show: Show::Above {
+            x: -150.0,
+            y: -150.0,
+            width: 2.0,
+            height: 2.0,
+            window: 1,
+        },
+        ..reset(wid)
+    };
+    client.update(&[above], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    let away = WindowUpdate {
+        show: Show::Away,
+        ..reset(wid)
+    };
+    client.update(&[away], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
     client
         .update(&[show(wid, -150.0, 2.0)], false, &mut statuses)
         .unwrap();
@@ -521,10 +540,24 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
         ),
         Err(Error::Protocol(_))
     ));
-    for ops in [0u32, 8, 4 | 1, 4 | 2] {
+    // Above window 0, above without a show or with an out, out without a reset or
+    // with a show.
+    for (ops, above) in [
+        (0u32, 0u32),
+        (32, 0),
+        (4 | 1, 0),
+        (4 | 2, 0),
+        (2 | 8, 0),
+        (8, 1),
+        (8 | 16, 1),
+        (16, 0),
+        (2 | 16, 0),
+        (1 | 4 | 16, 0),
+    ] {
         let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1];
         body.extend_from_slice(&wid.to_be_bytes());
         body.extend_from_slice(&ops.to_be_bytes());
+        body.extend_from_slice(&above.to_be_bytes());
         body.extend_from_slice(&[0; 48]);
         assert_eq!(raw_status(&host, protocol::UPDATE, &body), 1, "ops {ops}");
     }
@@ -532,6 +565,7 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
     let mut direct = vec![0, 0, 0, 1, 0, 0, 0, 1];
     direct.extend_from_slice(&wid.to_be_bytes());
     direct.extend_from_slice(&protocol::UPDATE_SHOW.to_be_bytes());
+    direct.extend_from_slice(&0u32.to_be_bytes());
     for v in [0.0f64, 0.0, 0.0, 0.0, 2.0, 2.0] {
         direct.extend_from_slice(&v.to_bits().to_be_bytes());
     }
@@ -541,6 +575,80 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
         1
     );
     client.info().unwrap();
+}
+
+/// A client orders only its own windows: another process that manages this one may
+/// show and reset its window, but not bring it over a window or order it out.
+#[test]
+fn a_client_orders_only_windows_of_its_own_process() {
+    let host = Host::start();
+    let own = OwnWindow::new();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "native_tests::other_client",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OTHER_SOCKET, &host.path)
+        .env(OTHER_WINDOW, own.0.to_string())
+        .env(OTHER_OWNER, std::process::id().to_string())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let statuses = stdout
+        .lines()
+        .find_map(|l| l.split_once("other client: ").map(|(_, s)| s))
+        .unwrap_or_else(|| panic!("no statuses from the other client: {stdout}"));
+    assert_eq!(statuses, "[Moved, Refused, Refused, Moved]");
+}
+
+const OTHER_SOCKET: &str = "MEGURI_TEST_OTHER_SOCKET";
+const OTHER_WINDOW: &str = "MEGURI_TEST_OTHER_WINDOW";
+const OTHER_OWNER: &str = "MEGURI_TEST_OTHER_OWNER";
+
+/// The other client of `a_client_orders_only_windows_of_its_own_process`, in a
+/// process of its own; does nothing when run otherwise.
+#[test]
+#[ignore]
+fn other_client() {
+    let (Ok(path), Ok(window), Ok(owner)) = (
+        std::env::var(OTHER_SOCKET),
+        std::env::var(OTHER_WINDOW),
+        std::env::var(OTHER_OWNER),
+    ) else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    let window: u32 = window.parse().unwrap();
+    let probe = UnixStream::connect(&path).unwrap();
+    let identity = native::peer(probe.as_raw_fd()).unwrap();
+    drop(probe);
+    let mut client = DockClient::connect_to(&path, identity).unwrap();
+    client.manage(&[owner.parse().unwrap()]).unwrap();
+    let shown = show(window, -150.0, 2.0);
+    let above = WindowUpdate {
+        show: Show::Above {
+            x: -150.0,
+            y: -150.0,
+            width: 2.0,
+            height: 2.0,
+            window: 1,
+        },
+        ..shown
+    };
+    let away = WindowUpdate {
+        show: Show::Away,
+        ..shown
+    };
+    let mut all = Vec::new();
+    let mut statuses = Vec::new();
+    for update in [shown, above, away, reset(window)] {
+        client.update(&[update], false, &mut statuses).unwrap();
+        all.extend_from_slice(&statuses);
+    }
+    println!("other client: {all:?}");
 }
 
 /// A client shows at most 256 windows elsewhere at once; a reset frees a place, and
