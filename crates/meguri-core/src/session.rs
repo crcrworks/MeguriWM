@@ -1,0 +1,333 @@
+//! What `run` saves of its workspaces when it stops, and takes up again when it
+//! starts: the workspace each Space shows, the workspace of every window in scope,
+//! the shape of every tree (where each tile is, and the ratio of each split), where
+//! floating windows of hidden workspaces go back to, and the windows the user floated
+//! or tiled ([`crate::tiling::Tiling::session`], [`crate::tiling::Tiling::resume`]).
+//!
+//! Windows are known by their window number and the process that owns it: both stay
+//! while the app runs, so a session carries over a restart of MeguriWM, not of the
+//! app, nor a logout (Space ids change too). The platform layer notes when the
+//! system started ([`Session::boot`]), so a session of an earlier boot, whose numbers
+//! could happen to match other windows, is not taken up.
+//!
+//! It is saved as lines of text ([`Session::write`], [`Session::parse`]):
+//!
+//! ```text
+//! meguriwm-session 1
+//! boot <id>
+//! shown <space> <number>
+//! window <id> <pid> <space> <number> [floated|tiled] [restore <x> <y> <w> <h>]
+//! recent <space> <number> <id>
+//! tree <space> <number> <shape>
+//! ```
+//!
+//! A shape is written root first: `s<ratio>` for a split, followed by its two
+//! parts, and `w<id>` for a window.
+
+use crate::event::{Pid, SpaceId, WindowId};
+use crate::geometry::Rect;
+use crate::layout::Shape;
+use crate::tiling::Workspace;
+use crate::workspace::COUNT;
+use std::fmt::Write as _;
+
+const HEADER: &str = "meguriwm-session 1";
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Session {
+    /// When the system started, as the platform layer counts it; 0 when unknown.
+    /// [`crate::tiling::Tiling::session`] leaves it at 0.
+    pub boot: u64,
+    /// The workspace each Space showed.
+    pub shown: Vec<(SpaceId, u8)>,
+    pub windows: Vec<SavedWindow>,
+    /// Per workspace, its window focused or moved there last.
+    pub recent: Vec<(Workspace, WindowId)>,
+    pub trees: Vec<(Workspace, Shape)>,
+}
+
+/// A window in scope and its workspace.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SavedWindow {
+    pub id: WindowId,
+    pub pid: Pid,
+    pub workspace: Workspace,
+    /// The user floated a tileable window, or tiled a floating one.
+    pub choice: Option<Choice>,
+    /// Where a floating window of a hidden workspace goes back to when it is shown.
+    pub restore: Option<Rect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Floated,
+    Tiled,
+}
+
+impl Session {
+    pub fn write(&self) -> String {
+        let mut out = String::new();
+        out.push_str(HEADER);
+        out.push('\n');
+        if self.boot != 0 {
+            let _ = writeln!(out, "boot {}", self.boot);
+        }
+        for (space, number) in &self.shown {
+            let _ = writeln!(out, "shown {} {number}", space.0);
+        }
+        for w in &self.windows {
+            let _ = write!(
+                out,
+                "window {} {} {} {}",
+                w.id.0, w.pid.0, w.workspace.space.0, w.workspace.number
+            );
+            match w.choice {
+                Some(Choice::Floated) => out.push_str(" floated"),
+                Some(Choice::Tiled) => out.push_str(" tiled"),
+                None => {}
+            }
+            if let Some(r) = w.restore {
+                let _ = write!(
+                    out,
+                    " restore {} {} {} {}",
+                    r.origin.x, r.origin.y, r.size.width, r.size.height
+                );
+            }
+            out.push('\n');
+        }
+        for (ws, id) in &self.recent {
+            let _ = writeln!(out, "recent {} {} {}", ws.space.0, ws.number, id.0);
+        }
+        for (ws, shape) in &self.trees {
+            let _ = write!(out, "tree {} {}", ws.space.0, ws.number);
+            write_shape(shape, &mut out);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Reads what [`Session::write`] wrote. Anything else, or another version, is an
+    /// error: the file is MeguriWM's own, so it is better not to take up half of it.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut lines = text.lines().enumerate();
+        match lines.next() {
+            Some((_, HEADER)) => {}
+            Some((_, other)) => return Err(format!("unknown header {other:?}")),
+            None => return Err("empty".into()),
+        }
+        let mut session = Session::default();
+        for (i, line) in lines {
+            let mut words = line.split_ascii_whitespace();
+            let bad = || format!("line {}: {line:?}", i + 1);
+            let Some(kind) = words.next() else {
+                continue;
+            };
+            match kind {
+                "boot" => session.boot = parse(words.next()).ok_or_else(bad)?,
+                "shown" => {
+                    let space = SpaceId(parse(words.next()).ok_or_else(bad)?);
+                    let number = number(words.next()).ok_or_else(bad)?;
+                    session.shown.push((space, number));
+                }
+                "window" => {
+                    let id = WindowId(parse(words.next()).ok_or_else(bad)?);
+                    let pid = Pid(parse(words.next()).ok_or_else(bad)?);
+                    let workspace = workspace(&mut words).ok_or_else(bad)?;
+                    let mut window = SavedWindow {
+                        id,
+                        pid,
+                        workspace,
+                        choice: None,
+                        restore: None,
+                    };
+                    while let Some(word) = words.next() {
+                        match word {
+                            "floated" => window.choice = Some(Choice::Floated),
+                            "tiled" => window.choice = Some(Choice::Tiled),
+                            "restore" => {
+                                let mut n = || {
+                                    parse::<f64>(words.next())
+                                        .filter(|v| v.is_finite())
+                                        .ok_or_else(bad)
+                                };
+                                let (x, y, w, h) = (n()?, n()?, n()?, n()?);
+                                window.restore = Some(Rect::new(x, y, w, h));
+                            }
+                            _ => return Err(bad()),
+                        }
+                    }
+                    session.windows.push(window);
+                    continue;
+                }
+                "recent" => {
+                    let ws = workspace(&mut words).ok_or_else(bad)?;
+                    let id = WindowId(parse(words.next()).ok_or_else(bad)?);
+                    session.recent.push((ws, id));
+                }
+                "tree" => {
+                    let ws = workspace(&mut words).ok_or_else(bad)?;
+                    let shape = read_shape(&mut words).ok_or_else(bad)?;
+                    let mut ids = shape.windows();
+                    ids.sort_unstable();
+                    if ids.windows(2).any(|p| p[0] == p[1]) {
+                        return Err(bad());
+                    }
+                    session.trees.push((ws, shape));
+                }
+                _ => return Err(bad()),
+            }
+            if words.next().is_some() {
+                return Err(bad());
+            }
+        }
+        Ok(session)
+    }
+}
+
+fn parse<T: std::str::FromStr>(word: Option<&str>) -> Option<T> {
+    word?.parse().ok()
+}
+
+fn number(word: Option<&str>) -> Option<u8> {
+    parse(word).filter(|n| (1..=COUNT).contains(n))
+}
+
+fn workspace<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Workspace> {
+    let space = SpaceId(parse(words.next())?);
+    let number = number(words.next())?;
+    Some(Workspace { space, number })
+}
+
+fn write_shape(shape: &Shape, out: &mut String) {
+    match shape {
+        Shape::Window(id) => {
+            let _ = write!(out, " w{}", id.0);
+        }
+        Shape::Split { ratio, parts } => {
+            let _ = write!(out, " s{ratio}");
+            write_shape(&parts[0], out);
+            write_shape(&parts[1], out);
+        }
+    }
+}
+
+/// Reads one shape from `words`, root first. Deeper than any tree of windows could
+/// be is an error, so a corrupt file cannot overflow the stack.
+fn read_shape<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Shape> {
+    fn read<'a>(words: &mut impl Iterator<Item = &'a str>, depth: usize) -> Option<Shape> {
+        if depth > 512 {
+            return None;
+        }
+        let word = words.next()?;
+        if let Some(id) = word.strip_prefix('w') {
+            return Some(Shape::Window(WindowId(id.parse().ok()?)));
+        }
+        let ratio: f64 = word.strip_prefix('s')?.parse().ok()?;
+        if !ratio.is_finite() {
+            return None;
+        }
+        let first = read(words, depth + 1)?;
+        let second = read(words, depth + 1)?;
+        Some(Shape::Split {
+            ratio,
+            parts: Box::new([first, second]),
+        })
+    }
+    read(words, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws(space: u64, number: u8) -> Workspace {
+        Workspace {
+            space: SpaceId(space),
+            number,
+        }
+    }
+
+    fn sample() -> Session {
+        Session {
+            boot: 1_763_190_000_123_456,
+            shown: vec![(SpaceId(7), 2), (SpaceId(9), 1)],
+            windows: vec![
+                SavedWindow {
+                    id: WindowId(11),
+                    pid: Pid(10),
+                    workspace: ws(7, 2),
+                    choice: None,
+                    restore: None,
+                },
+                SavedWindow {
+                    id: WindowId(12),
+                    pid: Pid(10),
+                    workspace: ws(7, 1),
+                    choice: Some(Choice::Floated),
+                    restore: Some(Rect::new(-3.5, 40.0, 300.0, 200.25)),
+                },
+                SavedWindow {
+                    id: WindowId(13),
+                    pid: Pid(20),
+                    workspace: ws(7, 2),
+                    choice: Some(Choice::Tiled),
+                    restore: None,
+                },
+            ],
+            recent: vec![(ws(7, 2), WindowId(13))],
+            trees: vec![(
+                ws(7, 2),
+                Shape::Split {
+                    ratio: 0.3333333333333333,
+                    parts: Box::new([
+                        Shape::Window(WindowId(11)),
+                        Shape::Split {
+                            ratio: 0.5,
+                            parts: Box::new([
+                                Shape::Window(WindowId(13)),
+                                Shape::Window(WindowId(14)),
+                            ]),
+                        },
+                    ]),
+                },
+            )],
+        }
+    }
+
+    #[test]
+    fn a_session_reads_back_as_written() {
+        let session = sample();
+        let text = session.write();
+        assert!(text.contains("tree 7 2 s0.3333333333333333 w11 s0.5 w13 w14\n"));
+        assert!(text.contains("window 12 10 7 1 floated restore -3.5 40 300 200.25\n"));
+        assert_eq!(Session::parse(&text), Ok(session));
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        let good = sample().write();
+        for bad in [
+            String::new(),
+            "meguriwm-session 2\n".into(),
+            format!("{good}shown 7 11\n"),
+            format!("{good}shown 7 0\n"),
+            format!("{good}shown 7 1 extra\n"),
+            format!("{good}window 1 2 7 1 restore 0 0 nan 5\n"),
+            format!("{good}window 1 2 7 1 restore 0 0 5\n"),
+            format!("{good}window 1 2 7 1 sideways\n"),
+            format!("{good}tree 7 1 s0.5 w1\n"),
+            format!("{good}tree 7 1 w1 w2\n"),
+            format!("{good}tree 7 1 sinf w1 w2\n"),
+            format!("{good}what 1\n"),
+            format!("{good}tree 7 1 s0.5 w1 w1\n"),
+            format!("{good}boot x\n"),
+            format!("{HEADER}\ntree 7 1 {}w1\n", "s0.5 ".repeat(600)),
+        ] {
+            assert!(Session::parse(&bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            Session::parse(&format!("{HEADER}\n\n")),
+            Ok(Session::default())
+        );
+    }
+}

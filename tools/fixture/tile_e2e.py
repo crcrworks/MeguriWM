@@ -41,13 +41,16 @@ Build first: cargo build && tools/fixture/build.sh
 """
 
 import argparse
+import atexit
 import ctypes
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -57,6 +60,10 @@ MEGURIWM = ROOT / "target/debug/meguriwm"
 # The built-in config, named so that a config of your own does not change the gaps
 # and borders this expects.
 CONFIG = ROOT / "crates/meguriwm/src/config/default.lua"
+# The session is saved here rather than in yours, and not taken up: a run starts afresh
+# and leaves your saved workspaces alone.
+STATE = Path(tempfile.mkdtemp(prefix="meguriwm-e2e-")) / "session"
+atexit.register(shutil.rmtree, STATE.parent, ignore_errors=True)
 FIXTURE = ROOT / "target/fixture/MeguriFixture.app/Contents/MacOS/MeguriFixture"
 BUNDLE = "dev.meguri.fixture"
 # The layout rectangle, gaps as in meguri_core::Gaps::default(), and the border width
@@ -462,7 +469,8 @@ def main():
     wm = subprocess.Popen(
         [MEGURIWM, "run", "--manage", BUNDLE, "--area", ",".join(map(str, area)),
          "--pointer", ",".join(map(str, pointer)),
-         "--config", str(CONFIG), "--no-keys", "--commands-stdin", "--redact"]
+         "--config", str(CONFIG), "--state", str(STATE), "--no-restore",
+         "--no-keys", "--commands-stdin", "--redact"]
         + (["--no-animations"] if args.no_animations else [])
         + (["--no-borders"] if args.no_borders else []),
         stdin=subprocess.PIPE,

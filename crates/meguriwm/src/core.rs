@@ -17,6 +17,7 @@ use crate::{
         runloop::{Mailbox, Timer, Waker},
     },
     place::{Companions, Follow, Placed, Placer},
+    session::Saver,
 };
 use meguri_core::{
     Change, Command, Effect, Event, FollowSettings, Grab, Hover, Hovered, Manage, Observation, Pid,
@@ -388,6 +389,8 @@ pub struct Tiler {
     /// Whether moving the pointer can focus a window, as the config says: the input
     /// thread reports the pointer's moves only then. Read without locking.
     pub follows: Arc<AtomicBool>,
+    /// Saves the workspaces as they change, and when stopping; `None` saves nothing.
+    pub saver: Option<Saver>,
 }
 
 impl Tiler {
@@ -418,6 +421,7 @@ impl Tiler {
             hover: Hover::default(),
             raise_in_app: Vec::new(),
             follows: Arc::new(AtomicBool::new(false)),
+            saver: None,
         }
     }
 
@@ -1061,6 +1065,13 @@ impl Core {
             query = query.map(|q| q.and(second)).or(second);
         }
         let layout = self.tile(&changes, commands, &drags, &mut actions);
+        if layout.is_some()
+            && quit.is_none()
+            && let Some(tiler) = self.tiler.as_mut()
+            && let Some(saver) = tiler.saver.as_mut()
+        {
+            saver.update(&tiler.tiling, &self.world);
+        }
         if let Some(tiler) = self.tiler.as_mut()
             && self.world.is_synced()
         {
@@ -1141,6 +1152,9 @@ impl Core {
             return;
         };
         let targets = if self.world.is_synced() {
+            if let Some(saver) = tiler.saver.as_mut() {
+                saver.finish(&tiler.tiling, &self.world);
+            }
             tiler.tiling.unparked(&self.world)
         } else {
             Vec::new()

@@ -25,6 +25,7 @@ use crate::{
     input,
     observe::{server, workspace},
     place::Placer,
+    session::{self, Saver},
 };
 use meguri_core::{Pid, Point, Rect, Scope, Settings, Tiling};
 use meguri_dock::{BUILD_ID, DockBridge, DockClient, Error, Preflight, Result, SudoMode};
@@ -40,8 +41,9 @@ use std::{
     time::Duration,
 };
 
-/// How long stopping may take before the process ends anyway: putting the parked
-/// windows back is one move request, which times out after 2 s.
+/// How long stopping may take before the process ends anyway: writing the session
+/// waits at most 500 ms ([`crate::session`]), and putting the parked windows back is
+/// one move request, which times out after 2 s.
 pub const STOP_PATIENCE: Duration = Duration::from_secs(3);
 
 /// Ends the process with `code`. Threads may race to end it (the bridge thread done
@@ -81,6 +83,10 @@ pub struct Options {
     /// Place windows at once.
     pub no_animations: bool,
     pub no_borders: bool,
+    /// The session file, instead of the usual place ([`session::locate`]).
+    pub state: Option<std::path::PathBuf>,
+    /// Start without the saved session (it is still saved).
+    pub no_restore: bool,
 }
 
 pub fn run(options: Options) -> Result<()> {
@@ -139,6 +145,21 @@ pub fn run(options: Options) -> Result<()> {
             rules: settings.rules.clone(),
         },
     );
+    let state = session::locate(options.state.clone());
+    if state.is_none() {
+        eprintln!("meguriwm: no home to keep the session in; it is not saved");
+    }
+    if !options.no_restore
+        && let Some(path) = &state
+        && let Some(saved) = session::load(path)
+    {
+        eprintln!(
+            "meguriwm: taking up the session of {} windows from {}",
+            saved.windows.len(),
+            path.display()
+        );
+        tiling.resume(saved);
+    }
     match options.pointer {
         Some(at) => tiling.set_pointer(Box::new(move || Some(at))),
         None => tiling.set_pointer(Box::new(|| {
@@ -154,6 +175,12 @@ pub fn run(options: Options) -> Result<()> {
         border,
     );
     tiler.set_follow(settings.follow);
+    if let Some(path) = state {
+        match Saver::spawn(path) {
+            Ok(saver) => tiler.saver = Some(saver),
+            Err(e) => eprintln!("meguriwm: the session is not saved: {e}"),
+        }
+    }
     let follows = tiler.follows.clone();
     let cid = skylight::main_connection();
     let printer = Printer::new(

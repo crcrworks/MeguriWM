@@ -340,6 +340,77 @@ fn distance_to(p: Point, r: Rect) -> f64 {
     dx * dx + dy * dy
 }
 
+/// The shape of a [`Dwindle`] tree, to save and restore it: which window is where,
+/// and the ratio of every split.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shape {
+    Window(WindowId),
+    Split {
+        /// Share of the first part, as [`Dwindle`] keeps it.
+        ratio: f64,
+        parts: Box<[Shape; 2]>,
+    },
+}
+
+impl Shape {
+    /// The windows in layout order.
+    pub fn windows(&self) -> Vec<WindowId> {
+        let mut out = Vec::new();
+        self.leaves(&mut out);
+        out
+    }
+
+    fn leaves(&self, out: &mut Vec<WindowId>) {
+        match self {
+            Shape::Window(w) => out.push(*w),
+            Shape::Split { parts, .. } => parts.iter().for_each(|p| p.leaves(out)),
+        }
+    }
+
+    pub fn contains(&self, id: WindowId) -> bool {
+        match self {
+            Shape::Window(w) => *w == id,
+            Shape::Split { parts, .. } => parts.iter().any(|p| p.contains(id)),
+        }
+    }
+
+    /// This shape with only the windows `keep` keeps, a split left with one part
+    /// giving way to it, as [`Dwindle::remove`] does. `None` when no window is kept.
+    fn pruned(&self, keep: &impl Fn(WindowId) -> bool) -> Option<Node> {
+        match self {
+            Shape::Window(w) => keep(*w).then_some(Node::Leaf(*w)),
+            Shape::Split { ratio, parts } => match (parts[0].pruned(keep), parts[1].pruned(keep)) {
+                (Some(a), Some(b)) => Some(Node::Split {
+                    ratio: bounded(*ratio),
+                    children: Box::new([a, b]),
+                }),
+                (one, other) => one.or(other),
+            },
+        }
+    }
+}
+
+/// A saved ratio within the bounds of a split (the middle if it is not a number).
+fn bounded(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(MIN_RATIO, MAX_RATIO)
+    } else {
+        0.5
+    }
+}
+
+impl Node {
+    fn shape(&self) -> Shape {
+        match self {
+            Node::Leaf(w) => Shape::Window(*w),
+            Node::Split { ratio, children } => Shape::Split {
+                ratio: *ratio,
+                parts: Box::new([children[0].shape(), children[1].shape()]),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dwindle {
     root: Option<Node>,
@@ -352,6 +423,20 @@ impl Dwindle {
 
     pub fn contains(&self, id: WindowId) -> bool {
         self.root.as_ref().is_some_and(|r| r.contains(id))
+    }
+
+    /// The shape of the tree, if it has windows.
+    pub fn shape(&self) -> Option<Shape> {
+        self.root.as_ref().map(Node::shape)
+    }
+
+    /// A tree of `shape` with only the windows `keep` keeps: the others taken out
+    /// as [`Dwindle::remove`] would. Ratios outside the bounds of a split are
+    /// brought inside.
+    pub fn from_shape(shape: &Shape, keep: impl Fn(WindowId) -> bool) -> Self {
+        Self {
+            root: shape.pruned(&keep),
+        }
     }
 
     /// The windows in layout order (first child before second).

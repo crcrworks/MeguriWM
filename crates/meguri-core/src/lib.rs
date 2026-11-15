@@ -11,6 +11,7 @@ pub mod geometry;
 pub mod hover;
 pub mod layout;
 pub mod rule;
+pub mod session;
 pub mod stacking;
 pub mod tiling;
 pub mod workspace;
@@ -24,7 +25,7 @@ pub use event::{
 };
 pub use geometry::{Point, Rect, Size};
 pub use hover::{FollowMouse, FollowSettings, Hover, Hovered};
-pub use layout::{Direction, Dwindle, Gaps, Sides};
+pub use layout::{Direction, Dwindle, Gaps, Shape, Sides};
 pub use rule::{Filter, GapRule};
 pub use stacking::{Stacked, floats_to_raise};
 pub use tiling::{

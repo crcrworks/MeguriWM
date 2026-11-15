@@ -9,6 +9,7 @@ mod input;
 mod observe;
 mod place;
 mod run;
+mod session;
 
 use meguri_dock::{BUILD_ID, DockBridge, DockInfo, PROTOCOL_VERSION, Preflight, Result, SudoMode};
 fn info(i: DockInfo) {
@@ -109,6 +110,10 @@ fn run() -> Result<()> {
                     "--config" => {
                         options.config = Some(value(flags.next(), flag)?.into());
                     }
+                    "--state" => {
+                        options.state = Some(value(flags.next(), flag)?.into());
+                    }
+                    "--no-restore" => options.no_restore = true,
                     "--no-keys" => options.keys = false,
                     "--commands-stdin" => options.commands_stdin = true,
                     "--no-animations" => options.no_animations = true,
@@ -169,7 +174,8 @@ fn help() {
   meguriwm doctor
   meguriwm run [--config <file>] [--manage <bundle-id>]... [--exclude <bundle-id>]...
                [--area x,y,w,h] [--pointer x,y] [--no-keys] [--commands-stdin]
-               [--no-animations] [--no-borders] [--redact]
+               [--no-animations] [--no-borders] [--state <file>] [--no-restore]
+               [--redact]
   meguriwm config check [--config <file>]
   meguriwm debug windows [--redact]
   meguriwm debug watch [--redact]
@@ -214,6 +220,12 @@ of it on the pointer's side (Hyprland's dwindle); --pointer uses that point inst
 pointer, for tests.
 Every Space has 10 workspaces; the windows of the hidden ones are parked in a corner
 of their display, one point left on it, and put back when `run` stops.
+`run` saves the workspaces as they change and when it stops: what each Space shows, the
+workspace and place in its tree of every window, and where floating windows of hidden
+workspaces go back to. Started again, it puts the windows still open back (a window is
+known by its number and its process, so not after its app quits or a logout). The file is
+--state, else $XDG_STATE_HOME/meguriwm/session or ~/.local/state/meguriwm/session;
+--no-restore starts afresh (and still saves).
 --commands-stdin reads `focus|swap <left|right|up|down> [window]`,
 `float [toggle|on|off] [window]`, `workspace <1-10|+N|-N> [window]`,
 `movetoworkspace|movetoworkspacesilent <1-10|+N|-N> [window]`, `resize <x> <y> [window]`

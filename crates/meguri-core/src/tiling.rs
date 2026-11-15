@@ -12,8 +12,9 @@
 use crate::border::outset;
 use crate::event::{ActivationPolicy, AppInfo, Display, Pid, SpaceId, WindowId, WindowTags};
 use crate::geometry::{Point, Rect, Size};
-use crate::layout::{Direction, Dwindle, Gaps, neighbor};
+use crate::layout::{Direction, Dwindle, Gaps, Shape, neighbor};
 use crate::rule::{self, Facts, GapRule};
+use crate::session::{Choice, SavedWindow, Session};
 use crate::workspace::{self, hidden, park};
 use crate::world::{Manage, Window, World};
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,6 +214,16 @@ pub struct Tiling {
     tiled: BTreeSet<WindowId>,
     targets: Vec<Target>,
     pointer: Pointer,
+    /// Windows of the session taken up ([`Tiling::resume`]) not seen yet: each
+    /// rejoins its workspace when it is.
+    saved: BTreeMap<WindowId, SavedWindow>,
+    /// Trees of that session still being rebuilt: the windows of each go where its
+    /// shape has them as they come, until all have come, a window it does not have
+    /// joins the tree, or the user changes a tree.
+    shapes: BTreeMap<Workspace, Shape>,
+    /// The tile a move picked up, its workspace and the shape of its tree before:
+    /// what is saved of them while it is carried, so it comes back where it was.
+    lifted: Option<(WindowId, Workspace, Shape)>,
     // Reused per update.
     frames: Vec<(WindowId, Rect)>,
     others: Vec<Rect>,
@@ -386,6 +397,9 @@ impl Tiling {
             tiled: BTreeSet::new(),
             targets: Vec::new(),
             pointer: Pointer(Box::new(|| None)),
+            saved: BTreeMap::new(),
+            shapes: BTreeMap::new(),
+            lifted: None,
             frames: Vec::new(),
             others: Vec::new(),
         }
@@ -455,6 +469,169 @@ impl Tiling {
     /// The targets computed by the last [`Tiling::update`].
     pub fn targets(&self) -> &[Target] {
         &self.targets
+    }
+
+    /// What to save of the workspaces ([`crate::session`]): the workspace each Space
+    /// shows, and the workspace, the tree and the user's choice of tiling or floating
+    /// of every window in scope, as [`Tiling::resume`] takes them up. Windows of the
+    /// session taken up that were not seen yet stay in it while their app runs, and
+    /// so do the shapes of the trees still being rebuilt.
+    pub fn session(&self, world: &World) -> Session {
+        let mut session = Session {
+            shown: self.shown.iter().map(|(&s, &n)| (s, n)).collect(),
+            ..Session::default()
+        };
+        // A tile carried by a move is saved in its tree as it was before.
+        let lifted = self
+            .lifted
+            .as_ref()
+            .filter(|(id, _, _)| self.carried_tile() == Some(*id));
+        let joined = self.placed.iter().chain(&self.floating).chain(&self.away);
+        for (&id, &workspace) in joined {
+            let Some(w) = world.window(id) else {
+                continue;
+            };
+            let workspace = match lifted {
+                Some(&(lifted, home, _)) if lifted == id => home,
+                _ => workspace,
+            };
+            let choice = if self.floated.contains(&id) {
+                Some(Choice::Floated)
+            } else if self.tiled.contains(&id) {
+                Some(Choice::Tiled)
+            } else {
+                None
+            };
+            session.windows.push(SavedWindow {
+                id,
+                pid: w.pid,
+                workspace,
+                choice,
+                restore: self.restore.get(&id).map(|r| r.frame),
+            });
+        }
+        session.windows.extend(
+            self.saved
+                .values()
+                .filter(|w| world.app(w.pid).is_some() && world.window(w.id).is_none()),
+        );
+        // As the windows, the ones of the session taken up not seen yet stay.
+        let pending = |id: &WindowId| {
+            self.saved
+                .get(id)
+                .is_some_and(|w| world.app(w.pid).is_some())
+        };
+        session.recent = self
+            .recent
+            .iter()
+            .filter(|(_, id)| world.window(**id).is_some() || pending(id))
+            .map(|(&ws, &id)| (ws, id))
+            .collect();
+        let lifted = lifted.map(|(_, ws, shape)| (*ws, shape));
+        for (ws, tree) in &self.trees {
+            let shape = match lifted {
+                Some((home, shape)) if home == *ws => Some(shape.clone()),
+                _ => self
+                    .shapes
+                    .get(ws)
+                    .cloned()
+                    .or_else(|| tree.dwindle.shape()),
+            };
+            if let Some(shape) = shape {
+                session.trees.push((*ws, shape));
+            }
+        }
+        for (ws, shape) in self
+            .shapes
+            .iter()
+            .chain(lifted.as_ref().map(|(w, s)| (w, *s)))
+        {
+            if !self.trees.contains_key(ws) {
+                session.trees.push((*ws, shape.clone()));
+            }
+        }
+        session
+    }
+
+    /// Takes up a session saved by [`Tiling::session`], before the first update:
+    /// each Space shows the workspace it showed, and each window rejoins its
+    /// workspace as it is seen (if its window number still belongs to the same
+    /// process and it is on the same Space), where the tree had it, floating or
+    /// tiled as the user chose. A floating window still in its corner goes back where
+    /// it was when its workspace is shown.
+    pub fn resume(&mut self, session: Session) {
+        self.shown.extend(session.shown);
+        self.recent.extend(session.recent);
+        self.saved = session.windows.into_iter().map(|w| (w.id, w)).collect();
+        self.shapes = session.trees.into_iter().collect();
+    }
+
+    /// Hands the windows of the session taken up that are now seen to their
+    /// workspace, as windows that left it without closing ([`Tiling::arriving`]).
+    fn take_up_saved(&mut self, world: &World) {
+        let seen: Vec<WindowId> = self
+            .saved
+            .keys()
+            .copied()
+            .filter(|id| world.window(*id).is_some())
+            .collect();
+        for id in seen {
+            let (Some(saved), Some(w)) = (self.saved.remove(&id), world.window(id)) else {
+                continue;
+            };
+            if saved.pid != w.pid
+                || self.placed.contains_key(&id)
+                || self.floating.contains_key(&id)
+            {
+                continue;
+            }
+            self.away.insert(id, saved.workspace);
+            match saved.choice {
+                Some(Choice::Floated) => {
+                    self.floated.insert(id);
+                }
+                Some(Choice::Tiled) => {
+                    self.tiled.insert(id);
+                }
+                None => {}
+            }
+            if let Some(frame) = saved.restore
+                && hidden(w.frame, world.displays())
+            {
+                self.restore.insert(
+                    id,
+                    Restore {
+                        frame,
+                        seen_parked: false,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Rebuilds the trees of the session taken up: each holds its windows inserted
+    /// so far where its shape has them. A tree that holds a window its shape does
+    /// not have stops being rebuilt as it is.
+    fn reshape(&mut self) {
+        let (trees, placed) = (&mut self.trees, &self.placed);
+        self.shapes.retain(|ws, shape| {
+            let Some(tree) = trees.get_mut(ws) else {
+                return true;
+            };
+            if tree.dwindle.windows().iter().any(|&w| !shape.contains(w)) {
+                return false;
+            }
+            let here = |w: WindowId| placed.get(&w) == Some(ws);
+            tree.dwindle = Dwindle::from_shape(shape, here);
+            !shape.windows().into_iter().all(here)
+        });
+    }
+
+    /// The user changed the tree of `ws`: it stops being rebuilt.
+    fn settle(&mut self, ws: Option<Workspace>) {
+        if let Some(ws) = ws {
+            self.shapes.remove(&ws);
+        }
     }
 
     fn wants_tile(&self, world: &World, id: WindowId) -> bool {
@@ -558,6 +735,9 @@ impl Tiling {
         self.floated.retain(|id| world.window(*id).is_some());
         self.tiled.retain(|id| world.window(*id).is_some());
         self.away.retain(|id, _| world.window(*id).is_some());
+        if !self.saved.is_empty() {
+            self.take_up_saved(world);
+        }
         let gone: Vec<WindowId> = self
             .placed
             .keys()
@@ -605,6 +785,9 @@ impl Tiling {
             Some(f) if new.contains(&f) => self.seen_focus,
             f => f,
         };
+        // A new window joining a tree being rebuilt waits until the windows of its
+        // shape are where it has them, then goes in as it would anyway.
+        let mut strangers = Vec::new();
         for id in new {
             let ws = match self.floating.remove(&id) {
                 Some(ws) => ws,
@@ -618,6 +801,17 @@ impl Tiling {
                     ws
                 }
             };
+            if self.shapes.get(&ws).is_some_and(|s| !s.contains(id)) {
+                strangers.push((ws, id));
+                continue;
+            }
+            self.insert(world, ws, id, active, None);
+        }
+        if !self.shapes.is_empty() {
+            self.reshape();
+        }
+        for (ws, id) in strangers {
+            self.shapes.remove(&ws);
             self.insert(world, ws, id, active, None);
         }
         let new: Vec<(WindowId, Rect)> = world
@@ -865,6 +1059,20 @@ impl Tiling {
         if let Command::Workspace(to) = command {
             return self.switch(world, to, subject);
         }
+        let subject = subject.or_else(|| world.focused_window());
+        let before = subject.and_then(|id| self.placed.get(&id).copied());
+        let effect = self.act(world, command, subject);
+        // The user changed the trees the subject was or is in: those of the session
+        // taken up stop being rebuilt.
+        if !matches!(effect, Effect::None | Effect::Focus(_)) {
+            let after = subject.and_then(|id| self.placed.get(&id).copied());
+            self.settle(before);
+            self.settle(after);
+        }
+        effect
+    }
+
+    fn act(&mut self, world: &World, command: Command, subject: Option<WindowId>) -> Effect {
         let Some(subject) = subject.or_else(|| world.focused_window()) else {
             return Effect::None;
         };
@@ -1032,10 +1240,14 @@ impl Tiling {
         if !self.in_scope(world, w.pid) || self.is_parked(id) {
             return false;
         }
-        match grab {
+        let began = match grab {
             Grab::Move => self.begin_move(world, id, at),
             Grab::Resize => self.begin_resize(world, id, at),
+        };
+        if began {
+            self.settle(self.placed.get(&id).copied());
         }
+        began
     }
 
     fn begin_move(&mut self, world: &World, id: WindowId, at: Point) -> bool {
@@ -1198,6 +1410,9 @@ impl Tiling {
                 && let Some(ws) = self.placed.remove(&id)
             {
                 if let Some(tree) = self.trees.get_mut(&ws) {
+                    if let Some(shape) = tree.dwindle.shape() {
+                        self.lifted = Some((id, ws, shape));
+                    }
                     tree.dwindle.remove(id);
                 }
                 self.floating.insert(id, ws);
@@ -1300,8 +1515,10 @@ impl Tiling {
             return done;
         };
         let ws = self.workspace_at(world, frame).unwrap_or(home);
+        self.lifted = None;
         if m.tile && self.wants_tile(world, m.id) {
             self.floating.remove(&m.id);
+            self.settle(Some(ws));
             self.insert(world, ws, m.id, None, Some(m.at));
         } else {
             self.floating.insert(m.id, ws);
@@ -3330,5 +3547,242 @@ mod tests {
             Rect::new(50.0, 60.0, 300.0, 200.0),
         );
         assert_eq!(frames(&mut t, &world), []);
+    }
+
+    /// A session written out and read back, as when `run` stops and starts again.
+    fn saved(t: &Tiling, world: &World) -> Session {
+        Session::parse(&t.session(world).write()).expect("a session reads back")
+    }
+
+    #[test]
+    fn a_session_taken_up_puts_every_window_back_in_its_workspace_and_place() {
+        let mut world = world();
+        let mut t = tiling();
+        let float = Rect::new(600.0, 100.0, 300.0, 200.0);
+        for id in 1..=4 {
+            open(&mut world, id, 10, STANDARD);
+        }
+        open_with(&mut world, 5, WindowTags::DOCUMENT, float);
+        t.update(&world);
+        t.command(&world, Command::Resize { x: 120, y: 0 }, Some(WindowId(1)));
+        t.command(&world, Command::Float(Toggle::On), Some(WindowId(2)));
+        t.update(&world);
+        t.command(
+            &world,
+            Command::MoveToWorkspace {
+                to: WorkspaceRef::Number(3),
+                follow: false,
+            },
+            Some(WindowId(4)),
+        );
+        t.update(&world);
+        // 2 floats about its tile's centre: a target until it gets there, not saved.
+        let mut before = sorted(frames(&mut t, &world));
+        before.retain(|(id, _)| *id != 2);
+        assert_eq!(t.shown(SPACE), 1);
+        let session = saved(&t, &world);
+
+        // The windows come back one by one, the other way round, as an app at a time
+        // is observed: each goes where it was.
+        let mut later = self::world();
+        let mut again = tiling();
+        again.resume(session.clone());
+        for id in [5, 4, 3, 2, 1] {
+            let w = world.window(WindowId(id)).unwrap();
+            open_with(&mut later, id, w.tags.0, w.frame);
+            again.update(&later);
+        }
+        assert_eq!(
+            sorted(again.targets().iter().map(|t| (t.id.0, t.frame)).collect()),
+            before
+        );
+        assert_eq!(again.workspace_of(WindowId(4)).map(|w| w.number), Some(3));
+        assert!(!again.is_tiled(WindowId(2)));
+        // And so on through another restart.
+        let mut third = tiling();
+        third.resume(saved(&again, &later));
+        assert_eq!(sorted(frames(&mut third, &later)), before);
+
+        // The workspace shown comes back too, and the windows of the others park.
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(3)), None);
+        let shown = sorted(frames(&mut t, &world));
+        let mut fourth = tiling();
+        fourth.resume(saved(&t, &world));
+        assert_eq!(fourth.shown(SPACE), 3);
+        assert_eq!(sorted(frames(&mut fourth, &world)), shown);
+    }
+
+    #[test]
+    fn a_window_number_of_another_process_or_space_is_a_new_window() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        t.command(
+            &world,
+            Command::MoveToWorkspace {
+                to: WorkspaceRef::Number(2),
+                follow: false,
+            },
+            Some(WindowId(2)),
+        );
+        t.update(&world);
+        let mut session = saved(&t, &world);
+        for w in &mut session.windows {
+            if w.id == WindowId(2) {
+                w.pid = Pid(11);
+            }
+        }
+        let mut again = tiling();
+        again.resume(session.clone());
+        assert_eq!(again.update(&world).len(), 2);
+        assert_eq!(again.workspace_of(WindowId(2)).map(|w| w.number), Some(1));
+        // On another Space, a window joins the workspace shown there.
+        for w in &mut session.windows {
+            w.pid = Pid(10);
+            w.workspace.space = SpaceId(8);
+        }
+        let mut again = tiling();
+        again.resume(session);
+        again.update(&world);
+        assert_eq!(again.workspace_of(WindowId(2)).map(|w| w.number), Some(1));
+    }
+
+    #[test]
+    fn a_floating_window_left_in_its_corner_goes_back_where_it_was() {
+        let mut world = world();
+        let mut t = tiling();
+        let float = Rect::new(600.0, 100.0, 300.0, 200.0);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, float);
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        t.update(&world);
+        // MeguriWM ended without putting it back (it was killed).
+        open_with(&mut world, 1, WindowTags::DOCUMENT, PARKED);
+        let session = saved(&t, &world);
+        let mut again = tiling();
+        again.resume(session.clone());
+        assert_eq!(frames(&mut again, &world), [(1, PARKED)]);
+        assert_eq!(again.unparked(&world).first().map(|t| t.frame), Some(float));
+        again.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
+        assert_eq!(frames(&mut again, &world), [(1, float)]);
+        // Put back already, it is left where it is.
+        open_with(&mut world, 1, WindowTags::DOCUMENT, float);
+        let mut again = tiling();
+        again.resume(session);
+        assert_eq!(frames(&mut again, &world), [(1, PARKED)]);
+        again.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
+        open_with(&mut world, 1, WindowTags::DOCUMENT, PARKED);
+        assert_eq!(frames(&mut again, &world), [(1, float)]);
+    }
+
+    #[test]
+    fn a_tree_stops_being_rebuilt_once_the_user_changes_it_or_a_new_window_joins() {
+        let mut world = world();
+        let mut t = tiling();
+        for id in 1..=3 {
+            open(&mut world, id, 10, STANDARD);
+        }
+        t.update(&world);
+        t.command(&world, Command::Resize { x: 120, y: 0 }, Some(WindowId(1)));
+        let session = saved(&t, &world);
+        let shape = |t: &Tiling| t.session(&world).trees[0].1.clone();
+
+        let mut later = self::world();
+        let mut again = tiling();
+        again.resume(session.clone());
+        open(&mut later, 2, 10, STANDARD);
+        open(&mut later, 3, 10, STANDARD);
+        again.update(&later);
+        // Still rebuilding: it saves the whole shape, 1 included.
+        assert_eq!(shape(&again), shape(&t));
+        again.command(&later, Command::Swap(Direction::Right), Some(WindowId(2)));
+        again.update(&later);
+        open(&mut later, 1, 10, STANDARD);
+        again.update(&later);
+        // 1 split a window as a new one, rather than going back to its place.
+        let ids = |t: &Tiling, w: &World| t.session(w).trees[0].1.windows();
+        assert_eq!(ids(&again, &later), [WindowId(3), WindowId(2), WindowId(1)]);
+
+        let mut later = self::world();
+        let mut again = tiling();
+        again.resume(session);
+        open(&mut later, 2, 10, STANDARD);
+        open(&mut later, 9, 10, STANDARD);
+        again.update(&later);
+        open(&mut later, 1, 10, STANDARD);
+        again.update(&later);
+        assert_eq!(ids(&again, &later), [WindowId(2), WindowId(9), WindowId(1)]);
+    }
+
+    #[test]
+    fn a_change_to_one_tree_leaves_the_others_being_rebuilt() {
+        let mut world = world();
+        let mut t = tiling();
+        for id in 1..=3 {
+            open(&mut world, id, 10, STANDARD);
+        }
+        t.update(&world);
+        let mut session = saved(&t, &world);
+        // The same tree, saved on another Space too, whose windows are not seen yet.
+        let other = Workspace {
+            space: SpaceId(8),
+            number: 1,
+        };
+        let shape = Shape::Split {
+            ratio: 0.7,
+            parts: Box::new([Shape::Window(WindowId(5)), Shape::Window(WindowId(6))]),
+        };
+        session.trees.push((other, shape.clone()));
+        let mut again = tiling();
+        again.resume(session);
+        again.update(&world);
+        assert_eq!(
+            again.command(&world, Command::Swap(Direction::Right), Some(WindowId(1))),
+            Effect::Relayout
+        );
+        again.update(&world);
+        assert!(again.begin_drag(&world, Grab::Resize, WindowId(1), at(10.0, 100.0)));
+        again.end_drag(&world);
+        let kept = again.session(&world).trees;
+        assert!(kept.contains(&(other, shape)), "{kept:?}");
+    }
+
+    #[test]
+    fn a_new_window_seen_with_the_saved_ones_goes_in_after_they_are_back() {
+        let mut world = world();
+        let mut t = tiling();
+        for id in 1..=3 {
+            open(&mut world, id, 10, STANDARD);
+        }
+        t.update(&world);
+        t.command(&world, Command::Resize { x: 120, y: 0 }, Some(WindowId(1)));
+        let session = saved(&t, &world);
+        // Opened while MeguriWM was away: seen in the same update as the others.
+        open(&mut world, 9, 10, STANDARD);
+        let expected = sorted(frames(&mut t, &world));
+        let mut again = tiling();
+        again.resume(session);
+        assert_eq!(sorted(frames(&mut again, &world)), expected);
+    }
+
+    #[test]
+    fn a_tile_carried_when_saved_comes_back_where_it_was_picked_up() {
+        let mut world = world();
+        let mut t = tiling();
+        for id in 1..=3 {
+            open(&mut world, id, 10, STANDARD);
+        }
+        t.update(&world);
+        t.command(&world, Command::Resize { x: 120, y: 0 }, Some(WindowId(1)));
+        let before = sorted(frames(&mut t, &world));
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(2), at(800.0, 200.0)));
+        t.drag_to(&world, at(300.0, 300.0));
+        t.update(&world);
+        assert_eq!(t.carrying(), Some(WindowId(2)));
+        let mut again = tiling();
+        again.resume(saved(&t, &world));
+        assert_eq!(sorted(frames(&mut again, &world)), before);
     }
 }
