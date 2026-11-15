@@ -1117,13 +1117,15 @@ def main():
               not still, ", ".join(still))
         check("no animation was cut short before the fixture exits",
               not re.search(r"^\s+anim .* cut$", before_teardown, re.M))
-    check("no warnings on stderr", not err.lines)
+    # meguriwm names the config it runs at start: not a warning.
+    warnings = [l for l in err.lines if l != f"meguriwm: config: {CONFIG}"]
+    check("no warnings on stderr", not warnings)
 
     failed = 0
     for name, ok, detail in checks:
         print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f"  ({detail})" if detail and not ok else ""))
         failed += not ok
-    for line in err.lines:
+    for line in warnings:
         print(f"     stderr: {line}")
 
     def summary(name, values):

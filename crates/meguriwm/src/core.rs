@@ -1115,7 +1115,7 @@ impl Core {
         let Some(tiler) = &mut self.tiler else {
             return;
         };
-        tiler.tiling.set_gaps(settings.gaps);
+        tiler.tiling.set_gaps(settings.gaps, settings.rules);
         tiler.set_follow(settings.follow);
         tiler.reconfigured = true;
         if let Some(animation) = settings.animation {

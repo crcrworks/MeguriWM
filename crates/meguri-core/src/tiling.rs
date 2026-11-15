@@ -13,6 +13,7 @@ use crate::border::outset;
 use crate::event::{ActivationPolicy, AppInfo, Display, Pid, SpaceId, WindowId, WindowTags};
 use crate::geometry::{Point, Rect, Size};
 use crate::layout::{Direction, Dwindle, Gaps, neighbor};
+use crate::rule::{self, Facts, GapRule};
 use crate::workspace::{self, hidden, park};
 use crate::world::{Manage, Window, World};
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,6 +61,9 @@ impl Scope {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub gaps: Gaps,
+    /// Workspace rules that change the gaps of the workspaces they match, in the
+    /// order they were made ([`rule::gaps`]).
+    pub rules: Vec<GapRule>,
     /// Points kept around every tiled window for its border: a window's frame is
     /// its share of the layout less this on every side ([`crate::border`]).
     pub border: f64,
@@ -521,9 +525,25 @@ impl Tiling {
         out
     }
 
-    /// Changes the gaps; the next update lays out with them.
-    pub fn set_gaps(&mut self, gaps: Gaps) {
+    /// Changes the gaps and the rules for them; the next update lays out with them.
+    pub fn set_gaps(&mut self, gaps: Gaps, rules: Vec<GapRule>) {
         self.settings.gaps = gaps;
+        self.settings.rules = rules;
+    }
+
+    /// The gaps of `ws`, as the rules give them for the windows it has. Rules are
+    /// matched every time, as Hyprland does, so a rule on the number of windows
+    /// follows them.
+    fn gaps_of(&self, ws: Workspace) -> Gaps {
+        if self.settings.rules.is_empty() {
+            return self.settings.gaps;
+        }
+        let facts = Facts {
+            number: ws.number,
+            tiled: self.placed.values().filter(|&&w| w == ws).count(),
+            floating: self.floating.values().filter(|&&w| w == ws).count(),
+        };
+        rule::gaps(&self.settings.rules, self.settings.gaps, &facts)
     }
 
     /// Brings the trees in line with the world and returns the targets: the frame of
@@ -680,6 +700,9 @@ impl Tiling {
         at: Option<Point>,
     ) {
         let area = self.area_of(world, ws.space);
+        // As Hyprland's dwindle, the boxes of the layout so far decide where the
+        // window goes: their gaps do not count it yet.
+        let gaps = self.gaps_of(ws);
         let tree = self.trees.entry(ws).or_default();
         // The pointer decides nothing for the first window, or off the layout.
         let pointer = match area {
@@ -687,8 +710,7 @@ impl Tiling {
             _ => None,
         };
         let area = area.unwrap_or_default();
-        tree.dwindle
-            .insert(id, active, pointer, area, self.settings.gaps);
+        tree.dwindle.insert(id, active, pointer, area, gaps);
         self.placed.insert(id, ws);
     }
 
@@ -702,10 +724,11 @@ impl Tiling {
         let mut back = Vec::new();
         for (d, space, area) in self.surfaces(displays) {
             let number = self.shown(space);
-            if let Some(tree) = self.trees.get(&Workspace { space, number }) {
+            let shown = Workspace { space, number };
+            if let Some(tree) = self.trees.get(&shown) {
                 self.frames.clear();
                 tree.dwindle
-                    .layout(area, self.settings.gaps, &mut self.frames);
+                    .layout(area, self.gaps_of(shown), &mut self.frames);
                 push_tiles(world, &self.frames, self.settings.border, &mut self.targets);
             }
             self.others.clear();
@@ -812,7 +835,7 @@ impl Tiling {
                     continue;
                 }
                 frames.clear();
-                tree.dwindle.layout(area, self.settings.gaps, &mut frames);
+                tree.dwindle.layout(area, self.gaps_of(*ws), &mut frames);
                 push_tiles(world, &frames, self.settings.border, &mut out);
             }
         }
@@ -932,11 +955,9 @@ impl Tiling {
             let Some(area) = self.area_of(world, ws.space) else {
                 return Effect::None;
             };
+            let gaps = self.gaps_of(ws);
             let tree = self.trees.get_mut(&ws).expect("placed windows have a tree");
-            return if tree
-                .dwindle
-                .resize(subject, area, self.settings.gaps, dx, dy)
-            {
+            return if tree.dwindle.resize(subject, area, gaps, dx, dy) {
                 Effect::Relayout
             } else {
                 Effect::None
@@ -1063,8 +1084,9 @@ impl Tiling {
             let Some(area) = self.area_of(world, workspace.space) else {
                 return false;
             };
+            let gaps = self.gaps_of(workspace);
             let tree = &self.trees[&workspace].dwindle;
-            let edges = SIDES.map(|side| tree.edge(id, area, self.settings.gaps, side));
+            let edges = SIDES.map(|side| tree.edge(id, area, gaps, side));
             Dragged::Tile { workspace, edges }
         } else if let Some(w) = self.resizable_floating(world, id) {
             Dragged::Floating {
@@ -1209,6 +1231,7 @@ impl Tiling {
         match drag.kind {
             Dragged::Tile { workspace, edges } => {
                 let area = self.area_of(world, workspace.space);
+                let gaps = self.gaps_of(workspace);
                 let (Some(area), Some(tree)) = (area, self.trees.get_mut(&workspace)) else {
                     self.drag = None;
                     return Effect::None;
@@ -1217,7 +1240,6 @@ impl Tiling {
                     self.drag = None;
                     return Effect::None;
                 }
-                let gaps = self.settings.gaps;
                 let edge = |side| edges[SIDES.iter().position(|s| *s == side).unwrap_or(0)];
                 let mut changed = false;
                 for (side, travel) in drag.sides.into_iter().zip(travel) {
@@ -1654,6 +1676,7 @@ mod tests {
             Scope::bundles(["dev.meguri.fixture".to_owned()]),
             Settings {
                 gaps: GAPS,
+                rules: Vec::new(),
                 area: None,
                 border: 0.0,
             },
@@ -1671,6 +1694,7 @@ mod tests {
             Scope::bundles(["dev.meguri.fixture".to_owned()]),
             Settings {
                 gaps: GAPS,
+                rules: Vec::new(),
                 border: 2.0,
                 area: None,
             },
@@ -1718,6 +1742,93 @@ mod tests {
     }
 
     #[test]
+    fn workspace_rules_set_the_gaps_by_the_tiles_a_workspace_has() {
+        let mut world = world();
+        let across = |x| crate::layout::Sides {
+            top: 0.0,
+            right: x,
+            bottom: 0.0,
+            left: x,
+        };
+        let rule = |filter, x| GapRule {
+            filter: crate::Filter::parse(filter).unwrap(),
+            inner: None,
+            outer: Some(across(x)),
+        };
+        let mut t = Tiling::new(
+            Scope::bundles(["dev.meguri.fixture".to_owned()]),
+            Settings {
+                gaps: GAPS,
+                rules: vec![rule("w[tv1]", 300.0), rule("w[tv2]", 150.0)],
+                area: None,
+                border: 0.0,
+            },
+        );
+        open(&mut world, 1, 10, STANDARD);
+        let alone = [(1, Rect::new(300.0, 30.0, 400.0, 600.0))];
+        assert_eq!(frames(&mut t, &world), alone);
+        // A floating window is not a tile.
+        open(&mut world, 3, 10, WindowTags::DOCUMENT);
+        assert_eq!(frames(&mut t, &world), alone);
+        open(&mut world, 2, 10, STANDARD);
+        assert_eq!(
+            frames(&mut t, &world),
+            [
+                (1, Rect::new(150.0, 30.0, 345.0, 600.0)),
+                (2, Rect::new(505.0, 30.0, 345.0, 600.0)),
+            ]
+        );
+        open(&mut world, 4, 10, STANDARD);
+        let three = frames(&mut t, &world);
+        assert_eq!(three.len(), 3);
+        assert!(
+            three.iter().any(|(_, r)| r.origin.x == 0.0),
+            "no rule: gaps_out 0"
+        );
+        open(&mut world, 4, 10, STANDARD | WindowTags::MINIATURIZED);
+        open(&mut world, 2, 10, STANDARD | WindowTags::MINIATURIZED);
+        assert_eq!(frames(&mut t, &world), alone);
+    }
+
+    #[test]
+    fn a_new_tile_goes_where_the_gaps_before_it_put_the_boxes() {
+        // One tile has a tall box (400 x 600), two a wide one: as in Hyprland, the
+        // box laid out so far decides the half, so the pointer at the top right puts
+        // the new window in the first half, which two tiles lay out on the left.
+        let mut world = world();
+        let rule = |filter, x| GapRule {
+            filter: crate::Filter::parse(filter).unwrap(),
+            inner: None,
+            outer: Some(crate::layout::Sides {
+                top: 0.0,
+                right: x,
+                bottom: 0.0,
+                left: x,
+            }),
+        };
+        let mut t = Tiling::new(
+            Scope::bundles(["dev.meguri.fixture".to_owned()]),
+            Settings {
+                gaps: GAPS,
+                rules: vec![rule("w[t1]", 300.0)],
+                area: None,
+                border: 0.0,
+            },
+        );
+        t.set_pointer(Box::new(|| Some(Point { x: 990.0, y: 40.0 })));
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        open(&mut world, 2, 10, STANDARD);
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [
+                (1, Rect::new(505.0, 30.0, 495.0, 600.0)),
+                (2, Rect::new(0.0, 30.0, 495.0, 600.0)),
+            ]
+        );
+    }
+
+    #[test]
     fn a_layout_area_overrides_the_visible_frame_of_its_display() {
         let mut world = world();
         let area = Rect::new(600.0, 300.0, 300.0, 200.0);
@@ -1725,6 +1836,7 @@ mod tests {
             Scope::bundles(["dev.meguri.fixture".to_owned()]),
             Settings {
                 gaps: GAPS,
+                rules: Vec::new(),
                 area: Some(area),
                 border: 0.0,
             },
@@ -1744,6 +1856,7 @@ mod tests {
             Scope::bundles(["dev.meguri.fixture".to_owned()]),
             Settings {
                 gaps: GAPS,
+                rules: Vec::new(),
                 area: Some(area),
                 border: 0.0,
             },
@@ -1946,6 +2059,7 @@ mod tests {
             Scope::bundles(["dev.meguri.fixture".to_owned()]),
             Settings {
                 gaps: GAPS,
+                rules: Vec::new(),
                 area: Some(Rect::new(0.0, 30.0, 500.0, 600.0)),
                 border: 0.0,
             },
@@ -2837,6 +2951,7 @@ mod tests {
             ]),
             Settings {
                 gaps: GAPS,
+                rules: Vec::new(),
                 area: None,
                 border: 0.0,
             },

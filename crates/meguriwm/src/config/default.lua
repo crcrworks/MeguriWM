@@ -27,6 +27,12 @@ hl.config({
 
 hl.animation({ leaf = "global", enabled = true, speed = 8, bezier = "default" })
 
+-- Workspace rules change the gaps of the workspaces they match, as the windows come
+-- and go: here, 300 points on the left and right with one tile, 150 with two.
+-- w[tv1] is one visible tile (docs/development/config.md, "ワークスペースルール").
+-- hl.workspace_rule({ workspace = "w[tv1]", gaps_out = { top = 20, right = 300, bottom = 20, left = 300 } })
+-- hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bottom = 20, left = 150 } })
+
 local mod = "SUPER" -- Option unless meguriwm.super is "command"
 
 for _, d in ipairs({ { "h", "left" }, { "j", "down" }, { "k", "up" }, { "l", "right" } }) do

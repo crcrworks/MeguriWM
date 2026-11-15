@@ -1,0 +1,485 @@
+//! Workspace rules, as Hyprland's `hl.workspace_rule`: a [`Filter`] picks the
+//! workspaces a rule applies to, and the rules that match a workspace give it its
+//! gaps ([`gaps`]). Hyprland matches a rule every time it reads one, so a filter
+//! on the state of a workspace (`w[tv1]`, the number of its tiles) follows it as
+//! windows come and go.
+//!
+//! The grammar is Hyprland's `WorkspaceFilter.cpp`. What MeguriWM lacks is still
+//! parsed, and matches as Hyprland's would with none of it: there are no special or
+//! named workspaces, no pinned windows, no groups and no fullscreen. A monitor
+//! (`m[…]`) never matches ([`Filter::names_monitor`]).
+
+use crate::layout::{Gaps, Sides};
+
+/// Hyprland's workspace filter: the workspaces a rule applies to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// An empty filter: every workspace.
+    All,
+    /// The workspace with this number.
+    Number(u32),
+    /// A named workspace (`name:X`, or a bare name): MeguriWM has none.
+    Name(String),
+    /// A special workspace (`special`, `special:X`): MeguriWM has none.
+    Special(String),
+    /// Statements (`w[tv1] s[false]`), all of which must hold.
+    Statements(Vec<Statement>),
+}
+
+/// A statement of a [`Filter`], `T[value]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Statement {
+    /// `r[A-B]`: numbered from A to B.
+    Range(u32, u32),
+    /// `s[bool]`: special or not.
+    Special(bool),
+    /// `n[bool]`: named or not.
+    Named(bool),
+    /// `n[s:P]`: the name starts with P.
+    Prefix(String),
+    /// `n[e:S]`: the name ends with S.
+    Suffix(String),
+    /// `m[M]`: on the monitor M.
+    Monitor(String),
+    /// `w[FN]`, `w[FA-B]`: holds from `from` to `to` windows of the kind `count`.
+    Windows { count: Count, from: u32, to: u32 },
+    /// `f[S]`: the fullscreen state, from -1 (no window fullscreen) to 2.
+    Fullscreen(i32),
+}
+
+/// Which windows a `w[…]` statement counts: its flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Count {
+    /// Only tiled ones (`t`, `Some(true)`) or only floating ones (`f`).
+    pub tiled: Option<bool>,
+    /// Only pinned ones (`p`).
+    pub pinned: bool,
+    /// Groups rather than windows (`g`).
+    pub groups: bool,
+    /// Only visible ones (`v`).
+    pub visible: bool,
+}
+
+/// What a filter is matched against: a workspace and its windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    pub number: u8,
+    pub tiled: usize,
+    pub floating: usize,
+}
+
+impl Facts {
+    /// The windows a `w[…]` statement counts. Every window of a workspace is
+    /// visible in Hyprland's sense (one parked with its workspace is not hidden, as
+    /// a window on a workspace not shown is not in Hyprland), none is pinned, and
+    /// there are no groups.
+    fn count(&self, count: Count) -> usize {
+        if count.pinned || count.groups {
+            return 0;
+        }
+        match count.tiled {
+            Some(true) => self.tiled,
+            Some(false) => self.floating,
+            None => self.tiled + self.floating,
+        }
+    }
+}
+
+impl Filter {
+    /// Parses a filter as Hyprland's `CWorkspaceFilter` does, with its messages.
+    pub fn parse(filter: &str) -> Result<Filter, String> {
+        let filter = filter.trim_matches(is_space);
+        if filter.is_empty() {
+            return Ok(Filter::All);
+        }
+        if let Some(address) = filter.strip_prefix("name:") {
+            if address.is_empty() {
+                return Err("named workspace address cannot be empty".into());
+            }
+            if is_number(address) {
+                return Err("name: cannot name a workspace with a number".into());
+            }
+            return Ok(Filter::Name(address.to_owned()));
+        }
+        if filter == "special" || filter.starts_with("special:") {
+            if filter == "special:" {
+                return Err("special workspace address cannot be empty".into());
+            }
+            return Ok(Filter::Special(if filter == "special" {
+                "special:special".to_owned()
+            } else {
+                filter.to_owned()
+            }));
+        }
+        match number::<u32>(filter) {
+            Ok(0) => return Err("workspace number must be positive".into()),
+            Ok(n) => return Ok(Filter::Number(n)),
+            Err(e) if filter.bytes().all(|b| b.is_ascii_digit()) => return Err(e.into()),
+            Err(_) => {}
+        }
+        if !filter.contains('[') {
+            return Ok(Filter::Name(filter.to_owned()));
+        }
+        let bytes = filter.as_bytes();
+        let mut statements = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if is_space(char::from(bytes[i])) {
+                i += 1;
+                continue;
+            }
+            // The character that names the statement. Hyprland takes a byte, so a
+            // character beyond ASCII is never followed by '['.
+            let kind = filter[i..].chars().next().unwrap_or(' ');
+            let open = i + kind.len_utf8();
+            if !kind.is_ascii() || bytes.get(open) != Some(&b'[') {
+                return Err(format!("expected '[' after '{kind}' at offset {i}"));
+            }
+            let Some(close) = filter[open + 1..].find(']').map(|c| c + open + 1) else {
+                return Err(format!("unterminated '{kind}' statement at offset {i}"));
+            };
+            let statement = statement(kind, &filter[open + 1..close])
+                .map_err(|e| format!("{e} at offset {i}"))?;
+            statements.push(statement);
+            i = close + 1;
+        }
+        if statements.is_empty() {
+            return Err("non-empty workspace filter contains no statements".into());
+        }
+        Ok(Filter::Statements(statements))
+    }
+
+    /// Whether the filter names a monitor (`m[…]`), which MeguriWM cannot match: the
+    /// filter then never matches.
+    pub fn names_monitor(&self) -> bool {
+        matches!(self, Filter::Statements(s) if s.iter().any(|s| matches!(s, Statement::Monitor(_))))
+    }
+
+    pub fn matches(&self, ws: &Facts) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Number(n) => *n == u32::from(ws.number),
+            Filter::Name(_) | Filter::Special(_) => false,
+            Filter::Statements(statements) => statements.iter().all(|s| s.matches(ws)),
+        }
+    }
+}
+
+impl Statement {
+    fn matches(&self, ws: &Facts) -> bool {
+        // A numbered workspace's name is its number.
+        let name = || ws.number.to_string();
+        match self {
+            Statement::Range(from, to) => (*from..=*to).contains(&u32::from(ws.number)),
+            Statement::Special(special) => !special,
+            Statement::Named(named) => !named,
+            Statement::Prefix(p) => name().starts_with(p.as_str()),
+            Statement::Suffix(s) => name().ends_with(s.as_str()),
+            Statement::Monitor(_) => false,
+            Statement::Windows { count, from, to } => {
+                let n = ws.count(*count);
+                u32::try_from(n).is_ok_and(|n| (*from..=*to).contains(&n))
+            }
+            Statement::Fullscreen(state) => *state == -1,
+        }
+    }
+}
+
+/// Parses the value of a statement of `kind` (`parseStatement`).
+fn statement(kind: char, value: &str) -> Result<Statement, String> {
+    if value.is_empty() {
+        return Err(format!("{kind} statement cannot be empty"));
+    }
+    match kind {
+        'r' => range(value, kind).map(|(a, b)| Statement::Range(a, b)),
+        's' => boolean(value, kind).map(Statement::Special),
+        'n' => {
+            if value == "s:" {
+                return Err("n prefix statement cannot be empty".into());
+            }
+            if value == "e:" {
+                return Err("n suffix statement cannot be empty".into());
+            }
+            if let Some(p) = value.strip_prefix("s:") {
+                return Ok(Statement::Prefix(p.to_owned()));
+            }
+            if let Some(s) = value.strip_prefix("e:") {
+                return Ok(Statement::Suffix(s.to_owned()));
+            }
+            boolean(value, kind).map(Statement::Named)
+        }
+        'm' => Ok(Statement::Monitor(value.to_owned())),
+        'w' => {
+            let mut count = Count::default();
+            let mut rest = value;
+            while let Some(flag) = rest.chars().next() {
+                let seen = match flag {
+                    't' | 'f' if count.tiled.is_some() => {
+                        return Err("w statement contains duplicate or conflicting flags".into());
+                    }
+                    't' => {
+                        count.tiled = Some(true);
+                        false
+                    }
+                    'f' => {
+                        count.tiled = Some(false);
+                        false
+                    }
+                    'p' => std::mem::replace(&mut count.pinned, true),
+                    'g' => std::mem::replace(&mut count.groups, true),
+                    'v' => std::mem::replace(&mut count.visible, true),
+                    _ => break,
+                };
+                if seen {
+                    return Err("w statement contains duplicate flags".into());
+                }
+                rest = &rest[1..];
+            }
+            if rest.is_empty() {
+                return Err("w statement is missing a count".into());
+            }
+            let (from, to) = if rest.contains('-') {
+                range(rest, kind)?
+            } else {
+                let n = number::<u32>(rest)
+                    .map_err(|_| format!("invalid w statement count '{rest}'"))?;
+                (n, n)
+            };
+            Ok(Statement::Windows { count, from, to })
+        }
+        'f' => match number::<i32>(value) {
+            Ok(s) if (-1..=2).contains(&s) => Ok(Statement::Fullscreen(s)),
+            _ => Err(format!(
+                "f statement expects a fullscreen state from -1 to 2, got '{value}'"
+            )),
+        },
+        _ => Err(format!("unknown workspace filter statement '{kind}'")),
+    }
+}
+
+/// `A-B` with 1 ≤ A ≤ B (`parsePositiveRange`).
+fn range(value: &str, kind: char) -> Result<(u32, u32), String> {
+    let shape = || format!("{kind} statement expects a range such as {kind}[1-5]");
+    let Some((a, b)) = value.split_once('-') else {
+        return Err(shape());
+    };
+    if a.is_empty() || b.is_empty() || b.contains('-') {
+        return Err(shape());
+    }
+    let from = number::<u32>(a)?;
+    let to = number::<u32>(b)?;
+    if from < 1 || to < from {
+        return Err(format!(
+            "{kind} statement range must be positive and ordered"
+        ));
+    }
+    Ok((from, to))
+}
+
+/// A boolean as Hyprland's filter reads one: by its start, else an integer.
+fn boolean(value: &str, kind: char) -> Result<bool, String> {
+    if ["true", "yes", "on"].iter().any(|p| value.starts_with(p)) {
+        return Ok(true);
+    }
+    if ["false", "no", "off"].iter().any(|p| value.starts_with(p)) {
+        return Ok(false);
+    }
+    number::<i64>(value)
+        .map(|n| n != 0)
+        .map_err(|_| format!("{kind} statement expects a boolean"))
+}
+
+/// Whether `c` is a space as `std::isspace` takes one: ASCII only, `\v` too.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
+
+/// Whether `s` is a number as hyprutils' `isNumber2` takes it: digits, after an
+/// optional `-`.
+fn is_number(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// An integer as hyprutils' `strToNumber` reads one (`std::from_chars`): decimal,
+/// or hexadecimal after `0x`; no spaces, no `+`, and for unsigned types no `-`.
+/// The messages are Hyprland's (`huParseErrorToString`).
+fn number<T: TryFrom<i128>>(s: &str) -> Result<T, &'static str> {
+    const BAD: &str = "bad input";
+    const RANGE: &str = "out of range";
+    // `huParseErrorToString` writes garbage at the end as bad input as well.
+    const GARBAGE: &str = BAD;
+    let (digits, radix) = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        Some(hex) => (hex, 16),
+        None => (s, 10),
+    };
+    let (negative, digits) = match digits.strip_prefix('-') {
+        Some(d) if radix == 10 => (true, d),
+        _ => (false, digits),
+    };
+    let end = digits
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    if end == 0 {
+        return Err(BAD);
+    }
+    let magnitude = i128::from_str_radix(&digits[..end], radix).map_err(|_| RANGE)?;
+    let value = if negative { -magnitude } else { magnitude };
+    // `from_chars` takes no sign for an unsigned type.
+    if negative && T::try_from(-1).is_err() {
+        return Err(BAD);
+    }
+    let value = T::try_from(value).map_err(|_| RANGE)?;
+    if end != digits.len() {
+        return Err(GARBAGE);
+    }
+    Ok(value)
+}
+
+/// A workspace rule as far as MeguriWM acts on it: its filter and the gaps it sets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GapRule {
+    pub filter: Filter,
+    pub inner: Option<Sides>,
+    pub outer: Option<Sides>,
+}
+
+/// The gaps of a workspace: `base` (`general.gaps_in` and `gaps_out`), with what the
+/// rules matching it set, later rules winning, as Hyprland merges matching rules.
+pub fn gaps(rules: &[GapRule], base: Gaps, ws: &Facts) -> Gaps {
+    let mut gaps = base;
+    for rule in rules.iter().filter(|r| r.filter.matches(ws)) {
+        if let Some(inner) = rule.inner {
+            gaps.inner = inner;
+        }
+        if let Some(outer) = rule.outer {
+            gaps.outer = outer;
+        }
+    }
+    gaps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(number: u8, tiled: usize, floating: usize) -> Facts {
+        Facts {
+            number,
+            tiled,
+            floating,
+        }
+    }
+
+    fn matches(filter: &str, ws: Facts) -> bool {
+        Filter::parse(filter).unwrap().matches(&ws)
+    }
+
+    #[test]
+    fn window_counts_follow_the_flags() {
+        let ws = facts(1, 1, 2);
+        assert!(matches("w[tv1]", ws));
+        assert!(matches("w[t1]", ws));
+        assert!(matches("w[f2]", ws));
+        assert!(matches("w[3]", ws));
+        assert!(matches("w[v2-4]", ws));
+        assert!(!matches("w[1]", ws));
+        assert!(!matches("w[tv2]", ws));
+        // No pinned windows and no groups.
+        assert!(matches("w[p0]", ws));
+        assert!(!matches("w[g1]", ws));
+        assert!(matches("w[0]", facts(1, 0, 0)));
+    }
+
+    #[test]
+    fn statements_must_all_hold() {
+        let ws = facts(3, 1, 0);
+        assert!(matches("w[tv1]s[false]", ws));
+        assert!(matches(" w[tv1] s[false]\x0br[2-4] ", ws));
+        assert!(!matches("w[tv1] s[true]", ws));
+        assert!(!matches("w[tv1] r[4-5]", ws));
+        assert!(matches("n[false] f[-1]", ws));
+        assert!(!matches("f[0]", ws));
+        assert!(matches("n[s:3]", ws));
+        assert!(matches("n[e:3]", facts(13, 0, 0)));
+        assert!(!matches("n[true]", ws));
+    }
+
+    #[test]
+    fn numbers_and_names_address_workspaces() {
+        assert!(matches("3", facts(3, 0, 0)));
+        assert!(matches("0x3", facts(3, 0, 0)));
+        assert!(!matches("3", facts(2, 0, 0)));
+        assert!(matches("", facts(2, 0, 0)));
+        assert!(!matches("name:dev", facts(2, 0, 0)));
+        assert!(!matches("dev", facts(2, 0, 0)));
+        assert!(!matches("special", facts(2, 0, 0)));
+        let monitor = Filter::parse("m[DP-1] w[1]").unwrap();
+        assert!(monitor.names_monitor());
+        assert!(!monitor.matches(&facts(1, 1, 0)));
+    }
+
+    #[test]
+    fn malformed_filters_are_errors_with_hyprland_s_messages() {
+        let err = |f: &str| Filter::parse(f).unwrap_err();
+        assert_eq!(err("0"), "workspace number must be positive");
+        assert_eq!(err("99999999999"), "out of range");
+        assert_eq!(err("name:"), "named workspace address cannot be empty");
+        assert_eq!(err("name:5"), "name: cannot name a workspace with a number");
+        assert_eq!(err("special:"), "special workspace address cannot be empty");
+        assert_eq!(err("w[tv1"), "unterminated 'w' statement at offset 0");
+        assert_eq!(err("w[1] x"), "expected '[' after 'x' at offset 5");
+        assert_eq!(err("w[tv]"), "w statement is missing a count at offset 0");
+        assert_eq!(
+            err("w[tf1]"),
+            "w statement contains duplicate or conflicting flags at offset 0"
+        );
+        assert_eq!(
+            err("w[vv1]"),
+            "w statement contains duplicate flags at offset 0"
+        );
+        assert_eq!(
+            err("w[0-1]"),
+            "w statement range must be positive and ordered at offset 0"
+        );
+        assert_eq!(err("w[ 1]"), "invalid w statement count ' 1' at offset 0");
+        assert_eq!(
+            err("r[3]"),
+            "r statement expects a range such as r[1-5] at offset 0"
+        );
+        assert_eq!(err("s[maybe]"), "s statement expects a boolean at offset 0");
+        assert_eq!(
+            err("n[s:]"),
+            "n prefix statement cannot be empty at offset 0"
+        );
+        assert_eq!(err("w[]"), "w statement cannot be empty at offset 0");
+        assert_eq!(
+            err("f[3]"),
+            "f statement expects a fullscreen state from -1 to 2, got '3' at offset 0"
+        );
+        assert_eq!(
+            err("q[1]"),
+            "unknown workspace filter statement 'q' at offset 0"
+        );
+    }
+
+    #[test]
+    fn matching_rules_set_the_gaps_later_ones_winning() {
+        let rule = |filter: &str, inner: Option<f64>, outer: Option<f64>| GapRule {
+            filter: Filter::parse(filter).unwrap(),
+            inner: inner.map(Sides::all),
+            outer: outer.map(Sides::all),
+        };
+        let rules = [
+            rule("w[t1]", None, Some(300.0)),
+            rule("w[t2]", None, Some(150.0)),
+            rule("r[1-5]", Some(0.0), None),
+            rule("2", None, Some(50.0)),
+        ];
+        let base = Gaps::even(5.0, 20.0);
+        assert_eq!(gaps(&rules, base, &facts(1, 1, 0)), Gaps::even(0.0, 300.0));
+        assert_eq!(gaps(&rules, base, &facts(1, 2, 0)), Gaps::even(0.0, 150.0));
+        assert_eq!(gaps(&rules, base, &facts(2, 1, 0)), Gaps::even(0.0, 50.0));
+        assert_eq!(gaps(&rules, base, &facts(7, 3, 0)), base);
+    }
+}

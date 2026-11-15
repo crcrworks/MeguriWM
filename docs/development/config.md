@@ -66,7 +66,8 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `hl.env` | 受け付ける。以後 `exec_cmd` で起動するプロセスの環境変数に足す。`dbus` は効果なし |
 | `hl.exec_cmd`、`hl.dsp.exec_cmd` | `/bin/sh -c` で起動する。標準入出力は閉じ、自分のプロセスグループにする。待たない。ウィンドウのルールの引数は効果なし |
 | `hl.version()` | `"0.57.0"`（対応する Hyprland の版） |
-| `hl.window_rule`、`hl.layer_rule`、`hl.workspace_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
+| `hl.workspace_rule` | 受け付ける。効くのは `gaps_in` と `gaps_out` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
+| `hl.window_rule`、`hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
 | `hl.get_*`（ウィンドウ、ワークスペース、モニタなどの問い合わせ）、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
 
 ## 設定値
@@ -87,6 +88,25 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 
 - `meguriwm.super` は `hl.config({ meguriwm = { super = "command" } })` と書く。Hyprland はこのキーを知らないので、同じファイルを Hyprland で読むと、このキーだけがエラーとして記録される（ほかの設定は効く）。両方で使うなら、MeguriWM 用のファイルに書き、共通の部分を `require` する。
 - コマンドラインの `--no-animations` と `--no-borders` は、設定より優先する。
+
+## ワークスペースルール
+
+`hl.workspace_rule` で、条件に合うワークスペースの隙間を変えられる。たとえば、タイルが 1 つのときは左右に 300pt、2 つのときは 150pt 空ける。
+
+```lua
+hl.workspace_rule({ workspace = "w[tv1]", gaps_out = { top = 20, right = 300, bottom = 20, left = 300 } })
+hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bottom = 20, left = 150 } })
+```
+
+- 条件（`workspace`）の文法は Hyprland と同じ（[rules.md §3.1](../research/hyprland-lua-config/rules.md#31-ワークスペース条件の文法)）。番号（`3`）、`r[A-B]`、`w[…]`、`s[…]`、`n[…]`、`f[…]` を読み、文はすべて成り立つときに当たる。実装は `meguri-core/src/rule.rs` にある。
+- `w[…]` はワークスペースのウィンドウを数える。`t` はタイル、`f` は浮動のウィンドウだけを数える。最小化した、アプリを隠した、などで管理から外れたウィンドウは数えない。隠れたワークスペースのウィンドウも数える（Hyprland でも、表示していないワークスペースのウィンドウは hidden ではない）。`v` は付けても同じ数になる。MeguriWM にはピン留めもグループもないので、`p` か `g` を付けると 0 個と数える。
+- MeguriWM には、名前付きのワークスペースも、スペシャルワークスペースも、全画面もない。そのため `name:X`、素の名前、`special` は当たらず、`s[false]`、`n[false]`、`f[-1]` はいつも成り立つ。ワークスペースの名前はその番号なので、`n[s:1]` は 1 や 10 に当たる。`m[…]`（モニタ）は、当たらない条件として扱い、通知を出す。
+- 当たったルールを、作った順に重ねる。設定したフィールドだけ上書きし、後のルールが勝つ。どのルールも設定しないものは、`general.gaps_in` と `general.gaps_out` のままになる。Hyprland と同じく、条件はウィンドウが出入りするたびに照合し直す。新しいタイルをどのウィンドウの、どちらの半分に入れるかは、そのタイルを数える前の隙間で決める（Hyprland の dwindle が、前回の配置の箱で決めるのと同じ）。入れた後の配置は、そのタイルを数えた隙間で行う。
+- 同じ条件の文字列で、有効なルールがあれば、そのルールに重ねて、同じハンドルを返す（Hyprland と同じ）。
+- 空白は、Hyprland と同じく ASCII の空白（`\v` を含む）だけを読み飛ばす。全角の空白は空白とみなさない。
+- 条件が読めないとき、Hyprland は照合のたびにログを出し、当たらないものとして扱う。MeguriWM では、登録したときに設定のエラーにする。ルールは残るが、どこにも当たらない。
+- `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。ほかのフィールド（`monitor`、`border_size`、`layout`、`animation`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
+- ハンドルの `set_enabled` は、Hyprland と同じく真偽値でなければ Lua のエラーにする。読み込みの後（バインドやタイマーの中）で `set_enabled` を呼ぶか、ルールを作り直すと、すぐに隙間が変わる。
 
 ## アニメーション
 
@@ -227,14 +247,14 @@ Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通す
 
 ## 確かめ方
 
-- 単体テスト（`cargo test -p meguriwm config`）: 値の解析（色、整数、真偽値、隙間、グラデーション）、全 408 キーの表、組み込みの設定にエラーも通知もないこと、入れ子とドットのキー、エラーの位置（`ファイル:行`）、実行時のエラーの前に登録したものが残ること、構文エラーで何も登録しないこと、実行時間の制限、バインドの誤りと外すもの、submap、Lua の関数のバインドと `hl.dispatch`、実行中の再登録、タイマーとイベント、`require`、Lua 5.5 であること、キーの照合（修飾キー、リピート、離したとき、`non_consuming`、`catchall`、リロードを挟んだキー）、ファイルの監視によるリロード、壊れた設定で前の設定が残ること。
+- 単体テスト（`cargo test -p meguriwm config`）: 値の解析（色、整数、真偽値、隙間、グラデーション）、全 408 キーの表、組み込みの設定にエラーも通知もないこと、入れ子とドットのキー、エラーの位置（`ファイル:行`）、実行時のエラーの前に登録したものが残ること、構文エラーで何も登録しないこと、実行時間の制限、バインドの誤りと外すもの、submap、Lua の関数のバインドと `hl.dispatch`、実行中の再登録、ワークスペースルール（重ね方、エラー、読み込み後の切り替え）、タイマーとイベント、`require`、Lua 5.5 であること、キーの照合（修飾キー、リピート、離したとき、`non_consuming`、`catchall`、リロードを挟んだキー）、ファイルの監視によるリロード、壊れた設定で前の設定が残ること。
 - `config check` で、組み込みの設定（0 errors、33 bindings）と、Hyprland の `example/hyprland.lua`（上記）。
-- E2E（`tools/fixture/tile_e2e.py`）は、組み込みの設定を `--config` で指して動かす（自分の設定ファイルで隙間やボーダーが変わらないように）。リサイズの手順は Hyprland の向きに書き直した。この変更の後には、まだ実行していない（Dock への注入に sudo が要る）。
+- E2E（`tools/fixture/tile_e2e.py`）は、組み込みの設定を `--config` で指して動かす（自分の設定ファイルで隙間やボーダーが変わらないように）。リサイズの手順は Hyprland の向きに書き直した。起動時に標準エラーへ出す `meguriwm: config: <パス>` の行は、警告として数えない。2026-11-15 に、アニメーションありで 2 回、`--no-animations` で 1 回実行し、全項目合格した（capabilities `0x7`、build `cbd6842bb058b8dd`）。ワークスペースルールは、E2E では確かめていない（組み込みの設定にはルールがない）。
 
 ## 既知の課題
 
 - **キーのバインドは、配置の対象のアプリが前面にあるときだけ働く。** `exec_cmd` のような、ウィンドウに関係ないバインドも同じである。Hyprland ではいつも働く。
-- **Hyprland の機能の多くがない。** ウィンドウのルール、モニタ、入力デバイス、ジェスチャー、`hl.get_*` の問い合わせ、カスタムレイアウト、グループ、全画面、閉じる操作など。バインドは外し、設定は効果なしと通知する。
+- **Hyprland の機能の多くがない。** ウィンドウのルール、ワークスペースルールの隙間以外のフィールド、モニタ、入力デバイス、ジェスチャー、`hl.get_*` の問い合わせ、カスタムレイアウト、グループ、全画面、閉じる操作など。バインドは外し、設定は効果なしと通知する。
 - **spring の曲線は使えない。** 既定の bezier で動かす。
 - **ボーダーの幅と、アニメーションの有無は、リロードで変わらない。**
 - **設定ファイルを新しく作っても、読み込まない。** 組み込みの設定で動いている間は何も監視しないので、再起動が要る。

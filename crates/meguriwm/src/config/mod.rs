@@ -18,7 +18,9 @@ mod watch;
 use crate::{core::Inbox, run::warn};
 use keymap::{Keymap, Tap};
 use lua::{Config, Host, Notices, Source};
-use meguri_core::{Animation, Color, Command, FollowMouse, FollowSettings, Gaps, Sides, Style};
+use meguri_core::{
+    Animation, Color, Command, FollowMouse, FollowSettings, GapRule, Gaps, Sides, Style,
+};
 use meguri_sys::input::Modifiers;
 use std::{
     cell::{Cell, RefCell},
@@ -55,6 +57,8 @@ pub const USED: [&str; 14] = [
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub gaps: Gaps,
+    /// The enabled workspace rules that set gaps (`hl.workspace_rule`), in order.
+    pub rules: Vec<GapRule>,
     /// `None` for no borders (`border_size = 0`).
     pub border: Option<Style>,
     /// How windows move (the `windowsMove` animation); `None` to place them at once.
@@ -84,6 +88,19 @@ fn sides([top, right, bottom, left]: [i64; 4]) -> Sides {
 
 /// The settings of a loaded config, and notices about what of it MeguriWM ignores.
 fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Settings {
+    let rules: Vec<GapRule> = config.workspace_rules(|rules| {
+        rules
+            .iter()
+            .filter(|r| r.enabled && (r.gaps_in.is_some() || r.gaps_out.is_some()))
+            .filter_map(|r| {
+                Some(GapRule {
+                    filter: r.filter.clone().ok()?,
+                    inner: r.gaps_in.map(sides),
+                    outer: r.gaps_out.map(sides),
+                })
+            })
+            .collect()
+    });
     config.with(|store, anims| {
         let mut note = |what: String| {
             notices.entry(lua::NO_EFFECT).or_default().insert(what);
@@ -126,6 +143,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 inner: sides(store.gap("general.gaps_in")),
                 outer: sides(store.gap("general.gaps_out")),
             },
+            rules,
             border: (width > 0.0 && !overrides.no_borders).then(|| Style {
                 width,
                 active,
@@ -247,6 +265,7 @@ struct Thread {
     early: RefCell<Vec<Command>>,
     env: RefCell<Vec<(String, String)>>,
     rebind: Cell<bool>,
+    reconfigure: Cell<bool>,
 }
 
 impl Thread {
@@ -293,6 +312,10 @@ impl Host for Thread {
 
     fn rebind(&self) {
         self.rebind.set(true);
+    }
+
+    fn reconfigure(&self) {
+        self.reconfigure.set(true);
     }
 }
 
@@ -486,6 +509,7 @@ pub fn start(explicit: Option<PathBuf>, overrides: Overrides) -> Result<Handle, 
                 early: RefCell::new(Vec::new()),
                 env: RefCell::new(Vec::new()),
                 rebind: Cell::new(false),
+                reconfigure: Cell::new(false),
             });
             let watch_tx = thread_tx.clone();
             let watch = match watch::Watch::spawn(move || {
@@ -607,6 +631,13 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
         if runner.host.rebind.get() {
             runner.publish(loaded);
         }
+        if runner.host.reconfigure.take() {
+            // The notices were reported with the load.
+            loaded.settings = settings(&loaded.config, runner.overrides, &mut Notices::new());
+            if let Some(inbox) = &*runner.host.inbox.borrow() {
+                inbox.configure(loaded.settings.clone());
+            }
+        }
     }
 }
 
@@ -629,6 +660,7 @@ pub fn check(explicit: Option<PathBuf>) -> Result<bool, String> {
         }
         fn set_env(&self, _: &str, _: &str) {}
         fn rebind(&self) {}
+        fn reconfigure(&self) {}
     }
     let (path, dir) = locate(explicit)?;
     let source = read(path.as_deref(), &dir)?;
@@ -670,6 +702,7 @@ mod tests {
         }
         fn set_env(&self, _: &str, _: &str) {}
         fn rebind(&self) {}
+        fn reconfigure(&self) {}
     }
 
     fn settings_of(text: &str, overrides: Overrides) -> (Settings, Notices) {
@@ -691,12 +724,53 @@ mod tests {
             s,
             Settings {
                 gaps: Gaps::default(),
+                rules: Vec::new(),
                 border: Some(Style::default()),
                 animation: Some(Animation::default()),
                 autoreload: true,
                 sup: Modifiers::OPTION,
                 follow: FollowSettings::default(),
             }
+        );
+    }
+
+    #[test]
+    fn workspace_rules_with_gaps_become_gap_rules() {
+        let (s, notices) = settings_of(
+            r#"
+            hl.workspace_rule({ workspace = "w[tv1]", gaps_out = { top = 20, right = 300, bottom = 20, left = 300 } })
+            hl.workspace_rule({ workspace = "w[tv2]", gaps_out = 10 })
+            hl.workspace_rule({ workspace = "w[tv2]", gaps_in = 0 })
+            hl.workspace_rule({ workspace = "3", border_size = 2 })
+            hl.workspace_rule({ workspace = "4", gaps_in = 1 }):set_enabled(false)
+            hl.workspace_rule({ workspace = "w[x]", gaps_in = 1 })
+            "#,
+            Overrides::default(),
+        );
+        let filter = |f| meguri_core::Filter::parse(f).unwrap();
+        assert_eq!(
+            s.rules,
+            [
+                GapRule {
+                    filter: filter("w[tv1]"),
+                    inner: None,
+                    outer: Some(Sides {
+                        top: 20.0,
+                        right: 300.0,
+                        bottom: 20.0,
+                        left: 300.0
+                    }),
+                },
+                GapRule {
+                    filter: filter("w[tv2]"),
+                    inner: Some(Sides::all(0.0)),
+                    outer: Some(Sides::all(10.0)),
+                },
+            ]
+        );
+        assert!(
+            notices[lua::NO_EFFECT].contains("border_size of hl.workspace_rule"),
+            "{notices:?}"
         );
     }
 

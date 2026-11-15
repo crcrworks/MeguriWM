@@ -136,6 +136,7 @@ pub fn run(options: Options) -> Result<()> {
             area: options.area,
             border: border.map_or(0.0, |b| b.width),
             gaps: settings.gaps,
+            rules: settings.rules.clone(),
         },
     );
     match options.pointer {

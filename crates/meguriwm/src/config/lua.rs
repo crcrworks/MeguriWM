@@ -13,7 +13,9 @@ use super::{
     keys::{self, Combo, KeyError, Trigger},
     value::{self, Store},
 };
-use meguri_core::{Bezier, Command, Direction, Grab, Toggle, WorkspaceRef, workspace::COUNT};
+use meguri_core::{
+    Bezier, Command, Direction, Filter, Grab, Toggle, WorkspaceRef, workspace::COUNT,
+};
 use meguri_sys::input::Modifiers;
 use mlua::{
     AnyUserData, FromLuaMulti, Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, MetaMethod,
@@ -106,6 +108,9 @@ pub trait Host {
     fn set_env(&self, name: &str, value: &str);
     /// The bindings changed after the load.
     fn rebind(&self);
+    /// What the settings are made from (the workspace rules) changed after the
+    /// load.
+    fn reconfigure(&self);
 }
 
 /// A binding made by `hl.bind`.
@@ -123,6 +128,19 @@ pub struct BindEntry {
     pub removed: bool,
     /// Made for what MeguriWM does not have: it never runs.
     pub left_out: bool,
+}
+
+/// A rule made by `hl.workspace_rule`.
+#[derive(Debug)]
+pub struct WorkspaceRuleEntry {
+    /// The filter as written: rules with the same one merge.
+    pub workspace: String,
+    /// `Err` for a filter that does not parse: the rule never matches.
+    pub filter: Result<Filter, String>,
+    pub enabled: bool,
+    /// Top, right, bottom, left.
+    pub gaps_in: Option<[i64; 4]>,
+    pub gaps_out: Option<[i64; 4]>,
 }
 
 struct TimerEntry {
@@ -166,6 +184,9 @@ struct St {
     store: Store,
     anims: Animations,
     binds: Vec<BindEntry>,
+    workspace_rules: Vec<WorkspaceRuleEntry>,
+    /// Deprecated things the config used other than keys of `hl.config`.
+    deprecated: BTreeSet<&'static str>,
     functions: Vec<Function>,
     /// The submap `hl.define_submap` is defining, and its reset.
     submap: Option<(String, Option<String>)>,
@@ -434,6 +455,53 @@ impl UserData for KeybindUd {
                 (Ok(a), Ok(b)) => a.0 == b.0,
                 _ => false,
             })
+        });
+    }
+}
+
+/// `HL.WorkspaceRule`.
+struct WorkspaceRuleUd(usize);
+
+impl UserData for WorkspaceRuleUd {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("set_enabled", |lua, this, enabled: Value| {
+            // As `luaL_checktype(L, 2, LUA_TBOOLEAN)`.
+            let Value::Boolean(enabled) = enabled else {
+                return Err(mlua::Error::runtime(format!(
+                    "bad argument #1 to 'set_enabled' (boolean expected, got {})",
+                    type_name(&enabled)
+                )));
+            };
+            let changed = {
+                let mut s = st(lua);
+                let loading = s.loading;
+                match s.workspace_rules.get_mut(this.0) {
+                    Some(r) if r.enabled != enabled => {
+                        r.enabled = enabled;
+                        !loading
+                    }
+                    _ => false,
+                }
+            };
+            if changed {
+                let host = st(lua).host.clone();
+                host.reconfigure();
+            }
+            Ok(())
+        });
+        m.add_method("is_enabled", |lua, this, ()| {
+            Ok(st(lua).workspace_rules.get(this.0).map(|r| r.enabled))
+        });
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("HL.WorkspaceRule({})", this.0))
+        });
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (AnyUserData, AnyUserData)| {
+            Ok(
+                match (a.borrow::<WorkspaceRuleUd>(), b.borrow::<WorkspaceRuleUd>()) {
+                    (Ok(a), Ok(b)) => a.0 == b.0,
+                    _ => false,
+                },
+            )
         });
     }
 }
@@ -1600,6 +1668,179 @@ fn hl_env(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
     Ok(())
 }
 
+/// The fields of `hl.workspace_rule` other than `workspace`, `enabled` and
+/// `layout_opts`, with their kinds (`WORKSPACE_RULE_FIELDS`). Only the gaps do
+/// anything in MeguriWM.
+const WORKSPACE_RULE_FIELDS: [(&str, value::Kind); 15] = {
+    use value::Kind;
+    const STR: Kind = Kind::Str { choices: &[] };
+    [
+        ("monitor", STR),
+        ("default", Kind::Bool),
+        ("persistent", Kind::Bool),
+        ("gaps_in", Kind::Gap),
+        ("gaps_out", Kind::Gap),
+        ("float_gaps", Kind::Gap),
+        (
+            "border_size",
+            Kind::Int {
+                min: None,
+                max: None,
+                names: &[],
+            },
+        ),
+        ("no_border", Kind::Bool),
+        ("no_rounding", Kind::Bool),
+        ("decorate", Kind::Bool),
+        ("no_shadow", Kind::Bool),
+        ("on_created_empty", STR),
+        ("default_name", STR),
+        ("layout", STR),
+        ("animation", STR),
+    ]
+};
+
+/// `hl.workspace_rule(spec)`, as Hyprland's `hlWorkspaceRule`: a rule for the
+/// workspaces its filter matches. One with the same filter as an enabled rule
+/// merges into it, and its handle is returned. MeguriWM acts on its gaps only.
+fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    let Some(Value::Table(t)) = args.front() else {
+        error(lua, "hl.workspace_rule: argument must be a table");
+        return Ok(Value::Nil);
+    };
+    let Some(workspace) = string_of(&field(t, "workspace")) else {
+        error(
+            lua,
+            "hl.workspace_rule: 'workspace' field is required and must be a string",
+        );
+        return Ok(Value::Nil);
+    };
+    let enabled = match field(t, "enabled") {
+        Value::Boolean(b) => b,
+        _ => true,
+    };
+    let mut pairs = Vec::new();
+    for pair in t.clone().pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        if let Value::String(k) = k {
+            pairs.push((k.to_string_lossy(), v));
+        }
+    }
+    let (mut gaps_in, mut gaps_out) = (None, None);
+    for (key, v) in pairs {
+        match key.as_str() {
+            "workspace" | "enabled" => {}
+            "layout_opts" => {
+                let Value::Table(opts) = v else {
+                    error(
+                        lua,
+                        "hl.workspace_rule: field 'layout_opts' must be a table",
+                    );
+                    continue;
+                };
+                for pair in opts.pairs::<Value, Value>() {
+                    let (k, v) = pair?;
+                    let Value::String(k) = k else {
+                        error(
+                            lua,
+                            "hl.workspace_rule: field 'layout_opts' keys must be strings",
+                        );
+                        continue;
+                    };
+                    if !matches!(
+                        v,
+                        Value::Boolean(_) | Value::Integer(_) | Value::Number(_) | Value::String(_)
+                    ) {
+                        error(
+                            lua,
+                            format!(
+                                "hl.workspace_rule: field 'layout_opts.{}' must be string, bool, or number",
+                                k.to_string_lossy()
+                            ),
+                        );
+                        continue;
+                    }
+                    notice(lua, NO_EFFECT, "layout_opts of hl.workspace_rule");
+                }
+            }
+            _ => {
+                let Some(&(name, kind)) = WORKSPACE_RULE_FIELDS.iter().find(|(n, _)| *n == key)
+                else {
+                    error(lua, format!("hl.workspace_rule: unknown field '{key}'"));
+                    continue;
+                };
+                match value::parse(kind, &v) {
+                    Err(e) => error(lua, format!("hl.workspace_rule: field '{key}': {e}")),
+                    Ok(value::Value::Gap(g)) if name == "gaps_in" => gaps_in = Some(g),
+                    Ok(value::Value::Gap(g)) if name == "gaps_out" => gaps_out = Some(g),
+                    Ok(_) => {
+                        if name == "on_created_empty" {
+                            st(lua)
+                                .deprecated
+                                .insert("on_created_empty of hl.workspace_rule");
+                        }
+                        notice(lua, NO_EFFECT, format!("{name} of hl.workspace_rule"));
+                    }
+                }
+            }
+        }
+    }
+    let (index, changed) = {
+        let mut s = st(lua);
+        let loading = s.loading;
+        let same = s
+            .workspace_rules
+            .iter()
+            .position(|r| r.enabled && r.workspace == workspace);
+        match same {
+            // The fields set win; the merge does not change whether it is enabled.
+            Some(i) => {
+                let r = &mut s.workspace_rules[i];
+                let changed = gaps_in.is_some() || gaps_out.is_some();
+                r.gaps_in = gaps_in.or(r.gaps_in);
+                r.gaps_out = gaps_out.or(r.gaps_out);
+                (i, changed && !loading)
+            }
+            None => {
+                let filter = Filter::parse(&workspace);
+                let monitor = filter.as_ref().is_ok_and(Filter::names_monitor);
+                let failed = filter.as_ref().err().cloned();
+                s.workspace_rules.push(WorkspaceRuleEntry {
+                    workspace: workspace.clone(),
+                    filter,
+                    enabled,
+                    gaps_in,
+                    gaps_out,
+                });
+                drop(s);
+                // Hyprland logs a bad filter each time it matches the rule.
+                if let Some(e) = failed {
+                    error(
+                        lua,
+                        format!("hl.workspace_rule: invalid workspace filter '{workspace}': {e}"),
+                    );
+                }
+                if monitor {
+                    notice(
+                        lua,
+                        NO_EFFECT,
+                        "m[…] in hl.workspace_rule (the rule never matches)",
+                    );
+                }
+                let s = st(lua);
+                (s.workspace_rules.len() - 1, enabled && !loading)
+            }
+        }
+    };
+    if changed {
+        let host = st(lua).host.clone();
+        host.reconfigure();
+    }
+    Ok(Value::UserData(
+        lua.create_userdata(WorkspaceRuleUd(index))?,
+    ))
+}
+
 fn hl_exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
     let cmd = match args.front().and_then(string_of) {
         Some(cmd) => cmd,
@@ -1625,11 +1866,10 @@ fn hl_exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
 
 /// Functions MeguriWM has nothing behind: `(path, returns a handle)`; the others
 /// return nothing (the queries, as if there were nothing to find).
-const NOTHING_BEHIND: [(&str, bool); 37] = [
+const NOTHING_BEHIND: [(&str, bool); 36] = [
     ("gesture", true),
     ("window_rule", true),
     ("layer_rule", true),
-    ("workspace_rule", true),
     ("monitor", true),
     ("device", true),
     ("permission", true),
@@ -1687,6 +1927,7 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     hl.set("timer", lua.create_function(hl_timer)?)?;
     hl.set("env", lua.create_function(hl_env)?)?;
     hl.set("exec_cmd", lua.create_function(hl_exec_cmd)?)?;
+    hl.set("workspace_rule", lua.create_function(hl_workspace_rule)?)?;
     hl.set(
         "version",
         lua.create_function(|_, _: MultiValue| Ok(VERSION))?,
@@ -2044,6 +2285,8 @@ impl Config {
             store: Store::default(),
             anims: Animations::default(),
             binds: Vec::new(),
+            workspace_rules: Vec::new(),
+            deprecated: BTreeSet::new(),
             functions: Vec::new(),
             submap: None,
             errors: Vec::new(),
@@ -2095,7 +2338,11 @@ impl Config {
 
     /// The deprecated keys the config set.
     pub fn deprecated(&self) -> Vec<&'static str> {
-        st(&self.lua).store.deprecated().collect()
+        let s = st(&self.lua);
+        s.store
+            .deprecated()
+            .chain(s.deprecated.iter().copied())
+            .collect()
     }
 
     /// The files to watch for changes.
@@ -2106,6 +2353,11 @@ impl Config {
     pub fn with<R>(&self, f: impl FnOnce(&Store, &Animations) -> R) -> R {
         let s = st(&self.lua);
         f(&s.store, &s.anims)
+    }
+
+    /// The workspace rules, in the order they were made, disabled ones too.
+    pub fn workspace_rules<R>(&self, f: impl FnOnce(&[WorkspaceRuleEntry]) -> R) -> R {
+        f(&st(&self.lua).workspace_rules)
     }
 
     /// The enabled bindings, with `SUPER` as `sup`.
@@ -2227,6 +2479,7 @@ mod tests {
         execs: RefCell<Vec<String>>,
         env: RefCell<Vec<(String, String)>>,
         rebinds: RefCell<usize>,
+        reconfigures: RefCell<usize>,
     }
 
     impl Host for Recorder {
@@ -2252,6 +2505,9 @@ mod tests {
         fn rebind(&self) {
             *self.rebinds.borrow_mut() += 1;
         }
+        fn reconfigure(&self) {
+            *self.reconfigures.borrow_mut() += 1;
+        }
     }
 
     fn load(text: &str) -> (Config, Rc<Recorder>) {
@@ -2263,6 +2519,78 @@ mod tests {
         };
         let config = Config::load(&source, host.clone()).unwrap();
         (config, host)
+    }
+
+    #[test]
+    fn workspace_rules_merge_by_filter_and_report_what_is_wrong() {
+        let (config, host) = load(
+            r#"
+            local a = hl.workspace_rule({ workspace = "w[tv1]", gaps_out = 300 })
+            local b = hl.workspace_rule({ workspace = "w[tv1]", gaps_in = 0, monitor = "DP-1" })
+            assert(a == b and tostring(a) == "HL.WorkspaceRule(0)")
+            assert(a:is_enabled())
+            b:set_enabled(false)
+            assert(not a:is_enabled())
+            -- A rule disabled takes no merge: a new one is made.
+            local c = hl.workspace_rule({ workspace = "w[tv1]", enabled = false })
+            assert(c ~= a and not c:is_enabled())
+            assert(hl.workspace_rule("w[1]") == nil)
+            assert(hl.workspace_rule({ gaps_in = 1 }) == nil)
+            hl.workspace_rule({ workspace = "w[0-1]", gaps_in = 1, bogus = true, gaps_out = "5 10" })
+            hl.workspace_rule({ workspace = "m[DP-1]", gaps_in = 1, layout_opts = { orientation = "top" } })
+            hl.workspace_rule({ workspace = "5", animation = "slide", on_created_empty = "true" })
+            assert(not pcall(a.set_enabled, a))
+            assert(not pcall(a.set_enabled, a, "false"))
+            "#,
+        );
+        let errors = config.errors();
+        let has = |needle: &str| errors.iter().any(|e| e.contains(needle));
+        assert_eq!(errors.len(), 5, "{errors:?}");
+        assert!(has("hl.workspace_rule: argument must be a table"));
+        assert!(has("'workspace' field is required"));
+        assert!(has("unknown field 'bogus'"));
+        assert!(has("field 'gaps_out': expected a number"));
+        assert!(has(
+            "invalid workspace filter 'w[0-1]': w statement range must be positive and ordered at offset 0"
+        ));
+        config.workspace_rules(|rules| {
+            assert_eq!(rules.len(), 5);
+            assert_eq!(rules[0].gaps_out, Some([300; 4]));
+            assert_eq!(rules[0].gaps_in, Some([0; 4]));
+            assert!(!rules[0].enabled);
+        });
+        let notices = config.notices(&super::super::USED);
+        let none = &notices[NO_EFFECT];
+        assert!(none.contains("monitor of hl.workspace_rule"), "{none:?}");
+        assert!(
+            none.contains("layout_opts of hl.workspace_rule"),
+            "{none:?}"
+        );
+        assert!(none.contains("m[…] in hl.workspace_rule (the rule never matches)"));
+        assert!(none.contains("animation of hl.workspace_rule"), "{none:?}");
+        assert_eq!(
+            config.deprecated(),
+            ["on_created_empty of hl.workspace_rule"]
+        );
+        assert_eq!(
+            *host.reconfigures.borrow(),
+            0,
+            "nothing to tell while loading"
+        );
+    }
+
+    #[test]
+    fn a_workspace_rule_enabled_after_the_load_reconfigures() {
+        let (config, host) = load(
+            r#"
+            local r = hl.workspace_rule({ workspace = "w[tv1]", gaps_out = 300 })
+            hl.bind("SUPER + G", function() r:set_enabled(not r:is_enabled()) end)
+            "#,
+        );
+        assert_eq!(config.errors(), Vec::<String>::new());
+        config.fire(0);
+        assert_eq!(*host.reconfigures.borrow(), 1);
+        config.workspace_rules(|rules| assert!(!rules[0].enabled));
     }
 
     #[test]
