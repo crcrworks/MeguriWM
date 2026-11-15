@@ -8,7 +8,7 @@ use crate::{
 };
 use meguri_core::{
     App, Change, Command, Direction, Display, Effect, FloatReason, Grab, IgnoreReason, Manage,
-    Observation, Pid, Rect, Toggle, Window, WindowId, WorkspaceRef, World,
+    Observation, Pid, Rect, Switch, Toggle, Window, WindowId, WorkspaceRef, World,
 };
 use meguri_dock::MoveStatus;
 use meguri_dock::{Error, Result};
@@ -351,7 +351,12 @@ fn action_line(out: &mut String, action: &Action) {
                 Effect::Switched(Some(id)) => format!("switched, focus {id}"),
             }
         ),
-        Action::Workspace(ws) => write!(out, "workspace {} space={}", ws.number, ws.space.0),
+        Action::Workspace(Switch::Shown(ws)) => {
+            write!(out, "workspace {} space={}", ws.id, ws.space.0)
+        }
+        Action::Workspace(Switch::Closed(ws)) => {
+            write!(out, "workspace {} space={} closed", ws.id, ws.space.0)
+        }
         Action::FollowedMouse(id) => write!(out, "follow-mouse focus {id}"),
         Action::FocusFailed { id, reason } => write!(out, "focus! {id}: {reason}"),
         Action::DragBegan(grab, Some(id)) => write!(out, "drag {} begin {id}", grab_name(*grab)),
@@ -412,6 +417,7 @@ pub fn command_label(command: Command) -> String {
         Command::Pin(Toggle::On) => "pin".to_owned(),
         Command::Pin(Toggle::Off) => "unpin".to_owned(),
         Command::Workspace(to) => format!("workspace-{}", workspace_label(to)),
+        Command::ToggleSpecial(s) => format!("togglespecialworkspace-{}", s.name()),
         Command::MoveToWorkspace { to, follow: true } => {
             format!("movetoworkspace-{}", workspace_label(to))
         }
@@ -426,6 +432,7 @@ fn workspace_label(to: WorkspaceRef) -> String {
     match to {
         WorkspaceRef::Number(n) => n.to_string(),
         WorkspaceRef::Relative(n) => format!("{n:+}"),
+        WorkspaceRef::Special(s) => s.to_string(),
     }
 }
 

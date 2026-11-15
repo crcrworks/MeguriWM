@@ -5,11 +5,13 @@
 //! windows come and go.
 //!
 //! The grammar is Hyprland's `WorkspaceFilter.cpp`. What MeguriWM lacks is still
-//! parsed, and matches as Hyprland's would with none of it: there are no special or
-//! named workspaces, no groups and no fullscreen. A monitor
-//! (`m[…]`) never matches ([`Filter::names_monitor`]).
+//! parsed, and matches as Hyprland's would with none of it: there are no named
+//! workspaces, no groups and no fullscreen. A monitor (`m[…]`) never matches
+//! ([`Filter::names_monitor`]).
 
 use crate::layout::{Gaps, Sides};
+use crate::tiling::WorkspaceId;
+use crate::workspace::Special;
 
 /// Hyprland's workspace filter: the workspaces a rule applies to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,8 +22,8 @@ pub enum Filter {
     Number(u32),
     /// A named workspace (`name:X`, or a bare name): MeguriWM has none.
     Name(String),
-    /// A special workspace (`special`, `special:X`): MeguriWM has none.
-    Special(String),
+    /// A special workspace (`special`, `special:X`).
+    Special(Special),
     /// Statements (`w[tv1] s[false]`), all of which must hold.
     Statements(Vec<Statement>),
 }
@@ -61,9 +63,9 @@ pub struct Count {
 }
 
 /// What a filter is matched against: a workspace and its windows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Facts {
-    pub number: u8,
+    pub id: WorkspaceId,
     pub tiled: usize,
     pub floating: usize,
     /// Of the floating ones, the pinned ones.
@@ -113,11 +115,9 @@ impl Filter {
             if filter == "special:" {
                 return Err("special workspace address cannot be empty".into());
             }
-            return Ok(Filter::Special(if filter == "special" {
-                "special:special".to_owned()
-            } else {
-                filter.to_owned()
-            }));
+            return Ok(Filter::Special(Special::named(
+                filter.strip_prefix("special:").unwrap_or(Special::DEFAULT),
+            )));
         }
         match number::<u32>(filter) {
             Ok(0) => return Err("workspace number must be positive".into()),
@@ -166,8 +166,9 @@ impl Filter {
     pub fn matches(&self, ws: &Facts) -> bool {
         match self {
             Filter::All => true,
-            Filter::Number(n) => *n == u32::from(ws.number),
-            Filter::Name(_) | Filter::Special(_) => false,
+            Filter::Number(n) => ws.id == number_id(*n),
+            Filter::Special(s) => ws.id == WorkspaceId::Special(*s),
+            Filter::Name(_) => false,
             Filter::Statements(statements) => statements.iter().all(|s| s.matches(ws)),
         }
     }
@@ -175,11 +176,15 @@ impl Filter {
 
 impl Statement {
     fn matches(&self, ws: &Facts) -> bool {
-        // A numbered workspace's name is its number.
-        let name = || ws.number.to_string();
+        // A numbered workspace's name is its number, a special one's `special:X`.
+        let name = || ws.id.to_string();
         match self {
-            Statement::Range(from, to) => (*from..=*to).contains(&u32::from(ws.number)),
-            Statement::Special(special) => !special,
+            Statement::Range(from, to) => match ws.id {
+                WorkspaceId::Number(n) => (*from..=*to).contains(&u32::from(n)),
+                WorkspaceId::Special(_) => false,
+            },
+            Statement::Special(special) => matches!(ws.id, WorkspaceId::Special(_)) == *special,
+            // Only a numbered workspace with a name is named, in Hyprland: none here.
             Statement::Named(named) => !named,
             Statement::Prefix(p) => name().starts_with(p.as_str()),
             Statement::Suffix(s) => name().ends_with(s.as_str()),
@@ -297,6 +302,15 @@ fn boolean(value: &str, kind: char) -> Result<bool, String> {
         .map_err(|_| format!("{kind} statement expects a boolean"))
 }
 
+/// The numbered workspace `n`, or none that is (above `u8`).
+fn number_id(n: u32) -> WorkspaceId {
+    match u8::try_from(n) {
+        Ok(n) => WorkspaceId::Number(n),
+        // No workspace has it: 0 is never one.
+        Err(_) => WorkspaceId::Number(0),
+    }
+}
+
 /// Whether `c` is a space as `std::isspace` takes one: ASCII only, `\v` too.
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
@@ -373,7 +387,7 @@ mod tests {
 
     fn facts(number: u8, tiled: usize, floating: usize) -> Facts {
         Facts {
-            number,
+            id: WorkspaceId::Number(number),
             tiled,
             floating,
             pinned: 0,
@@ -439,6 +453,30 @@ mod tests {
         let monitor = Filter::parse("m[DP-1] w[1]").unwrap();
         assert!(monitor.names_monitor());
         assert!(!monitor.matches(&facts(1, 1, 0)));
+    }
+
+    #[test]
+    fn special_workspaces_match_their_name_and_s_true() {
+        let special = |name: &str, tiled| Facts {
+            id: WorkspaceId::Special(Special::named(name)),
+            ..facts(1, tiled, 0)
+        };
+        let magic = special("magic", 1);
+        assert!(matches("special:magic", magic));
+        assert!(!matches("special", magic));
+        assert!(matches("special", special("special", 0)));
+        assert!(matches("special:special", special("special", 0)));
+        assert!(matches("s[true] w[t1]", magic));
+        assert!(!matches("s[false]", magic));
+        // Its name is `special:magic`, and it is not a named workspace.
+        assert!(matches("n[s:special:]", magic));
+        assert!(matches("n[e:gic]", magic));
+        assert!(matches("n[false]", magic));
+        // Numbers, ranges and bare names are of the other workspaces only.
+        assert!(!matches("1", magic));
+        assert!(!matches("r[1-10]", magic));
+        assert!(!matches("magic", magic));
+        assert!(!matches("special:magic", facts(1, 0, 0)));
     }
 
     #[test]

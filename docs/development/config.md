@@ -84,6 +84,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `animations.enabled` | false でアニメーションなし |
 | `misc.disable_autoreload` | true で自動リロードしない |
 | `input.follow_mouse`、`input.follow_mouse_threshold`、`input.mouse_refocus`、`input.follow_mouse_shrink`、`input.float_switch_override_focus` | ポインタの下のウィンドウへのフォーカス（[tiling.md](tiling.md#マウスに従うフォーカス)）。`follow_mouse = 3` は、クリックでフォーカスが移るのを止められないので、通知が出る |
+| `misc.close_special_on_empty`、`binds.hide_special_on_workspace_change`、`input.special_fallthrough` | スペシャルワークスペース（[workspace.md](workspace.md#スペシャルワークスペース)）。最後のウィンドウがなくなったら閉じる（既定 true）、番号のワークスペースを切り替えたら閉じる（既定 false）、下のウィンドウにフォーカスしても閉じない（既定 false） |
 | `meguriwm.super` | MeguriWM だけのキー。`"option"`（既定）か `"command"`。`SUPER` の意味を決める（[キー文字列](#キー文字列)） |
 
 - `meguriwm.super` は `hl.config({ meguriwm = { super = "command" } })` と書く。Hyprland はこのキーを知らないので、同じファイルを Hyprland で読むと、このキーだけがエラーとして記録される（ほかの設定は効く）。両方で使うなら、MeguriWM 用のファイルに書き、共通の部分を `require` する。
@@ -100,7 +101,7 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 
 - 条件（`workspace`）の文法は Hyprland と同じ（[rules.md §3.1](../research/hyprland-lua-config/rules.md#31-ワークスペース条件の文法)）。番号（`3`）、`r[A-B]`、`w[…]`、`s[…]`、`n[…]`、`f[…]` を読み、文はすべて成り立つときに当たる。実装は `meguri-core/src/rule.rs` にある。
 - `w[…]` はワークスペースのウィンドウを数える。`t` はタイル、`f` は浮動のウィンドウだけを数える。最小化した、アプリを隠した、などで管理から外れたウィンドウは数えない。隠れたワークスペースのウィンドウも数える（Hyprland でも、表示していないワークスペースのウィンドウは hidden ではない）。`v` は付けても同じ数になる。`p` はピン留めしたウィンドウだけを数える。ピン留めできるのは浮動のウィンドウだけなので、`t` と一緒なら 0 個である。MeguriWM にはグループがないので、`g` を付けると 0 個と数える。
-- MeguriWM には、名前付きのワークスペースも、スペシャルワークスペースも、全画面もない。そのため `name:X`、素の名前、`special` は当たらず、`s[false]`、`n[false]`、`f[-1]` はいつも成り立つ。ワークスペースの名前はその番号なので、`n[s:1]` は 1 や 10 に当たる。`m[…]`（モニタ）は、当たらない条件として扱い、通知を出す。
+- スペシャルワークスペースには、`special`（`special:special`）と `special:<名前>`、`s[true]` が当たる。番号、`r[…]`、素の名前は当たらない。MeguriWM には、名前付きのワークスペースも全画面もない。そのため `name:X` と素の名前はどれにも当たらず、`n[false]` と `f[-1]` はいつも成り立つ（Hyprland でも、スペシャルワークスペースは名前付きとみなさない）。番号のワークスペースの名前はその番号、スペシャルワークスペースの名前は `special:<名前>` なので、`n[s:1]` は 1 や 10 に、`n[s:special]` はすべてのスペシャルワークスペースに当たる。`m[…]`（モニタ）は、当たらない条件として扱い、通知を出す。
 - 当たったルールを、作った順に重ねる。設定したフィールドだけ上書きし、後のルールが勝つ。どのルールも設定しないものは、`general.gaps_in` と `general.gaps_out` のままになる。Hyprland と同じく、条件はウィンドウが出入りするたびに照合し直す。新しいタイルをどのウィンドウの、どちらの半分に入れるかは、そのタイルを数える前の隙間で決める（Hyprland の dwindle が、前回の配置の箱で決めるのと同じ）。入れた後の配置は、そのタイルを数えた隙間で行う。
 - 同じ条件の文字列で、有効なルールがあれば、そのルールに重ねて、同じハンドルを返す（Hyprland と同じ）。
 - 空白は、Hyprland と同じく ASCII の空白（`\v` を含む）だけを読み飛ばす。全角の空白は空白とみなさない。
@@ -147,8 +148,9 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 | dispatcher | MeguriWM での動作 |
 |---|---|
 | `focus({ direction })` | その方向のウィンドウにフォーカスを移す。方向は `left`/`right`/`up`/`down`（`l`/`r`/`u`/`d` も） |
-| `focus({ workspace })` | ワークスペースを表示する。1〜10 の番号か、`"+N"`/`"-N"`（今のワークスペースからの相対。1〜10 で止まる）。11 以上と、ほかの書き方（`e+1`、`name:` など）は外す。`on_current_monitor` は効果なし |
-| `window.move({ workspace, follow })` | フォーカスのあるウィンドウを、そのワークスペースへ移す。`follow = false` なら表示は変えない（旧 `movetoworkspacesilent`） |
+| `focus({ workspace })` | ワークスペースを表示する。1〜10 の番号か、`"+N"`/`"-N"`（今の番号のワークスペースからの相対。1〜10 で止まる）、`"special"`/`"special:<名前>"`（スペシャルワークスペースを開く。開いていれば何もしない）。11 以上と、ほかの書き方（`e+1`、`name:` など）は外す。`special:` の後ろが空なら、Hyprland と同じく `Invalid workspace` のエラー。`on_current_monitor` は効果なし |
+| `window.move({ workspace, follow })` | フォーカスのあるウィンドウを、そのワークスペースへ移す（`workspace` は `focus` と同じ書き方）。`follow = false` なら表示は変えない（旧 `movetoworkspacesilent`） |
+| `workspace.toggle_special(name)` | スペシャルワークスペースを開く / 閉じる（旧 `togglespecialworkspace`）。`name` を省くか空なら `special` |
 | `window.swap({ direction })` | その方向のウィンドウと入れ替える |
 | `window.float({ action })` | 浮動化を切り替える。`action` は `toggle`（既定）、`enable`/`on`、`disable`/`off` |
 | `window.pin({ action })` | ピン留めを切り替える（[workspace.md](workspace.md#ピン留め)）。`action` は `float` と同じ。浮動のウィンドウだけが対象で、タイルでは何もしない（Hyprland は `Window does not qualify to be pinned` の警告を出すが、ここでは出さない） |
@@ -227,7 +229,7 @@ cargo run -- config check [--config <ファイル>]      # 設定を確かめる
 - `run --no-keys` でも設定は読む（隙間、ボーダー、アニメーション、タイマー、イベント）。キーとマウスのタップを作らないので、バインドも、マウスに従うフォーカスも働かない。
 - `--commands-stdin` のコマンドは残す。文法は [tiling.md](tiling.md#使い方) にある。`resize` は `resize <x> <y> [wid]` で、向きは `window.resize({ x, y, relative = true })` と同じである。
 
-Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通すと、16 個のエラーになった。どれも macOS の名前への書き直し（矢印、`mouse:272`/`mouse:273`、音量や明るさのキー）である。ウィンドウのルール、モニタ、ジェスチャー、`decoration` の値などは効果なし、`window.close`・`window.pseudo`・`layout`・`workspace.toggle_special`・スクロールのバインドなどは外した、と通知される。残りの 25 個のバインドが動く。
+Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通すと、16 個のエラーになった。どれも macOS の名前への書き直し（矢印、`mouse:272`/`mouse:273`、音量や明るさのキー）である。ウィンドウのルール、モニタ、ジェスチャー、`decoration` の値などは効果なし、`window.close`・`window.pseudo`・`layout`・スクロールのバインドなどは外した、と通知される。残りの 27 個のバインド（`workspace.toggle_special("magic")` と `special:magic` へ移すものを含む）が動く。
 
 ## 実装で選んだこと
 
@@ -242,14 +244,14 @@ Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通す
 | モニタの名前、バンドル ID のないウィンドウ | まだない（ルールとモニタの設定がないため、決めていない） |
 | Lua のスレッド | 専用のスレッド。`hl.get_*` とカスタムレイアウトは、まだない |
 | リロード | ステートを作り直す。kqueue で監視し、100ms まとめる |
-| ワークスペース | 1〜10 の番号と `"+N"`/`"-N"`。ほかの書き方（`e+1`、`name:`、`special` など）は外す |
+| ワークスペース | 1〜10 の番号、`"+N"`/`"-N"`、`"special"`/`"special:<名前>"`。ほかの書き方（`e+1`、`name:`、`previous` など）は外す |
 | 外からの操作 | `--commands-stdin` を残す。`hyprctl dispatch`/`eval` に当たるものは、まだない |
 | Hyprland の不具合 | 再現しない。設定が頼る意味（後の `hl.config` が勝つ、部分適用、エラーの後も続ける）は合わせた |
 
 ## 確かめ方
 
 - 単体テスト（`cargo test -p meguriwm config`）: 値の解析（色、整数、真偽値、隙間、グラデーション）、全 408 キーの表、組み込みの設定にエラーも通知もないこと、入れ子とドットのキー、エラーの位置（`ファイル:行`）、実行時のエラーの前に登録したものが残ること、構文エラーで何も登録しないこと、実行時間の制限、バインドの誤りと外すもの、submap、Lua の関数のバインドと `hl.dispatch`、実行中の再登録、ワークスペースルール（重ね方、エラー、読み込み後の切り替え）、タイマーとイベント、`require`、Lua 5.5 であること、キーの照合（修飾キー、リピート、離したとき、`non_consuming`、`catchall`、リロードを挟んだキー）、ファイルの監視によるリロード、壊れた設定で前の設定が残ること。
-- `config check` で、組み込みの設定（0 errors、33 bindings）と、Hyprland の `example/hyprland.lua`（上記）。
+- `config check` で、組み込みの設定（0 errors、36 bindings）と、Hyprland の `example/hyprland.lua`（上記）。
 - E2E（`tools/fixture/tile_e2e.py`）は、組み込みの設定を `--config` で指して動かす（自分の設定ファイルで隙間やボーダーが変わらないように）。リサイズの手順は Hyprland の向きに書き直した。起動時に標準エラーへ出す `meguriwm: config: <パス>` の行は、警告として数えない。2026-11-15 に、アニメーションありで 2 回、`--no-animations` で 1 回実行し、全項目合格した（capabilities `0x7`、build `cbd6842bb058b8dd`）。ワークスペースルールは、E2E では確かめていない（組み込みの設定にはルールがない）。
 
 ## 既知の課題

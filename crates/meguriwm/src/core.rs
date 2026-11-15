@@ -21,8 +21,8 @@ use crate::{
 };
 use meguri_core::{
     Change, Command, Effect, Event, FollowSettings, Grab, Hover, Hovered, Layer, Manage,
-    Observation, Pid, Point, Reads, Rect, ServerNotice, ServerWindow, Stacked, Style, Tiling,
-    WindowId, WindowTags, Workspace, World, floats_to_raise, workspace::hidden,
+    Observation, Pid, Point, Reads, Rect, ServerNotice, ServerWindow, Stacked, Style, Switch,
+    Tiling, WindowId, WindowTags, World, floats_to_raise, workspace::hidden,
 };
 use meguri_sys::{
     display, input, overlay, process,
@@ -313,9 +313,9 @@ pub enum Action {
         subject: Option<WindowId>,
         effect: Effect,
     },
-    /// A Space shows another workspace (after a command, or because a window of it
-    /// was focused).
-    Workspace(Workspace),
+    /// A Space shows another workspace, or a special one opened or closed on it
+    /// (after a command, or because a window of it was focused).
+    Workspace(Switch),
     /// Stopping: the parked windows put back where their workspace has them.
     Unparked(usize),
     /// A drag began on this window, or found none to move or resize under the press.
@@ -467,7 +467,9 @@ impl Tiler {
         let hovered = |id: WindowId| {
             let w = world.window(id)?;
             tiling.workspace_of(id)?;
-            if tiling.is_parked(id) || hidden(w.frame, world.displays()) {
+            // Under a special workspace open, as Hyprland's hit test passes it over.
+            if tiling.is_parked(id) || hidden(w.frame, world.displays()) || tiling.under_special(id)
+            {
                 return None;
             }
             Some(Hovered {
@@ -1127,6 +1129,7 @@ impl Core {
             return;
         };
         tiler.tiling.set_gaps(settings.gaps, settings.rules);
+        tiler.tiling.set_special(settings.special);
         tiler.set_follow(settings.follow);
         tiler.reconfigured = true;
         if let Some(animation) = settings.animation {
@@ -1315,13 +1318,24 @@ impl Core {
         if relayout {
             tiler.tiling.update(&self.world);
         }
-        actions.extend(
-            tiler
-                .tiling
-                .take_switches()
-                .into_iter()
-                .map(Action::Workspace),
-        );
+        let switches = tiler.tiling.take_switches();
+        // A special workspace opened comes in front of the numbered one under it
+        // before its windows come back from their corner, so they show over it at
+        // once (and the pinned windows over them).
+        for switch in &switches {
+            if let Switch::Shown(ws) = switch
+                && ws.as_special().is_some()
+            {
+                let raise: Vec<_> = tiler
+                    .tiling
+                    .special_windows(*ws)
+                    .into_iter()
+                    .map(|id| (id, self.borders.companion(id)))
+                    .collect();
+                tiler.placer.raise_all(&raise);
+            }
+        }
+        actions.extend(switches.into_iter().map(Action::Workspace));
         let (follow, dropped) = follow(tiler.tiling.dragging(), tiler.tiling.carrying(), released);
         let targets = tiler.tiling.targets();
         let mut placed = Vec::new();
@@ -1435,15 +1449,17 @@ impl Core {
         );
     }
 
-    /// Brings the floating windows a tile came in front of to the front again, and
+    /// Brings the floating windows a tile came in front of to the front again, the
+    /// windows of a special workspace open that one under it came in front of, and
     /// the pinned windows a floating one came in front of, as Hyprland always has
     /// them. Looked at when a tile was raised, shown again or moved to a Space (a
     /// click, a focus, its app activated), a tile's frame changed, a window came, a
     /// window was floated, tiled, pinned or unpinned, a drag ended (a tile carried was
-    /// raised), or the world was first synced; while a window is pinned, also when a
-    /// floating window was raised or its frame changed (one coming back with its
-    /// workspace may be in front of it). That reads the windows' order from
-    /// WindowServer once. Not while a drag goes on, or when stopping.
+    /// raised), or the world was first synced; while a window is pinned or a special
+    /// workspace is open, also when a floating window was raised or its frame changed
+    /// (one coming back with its workspace may be in front of it). That reads the
+    /// windows' order from WindowServer once. Not while a drag goes on, or when
+    /// stopping.
     fn keep_floats_in_front(
         &mut self,
         restack: &[WindowId],
@@ -1485,7 +1501,14 @@ impl Core {
                 pinned.iter().any(|p| p.intersects(&frame))
             }
         };
-        let below = |id: WindowId| tiling.is_tiled(id) || near_pinned(id);
+        // With a special workspace open on its Space, any window may come in front
+        // of it.
+        let under_open = |id: WindowId| {
+            tiling
+                .workspace_of(id)
+                .is_some_and(|ws| tiling.open_special(ws.space).is_some())
+        };
+        let below = |id: WindowId| tiling.is_tiled(id) || near_pinned(id) || under_open(id);
         let looked_at = restack.iter().any(|&id| below(id))
             || changes.iter().any(|c| match c {
                 Change::WindowAdded(_) | Change::Synced => true,
@@ -1519,12 +1542,12 @@ impl Core {
             {
                 return None;
             }
-            let layer = if tiling.is_tiled(id) {
-                Layer::Tile
-            } else if tiling.is_pinned(id) {
-                Layer::Pinned
-            } else {
-                Layer::Floating
+            let layer = match (tiling.is_tiled(id), tiling.in_special(id)) {
+                (true, false) => Layer::Tile,
+                (true, true) => Layer::SpecialTile,
+                _ if tiling.is_pinned(id) => Layer::Pinned,
+                (false, false) => Layer::Floating,
+                (false, true) => Layer::SpecialFloating,
             };
             Some(Stacked {
                 id,

@@ -24,8 +24,10 @@ Then it switches workspaces: the windows of a hidden workspace must be parked wi
 their top-left point in the bottom-right corner of the primary display (one point
 across left on it, at their own size), and stay there; showing it again,
 and moving a window to another workspace, must put every window where its workspace
-has it. Last, it stops meguriwm (SIGTERM) with every window parked, and the parked
-windows must be back where their workspace has them.
+has it. A window moved to a special workspace opens it over the workspace shown,
+which stays (its window in front of theirs); closing it parks its window, and
+moving its last window back closes it. Last, it stops meguriwm (SIGTERM) with every
+window parked, and the parked windows must be back where their workspace has them.
 
 Tiles keep their border inside their share of the layout. After each step, every
 fixture window on screen must have exactly one border window of meguriwm's around
@@ -383,6 +385,17 @@ def share(box, work):
     return (x0, y0, x1 - x0, y1 - y0)
 
 
+def floated(tile, size):
+    """Where a tile floats, as `Tiling::floated_frame` has it: at `size`, the size its
+    app first gave it, about the centre of its tile; 10 points larger when that is
+    within 5 points of the tile's size on both axes."""
+    x, y, w, h = tile
+    fw, fh = size
+    if abs(fw - w) < 5 and abs(fh - h) < 5:
+        fw, fh = fw + 10, fh + 10
+    return (rounded(x + w / 2 - fw / 2), rounded(y + h / 2 - fh / 2), fw, fh)
+
+
 def grown(rect, by):
     """A floating window resized by `by` about its centre, with room around it."""
     x, y, w, h = rect
@@ -552,7 +565,9 @@ def main():
 
     def borders(name, shown):
         """Within 0.5 s: each fixture window named in `shown` has one border window of
-        meguriwm around it, right above it on screen, and meguriwm shows no other."""
+        meguriwm around it, right above it on screen, and meguriwm shows no other.
+        Windows at the same frame (a special workspace's over the one under it) have
+        as many borders around it as there are of them, one right above each."""
         deadline = time.monotonic() + 0.5
         while True:
             order = on_screen()
@@ -562,11 +577,13 @@ def main():
             for n in shown:
                 wid = fx.wid[n]
                 frame = bounds(wid)
+                sharing = sum(1 for m in shown if same(bounds(fx.wid[m]), frame))
                 around = [o for o in mine
                           if frame and same(bounds(o), shrink(frame, -border))]
-                if len(around) != 1:
+                at = order.index(wid) if wid in order else None
+                if len(around) != max(sharing, 1):
                     problems.append(f"{n}: {len(around)} borders around {frame}")
-                elif wid not in order or order.index(around[0]) != order.index(wid) - 1:
+                elif not at or order[at - 1] not in around:
                     problems.append(f"{n}: border not right above it")
             if len(mine) != len(shown):
                 problems.append(f"{len(mine)} border windows on screen for {len(shown)} windows")
@@ -673,6 +690,9 @@ def main():
         step_timeout = args.step_ms / 1000 + 3
 
         fx.step("create A", step_timeout)
+        # A's size as created: the size it floats at (unknown, its float step fails).
+        m = fx.out.wait_for(r" create A wid=\d+ (-?[\d.]+),(-?[\d.]+) ([\d.]+)x([\d.]+)$", 1)
+        a_size = (float(m[3]), float(m[4])) if m else (0.0, 0.0)
         layout("one window fills the area", {"A": inset})
         fx.step("create B", step_timeout)
         layout("two windows side by side", {"A": left, "B": right})
@@ -699,11 +719,13 @@ def main():
 
         command(f"swap left {fx.wid['B']}")
         layout("swap left exchanges the two", {"B": left, "A": right})
+        # A floats at the size it was created at, about the centre of its tile.
+        a_floated = floated(right, a_size)
         command(f"float {fx.wid['A']}")
-        layout("floating a tile gives its space away", {"B": inset, "A": right})
+        layout("floating a tile gives its space away", {"B": inset, "A": a_floated})
         command(f"resize {RESIZE} {RESIZE} {fx.wid['A']}")
         layout("resizing a floating window grows it about its centre",
-               {"B": inset, "A": grown(right, RESIZE)})
+               {"B": inset, "A": grown(a_floated, RESIZE)})
         command(f"float {fx.wid['A']}")
         layout("tiling it again splits the remaining one", {"B": left, "A": right})
         mark = len(out.lines)
@@ -1003,6 +1025,42 @@ def main():
         command(f"movetoworkspace 1 {fx.wid['A']}")
         hidden.difference_update("BF")
         layout("moving it back splits the tile it left", {"B": left, "A": right, "F": f_frame})
+
+        # A special workspace opens over workspace 1, which stays shown under it.
+        def in_front(name, front, behind):
+            """Window `front` is in front of each of `behind` (ids only)."""
+            order = on_screen()
+            ids = [fx.wid[n] for n in [front, *behind]]
+            at = [order.index(i) if i in order else None for i in ids]
+            check(name, None not in at and all(at[0] < a for a in at[1:]),
+                  f"front to back at {at}")
+
+        mark = len(out.lines)
+        command(f"movetoworkspace special:magic {fx.wid['A']}")
+        layout("a window moved to a special workspace opens it over workspace 1",
+               {"A": inset, "B": inset, "F": f_frame})
+        check("the special workspace is reported open",
+              out.wait_for(r"^\s+workspace special:magic space=\d+$", 1, mark))
+        in_front("the special workspace is in front of the one under it", "A", ["B", "F"])
+        mark = len(out.lines)
+        command("togglespecialworkspace magic")
+        hidden.add("A")
+        layout("closing it parks its window and leaves workspace 1 shown",
+               {"A": None, "B": inset, "F": f_frame}, moves=False)
+        corner("its window is parked", {"A": parked(inset)})
+        check("the special workspace is reported closed",
+              out.wait_for(r"^\s+workspace special:magic space=\d+ closed$", 1, mark))
+        command("togglespecialworkspace magic")
+        hidden.discard("A")
+        layout("opening it again brings its window back", {"A": inset, "B": inset, "F": f_frame},
+               moves=False)
+        in_front("it comes back in front of the one under it", "A", ["B", "F"])
+        mark = len(out.lines)
+        command(f"movetoworkspace 1 {fx.wid['A']}")
+        layout("its last window moved back splits the tile it left",
+               {"B": left, "A": right, "F": f_frame})
+        check("emptied, the special workspace closes",
+              out.wait_for(r"^\s+workspace special:magic space=\d+ closed$", 1, mark))
 
         if args.focus:
             command(f"focus left {fx.wid['A']}")

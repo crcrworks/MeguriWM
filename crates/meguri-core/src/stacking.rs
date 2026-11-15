@@ -1,7 +1,9 @@
-//! Floating windows stay in front of tiles, and pinned windows in front of the other
-//! floating ones, as in Hyprland, where they always are. macOS brings a window
-//! forward when it is clicked or its app is activated, so a tile can come in front of
-//! a floating window (or a floating window in front of a pinned one);
+//! Floating windows stay in front of tiles, the windows of a special workspace open
+//! in front of those of the numbered one under it, and pinned windows in front of
+//! all of them, as in Hyprland, where they always are (it draws a special workspace
+//! over the numbered one, and pinned windows last). macOS brings a window forward
+//! when it is clicked or its app is activated, so a tile can come in front of a
+//! floating window (or a floating window in front of a pinned one);
 //! [`floats_to_raise`] finds the windows to bring forward again.
 //!
 //! Only windows of the same window level are compared: one of a higher level (an
@@ -15,6 +17,10 @@ use crate::{event::WindowId, geometry::Rect};
 pub enum Layer {
     Tile,
     Floating,
+    /// A tile of a special workspace.
+    SpecialTile,
+    /// A floating window of a special workspace.
+    SpecialFloating,
     Pinned,
 }
 
@@ -29,10 +35,10 @@ pub struct Stacked {
 }
 
 /// The windows to bring to the front, in the order to raise them (raising them in
-/// that order keeps the order among those of a layer, and puts the pinned ones last).
-/// `order` is every window in scope on screen, front to back. A floating or pinned
-/// window behind a window of the same level and a lower layer that overlaps it is
-/// raised; so is one of the same level in
+/// that order keeps the order among those of a layer, and puts the higher layers
+/// last). `order` is every window in scope on screen, front to back. A window behind
+/// a window of the same level and a lower layer that overlaps it is raised; so is
+/// one of the same level in
 /// front of one raised that overlaps it, if it is of the same layer or a higher one,
 /// since it would otherwise go behind it. The others stay where they are: raising
 /// brings a window in front of other apps' windows too.
@@ -207,6 +213,34 @@ mod tests {
                 level: 3,
                 ..at(2, 50.0, Layer::Floating)
             },
+        ];
+        assert!(floats_to_raise(&order).is_empty());
+    }
+
+    #[test]
+    fn a_special_workspace_stays_in_front_of_the_one_under_it() {
+        // Front to back: a tile under it (clicked), special tile 2 and floating 3 of
+        // it, pinned 4, floating 5 under it.
+        let order = [
+            at(1, 0.0, Layer::Tile),
+            at(2, 0.0, Layer::SpecialTile),
+            at(3, 50.0, Layer::SpecialFloating),
+            at(4, 60.0, Layer::Pinned),
+            at(5, 70.0, Layer::Floating),
+        ];
+        // 2 is behind 1, and so is 5; 3 and 4 would go behind 2 as it is raised.
+        // The special workspace is raised over 5.
+        assert_eq!(floats_to_raise(&order), ids(&[5, 2, 3, 4]));
+        // A floating window under it in front of its tile: the tile is raised.
+        let order = [at(5, 0.0, Layer::Floating), at(2, 50.0, Layer::SpecialTile)];
+        assert_eq!(floats_to_raise(&order), ids(&[2]));
+        // In order, nothing moves.
+        let order = [
+            at(4, 0.0, Layer::Pinned),
+            at(3, 0.0, Layer::SpecialFloating),
+            at(2, 0.0, Layer::SpecialTile),
+            at(5, 0.0, Layer::Floating),
+            at(1, 0.0, Layer::Tile),
         ];
         assert!(floats_to_raise(&order).is_empty());
     }

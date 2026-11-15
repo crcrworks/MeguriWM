@@ -56,5 +56,10 @@ for i = 1, 10 do
     hl.bind(mod .. " + SHIFT + " .. key, hl.dsp.window.move({ workspace = i }))
 end
 
+-- A special workspace (a scratchpad) opens over the workspace shown, and closes
+-- again; new windows go into it while it is open. As Hyprland's example config.
+hl.bind(mod .. " + S", hl.dsp.workspace.toggle_special("magic"))
+hl.bind(mod .. " + SHIFT + S", hl.dsp.window.move({ workspace = "special:magic" }))
+
 hl.bind(mod .. " + mouse:0", hl.dsp.window.drag(), { mouse = true })   -- the left button
 hl.bind(mod .. " + mouse:1", hl.dsp.window.resize(), { mouse = true }) -- the right button

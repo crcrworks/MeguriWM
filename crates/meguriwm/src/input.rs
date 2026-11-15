@@ -17,7 +17,7 @@ use crate::{
     },
     core::{Drag, Inbox},
 };
-use meguri_core::{Command, Direction, Grab, Point, Toggle, WindowId, WorkspaceRef};
+use meguri_core::{Command, Direction, Grab, Point, Special, Toggle, WindowId, WorkspaceRef};
 use meguri_sys::{
     input::{self, Button, KeyPress, Modifiers, MouseDrag},
     thread::{Qos, set_current_qos},
@@ -158,8 +158,10 @@ pub enum Line {
 }
 
 /// Parses `focus|swap <left|right|up|down> [window]`, `float [toggle|on|off]
-/// [window]`, `pin [toggle|on|off] [window]`, `workspace <1-10|+N|-N> [window]`, `movetoworkspace <1-10|+N|-N>
-/// [window]` (and `movetoworkspacesilent`, which stays), `resize <x> <y> [window]`
+/// [window]`, `pin [toggle|on|off] [window]`, `workspace <ws> [window]`,
+/// `movetoworkspace <ws> [window]` (and `movetoworkspacesilent`, which stays), where
+/// `<ws>` is 1-10, +N, -N, `special` or `special:<name>`, `togglespecialworkspace
+/// [name] [window]` (a name alone is the name), `resize <x> <y> [window]`
 /// (as Hyprland's `resize({ x, y, relative = true })`: positive values move the
 /// split to the right and down), or `drag <left|right> <press|move|release> <x> <y>`
 /// (as a binding of that mouse button does at that point: the left one moves, the
@@ -205,8 +207,22 @@ pub fn parse(line: &str) -> Result<Line, String> {
     };
     let workspace = |word: Option<&str>| {
         let count = meguri_core::workspace::COUNT;
-        let bad = || format!("expected a workspace from 1 to {count}, +N or -N, got {word:?}");
+        let bad = || {
+            format!(
+                "expected a workspace from 1 to {count}, +N, -N, special or special:<name>, \
+                 got {word:?}"
+            )
+        };
         let w = word.ok_or_else(bad)?;
+        if w == Special::DEFAULT {
+            return Ok(WorkspaceRef::Special(Special::named(w)));
+        }
+        if let Some(name) = w.strip_prefix("special:") {
+            return match name {
+                "" => Err(bad()),
+                name => Ok(WorkspaceRef::Special(Special::named(name))),
+            };
+        }
         if w.starts_with(['+', '-']) {
             return w
                 .parse::<i8>()
@@ -244,6 +260,10 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
         }
         "workspace" => Command::Workspace(workspace(words.next())?),
+        // The first word is the name; a window comes after it.
+        "togglespecialworkspace" => {
+            Command::ToggleSpecial(Special::named(words.next().unwrap_or(Special::DEFAULT)))
+        }
         "movetoworkspace" | "movetoworkspacesilent" => Command::MoveToWorkspace {
             to: workspace(words.next())?,
             follow: verb == "movetoworkspace",
@@ -255,7 +275,8 @@ pub fn parse(line: &str) -> Result<Line, String> {
         other => {
             return Err(format!(
                 "unknown command {other:?}; use focus, swap, float, pin, workspace, \
-                 movetoworkspace, movetoworkspacesilent, resize or drag"
+                 togglespecialworkspace, movetoworkspace, movetoworkspacesilent, resize or \
+                 drag"
             ));
         }
     };
@@ -366,6 +387,46 @@ mod tests {
                 None
             ))
         );
+        let magic = Special::named("magic");
+        assert_eq!(
+            parse("workspace special:magic"),
+            Ok(Line::Command(
+                Command::Workspace(WorkspaceRef::Special(magic)),
+                None
+            ))
+        );
+        assert_eq!(
+            parse("movetoworkspacesilent special 42"),
+            Ok(Line::Command(
+                Command::MoveToWorkspace {
+                    to: WorkspaceRef::Special(Special::named("special")),
+                    follow: false
+                },
+                Some(WindowId(42))
+            ))
+        );
+        assert_eq!(
+            parse("togglespecialworkspace"),
+            Ok(Line::Command(
+                Command::ToggleSpecial(Special::named("special")),
+                None
+            ))
+        );
+        // A name alone is a name, even a number; a window comes after it.
+        assert_eq!(
+            parse("togglespecialworkspace 42"),
+            Ok(Line::Command(
+                Command::ToggleSpecial(Special::named("42")),
+                None
+            ))
+        );
+        assert_eq!(
+            parse("togglespecialworkspace magic 42"),
+            Ok(Line::Command(
+                Command::ToggleSpecial(magic),
+                Some(WindowId(42))
+            ))
+        );
         assert_eq!(
             parse("resize 50 0"),
             Ok(Line::Command(Command::Resize { x: 50, y: 0 }, None))
@@ -406,6 +467,9 @@ mod tests {
             "workspace 0",
             "workspace 11",
             "workspace e+1",
+            "workspace special:",
+            "togglespecialworkspace magic x",
+            "togglespecialworkspace magic 1 2",
             "movetoworkspace x",
             "resize",
             "resize 50",

@@ -15,7 +15,7 @@ use crate::geometry::{Point, Rect, Size};
 use crate::layout::{Direction, Dwindle, Gaps, Shape, neighbor};
 use crate::rule::{self, Facts, GapRule};
 use crate::session::{Choice, SavedWindow, Session};
-use crate::workspace::{self, hidden, park};
+use crate::workspace::{self, Special, hidden, park};
 use crate::world::{Manage, Window, World};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,6 +74,32 @@ pub struct Settings {
     pub area: Option<Rect>,
 }
 
+/// How special workspaces behave, as Hyprland's options for them have it. The
+/// defaults are Hyprland's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpecialSettings {
+    /// `misc.close_special_on_empty`: a special workspace closes when its last
+    /// window leaves it.
+    pub close_on_empty: bool,
+    /// `binds.hide_special_on_workspace_change`: showing another numbered workspace
+    /// closes the special workspace open on its Space.
+    pub hide_on_workspace_change: bool,
+    /// `input.special_fallthrough`: the windows under a special workspace open can
+    /// be focused with the pointer where it has none, and focusing them leaves it
+    /// open.
+    pub fallthrough: bool,
+}
+
+impl Default for SpecialSettings {
+    fn default() -> Self {
+        Self {
+            close_on_empty: true,
+            hide_on_workspace_change: false,
+            fallthrough: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     Focus(Direction),
@@ -88,8 +114,11 @@ pub enum Command {
     /// Space. Tiles cannot be pinned.
     Pin(Toggle),
     /// Shows this workspace on the Space of the subject: with an area, the Space of
-    /// its display.
+    /// its display. A special workspace opens over the numbered one.
     Workspace(WorkspaceRef),
+    /// Opens this special workspace on the Space of the subject, or closes it if it
+    /// is open there, as Hyprland's `togglespecialworkspace`.
+    ToggleSpecial(Special),
     /// Moves the subject to this workspace of its Space. With `follow`, shows it
     /// there, as Hyprland's `movetoworkspace` does; without, the workspace shown
     /// stays and the focus moves on within it (`movetoworkspacesilent`).
@@ -121,9 +150,11 @@ pub enum Toggle {
 pub enum WorkspaceRef {
     /// The workspace with this number, from 1 to [`workspace::COUNT`].
     Number(u8),
-    /// This many after the one shown (before, when negative), as Hyprland's `+N` and
-    /// `-N`: no further than the first and the last.
+    /// This many after the numbered one shown (before, when negative), as Hyprland's
+    /// `+N` and `-N`: no further than the first and the last.
     Relative(i8),
+    /// A special workspace, as Hyprland's `special:<name>`.
+    Special(Special),
 }
 
 /// What the platform layer has to do after [`Tiling::command`].
@@ -142,6 +173,15 @@ pub enum Effect {
     Switched(Option<WindowId>),
 }
 
+/// A change of what a Space shows ([`Tiling::take_switches`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    /// It shows this workspace: a numbered one, or a special one opened over it.
+    Shown(Workspace),
+    /// This special workspace, open on it, closed.
+    Closed(Workspace),
+}
+
 /// The frame a tiled window should have.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Target {
@@ -150,11 +190,68 @@ pub struct Target {
     pub frame: Rect,
 }
 
-/// A virtual workspace: its Space and its number there, from 1.
+/// A virtual workspace: its Space and which of its workspaces it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Workspace {
     pub space: SpaceId,
-    pub number: u8,
+    pub id: WorkspaceId,
+}
+
+/// Which workspace of its Space a workspace is.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkspaceId {
+    /// A numbered one, from 1 to [`workspace::COUNT`]: the Space shows one of them.
+    Number(u8),
+    /// A special one: the Space may have one of them open, over the numbered one.
+    Special(Special),
+}
+
+impl Workspace {
+    pub const fn numbered(space: SpaceId, number: u8) -> Self {
+        Self {
+            space,
+            id: WorkspaceId::Number(number),
+        }
+    }
+
+    pub const fn special(space: SpaceId, special: Special) -> Self {
+        Self {
+            space,
+            id: WorkspaceId::Special(special),
+        }
+    }
+
+    /// Its number, if it is a numbered one.
+    pub fn number(self) -> Option<u8> {
+        match self.id {
+            WorkspaceId::Number(n) => Some(n),
+            WorkspaceId::Special(_) => None,
+        }
+    }
+
+    /// Its special workspace, if it is one.
+    pub fn as_special(self) -> Option<Special> {
+        match self.id {
+            WorkspaceId::Number(_) => None,
+            WorkspaceId::Special(s) => Some(s),
+        }
+    }
+}
+
+/// Its number, or `special:<name>`, as Hyprland names workspaces.
+impl std::fmt::Display for WorkspaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(n) => write!(f, "{n}"),
+            Self::Special(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl std::fmt::Debug for WorkspaceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -179,6 +276,7 @@ impl std::fmt::Debug for Pointer {
 pub struct Tiling {
     scope: Scope,
     settings: Settings,
+    specials: SpecialSettings,
     trees: BTreeMap<Workspace, Tree>,
     /// Tiled windows and the workspace whose tree holds them.
     placed: BTreeMap<WindowId, Workspace>,
@@ -188,8 +286,13 @@ pub struct Tiling {
     /// Windows that left their workspace without closing (minimized, their app
     /// hidden, on another Space): they rejoin it when they come back on its Space.
     away: BTreeMap<WindowId, Workspace>,
-    /// The workspace each Space shows; 1 if it has none here.
+    /// The numbered workspace each Space shows; 1 if it has none here.
     shown: BTreeMap<SpaceId, u8>,
+    /// The special workspace open on a Space, over the numbered one it shows.
+    special: BTreeMap<SpaceId, Special>,
+    /// The special workspaces open that had windows at the last update: one closes
+    /// when it has none left ([`SpecialSettings::close_on_empty`]).
+    filled: BTreeSet<Workspace>,
     /// Per workspace, its window focused or moved there last: the one focused when
     /// it is shown.
     recent: BTreeMap<Workspace, WindowId>,
@@ -214,8 +317,8 @@ pub struct Tiling {
     asked: Vec<WindowId>,
     /// Windows the last update parked.
     parked: BTreeSet<WindowId>,
-    /// Workspaces shown since [`Tiling::take_switches`].
-    switches: Vec<Workspace>,
+    /// What the Spaces came to show since [`Tiling::take_switches`].
+    switches: Vec<Switch>,
     /// Tileable windows the user floated, and floating ones the user tiled.
     floated: BTreeSet<WindowId>,
     tiled: BTreeSet<WindowId>,
@@ -394,11 +497,14 @@ impl Tiling {
         Self {
             scope,
             settings,
+            specials: SpecialSettings::default(),
             trees: BTreeMap::new(),
             placed: BTreeMap::new(),
             floating: BTreeMap::new(),
             away: BTreeMap::new(),
             shown: BTreeMap::new(),
+            special: BTreeMap::new(),
+            filled: BTreeSet::new(),
             recent: BTreeMap::new(),
             restore: BTreeMap::new(),
             resized: BTreeMap::new(),
@@ -489,8 +595,78 @@ impl Tiling {
         self.shown.get(&space).copied().unwrap_or(1)
     }
 
-    /// The workspaces shown since the last call, in order.
-    pub fn take_switches(&mut self) -> Vec<Workspace> {
+    /// The special workspace open on `space`, if any.
+    pub fn open_special(&self, space: SpaceId) -> Option<Special> {
+        self.special.get(&space).copied()
+    }
+
+    /// Whether `id` is in a special workspace.
+    pub fn in_special(&self, id: WindowId) -> bool {
+        self.workspace_of(id)
+            .is_some_and(|ws| ws.as_special().is_some())
+    }
+
+    /// Whether `id` is under the special workspace open on its Space: a window of
+    /// the numbered workspace shown there, not pinned. The pointer does not focus it,
+    /// as Hyprland's hit test passes over it, unless [`SpecialSettings::fallthrough`].
+    pub fn under_special(&self, id: WindowId) -> bool {
+        !self.specials.fallthrough
+            && !self.pinned.contains(&id)
+            && self.workspace_of(id).is_some_and(|ws| {
+                ws.as_special().is_none() && self.open_special(ws.space).is_some()
+            })
+    }
+
+    /// The windows of the special workspace `ws`, tiles in layout order, then its
+    /// floating windows, then the pinned windows of its Space: the order to raise
+    /// them in as it opens, so it shows over the numbered workspace and the pinned
+    /// windows over it.
+    pub fn special_windows(&self, ws: Workspace) -> Vec<WindowId> {
+        let mut out: Vec<WindowId> = self
+            .trees
+            .get(&ws)
+            .map(|t| t.dwindle.windows())
+            .unwrap_or_default();
+        out.extend(
+            self.floating
+                .iter()
+                .filter(|&(id, &w)| w == ws && !self.pinned.contains(id))
+                .map(|(&id, _)| id),
+        );
+        out.extend(
+            self.floating
+                .iter()
+                .filter(|&(id, w)| w.space == ws.space && self.pinned.contains(id))
+                .map(|(&id, _)| id),
+        );
+        out
+    }
+
+    /// The numbered workspace `space` shows.
+    fn numbered(&self, space: SpaceId) -> Workspace {
+        Workspace::numbered(space, self.shown(space))
+    }
+
+    /// The workspace of `space` that has the focus, as Hyprland's focused workspace:
+    /// its special workspace if one is open, else the numbered one it shows.
+    fn active(&self, space: SpaceId) -> Workspace {
+        match self.open_special(space) {
+            Some(s) => Workspace::special(space, s),
+            None => self.numbered(space),
+        }
+    }
+
+    /// Whether `ws` is on screen: the numbered workspace its Space shows, or the
+    /// special one open there.
+    fn is_shown(&self, ws: Workspace) -> bool {
+        match ws.id {
+            WorkspaceId::Number(n) => self.shown(ws.space) == n,
+            WorkspaceId::Special(s) => self.open_special(ws.space) == Some(s),
+        }
+    }
+
+    /// What the Spaces came to show since the last call, in order.
+    pub fn take_switches(&mut self) -> Vec<Switch> {
         std::mem::take(&mut self.switches)
     }
 
@@ -507,6 +683,7 @@ impl Tiling {
     pub fn session(&self, world: &World) -> Session {
         let mut session = Session {
             shown: self.shown.iter().map(|(&s, &n)| (s, n)).collect(),
+            special: self.special.iter().map(|(&s, &w)| (s, w)).collect(),
             ..Session::default()
         };
         // A tile carried by a move is saved in its tree as it was before.
@@ -591,6 +768,15 @@ impl Tiling {
     /// it was when its workspace is shown.
     pub fn resume(&mut self, session: Session) {
         self.shown.extend(session.shown);
+        // As if they had windows at the last update: one whose windows are all gone
+        // closes (`close_emptied`).
+        self.filled.extend(
+            session
+                .special
+                .iter()
+                .map(|&(space, s)| Workspace::special(space, s)),
+        );
+        self.special.extend(session.special);
         self.recent.extend(session.recent);
         self.saved = session.windows.into_iter().map(|w| (w.id, w)).collect();
         self.shapes = session.trees.into_iter().collect();
@@ -703,15 +889,13 @@ impl Tiling {
     }
 
     /// The workspace a window that just appeared on `frame` joins: the one it left
-    /// without closing, if that is on its Space, else the one shown there.
+    /// without closing, if that is on its Space, else the one with the focus there
+    /// (the special workspace open, if any, as Hyprland opens a window there).
     fn arriving(&mut self, world: &World, id: WindowId, frame: Rect) -> Option<Workspace> {
         let space = Self::space_of(world, frame)?;
         match self.away.remove(&id) {
             Some(ws) if ws.space == space => Some(ws),
-            _ => Some(Workspace {
-                space,
-                number: self.shown(space),
-            }),
+            _ => Some(self.active(space)),
         }
     }
 
@@ -738,6 +922,11 @@ impl Tiling {
         out
     }
 
+    /// Changes how special workspaces behave.
+    pub fn set_special(&mut self, settings: SpecialSettings) {
+        self.specials = settings;
+    }
+
     /// Changes the gaps and the rules for them; the next update lays out with them.
     pub fn set_gaps(&mut self, gaps: Gaps, rules: Vec<GapRule>) {
         self.settings.gaps = gaps;
@@ -752,7 +941,7 @@ impl Tiling {
             return self.settings.gaps;
         }
         let facts = Facts {
-            number: ws.number,
+            id: ws.id,
             tiled: self.placed.values().filter(|&&w| w == ws).count(),
             floating: self.floating.values().filter(|&&w| w == ws).count(),
             pinned: self
@@ -896,9 +1085,10 @@ impl Tiling {
             && let Some(mut ws) = self.workspace_of(f)
         {
             // A pinned window focused in a hidden workspace (it shows anyway) joins
-            // the one shown, as Hyprland's does, rather than showing its own.
-            if self.pinned.contains(&f) && self.shown(ws.space) != ws.number {
-                ws.number = self.shown(ws.space);
+            // the numbered one shown, as Hyprland's does, rather than showing its own.
+            let pinned = self.pinned.contains(&f);
+            if pinned && !self.is_shown(ws) {
+                ws = self.numbered(ws.space);
                 self.floating.insert(f, ws);
             }
             self.recent.insert(ws, f);
@@ -917,21 +1107,89 @@ impl Tiling {
             // of the app of a window asked for, whose focus is still to come.
             let pid = |id| world.window(id).map(|w| w.pid);
             let pending = asked.is_some() || self.asked.iter().any(|&a| pid(a) == pid(f));
-            if focused != self.confirmed_focus
-                && self.shown(ws.space) != ws.number
-                && self.carrying() != Some(f)
-                && !pending
-            {
-                self.show(ws);
+            if focused != self.confirmed_focus && self.carrying() != Some(f) && !pending {
+                // A window of a numbered workspace focused closes the special one
+                // open over it, as in Hyprland; not a pinned one, which shows over
+                // it, nor with `fallthrough`.
+                if ws.as_special().is_none()
+                    && !pinned
+                    && !self.specials.fallthrough
+                    && let Some(s) = self.open_special(ws.space)
+                {
+                    self.hide_special(ws.space, s);
+                }
+                // A special workspace opens, as Hyprland opens one with a window
+                // focused in it; its window has the focus already.
+                if !self.is_shown(ws) {
+                    match ws.id {
+                        WorkspaceId::Number(_) => self.show(ws),
+                        WorkspaceId::Special(_) => {
+                            self.open(world, ws);
+                        }
+                    }
+                }
             }
         }
         if confirmed {
             self.confirmed_focus = focused;
         }
         self.seen_focus = focused;
+        self.close_emptied(world);
         self.trees.retain(|_, t| !t.dwindle.is_empty());
         self.lay_out(world);
         &self.targets
+    }
+
+    /// Closes the special workspaces open that had windows at the last update and
+    /// have none now (they closed, left for another workspace, or were minimized), as
+    /// Hyprland's `misc.close_special_on_empty`. One opened empty stays open until a
+    /// window comes and goes; one taken up with the session counts as having had
+    /// windows, and closes if none of them is there once the windows are first
+    /// listed (they closed while `run` was stopped). Not on a Space no display
+    /// shows, whose windows may leave as it is left. Focus is left to macOS, which
+    /// focuses another window as one closes.
+    fn close_emptied(&mut self, world: &World) {
+        let shown = |space: SpaceId| {
+            world
+                .displays()
+                .iter()
+                .any(|d| d.current_space == Some(space))
+        };
+        let mut emptied = Vec::new();
+        for (&space, &s) in &self.special {
+            let ws = Workspace::special(space, s);
+            if !shown(space) {
+                continue;
+            }
+            let held = self
+                .placed
+                .values()
+                .chain(self.floating.values())
+                .any(|&w| w == ws);
+            // Its windows of the session taken up, not seen yet, whose apps run:
+            // until the first listing, which lists the windows of the Spaces shown.
+            let coming = || {
+                !world.is_synced()
+                    && self
+                        .saved
+                        .values()
+                        .any(|w| w.workspace == ws && world.app(w.pid).is_some())
+            };
+            if held || coming() {
+                self.filled.insert(ws);
+            } else if self.filled.contains(&ws) {
+                emptied.push((space, s));
+            }
+        }
+        if self.specials.close_on_empty {
+            for (space, s) in emptied {
+                self.hide_special(space, s);
+            }
+        } else {
+            for (space, s) in emptied {
+                self.filled.remove(&Workspace::special(space, s));
+            }
+        }
     }
 
     /// Notes the size of windows seen for the first time, the one their app gave
@@ -979,6 +1237,8 @@ impl Tiling {
 
     /// Computes the targets on every current Space. A window carried by a move is
     /// where the pointer holds it, and never parked: it goes where it is let go.
+    /// A special workspace open on a Space is laid out in the same rectangle as the
+    /// numbered one under it, as Hyprland lays it out over the monitor.
     fn lay_out(&mut self, world: &World) {
         self.targets.clear();
         self.parked.clear();
@@ -987,18 +1247,25 @@ impl Tiling {
         let mut back = Vec::new();
         for (d, space, area) in self.surfaces(displays) {
             let number = self.shown(space);
-            let shown = Workspace { space, number };
-            if let Some(tree) = self.trees.get(&shown) {
-                self.frames.clear();
-                tree.dwindle
-                    .layout(area, self.gaps_of(shown), &mut self.frames);
-                push_tiles(world, &self.frames, self.settings.border, &mut self.targets);
+            let special = self.open_special(space);
+            let shown = move |ws: &Workspace| match ws.id {
+                WorkspaceId::Number(n) => n == number,
+                WorkspaceId::Special(s) => special == Some(s),
+            };
+            let open = special.map(|s| Workspace::special(space, s));
+            for ws in std::iter::once(Workspace::numbered(space, number)).chain(open) {
+                if let Some(tree) = self.trees.get(&ws) {
+                    self.frames.clear();
+                    tree.dwindle
+                        .layout(area, self.gaps_of(ws), &mut self.frames);
+                    push_tiles(world, &self.frames, self.settings.border, &mut self.targets);
+                }
             }
             self.others.clear();
             self.others
                 .extend(displays.iter().filter(|o| o.id != d.id).map(|o| o.bounds));
             for (ws, tree) in &self.trees {
-                if ws.space != space || ws.number == number {
+                if ws.space != space || shown(ws) {
                     continue;
                 }
                 for id in tree.dwindle.windows() {
@@ -1021,7 +1288,7 @@ impl Tiling {
                 };
                 let in_corner = hidden(w.frame, displays);
                 // A pinned window shows whatever workspace it is in, as in Hyprland.
-                if ws.number == number || self.pinned.contains(&id) {
+                if shown(&ws) || self.pinned.contains(&id) {
                     // Back to where it was while it is still in its corner; then it is
                     // left alone.
                     let Some(r) = self.restore.get_mut(&id) else {
@@ -1093,9 +1360,8 @@ impl Tiling {
         let mut out = Vec::new();
         let mut frames = Vec::new();
         for (_, space, area) in self.surfaces(world.displays()) {
-            let number = self.shown(space);
             for (ws, tree) in &self.trees {
-                if ws.space != space || ws.number == number {
+                if ws.space != space || self.is_shown(*ws) {
                     continue;
                 }
                 frames.clear();
@@ -1126,8 +1392,10 @@ impl Tiling {
         command: Command,
         subject: Option<WindowId>,
     ) -> Effect {
-        if let Command::Workspace(to) = command {
-            return self.switch(world, to, subject);
+        match command {
+            Command::Workspace(to) => return self.switch(world, to, subject),
+            Command::ToggleSpecial(s) => return self.toggle_special(world, s, subject),
+            _ => {}
         }
         let subject = subject.or_else(|| world.focused_window());
         let before = subject.and_then(|id| self.placed.get(&id).copied());
@@ -1241,15 +1509,23 @@ impl Tiling {
                     self.pinned.remove(&subject);
                 }
                 // Either way it joins the workspace shown, as Hyprland's `pinWindow`
-                // does: unpinned in a hidden one, it would be parked at once.
-                if let Some(ws) = self.floating.get_mut(&subject) {
-                    ws.number = self.shown.get(&ws.space).copied().unwrap_or(1);
+                // does: unpinned in a hidden one, it would be parked at once. Pinned,
+                // the numbered one (pinned windows belong to those, and go along as
+                // they switch); unpinned, the special one open, if any, as Hyprland
+                // has it.
+                if let Some(&ws) = self.floating.get(&subject) {
+                    let to = if pin {
+                        self.numbered(ws.space)
+                    } else {
+                        self.active(ws.space)
+                    };
+                    self.floating.insert(subject, to);
                 }
                 Effect::Relayout
             }
             Command::MoveToWorkspace { to, follow } => self.move_to(world, subject, to, follow),
             Command::Resize { x, y } => self.resize(world, subject, f64::from(x), f64::from(y)),
-            Command::Workspace(_) => unreachable!("handled above"),
+            Command::Workspace(_) | Command::ToggleSpecial(_) => unreachable!("handled above"),
         }
     }
 
@@ -1379,7 +1655,9 @@ impl Tiling {
         let Some(w) = world.window(id) else {
             return false;
         };
-        if !self.in_scope(world, w.pid) || self.is_parked(id) {
+        // Not a window under a special workspace open, which the pointer passes
+        // over, as Hyprland's hit test does ([`Tiling::under_special`]).
+        if !self.in_scope(world, w.pid) || self.is_parked(id) || self.under_special(id) {
             return false;
         }
         let began = match grab {
@@ -1564,21 +1842,24 @@ impl Tiling {
         m.at = at;
         self.drag = Some(Drag::Move(m));
         if let Some(frame) = m.frame(w.frame.size)
-            && let Some(ws) = self.workspace_at(world, frame)
+            && let Some(ws) = self.workspace_at(world, id, frame)
         {
             self.floating.insert(id, ws);
         }
         Effect::Relayout
     }
 
-    /// The workspace shown where `frame` is: on the current Space of its display
-    /// ([`display_of`]), if that Space is laid out.
-    fn workspace_at(&self, world: &World, frame: Rect) -> Option<Workspace> {
+    /// The workspace window `id` joins where `frame` is: the one with the focus
+    /// there ([`Tiling::active`]), on the current Space of its display
+    /// ([`display_of`]), if that Space is laid out. A pinned window joins the
+    /// numbered one, which pinned windows belong to.
+    fn workspace_at(&self, world: &World, id: WindowId, frame: Rect) -> Option<Workspace> {
         let space = Self::space_of(world, frame)?;
         self.area_of(world, space)?;
-        Some(Workspace {
-            space,
-            number: self.shown(space),
+        Some(if self.pinned.contains(&id) {
+            self.numbered(space)
+        } else {
+            self.active(space)
         })
     }
 
@@ -1656,7 +1937,7 @@ impl Tiling {
         let Some(frame) = m.frame(w.frame.size) else {
             return done;
         };
-        let ws = self.workspace_at(world, frame).unwrap_or(home);
+        let ws = self.workspace_at(world, m.id, frame).unwrap_or(home);
         self.lifted = None;
         if m.tile && self.wants_tile(world, m.id) {
             self.floating.remove(&m.id);
@@ -1670,25 +1951,45 @@ impl Tiling {
         done
     }
 
-    /// Shows workspace `to` of the Space the command acts on.
+    /// Shows workspace `to` of the Space the command acts on: a special one opens
+    /// over the numbered one (it stays if it is open already).
     fn switch(&mut self, world: &World, to: WorkspaceRef, subject: Option<WindowId>) -> Effect {
         let Some(space) = self.command_space(world, subject) else {
             return Effect::None;
         };
-        let Some(number) = self.resolve(space, to) else {
+        let Some(to) = self.resolve(space, to) else {
             return Effect::None;
         };
-        self.switch_to(world, Workspace { space, number })
+        self.switch_to(world, to)
     }
 
-    /// The number of the workspace `to` names on `space`, if there is one.
-    fn resolve(&self, space: SpaceId, to: WorkspaceRef) -> Option<u8> {
+    /// Opens special workspace `s` on the Space the command acts on, or closes it if
+    /// it is open there, as Hyprland's `togglespecialworkspace`.
+    fn toggle_special(&mut self, world: &World, s: Special, subject: Option<WindowId>) -> Effect {
+        let Some(space) = self.command_space(world, subject) else {
+            return Effect::None;
+        };
+        if self.open_special(space) == Some(s) {
+            self.close_special(world, space)
+        } else {
+            self.open(world, Workspace::special(space, s))
+        }
+    }
+
+    /// The workspace `to` names on `space`, if there is one. A relative one counts
+    /// from the numbered workspace shown, as in Hyprland, whether a special one is
+    /// open or not.
+    fn resolve(&self, space: SpaceId, to: WorkspaceRef) -> Option<Workspace> {
         match to {
-            WorkspaceRef::Number(n) => (1..=workspace::COUNT).contains(&n).then_some(n),
-            WorkspaceRef::Relative(by) => Some(
+            WorkspaceRef::Number(n) => (1..=workspace::COUNT)
+                .contains(&n)
+                .then_some(Workspace::numbered(space, n)),
+            WorkspaceRef::Relative(by) => Some(Workspace::numbered(
+                space,
                 (i16::from(self.shown(space)) + i16::from(by)).clamp(1, i16::from(workspace::COUNT))
                     as u8,
-            ),
+            )),
+            WorkspaceRef::Special(s) => Some(Workspace::special(space, s)),
         }
     }
 
@@ -1714,15 +2015,31 @@ impl Tiling {
             .or_else(|| displays.first().and_then(|d| d.current_space))
     }
 
-    /// Shows `to` on its Space. If the focused window was in the workspace hidden
-    /// for it, focus goes to the window `to` focused last, else its first tile, else
-    /// one of its floating windows; with `to` empty, it stays. A window carried by a
-    /// move goes along (as Hyprland's follows the pointer to the workspace shown).
+    /// Shows `to` on its Space: a numbered one in place of the one shown, a special
+    /// one opened over it ([`Tiling::open`]).
     fn switch_to(&mut self, world: &World, to: Workspace) -> Effect {
-        let from = Workspace {
-            space: to.space,
-            number: self.shown(to.space),
-        };
+        match to.id {
+            WorkspaceId::Number(_) => {
+                self.show_numbered(world, to, self.specials.hide_on_workspace_change)
+            }
+            WorkspaceId::Special(_) => self.open(world, to),
+        }
+    }
+
+    /// Shows the numbered workspace `to` on its Space. If the focused window was in
+    /// the workspace hidden for it, focus goes to the window `to` focused last, else
+    /// its first tile, else one of its floating windows; with `to` empty, it stays. A
+    /// window carried by a move goes along (as Hyprland's follows the pointer to the
+    /// workspace shown).
+    ///
+    /// A special workspace open on the Space stays open over `to`, and keeps the
+    /// focus in it, as in Hyprland; with `hide` (a switch with
+    /// [`SpecialSettings::hide_on_workspace_change`]; not a move, as Hyprland's
+    /// `moveToWorkspace` changes the workspace without it), it closes first, and
+    /// focus in it goes to `to` as well. Focus on a window hidden for `to` (one open
+    /// empty over it, or with [`SpecialSettings::fallthrough`]) goes to `to`.
+    fn show_numbered(&mut self, world: &World, to: Workspace, hide: bool) -> Effect {
+        let from = self.numbered(to.space);
         if from == to {
             return Effect::None;
         }
@@ -1731,9 +2048,94 @@ impl Tiling {
         {
             self.floating.insert(id, to);
         }
+        let mut left = vec![from];
+        if let Some(s) = self.open_special(to.space)
+            && hide
+        {
+            left.push(self.hide_special(to.space, s));
+        }
         self.show(to);
-        // The focus asked for last counts: it may not have come yet. A pinned window
-        // stays shown, and keeps the focus (as in Hyprland, where it has it at once).
+        Effect::Switched(self.refocus(world, &left, to))
+    }
+
+    /// Opens the special workspace `to` on its Space, over the numbered one, in
+    /// place of the special workspace open there (if any). Focus goes to the window
+    /// `to` focused last, else its first tile, else one of its floating windows, as
+    /// Hyprland focuses a special workspace as it opens; with `to` empty, it stays.
+    /// Not if the focus asked for last, else the focused window, is a window out of
+    /// the workspaces of that Space: as a switch of the numbered one, opening it does
+    /// not take the focus from another app (a command read from stdin, a Lua
+    /// function). A special workspace open there closes; with `to` empty, focus in
+    /// it goes to the numbered workspace ([`Tiling::close_special`]), as Hyprland's
+    /// refocuses. A window carried by a move goes along. Nothing if `to` is open
+    /// already.
+    fn open(&mut self, world: &World, to: Workspace) -> Effect {
+        let Some(s) = to.as_special() else {
+            return Effect::None;
+        };
+        let from = self.active(to.space);
+        if from == to {
+            return Effect::None;
+        }
+        if let Some(id) = self.carrying()
+            && self.floating.get(&id) == Some(&from)
+        {
+            self.floating.insert(id, to);
+        }
+        let replaced = from
+            .as_special()
+            .map(|old| self.hide_special(to.space, old));
+        self.special.insert(to.space, s);
+        self.switches.push(Switch::Shown(to));
+        // The focus asked for last, which may not have come yet, else the focused
+        // window.
+        let latest = self
+            .asked
+            .last()
+            .copied()
+            .or_else(|| world.focused_window());
+        let here =
+            latest.is_none_or(|f| self.workspace_of(f).is_some_and(|ws| ws.space == to.space));
+        let next = here.then(|| self.preferred(world, to)).flatten();
+        Effect::Switched(next.or_else(|| {
+            replaced.and_then(|old| self.refocus(world, &[old], self.numbered(to.space)))
+        }))
+    }
+
+    /// Closes the special workspace open on `space`. If the focused window was in it,
+    /// focus goes to the window the numbered workspace focused last, else its first
+    /// tile, else one of its floating windows, as Hyprland's; a pinned window keeps
+    /// it. A window carried by a move goes along to the numbered workspace.
+    fn close_special(&mut self, world: &World, space: SpaceId) -> Effect {
+        let Some(s) = self.open_special(space) else {
+            return Effect::None;
+        };
+        let closed = self.hide_special(space, s);
+        let to = self.numbered(space);
+        Effect::Switched(self.refocus(world, &[closed], to))
+    }
+
+    /// Closes special workspace `s`, open on `space`; returns it. A window carried by
+    /// a move goes along to the numbered workspace.
+    fn hide_special(&mut self, space: SpaceId, s: Special) -> Workspace {
+        let closed = Workspace::special(space, s);
+        if let Some(id) = self.carrying()
+            && self.floating.get(&id) == Some(&closed)
+        {
+            self.floating.insert(id, self.numbered(space));
+        }
+        self.special.remove(&space);
+        self.filled.remove(&closed);
+        self.switches.push(Switch::Closed(closed));
+        closed
+    }
+
+    /// The window to focus once `to` is shown in place of `left`: its preferred one
+    /// ([`Tiling::preferred`]) if the focused window, or the focus asked for last
+    /// (which may not have come yet), was in one of them; none if it was not, or if
+    /// it is a pinned window, which stays shown and keeps the focus (as in Hyprland,
+    /// where it has it at once).
+    fn refocus(&self, world: &World, left: &[Workspace], to: Workspace) -> Option<WindowId> {
         let latest = self
             .asked
             .last()
@@ -1744,22 +2146,22 @@ impl Tiling {
                 .focused_window()
                 .into_iter()
                 .chain(self.asked.last().copied())
-                .any(|f| self.workspace_of(f) == Some(from));
-        Effect::Switched(if leaving {
+                .any(|f| self.workspace_of(f).is_some_and(|ws| left.contains(&ws)));
+        if leaving {
             self.preferred(world, to)
         } else {
             None
-        })
+        }
     }
 
-    /// Shows `ws` on its Space. The pinned windows of the workspace shown there
-    /// before go along, as Hyprland's do; so do those that are away from it, which
-    /// come back to the one shown then.
+    /// Shows the numbered workspace `ws` on its Space. The pinned windows of the one
+    /// shown there before go along, as Hyprland's do; so do those that are away from
+    /// it, which come back to the one shown then.
     fn show(&mut self, ws: Workspace) {
-        let from = Workspace {
-            space: ws.space,
-            number: self.shown(ws.space),
+        let Some(number) = ws.number() else {
+            return;
         };
+        let from = self.numbered(ws.space);
         if from != ws {
             for id in &self.pinned {
                 if let Some(w) = self.floating.get_mut(id).or_else(|| self.away.get_mut(id))
@@ -1769,8 +2171,8 @@ impl Tiling {
                 }
             }
         }
-        self.shown.insert(ws.space, ws.number);
-        self.switches.push(ws);
+        self.shown.insert(ws.space, number);
+        self.switches.push(Switch::Shown(ws));
     }
 
     fn preferred(&self, world: &World, ws: Workspace) -> Option<WindowId> {
@@ -1796,6 +2198,12 @@ impl Tiling {
     /// is the subject itself, as in Hyprland's `movetoworkspace`. Without `follow`,
     /// a focused subject leaves the focus to the window its workspace focused last,
     /// else to its first tile or one of its floating windows.
+    ///
+    /// With `follow`, a special workspace opens (and the subject is focused there, as
+    /// the window it focused last), and a subject that leaves the special workspace
+    /// open for a numbered one closes it, even with windows left in it, as in
+    /// Hyprland. Without, nothing opens or closes. A pinned window does not go to a
+    /// special workspace (Hyprland does not move it).
     fn move_to(
         &mut self,
         world: &World,
@@ -1806,16 +2214,12 @@ impl Tiling {
         let Some(from) = self.workspace_of(subject) else {
             return Effect::None;
         };
-        let Some(number) = self.resolve(from.space, to) else {
+        let Some(to) = self.resolve(from.space, to) else {
             return Effect::None;
         };
-        if from.number == number {
+        if from == to || (to.as_special().is_some() && self.pinned.contains(&subject)) {
             return Effect::None;
         }
-        let to = Workspace {
-            space: from.space,
-            number,
-        };
         if self.placed.contains_key(&subject) {
             if let Some(tree) = self.trees.get_mut(&from) {
                 tree.dwindle.remove(subject);
@@ -1826,13 +2230,36 @@ impl Tiling {
         }
         self.recent.insert(to, subject);
         if !follow {
-            let focused = world.focused_window() == Some(subject);
-            return match focused.then(|| self.preferred(world, from)).flatten() {
+            // Out of the last window of the special workspace open, the focus goes
+            // to the numbered one under it, which shows once it closes.
+            let open = from.as_special().is_some() && self.is_shown(from);
+            let next = (world.focused_window() == Some(subject))
+                .then(|| {
+                    self.preferred(world, from).or_else(|| {
+                        open.then(|| self.preferred(world, self.numbered(from.space)))
+                            .flatten()
+                    })
+                })
+                .flatten();
+            return match next {
                 Some(next) => Effect::Switched(Some(next)),
                 None => Effect::Relayout,
             };
         }
-        match self.switch_to(world, to) {
+        let effect = match (from.as_special(), to.id) {
+            (Some(s), WorkspaceId::Number(_)) if self.open_special(from.space) == Some(s) => {
+                let mut left = vec![self.hide_special(from.space, s)];
+                let numbered = self.numbered(from.space);
+                if numbered != to {
+                    left.push(numbered);
+                    self.show(to);
+                }
+                Effect::Switched(self.refocus(world, &left, to))
+            }
+            (_, WorkspaceId::Number(_)) => self.show_numbered(world, to, false),
+            (_, WorkspaceId::Special(_)) => self.open(world, to),
+        };
+        match effect {
             Effect::None => Effect::Relayout,
             effect => effect,
         }
@@ -1848,12 +2275,31 @@ impl Tiling {
     }
 
     /// Windows focus can move to: tiled ones of shown workspaces at their targets,
-    /// and shown floating windows in scope at their frames.
+    /// and shown floating windows in scope at their frames. On a Space with a special
+    /// workspace open, only its windows, as Hyprland moves the focus within the
+    /// focused window's workspace on its monitor: there, focus does not leave the
+    /// special workspace, nor go into it from the windows under it (focused with
+    /// [`SpecialSettings::fallthrough`]).
     fn candidates(&self, world: &World, subject: WindowId) -> Vec<(WindowId, Rect)> {
+        let from = self.workspace_of(subject);
+        let allowed = |id: WindowId| {
+            let Some(ws) = self.workspace_of(id) else {
+                return true;
+            };
+            match self.open_special(ws.space) {
+                None => true,
+                Some(_) if from.is_some_and(|f| f.space == ws.space) => {
+                    from.and_then(Workspace::as_special).is_some() == ws.as_special().is_some()
+                }
+                Some(_) => ws.as_special().is_some(),
+            }
+        };
         let mut out: Vec<(WindowId, Rect)> = self
             .targets
             .iter()
-            .filter(|t| t.id != subject && !self.is_parked(t.id) && self.is_tiled(t.id))
+            .filter(|t| {
+                t.id != subject && !self.is_parked(t.id) && self.is_tiled(t.id) && allowed(t.id)
+            })
             .map(|t| (t.id, t.frame))
             .collect();
         out.extend(
@@ -1866,6 +2312,7 @@ impl Tiling {
                         && self.in_scope(world, w.pid)
                         && matches!(world.manage(w.id), Some(Manage::Float(_)))
                         && !hidden(w.frame, world.displays())
+                        && allowed(w.id)
                 })
                 .map(|w| (w.id, w.frame)),
         );
@@ -3231,10 +3678,7 @@ mod tests {
         assert_eq!(sorted(frames(&mut t, &world)), [(1, parked), (2, VISIBLE)]);
         assert_eq!(
             t.workspace_of(WindowId(2)),
-            Some(Workspace {
-                space: SPACE,
-                number: 2
-            })
+            Some(Workspace::numbered(SPACE, 2))
         );
     }
 
@@ -3284,10 +3728,7 @@ mod tests {
         );
         assert_eq!(
             t.workspace_of(WindowId(2)),
-            Some(Workspace {
-                space: SpaceId(8),
-                number: 1
-            })
+            Some(Workspace::numbered(SpaceId(8), 1))
         );
     }
 
@@ -3340,10 +3781,7 @@ mod tests {
         );
         assert_eq!(
             t.take_switches(),
-            [Workspace {
-                space: SPACE,
-                number: 2
-            }]
+            [Switch::Shown(Workspace::numbered(SPACE, 2))]
         );
         assert_eq!(sorted(frames(&mut t, &world)), [(1, PARKED), (2, PARKED)]);
         assert!(t.is_parked(WindowId(1)));
@@ -3520,8 +3958,14 @@ mod tests {
         t.update(&world);
         open(&mut world, 3, 10, STANDARD); // C joins the workspace shown
         t.update(&world);
-        assert_eq!(t.workspace_of(WindowId(2)).map(|w| w.number), Some(1));
-        assert_eq!(t.workspace_of(WindowId(3)).map(|w| w.number), Some(2));
+        assert_eq!(
+            t.workspace_of(WindowId(2)).and_then(|w| w.number()),
+            Some(1)
+        );
+        assert_eq!(
+            t.workspace_of(WindowId(3)).and_then(|w| w.number()),
+            Some(2)
+        );
         // On 2, C is focused; back on 1, A is.
         t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         activate(&mut world, 10, Some(3));
@@ -3542,7 +3986,10 @@ mod tests {
         t.update(&world);
         assert_eq!(t.shown(SPACE), 1);
         assert_eq!(
-            t.take_switches().iter().filter(|w| w.number == 2).count(),
+            t.take_switches()
+                .iter()
+                .filter(|w| **w == Switch::Shown(Workspace::numbered(SPACE, 2)))
+                .count(),
             1
         );
         // The user switches to the app with C as its key window: read, it shows 2.
@@ -3679,7 +4126,10 @@ mod tests {
         assert_eq!(t.shown(SPACE), 1);
         assert_eq!(t.take_switches(), []);
         assert_eq!(sorted(frames(&mut t, &world)), [(1, VISIBLE), (2, PARKED)]);
-        assert_eq!(t.workspace_of(WindowId(2)).map(|ws| ws.number), Some(2));
+        assert_eq!(
+            t.workspace_of(WindowId(2)).and_then(|ws| ws.number()),
+            Some(2)
+        );
         // Another window than the focused one leaves the focus alone.
         open(&mut world, 3, 10, STANDARD);
         t.update(&world);
@@ -3771,10 +4221,7 @@ mod tests {
     }
 
     fn ws(number: u8) -> Option<Workspace> {
-        Some(Workspace {
-            space: SPACE,
-            number,
-        })
+        Some(Workspace::numbered(SPACE, number))
     }
 
     #[test]
@@ -3999,12 +4446,7 @@ mod tests {
             Command::Workspace(WorkspaceRef::Number(2)),
             Some(WindowId(2)),
         );
-        let on = |number| {
-            Some(Workspace {
-                space: SpaceId(8),
-                number,
-            })
-        };
+        let on = |number| Some(Workspace::numbered(SpaceId(8), number));
         assert_eq!(t.workspace_of(WindowId(1)), on(1));
         t.command(
             &world,
@@ -4240,7 +4682,10 @@ mod tests {
             sorted(again.targets().iter().map(|t| (t.id.0, t.frame)).collect()),
             before
         );
-        assert_eq!(again.workspace_of(WindowId(4)).map(|w| w.number), Some(3));
+        assert_eq!(
+            again.workspace_of(WindowId(4)).and_then(|w| w.number()),
+            Some(3)
+        );
         assert!(!again.is_tiled(WindowId(2)));
         // And so on through another restart.
         let mut third = tiling();
@@ -4281,7 +4726,10 @@ mod tests {
         let mut again = tiling();
         again.resume(session.clone());
         assert_eq!(again.update(&world).len(), 2);
-        assert_eq!(again.workspace_of(WindowId(2)).map(|w| w.number), Some(1));
+        assert_eq!(
+            again.workspace_of(WindowId(2)).and_then(|w| w.number()),
+            Some(1)
+        );
         // On another Space, a window joins the workspace shown there.
         for w in &mut session.windows {
             w.pid = Pid(10);
@@ -4290,7 +4738,10 @@ mod tests {
         let mut again = tiling();
         again.resume(session);
         again.update(&world);
-        assert_eq!(again.workspace_of(WindowId(2)).map(|w| w.number), Some(1));
+        assert_eq!(
+            again.workspace_of(WindowId(2)).and_then(|w| w.number()),
+            Some(1)
+        );
     }
 
     #[test]
@@ -4370,10 +4821,7 @@ mod tests {
         t.update(&world);
         let mut session = saved(&t, &world);
         // The same tree, saved on another Space too, whose windows are not seen yet.
-        let other = Workspace {
-            space: SpaceId(8),
-            number: 1,
-        };
+        let other = Workspace::numbered(SpaceId(8), 1);
         let shape = Shape::Split {
             ratio: 0.7,
             parts: Box::new([Shape::Window(WindowId(5)), Shape::Window(WindowId(6))]),
@@ -4428,5 +4876,603 @@ mod tests {
         let mut again = tiling();
         again.resume(saved(&t, &world));
         assert_eq!(sorted(frames(&mut again, &world)), before);
+    }
+
+    fn magic() -> Special {
+        Special::named("magic")
+    }
+
+    fn toggle() -> Command {
+        Command::ToggleSpecial(magic())
+    }
+
+    fn scratch() -> Workspace {
+        Workspace::special(SPACE, magic())
+    }
+
+    fn close(world: &mut World, id: u32) {
+        world.apply(Event::Server {
+            notice: crate::ServerNotice::Destroyed,
+            id: WindowId(id),
+        });
+    }
+
+    #[test]
+    fn a_special_workspace_opens_over_the_numbered_one_and_takes_new_windows() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        let both = sorted(frames(&mut t, &world));
+        // Opened empty, it moves no focus.
+        assert_eq!(t.command(&world, toggle(), None), Effect::Switched(None));
+        assert_eq!(t.take_switches(), [Switch::Shown(scratch())]);
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+        assert_eq!(t.shown(SPACE), 1);
+        assert_eq!(sorted(frames(&mut t, &world)), both);
+        // A new window joins it, laid out over the numbered one, which stays.
+        open(&mut world, 3, 10, STANDARD);
+        let mut over = both.clone();
+        over.push((3, VISIBLE));
+        assert_eq!(sorted(frames(&mut t, &world)), over);
+        assert_eq!(t.workspace_of(WindowId(3)), Some(scratch()));
+        assert!(t.in_special(WindowId(3)) && !t.in_special(WindowId(1)));
+        assert!(t.under_special(WindowId(1)) && !t.under_special(WindowId(3)));
+        assert_eq!(t.special_windows(scratch()), [WindowId(3)]);
+        // Closed, its window is parked.
+        assert_eq!(t.command(&world, toggle(), None), Effect::Switched(None));
+        assert_eq!(t.take_switches(), [Switch::Closed(scratch())]);
+        let mut parked = both.clone();
+        parked.push((3, PARKED));
+        assert_eq!(sorted(frames(&mut t, &world)), parked);
+        assert!(t.is_parked(WindowId(3)) && !t.under_special(WindowId(1)));
+        // `workspace special:magic` opens it, and never closes it.
+        let show = Command::Workspace(WorkspaceRef::Special(magic()));
+        assert_eq!(
+            t.command(&world, show, None),
+            Effect::Switched(Some(WindowId(3)))
+        );
+        assert_eq!(t.command(&world, show, None), Effect::None);
+        assert_eq!(sorted(frames(&mut t, &world)), over);
+        // Another special workspace takes its place.
+        let other = Command::ToggleSpecial(Special::named("other"));
+        assert_eq!(t.command(&world, other, None), Effect::Switched(None));
+        assert_eq!(t.open_special(SPACE), Some(Special::named("other")));
+        assert_eq!(sorted(frames(&mut t, &world)), parked);
+    }
+
+    #[test]
+    fn focus_goes_into_a_special_workspace_as_it_opens_and_back_as_it_closes() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 2);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 3, 10, STANDARD);
+        open(&mut world, 4, 10, STANDARD);
+        for id in [4, 3] {
+            focus(&mut world, id);
+            t.update(&world);
+        }
+        // Closing it with 3 focused: focus goes to 2, focused last under it.
+        assert_eq!(
+            t.command(&world, toggle(), None),
+            Effect::Switched(Some(WindowId(2)))
+        );
+        focus(&mut world, 1);
+        t.update(&world);
+        // Opening it again focuses 3, focused there last, with the focus under it.
+        assert_eq!(
+            t.command(&world, toggle(), None),
+            Effect::Switched(Some(WindowId(3)))
+        );
+        // Closing it with the focus elsewhere moves none.
+        assert_eq!(t.command(&world, toggle(), None), Effect::Switched(None));
+    }
+
+    #[test]
+    fn a_special_workspace_opens_without_taking_the_focus_from_another_app() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 9, 20, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 2);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        // An app out of scope has the focus, as a command read from stdin finds it.
+        world.apply(Event::AppActivated(Pid(20)));
+        world.apply(Event::FocusedWindowChanged {
+            pid: Pid(20),
+            id: Some(WindowId(9)),
+        });
+        t.update(&world);
+        assert_eq!(t.command(&world, toggle(), None), Effect::Switched(None));
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+        // Nor does moving a window there with follow.
+        t.command(&world, toggle(), None);
+        assert_eq!(
+            t.command(
+                &world,
+                Command::MoveToWorkspace {
+                    to: WorkspaceRef::Special(magic()),
+                    follow: true,
+                },
+                Some(WindowId(1)),
+            ),
+            Effect::Switched(None)
+        );
+        assert_eq!(t.workspace_of(WindowId(1)), Some(scratch()));
+    }
+
+    #[test]
+    fn a_special_workspace_stays_open_over_another_numbered_one_unless_set_to_hide() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        open(&mut world, 5, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 2);
+        t.update(&world);
+        t.take_switches();
+        // Workspace 2 under it; the focus stays in it.
+        assert_eq!(
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
+            Effect::Switched(None)
+        );
+        assert_eq!(
+            t.take_switches(),
+            [Switch::Shown(Workspace::numbered(SPACE, 2))]
+        );
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, PARKED), (2, VISIBLE), (5, VISIBLE)]
+        );
+        // Relative workspaces count from the numbered one.
+        assert_eq!(
+            t.command(&world, Command::Workspace(WorkspaceRef::Relative(-1)), None),
+            Effect::Switched(None)
+        );
+        assert_eq!((t.shown(SPACE), t.open_special(SPACE)), (1, Some(magic())));
+        t.take_switches();
+        // Set to hide, it closes first, and its focus goes to the one shown.
+        t.set_special(SpecialSettings {
+            hide_on_workspace_change: true,
+            ..SpecialSettings::default()
+        });
+        assert_eq!(
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
+            Effect::Switched(Some(WindowId(5)))
+        );
+        assert_eq!(
+            t.take_switches(),
+            [
+                Switch::Closed(scratch()),
+                Switch::Shown(Workspace::numbered(SPACE, 2))
+            ]
+        );
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, PARKED), (2, PARKED), (5, VISIBLE)]
+        );
+    }
+
+    #[test]
+    fn a_window_moved_to_a_special_workspace_opens_it_and_one_moved_out_closes_it() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 2);
+        let both = sorted(frames(&mut t, &world));
+        let to = |to, follow| Command::MoveToWorkspace { to, follow };
+        let special = WorkspaceRef::Special(magic());
+        // Without following, nothing opens.
+        assert_eq!(
+            t.command(&world, to(special, false), Some(WindowId(1))),
+            Effect::Relayout
+        );
+        assert_eq!(t.open_special(SPACE), None);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, PARKED), (2, VISIBLE)]);
+        // Following, it opens, with the window moved focused there last.
+        assert_eq!(
+            t.command(&world, to(special, true), None),
+            Effect::Switched(Some(WindowId(2)))
+        );
+        assert_eq!(t.take_switches(), [Switch::Shown(scratch())]);
+        assert_eq!(sorted(frames(&mut t, &world)), both);
+        // Moved out following, it closes it, though 1 is left in it.
+        assert_eq!(
+            t.command(&world, to(WorkspaceRef::Number(1), true), None),
+            Effect::Switched(None)
+        );
+        assert_eq!(t.take_switches(), [Switch::Closed(scratch())]);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, PARKED), (2, VISIBLE)]);
+        assert_eq!(t.workspace_of(WindowId(1)), Some(scratch()));
+    }
+
+    #[test]
+    fn pinned_windows_stay_out_of_special_workspaces_and_show_over_them() {
+        let mut world = world();
+        let mut t = tiling();
+        pinned_window(&mut t, &mut world);
+        let to_special = Command::MoveToWorkspace {
+            to: WorkspaceRef::Special(magic()),
+            follow: true,
+        };
+        assert_eq!(
+            t.command(&world, to_special, Some(WindowId(1))),
+            Effect::None
+        );
+        t.command(&world, toggle(), None);
+        open_with(&mut world, 2, WindowTags::DOCUMENT, FLOAT);
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(2)), Some(scratch()));
+        // Pinned in it, a window leaves for the numbered one; unpinned with it open,
+        // one joins it, as in Hyprland.
+        assert_eq!(
+            t.command(&world, Command::Pin(Toggle::On), Some(WindowId(2))),
+            Effect::Relayout
+        );
+        assert_eq!(t.workspace_of(WindowId(2)), ws(1));
+        assert_eq!(
+            t.command(&world, Command::Pin(Toggle::Off), Some(WindowId(1))),
+            Effect::Relayout
+        );
+        assert_eq!(t.workspace_of(WindowId(1)), Some(scratch()));
+        t.update(&world);
+        // Raised in that order as it opens: the pinned window last.
+        assert_eq!(t.special_windows(scratch()), [WindowId(1), WindowId(2)]);
+        assert!(!t.under_special(WindowId(2)));
+        // Focus on the pinned window leaves it open.
+        focus(&mut world, 1);
+        t.update(&world);
+        focus(&mut world, 2);
+        t.update(&world);
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+    }
+
+    #[test]
+    fn focus_under_a_special_workspace_closes_it_and_focus_in_one_closed_opens_it() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 2);
+        t.update(&world);
+        t.take_switches();
+        // The user clicks 1, under it.
+        focus(&mut world, 1);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, VISIBLE), (2, PARKED)]);
+        assert_eq!(t.take_switches(), [Switch::Closed(scratch())]);
+        // Focus comes to 2 in it, closed (Cmd-Tab): it opens again.
+        focus(&mut world, 2);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, VISIBLE), (2, VISIBLE)]);
+        assert_eq!(t.take_switches(), [Switch::Shown(scratch())]);
+        // With fallthrough, focus under it leaves it open.
+        t.set_special(SpecialSettings {
+            fallthrough: true,
+            ..SpecialSettings::default()
+        });
+        assert!(!t.under_special(WindowId(1)));
+        focus(&mut world, 1);
+        t.update(&world);
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+        // A focus asked for closes nothing when it comes.
+        t.set_special(SpecialSettings::default());
+        focus(&mut world, 2);
+        t.update(&world);
+        t.focus_asked(WindowId(1));
+        focus(&mut world, 1);
+        t.update(&world);
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+    }
+
+    #[test]
+    fn a_special_workspace_closes_once_its_last_window_is_gone() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        open_with(&mut world, 3, WindowTags::DOCUMENT, FLOAT);
+        t.update(&world);
+        t.take_switches();
+        close(&mut world, 2);
+        t.update(&world);
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+        // Floating windows count too.
+        close(&mut world, 3);
+        assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
+        assert_eq!(t.take_switches(), [Switch::Closed(scratch())]);
+        // Opened empty, it stays open.
+        t.command(&world, toggle(), None);
+        t.update(&world);
+        t.update(&world);
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+        // Unless set not to, as Hyprland's `close_special_on_empty`.
+        t.set_special(SpecialSettings {
+            close_on_empty: false,
+            ..SpecialSettings::default()
+        });
+        open(&mut world, 4, 10, STANDARD);
+        t.update(&world);
+        close(&mut world, 4);
+        t.update(&world);
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+    }
+
+    #[test]
+    fn focus_moves_only_within_a_special_workspace_open() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 3, 10, STANDARD);
+        focus(&mut world, 3);
+        t.update(&world);
+        // 1 and 2 lie under it, left and right.
+        for dir in [Direction::Left, Direction::Right] {
+            assert_eq!(t.command(&world, Command::Focus(dir), None), Effect::None);
+        }
+        open(&mut world, 4, 10, STANDARD);
+        focus(&mut world, 4);
+        t.update(&world);
+        assert_eq!(
+            t.command(&world, Command::Focus(Direction::Left), None),
+            Effect::Focus(WindowId(3))
+        );
+    }
+
+    #[test]
+    fn workspace_rules_name_special_workspaces() {
+        let mut world = world();
+        let rule = GapRule {
+            filter: crate::Filter::parse("s[true]").unwrap(),
+            inner: None,
+            outer: Some(crate::layout::Sides {
+                top: 0.0,
+                right: 300.0,
+                bottom: 0.0,
+                left: 300.0,
+            }),
+        };
+        let mut t = Tiling::new(
+            Scope::bundles(["dev.meguri.fixture".to_owned()]),
+            Settings {
+                gaps: GAPS,
+                rules: vec![rule],
+                area: None,
+                border: 0.0,
+            },
+        );
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        assert_eq!(
+            sorted(frames(&mut t, &world)),
+            [(1, VISIBLE), (2, Rect::new(300.0, 30.0, 400.0, 600.0))]
+        );
+    }
+
+    #[test]
+    fn a_special_workspace_open_comes_back_with_the_session() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        open(&mut world, 3, 10, STANDARD);
+        let before = sorted(frames(&mut t, &world));
+        let session = saved(&t, &world);
+        assert_eq!(session.special, [(SPACE, magic())]);
+        let mut again = tiling();
+        again.resume(session);
+        assert_eq!(sorted(frames(&mut again, &world)), before);
+        assert_eq!(again.workspace_of(WindowId(3)), Some(scratch()));
+        // Its last window gone, it closes.
+        close(&mut world, 2);
+        close(&mut world, 3);
+        again.update(&world);
+        assert_eq!(again.open_special(SPACE), None);
+    }
+
+    #[test]
+    fn an_empty_special_workspace_in_place_of_one_takes_the_focus_out_of_it() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 2);
+        t.update(&world);
+        t.take_switches();
+        // 2 is parked as `other` opens empty: focus goes under it, to 1.
+        let other = Special::named("other");
+        assert_eq!(
+            t.command(&world, Command::ToggleSpecial(other), None),
+            Effect::Switched(Some(WindowId(1)))
+        );
+        assert_eq!(
+            t.take_switches(),
+            [
+                Switch::Closed(scratch()),
+                Switch::Shown(Workspace::special(SPACE, other))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_switch_under_an_empty_special_workspace_moves_the_focus_it_hides() {
+        let mut world = world();
+        let mut t = tiling();
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        open(&mut world, 5, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
+        open(&mut world, 1, 10, STANDARD);
+        focus(&mut world, 1);
+        t.update(&world);
+        // Opened empty over 1, it leaves the focus there.
+        assert_eq!(t.command(&world, toggle(), None), Effect::Switched(None));
+        // Workspace 2 under it hides 1: focus goes to 5, and it stays open.
+        assert_eq!(
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
+            Effect::Switched(Some(WindowId(5)))
+        );
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+    }
+
+    #[test]
+    fn the_last_window_moved_silently_out_of_a_special_workspace_leaves_the_focus_under_it() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 2);
+        t.update(&world);
+        assert_eq!(
+            t.command(&world, silently(3), Some(WindowId(2))),
+            Effect::Switched(Some(WindowId(1)))
+        );
+        t.update(&world);
+        assert_eq!(t.open_special(SPACE), None);
+        assert_eq!(t.workspace_of(WindowId(2)), ws(3));
+    }
+
+    #[test]
+    fn a_window_moved_between_numbered_ones_leaves_a_special_workspace_open() {
+        // As Hyprland's `moveToWorkspace`, which changes the workspace without
+        // `hide_special_on_workspace_change`.
+        let mut world = world();
+        let mut t = tiling();
+        t.set_special(SpecialSettings {
+            hide_on_workspace_change: true,
+            fallthrough: true,
+            ..SpecialSettings::default()
+        });
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 1);
+        t.update(&world);
+        let to_two = Command::MoveToWorkspace {
+            to: WorkspaceRef::Number(2),
+            follow: true,
+        };
+        t.command(&world, to_two, Some(WindowId(1)));
+        assert_eq!(t.shown(SPACE), 2);
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+        // A switch closes it.
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
+        assert_eq!(t.open_special(SPACE), None);
+    }
+
+    #[test]
+    fn a_pinned_window_dragged_stays_out_of_a_special_workspace_and_ones_under_it_stay_put() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 3, 10, STANDARD);
+        pinned_window(&mut t, &mut world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        assert!(t.begin_drag(&world, Grab::Move, WindowId(1), at(700.0, 150.0)));
+        t.drag_to(&world, at(650.0, 200.0));
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(1)), ws(1));
+        assert_eq!(t.end_drag(&world), Some((WindowId(1), Grab::Move)));
+        assert_eq!(t.workspace_of(WindowId(1)), ws(1));
+        // Its last other window gone, it closes: the pinned one is not in it.
+        close(&mut world, 2);
+        t.update(&world);
+        assert_eq!(t.open_special(SPACE), None);
+        // Under one open, a window is not picked up, as the pointer passes over it.
+        t.command(&world, toggle(), None);
+        assert!(t.under_special(WindowId(3)));
+        assert!(!t.begin_drag(&world, Grab::Move, WindowId(3), at(150.0, 150.0)));
+        assert!(!t.begin_drag(&world, Grab::Resize, WindowId(3), at(150.0, 150.0)));
+    }
+
+    #[test]
+    fn a_special_workspace_left_with_its_space_stays_open() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        let on = |world: &mut World, space: u64| {
+            world.apply(Event::DisplaysChanged(vec![Display {
+                id: DisplayId(1),
+                bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
+                visible: VISIBLE,
+                current_space: Some(SpaceId(space)),
+                scale: 1.0,
+            }]));
+        };
+        // Another Space shown, its window leaves (as one off screen with it would).
+        on(&mut world, 8);
+        open(&mut world, 2, 10, STANDARD | WindowTags::MINIATURIZED);
+        t.update(&world);
+        assert_eq!(t.open_special(SPACE), Some(magic()));
+        // Back, so is its window.
+        on(&mut world, 7);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(2)), Some(scratch()));
+        assert!(!t.is_parked(WindowId(2)));
+    }
+
+    #[test]
+    fn a_special_workspace_taken_up_without_its_windows_closes_once_they_are_listed() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        let session = saved(&t, &world);
+        // 2 closed while `run` was stopped; its app still runs.
+        close(&mut world, 2);
+        let mut again = tiling();
+        again.resume(session);
+        again.update(&world);
+        assert_eq!(
+            again.open_special(SPACE),
+            Some(magic()),
+            "it may still come"
+        );
+        world.take_listing();
+        world.apply(Event::WindowsListed(vec![WindowId(1)]));
+        assert!(world.is_synced());
+        again.update(&world);
+        assert_eq!(again.open_special(SPACE), None);
+        // New windows go to the numbered one.
+        open(&mut world, 3, 10, STANDARD);
+        again.update(&world);
+        assert_eq!(again.workspace_of(WindowId(3)), ws(1));
     }
 }

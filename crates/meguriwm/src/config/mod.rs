@@ -19,7 +19,8 @@ use crate::{core::Inbox, run::warn};
 use keymap::{Keymap, Tap};
 use lua::{Config, Host, Notices, Source};
 use meguri_core::{
-    Animation, Color, Command, FollowMouse, FollowSettings, GapRule, Gaps, Sides, Style,
+    Animation, Color, Command, FollowMouse, FollowSettings, GapRule, Gaps, Sides, SpecialSettings,
+    Style,
 };
 use meguri_sys::input::Modifiers;
 use std::{
@@ -36,7 +37,7 @@ use std::{
 pub const DEFAULT: &str = include_str!("default.lua");
 
 /// The keys of `hl.config` MeguriWM acts on.
-pub const USED: [&str; 14] = [
+pub const USED: [&str; 17] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.border_size",
@@ -51,6 +52,9 @@ pub const USED: [&str; 14] = [
     "input.mouse_refocus",
     "input.follow_mouse_shrink",
     "input.float_switch_override_focus",
+    "misc.close_special_on_empty",
+    "binds.hide_special_on_workspace_change",
+    "input.special_fallthrough",
 ];
 
 /// What MeguriWM takes from a config.
@@ -68,6 +72,8 @@ pub struct Settings {
     pub sup: Modifiers,
     /// What moving the pointer focuses.
     pub follow: FollowSettings,
+    /// How special workspaces behave.
+    pub special: SpecialSettings,
 }
 
 /// Command-line options that override the config.
@@ -166,6 +172,11 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 refocus: store.bool("input.mouse_refocus"),
                 shrink: store.int("input.follow_mouse_shrink") as f64,
                 float_switch: store.int("input.float_switch_override_focus") as u8,
+            },
+            special: SpecialSettings {
+                close_on_empty: store.bool("misc.close_special_on_empty"),
+                hide_on_workspace_change: store.bool("binds.hide_special_on_workspace_change"),
+                fallthrough: store.bool("input.special_fallthrough"),
             },
         }
     })
@@ -730,6 +741,7 @@ mod tests {
                 autoreload: true,
                 sup: Modifiers::OPTION,
                 follow: FollowSettings::default(),
+                special: SpecialSettings::default(),
             }
         );
     }

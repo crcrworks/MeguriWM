@@ -14,7 +14,7 @@ use super::{
     value::{self, Store},
 };
 use meguri_core::{
-    Bezier, Command, Direction, Filter, Grab, Toggle, WorkspaceRef, workspace::COUNT,
+    Bezier, Command, Direction, Filter, Grab, Special, Toggle, WorkspaceRef, workspace::COUNT,
 };
 use meguri_sys::input::Modifiers;
 use mlua::{
@@ -653,7 +653,7 @@ const FACTORIES: [(&str, Option<Factory>); 53] = [
     ("workspace.move", None),
     ("workspace.show", None),
     ("workspace.swap_monitors", None),
-    ("workspace.toggle_special", None),
+    ("workspace.toggle_special", Some(workspace_toggle_special)),
     ("group.toggle", None),
     ("group.next", None),
     ("group.prev", None),
@@ -716,8 +716,9 @@ fn toggle(t: Option<&Table>) -> Toggle {
     }
 }
 
-/// A workspace selector: a number from 1 to [`COUNT`], or `+N` / `-N` from the one
-/// shown. `Ok(None)` for one MeguriWM does not have.
+/// A workspace selector: a number from 1 to [`COUNT`], `+N` / `-N` from the one
+/// shown, or `special` / `special:<name>`. `Ok(None)` for one MeguriWM does not
+/// have.
 fn workspace(v: &Value) -> Result<Option<WorkspaceRef>, String> {
     // Above COUNT is a workspace of Hyprland's that MeguriWM does not have.
     let number = |n: i64| match u8::try_from(n) {
@@ -731,6 +732,15 @@ fn workspace(v: &Value) -> Result<Option<WorkspaceRef>, String> {
         Value::String(s) => {
             let s = s.to_string_lossy();
             let s = s.trim();
+            if s == Special::DEFAULT {
+                return Ok(Some(WorkspaceRef::Special(Special::named(s))));
+            }
+            if let Some(name) = s.strip_prefix("special:") {
+                if name.is_empty() {
+                    return Err("Invalid workspace".into());
+                }
+                return Ok(Some(WorkspaceRef::Special(Special::named(name))));
+            }
             if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-'))
                 && let Ok(n) = rest.parse::<u32>()
             {
@@ -750,7 +760,8 @@ fn workspace(v: &Value) -> Result<Option<WorkspaceRef>, String> {
     }
 }
 
-const WORKSPACES: &str = "hl.dsp workspace selectors other than 1 to 10, +N and -N";
+const WORKSPACES: &str =
+    "hl.dsp workspace selectors other than 1 to 10, +N, -N, special and special:<name>";
 const WINDOW_SELECTORS: &str = "window selectors in hl.dsp (only the focused window)";
 
 fn exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
@@ -847,6 +858,25 @@ fn focus(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         "hl.focus: unrecognized arguments. Expected one of: direction, monitor, window, urgent_or_last, last",
     );
     Ok(Value::Nil)
+}
+
+/// `hl.dsp.workspace.toggle_special(name)`: opens or closes `special:<name>`, as
+/// Hyprland's `togglespecialworkspace`; without a name (or an empty one),
+/// `special:special`. A name that is not a string or a number counts as none, as
+/// `lua_tostring` gives nothing for it. As in Hyprland, `special:foo` names
+/// `special:special:foo`.
+fn workspace_toggle_special(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    let name = args.front().and_then(string_of).unwrap_or_default();
+    let name = if name.is_empty() {
+        Special::DEFAULT
+    } else {
+        &name
+    };
+    dispatcher(
+        lua,
+        Dsp::Command(Command::ToggleSpecial(Special::named(name))),
+        "toggle_special",
+    )
 }
 
 fn window_float(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
@@ -2614,7 +2644,7 @@ mod tests {
             config.notices(&super::super::USED)
         );
         let keymap = config.keymap(1, Modifiers::OPTION);
-        assert_eq!(keymap.binds.len(), 8 + 2 + 2 + 20 + 2);
+        assert_eq!(keymap.binds.len(), 8 + 2 + 2 + 20 + 2 + 2);
         let first = &keymap.binds[0];
         assert_eq!(first.mods, Modifiers::OPTION);
         assert_eq!(first.trigger, Trigger::Key(0x04));
@@ -2660,6 +2690,74 @@ mod tests {
         assert!(
             keymap.binds.iter().any(|b| b.trigger == Trigger::Mouse(1)
                 && b.action == Action::Dsp(Dsp::Drag(Grab::Resize)))
+        );
+        // S, as Hyprland's example config.
+        let special = |mods| {
+            keymap
+                .binds
+                .iter()
+                .find(|b| b.trigger == Trigger::Key(0x01) && b.mods == mods)
+                .map(|b| b.action.clone())
+        };
+        let magic = Special::named("magic");
+        assert_eq!(
+            special(Modifiers::OPTION),
+            Some(Action::Dsp(Dsp::Command(Command::ToggleSpecial(magic))))
+        );
+        assert_eq!(
+            special(Modifiers::OPTION.with(Modifiers::SHIFT)),
+            Some(Action::Dsp(Dsp::Command(Command::MoveToWorkspace {
+                to: WorkspaceRef::Special(magic),
+                follow: true
+            })))
+        );
+    }
+
+    #[test]
+    fn special_workspaces_are_toggled_shown_and_moved_to() {
+        let (config, _) = load(
+            r#"
+            hl.bind("SUPER + A", hl.dsp.workspace.toggle_special())
+            hl.bind("SUPER + B", hl.dsp.workspace.toggle_special(""))
+            hl.bind("SUPER + C", hl.dsp.workspace.toggle_special("special:foo"))
+            hl.bind("SUPER + D", hl.dsp.workspace.toggle_special(3))
+            hl.bind("SUPER + E", hl.dsp.focus({ workspace = "special" }))
+            hl.bind("SUPER + F", hl.dsp.focus({ workspace = " special:term " }))
+            hl.bind("SUPER + G", hl.dsp.window.move({ workspace = "special:term", follow = false }))
+            hl.bind("SUPER + H", hl.dsp.focus({ workspace = "special:" }))
+            "#,
+        );
+        // `special:` alone names none, and its binding is not made.
+        assert_eq!(
+            config.errors(),
+            [
+                "default config:9: hl.focus: Invalid workspace",
+                "default config:9: hl.bind: expected a dispatcher (e.g. hl.dsp.window.close()) \
+                 or a lua function"
+            ]
+        );
+        let keymap = config.keymap(1, Modifiers::OPTION);
+        let actions: Vec<_> = keymap.binds.iter().map(|b| b.action.clone()).collect();
+        let command = |c| Action::Dsp(Dsp::Command(c));
+        let toggle = |name| command(Command::ToggleSpecial(Special::named(name)));
+        let term = Special::named("term");
+        assert_eq!(
+            actions,
+            [
+                toggle("special"),
+                toggle("special"),
+                // As Hyprland: `special:special:foo`.
+                toggle("special:foo"),
+                toggle("3"),
+                command(Command::Workspace(WorkspaceRef::Special(Special::named(
+                    "special"
+                )))),
+                command(Command::Workspace(WorkspaceRef::Special(term))),
+                command(Command::MoveToWorkspace {
+                    to: WorkspaceRef::Special(term),
+                    follow: false
+                }),
+            ]
         );
     }
 

@@ -8,12 +8,65 @@
 //! The corner is the display's own, not that of its visible frame: a Dock at the side
 //! would otherwise leave a strip as wide as itself on the screen, beside it. Where a
 //! window parks and whether it is [`hidden`] are both measured on the bounds.
+//!
+//! Besides the numbered workspaces, a Space has special workspaces, as Hyprland's
+//! scratchpads: any number of them, each by its name ([`Special`]). One at a time
+//! can be open on a Space, over the numbered workspace it shows.
 
 use crate::event::Display;
 use crate::geometry::{Rect, Size};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Workspaces per Space, numbered from 1.
 pub const COUNT: u8 = 10;
+
+/// A special workspace, by its name: Hyprland's `special:<name>` (`special` alone is
+/// `special:special`). Names are interned for the life of the process, so that a
+/// workspace stays `Copy` and a key binding carries one without allocating. Two
+/// specials are equal when their names are; their order is the order their names
+/// were first seen in, which only keeps maps in a stable order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Special(u32);
+
+/// The names of the specials, by their index.
+static NAMES: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
+
+impl Special {
+    /// The name of `special` alone.
+    pub const DEFAULT: &str = "special";
+
+    /// The special workspace named `name` (without `special:`).
+    pub fn named(name: &str) -> Self {
+        let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        let i = match names.iter().position(|n| &**n == name) {
+            Some(i) => i,
+            None => {
+                names.push(name.into());
+                names.len() - 1
+            }
+        };
+        Self(u32::try_from(i).expect("fewer than 2^32 special workspace names"))
+    }
+
+    /// Its name, without `special:`.
+    pub fn name(self) -> Arc<str> {
+        let names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        names[self.0 as usize].clone()
+    }
+}
+
+/// `special:<name>`, as Hyprland names it.
+impl std::fmt::Display for Special {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "special:{}", self.name())
+    }
+}
+
+impl std::fmt::Debug for Special {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 /// Points of a parked window left on its display, across and down.
 pub const REVEAL: f64 = 1.0;
 /// A window showing at most this many points across or down on every display is
