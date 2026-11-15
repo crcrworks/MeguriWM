@@ -8,7 +8,7 @@ use crate::{
 };
 use meguri_core::{
     App, Change, Command, Direction, Display, Effect, FloatReason, Grab, IgnoreReason, Manage,
-    Observation, Pid, Rect, Window, WindowId, World,
+    Observation, Pid, Rect, Toggle, Window, WindowId, WorkspaceRef, World,
 };
 use meguri_dock::MoveStatus;
 use meguri_dock::{Error, Result};
@@ -404,10 +404,24 @@ pub fn command_label(command: Command) -> String {
     match command {
         Command::Focus(d) => format!("focus-{}", direction_label(d)),
         Command::Swap(d) => format!("swap-{}", direction_label(d)),
-        Command::ToggleFloat => "toggle-float".to_owned(),
-        Command::Workspace(n) => format!("workspace-{n}"),
-        Command::MoveToWorkspace(n) => format!("movetoworkspace-{n}"),
-        Command::Resize(points) => format!("resize{points:+}"),
+        Command::Float(Toggle::Toggle) => "toggle-float".to_owned(),
+        Command::Float(Toggle::On) => "float".to_owned(),
+        Command::Float(Toggle::Off) => "tile".to_owned(),
+        Command::Workspace(to) => format!("workspace-{}", workspace_label(to)),
+        Command::MoveToWorkspace { to, follow: true } => {
+            format!("movetoworkspace-{}", workspace_label(to))
+        }
+        Command::MoveToWorkspace { to, follow: false } => {
+            format!("movetoworkspacesilent-{}", workspace_label(to))
+        }
+        Command::Resize { x, y } => format!("resize{x:+}{y:+}"),
+    }
+}
+
+fn workspace_label(to: WorkspaceRef) -> String {
+    match to {
+        WorkspaceRef::Number(n) => n.to_string(),
+        WorkspaceRef::Relative(n) => format!("{n:+}"),
     }
 }
 

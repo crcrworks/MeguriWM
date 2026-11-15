@@ -1,0 +1,2591 @@
+//! The config's Lua state: Hyprland's `hl` API (`docs/research/hyprland-lua-config/`)
+//! on Lua 5.5, as far as MeguriWM has the features behind it. What it lacks is still
+//! there, so a Hyprland config runs: such settings and functions do nothing and are
+//! listed as notices, and dispatchers MeguriWM does not have leave their bindings
+//! out.
+//!
+//! The state lives on the config thread ([`super`]); nothing here waits for the
+//! core. A new load makes a new state.
+
+use super::{
+    anim::{Animations, Spec},
+    keymap::{Action, Bind, Dsp, Flags, Keymap},
+    keys::{self, Combo, KeyError, Trigger},
+    value::{self, Store},
+};
+use meguri_core::{Bezier, Command, Direction, Grab, Toggle, WorkspaceRef, workspace::COUNT};
+use meguri_sys::input::Modifiers;
+use mlua::{
+    AnyUserData, FromLuaMulti, Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, MetaMethod,
+    MultiValue, StdLib, Table, UserData, UserDataFields, UserDataMethods, Value, VmState,
+};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashSet},
+    ffi::{CStr, CString},
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+/// What `hl.version()` returns: the Hyprland whose API this follows.
+pub const VERSION: &str = "0.57.0";
+
+/// Time limits of Lua code, as Hyprland's `LuaCaller.hpp` has them.
+pub const LOAD_LIMIT: Duration = Duration::from_millis(1500);
+pub const BIND_LIMIT: Duration = Duration::from_millis(100);
+pub const DISPATCH_LIMIT: Duration = Duration::from_millis(100);
+pub const EVENT_LIMIT: Duration = Duration::from_millis(50);
+
+/// Notices: what the config asked for that MeguriWM does not do, by kind.
+pub type Notices = BTreeMap<&'static str, BTreeSet<String>>;
+
+/// Settings and functions that do nothing in MeguriWM.
+pub const NO_EFFECT: &str = "no effect in MeguriWM";
+/// Bindings left out, for what MeguriWM does not have.
+pub const LEFT_OUT: &str = "not supported by MeguriWM, so their bindings are left out";
+
+/// Events that fire in MeguriWM.
+const EVENTS: [&str; 5] = [
+    "hyprland.start",
+    "hyprland.shutdown",
+    "config.reloaded",
+    "config.unload",
+    "keybinds.submap",
+];
+
+/// Hyprland's other events: subscribing works, they never fire.
+const QUIET_EVENTS: [&str; 31] = [
+    "window.open",
+    "window.open_early",
+    "window.close",
+    "window.destroy",
+    "window.kill",
+    "window.active",
+    "window.urgent",
+    "window.title",
+    "window.class",
+    "window.pin",
+    "window.fullscreen",
+    "window.update_state",
+    "window.update_rules",
+    "window.move_to_workspace",
+    "window.bell",
+    "window.minimize",
+    "layer.opened",
+    "layer.closed",
+    "monitor.added",
+    "monitor.removed",
+    "monitor.focused",
+    "monitor.layout_changed",
+    "workspace.active",
+    "workspace.special_active",
+    "workspace.created",
+    "workspace.created_early",
+    "workspace.removed",
+    "workspace.move_to_monitor",
+    "config.props_refreshed",
+    "screenshare.state",
+    "input.keyboard.key",
+];
+
+/// What the config does that needs the rest of MeguriWM. Calls come from the
+/// config thread, inside Lua; none may call back into Lua.
+pub trait Host {
+    /// Runs a command on the focused window.
+    fn command(&self, command: Command);
+    fn submap(&self) -> String;
+    fn set_submap(&self, name: &str) -> Result<(), String>;
+    /// Stops MeguriWM once the Lua code running returns.
+    fn exit(&self);
+    /// Loads the config again once the Lua code running returns.
+    fn reload(&self);
+    /// Starts `/bin/sh -c cmd`.
+    fn exec(&self, cmd: &str) -> Result<(), String>;
+    /// Sets an environment variable for the commands started from now on.
+    fn set_env(&self, name: &str, value: &str);
+    /// The bindings changed after the load.
+    fn rebind(&self);
+}
+
+/// A binding made by `hl.bind`.
+#[derive(Debug)]
+pub struct BindEntry {
+    pub keys: String,
+    pub combo: Combo,
+    pub submap: String,
+    pub reset: Option<String>,
+    pub flags: Flags,
+    pub mouse: bool,
+    pub description: Option<String>,
+    pub action: Action,
+    pub enabled: bool,
+    pub removed: bool,
+    /// Made for what MeguriWM does not have: it never runs.
+    pub left_out: bool,
+}
+
+struct TimerEntry {
+    func: Option<Function>,
+    timeout: Duration,
+    repeat: bool,
+    due: Option<Instant>,
+}
+
+struct Subscription {
+    event: String,
+    func: Option<Function>,
+}
+
+/// The time limits of the Lua code running, innermost last.
+#[derive(Default)]
+struct Watchdog(RefCell<Vec<(Instant, &'static str, Duration)>>);
+
+impl Watchdog {
+    fn check(&self) -> mlua::Result<()> {
+        let now = Instant::now();
+        let late = self.0.borrow().iter().find(|(at, ..)| now > *at).copied();
+        match late {
+            Some((_, what, limit)) => Err(mlua::Error::runtime(format!(
+                "{what} took longer than {} ms",
+                limit.as_millis()
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The state of one load, kept in the Lua state.
+struct St {
+    host: Rc<dyn Host>,
+    dog: Rc<Watchdog>,
+    /// The directory of the main config file, for `require`.
+    dir: PathBuf,
+    /// Running the main chunk: errors are collected, not printed.
+    loading: bool,
+    store: Store,
+    anims: Animations,
+    binds: Vec<BindEntry>,
+    functions: Vec<Function>,
+    /// The submap `hl.define_submap` is defining, and its reset.
+    submap: Option<(String, Option<String>)>,
+    errors: Vec<String>,
+    notices: Notices,
+    paths: Vec<PathBuf>,
+    timers: Vec<TimerEntry>,
+    subs: Vec<Subscription>,
+    /// The `hl.dsp` factories, to tell one passed uncalled.
+    factories: HashSet<usize>,
+}
+
+fn st(lua: &Lua) -> mlua::AppDataRefMut<'_, St> {
+    lua.app_data_mut::<St>().expect("config state")
+}
+
+/// The message of an error, without mlua's wrapping.
+pub fn message(e: &mlua::Error) -> String {
+    match e {
+        mlua::Error::RuntimeError(s) => s.clone(),
+        mlua::Error::SyntaxError { message, .. } => message.clone(),
+        mlua::Error::CallbackError { cause, .. } => message(cause),
+        mlua::Error::WithContext { cause, .. } => message(cause),
+        other => other.to_string(),
+    }
+}
+
+/// Where the Lua code that called into Rust is: `file:line`.
+fn here(lua: &Lua) -> String {
+    for level in 1..16 {
+        let found = lua.inspect_stack(level, |d| {
+            let source = d.source();
+            (source.what != "C").then(|| {
+                format!(
+                    "{}:{}",
+                    source.short_src.as_deref().unwrap_or("?"),
+                    d.current_line().unwrap_or(0)
+                )
+            })
+        });
+        match found {
+            None => break,
+            Some(None) => {}
+            Some(Some(at)) => return at,
+        }
+    }
+    String::new()
+}
+
+/// Reports an error of the config, at the Lua code that made it: while loading it
+/// goes in the list, later it is printed.
+fn error(lua: &Lua, msg: impl std::fmt::Display) {
+    let at = here(lua);
+    let line = if at.is_empty() {
+        msg.to_string()
+    } else {
+        format!("{at}: {msg}")
+    };
+    let mut s = st(lua);
+    if s.loading {
+        s.errors.push(line);
+    } else {
+        drop(s);
+        crate::run::warn(format_args!("config: {line}"));
+    }
+}
+
+/// Records a notice. The load reports them together; after it, a new one is
+/// printed once (a timer calling `hl.get_active_window` does not repeat it).
+fn notice(lua: &Lua, kind: &'static str, what: impl Into<String>) {
+    let what = what.into();
+    let mut s = st(lua);
+    let loading = s.loading;
+    let new = s.notices.entry(kind).or_default().insert(what.clone());
+    drop(s);
+    if new && !loading {
+        crate::run::warn(format_args!("config: {kind}: {what}"));
+    }
+}
+
+/// Runs `f` within `limit`.
+fn guarded<R: FromLuaMulti>(
+    lua: &Lua,
+    what: &'static str,
+    limit: Duration,
+    f: &Function,
+    args: impl IntoLuaMulti,
+) -> mlua::Result<R> {
+    let dog = st(lua).dog.clone();
+    dog.0
+        .borrow_mut()
+        .push((Instant::now() + limit, what, limit));
+    let result = f.call(args);
+    dog.0.borrow_mut().pop();
+    result
+}
+
+fn type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Integer(_) | Value::Number(_) => "number",
+        other => other.type_name(),
+    }
+}
+
+/// A string argument, as `luaL_checklstring` takes it: numbers become strings.
+fn string_of(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.to_string_lossy()),
+        Value::Integer(i) => Some(i.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn truthy(v: &Value) -> bool {
+    !matches!(v, Value::Nil | Value::Boolean(false))
+}
+
+fn field(t: &Table, name: &str) -> Value {
+    t.raw_get(name).unwrap_or(Value::Nil)
+}
+
+/// A number field, from a number or a numeric string.
+fn number_field(t: &Table, name: &str) -> Option<f64> {
+    match field(t, name) {
+        Value::Integer(i) => Some(i as f64),
+        Value::Number(n) => Some(n),
+        Value::String(s) => s.to_str().ok()?.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A string field: numbers become strings, booleans count as missing.
+fn string_field(t: &Table, name: &str) -> Option<String> {
+    string_of(&field(t, name))
+}
+
+// ---------------------------------------------------------------------------
+// Userdata
+
+/// `HL.Dispatcher`: what a binding or `hl.dispatch` does.
+#[derive(Clone)]
+struct DspUd {
+    dsp: Dsp,
+    /// The factory's name without its namespace, as Hyprland shows it.
+    name: &'static str,
+}
+
+impl UserData for DspUd {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("HL.Dispatcher({})", this.name))
+        });
+        m.add_meta_method(MetaMethod::Call, |lua, _, _: MultiValue| {
+            error(
+                lua,
+                "dispatcher objects cannot be called directly; use hl.dispatch(dispatcher)",
+            );
+            Ok(())
+        });
+    }
+}
+
+/// `HL.Keybind`: a binding, by its index.
+struct KeybindUd(usize);
+
+impl UserData for KeybindUd {
+    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        fn get<R>(lua: &Lua, i: usize, read: impl FnOnce(&BindEntry) -> R) -> Option<R> {
+            st(lua).binds.get(i).filter(|b| !b.removed).map(read)
+        }
+        f.add_field_method_get("enabled", |lua, this| Ok(get(lua, this.0, |b| b.enabled)));
+        f.add_field_method_get("has_description", |lua, this| {
+            Ok(get(lua, this.0, |b| b.description.is_some()))
+        });
+        f.add_field_method_get("description", |lua, this| {
+            Ok(get(lua, this.0, |b| b.description.clone()).flatten())
+        });
+        f.add_field_method_get("display_key", |lua, this| {
+            Ok(get(lua, this.0, |b| b.keys.clone()))
+        });
+        f.add_field_method_get("submap", |lua, this| {
+            Ok(get(lua, this.0, |b| b.submap.clone()))
+        });
+        f.add_field_method_get("keycode", |lua, this| {
+            Ok(get(lua, this.0, |b| match b.combo.trigger {
+                Trigger::Key(code) => i64::from(code),
+                _ => 0,
+            }))
+        });
+        f.add_field_method_get("catchall", |lua, this| {
+            Ok(get(lua, this.0, |b| b.combo.trigger == Trigger::Catchall))
+        });
+        f.add_field_method_get("repeating", |lua, this| {
+            Ok(get(lua, this.0, |b| b.flags.repeating))
+        });
+        f.add_field_method_get("release", |lua, this| {
+            Ok(get(lua, this.0, |b| b.flags.release))
+        });
+        f.add_field_method_get("non_consuming", |lua, this| {
+            Ok(get(lua, this.0, |b| b.flags.non_consuming))
+        });
+        f.add_field_method_get("ignore_mods", |lua, this| {
+            Ok(get(lua, this.0, |b| b.flags.ignore_mods))
+        });
+        f.add_field_method_get("submap_universal", |lua, this| {
+            Ok(get(lua, this.0, |b| b.flags.submap_universal))
+        });
+        f.add_field_method_get("mouse", |lua, this| Ok(get(lua, this.0, |b| b.mouse)));
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("set_enabled", |lua, this, enabled: bool| {
+            let changed = {
+                let mut s = st(lua);
+                let loading = s.loading;
+                match s.binds.get_mut(this.0) {
+                    Some(b) if !b.removed && b.enabled != enabled => {
+                        b.enabled = enabled;
+                        !loading
+                    }
+                    _ => false,
+                }
+            };
+            if changed {
+                let host = st(lua).host.clone();
+                host.rebind();
+            }
+            Ok(())
+        });
+        m.add_method("is_enabled", |lua, this, ()| {
+            Ok(st(lua)
+                .binds
+                .get(this.0)
+                .filter(|b| !b.removed)
+                .map(|b| b.enabled))
+        });
+        for name in ["remove", "unbind"] {
+            m.add_method(name, |lua, this, ()| {
+                let changed = {
+                    let mut s = st(lua);
+                    let loading = s.loading;
+                    match s.binds.get_mut(this.0) {
+                        Some(b) if !b.removed => {
+                            b.removed = true;
+                            !loading
+                        }
+                        _ => false,
+                    }
+                };
+                if changed {
+                    let host = st(lua).host.clone();
+                    host.rebind();
+                }
+                Ok(())
+            });
+        }
+        m.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
+            Ok(match st(lua).binds.get(this.0).filter(|b| !b.removed) {
+                Some(_) => format!("HL.Keybind({})", this.0),
+                None => "HL.Keybind(expired)".to_owned(),
+            })
+        });
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (AnyUserData, AnyUserData)| {
+            Ok(match (a.borrow::<KeybindUd>(), b.borrow::<KeybindUd>()) {
+                (Ok(a), Ok(b)) => a.0 == b.0,
+                _ => false,
+            })
+        });
+    }
+}
+
+/// `HL.EventSubscription`.
+struct SubUd(usize);
+
+impl UserData for SubUd {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("remove", |lua, this, ()| {
+            let func = st(lua).subs.get_mut(this.0).and_then(|s| s.func.take());
+            drop(func);
+            Ok(())
+        });
+        m.add_method("is_active", |lua, this, ()| {
+            Ok(st(lua).subs.get(this.0).is_some_and(|s| s.func.is_some()))
+        });
+        m.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
+            let active = st(lua).subs.get(this.0).is_some_and(|s| s.func.is_some());
+            Ok(format!(
+                "HL.EventSubscription({},{})",
+                this.0,
+                if active { "active" } else { "inactive" }
+            ))
+        });
+    }
+}
+
+/// `HL.Timer`.
+struct TimerUd(usize);
+
+impl UserData for TimerUd {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("set_enabled", |lua, this, enabled: bool| {
+            let mut s = st(lua);
+            if let Some(t) = s.timers.get_mut(this.0).filter(|t| t.func.is_some()) {
+                t.due = enabled.then(|| Instant::now() + t.timeout.max(Duration::from_millis(1)));
+            }
+            Ok(())
+        });
+        m.add_method("is_enabled", |lua, this, ()| {
+            Ok(st(lua)
+                .timers
+                .get(this.0)
+                .filter(|t| t.func.is_some())
+                .map(|t| t.due.is_some()))
+        });
+        m.add_method("set_timeout", |lua, this, ms: Value| {
+            let ms = match ms {
+                Value::Integer(i) => i,
+                Value::Number(n) if n == n.trunc() => n as i64,
+                Value::Number(_) => 0,
+                other => {
+                    return Err(mlua::Error::runtime(format!(
+                        "bad argument 1 to 'set_timeout' (number expected, got {})",
+                        type_name(&other)
+                    )));
+                }
+            };
+            if ms < 1 {
+                error(
+                    lua,
+                    "hl.timer:set_timeout: timeout must be greater or equal to 1ms",
+                );
+                return Ok(());
+            }
+            let mut s = st(lua);
+            if let Some(t) = s.timers.get_mut(this.0).filter(|t| t.func.is_some()) {
+                t.timeout = Duration::from_millis(ms as u64);
+                t.due = Some(Instant::now() + t.timeout);
+            }
+            Ok(())
+        });
+        m.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
+            Ok(
+                match st(lua).timers.get(this.0).filter(|t| t.func.is_some()) {
+                    Some(_) => format!("HL.Timer({})", this.0),
+                    None => "HL.Timer(expired)".to_owned(),
+                },
+            )
+        });
+    }
+}
+
+/// What functions MeguriWM has no use for return in place of a handle: any method
+/// does nothing.
+struct Inert(&'static str);
+
+impl UserData for Inert {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method(MetaMethod::Index, |lua, _, _key: Value| {
+            lua.create_function(|_, _: MultiValue| Ok(()))
+        });
+        m.add_meta_method(MetaMethod::NewIndex, |_, _, _: MultiValue| Ok(()));
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("HL.{}(no effect in MeguriWM)", this.0))
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatchers
+
+type Factory = fn(&Lua, MultiValue) -> mlua::Result<Value>;
+
+/// Every factory of `hl.dsp`, by its path, with MeguriWM's implementation. The ones
+/// without make a dispatcher that is not supported.
+const FACTORIES: [(&str, Option<Factory>); 53] = [
+    ("exec_cmd", Some(exec_cmd)),
+    ("exec_raw", None),
+    ("exit", Some(exit)),
+    ("reload_config", Some(reload_config)),
+    ("submap", Some(submap)),
+    ("pass", None),
+    ("send_shortcut", None),
+    ("send_key_state", None),
+    ("layout", None),
+    ("dpms", None),
+    ("event", None),
+    ("global", None),
+    ("force_renderer_reload", None),
+    ("force_idle", None),
+    ("release_input_capture", None),
+    ("focus", Some(focus)),
+    ("no_op", Some(no_op)),
+    ("window.close", None),
+    ("window.kill", None),
+    ("window.signal", None),
+    ("window.float", Some(window_float)),
+    ("window.fullscreen", None),
+    ("window.fullscreen_state", None),
+    ("window.pseudo", None),
+    ("window.move", Some(window_move)),
+    ("window.swap", Some(window_swap)),
+    ("window.center", None),
+    ("window.cycle_next", None),
+    ("window.tag", None),
+    ("window.clear_tags", None),
+    ("window.toggle_swallow", None),
+    ("window.pin", None),
+    ("window.bring_to_top", None),
+    ("window.alter_zorder", None),
+    ("window.set_prop", None),
+    ("window.deny_from_group", None),
+    ("window.drag", Some(window_drag)),
+    ("window.resize", Some(window_resize)),
+    ("workspace.rename", None),
+    ("workspace.change_id", None),
+    ("workspace.move", None),
+    ("workspace.show", None),
+    ("workspace.swap_monitors", None),
+    ("workspace.toggle_special", None),
+    ("group.toggle", None),
+    ("group.next", None),
+    ("group.prev", None),
+    ("group.active", None),
+    ("group.move_window", None),
+    ("group.lock", None),
+    ("group.lock_active", None),
+    ("cursor.move", None),
+    ("cursor.move_to_corner", None),
+];
+
+fn dispatcher(lua: &Lua, dsp: Dsp, name: &'static str) -> mlua::Result<Value> {
+    Ok(Value::UserData(lua.create_userdata(DspUd { dsp, name })?))
+}
+
+/// `Unsupported` with the name MeguriWM reports.
+fn unsupported(lua: &Lua, what: &'static str, name: &'static str) -> mlua::Result<Value> {
+    dispatcher(lua, Dsp::Unsupported(what), name)
+}
+
+/// Checks the number of arguments, as Hyprland's registration table does.
+fn at_most(lua: &Lua, name: &str, args: &MultiValue, n: usize) -> bool {
+    if args.len() > n {
+        error(
+            lua,
+            format!(
+                "{name}: expected at most {n} argument{}, got {}",
+                if n == 1 { "" } else { "s" },
+                args.len()
+            ),
+        );
+        return false;
+    }
+    true
+}
+
+/// The table argument of a factory; a string or nothing counts as an empty one.
+fn table_arg(args: &MultiValue) -> Option<Table> {
+    match args.front() {
+        Some(Value::Table(t)) => Some(t.clone()),
+        _ => None,
+    }
+}
+
+fn direction(v: &Value) -> Option<Direction> {
+    match string_of(v)?.as_str() {
+        "left" | "l" => Some(Direction::Left),
+        "right" | "r" => Some(Direction::Right),
+        "up" | "u" | "t" => Some(Direction::Up),
+        "down" | "d" | "b" => Some(Direction::Down),
+        _ => None,
+    }
+}
+
+fn toggle(t: Option<&Table>) -> Toggle {
+    match t.and_then(|t| string_field(t, "action")).as_deref() {
+        Some("enable" | "on") => Toggle::On,
+        Some("disable" | "off") => Toggle::Off,
+        _ => Toggle::Toggle,
+    }
+}
+
+/// A workspace selector: a number from 1 to [`COUNT`], or `+N` / `-N` from the one
+/// shown. `Ok(None)` for one MeguriWM does not have.
+fn workspace(v: &Value) -> Result<Option<WorkspaceRef>, String> {
+    // Above COUNT is a workspace of Hyprland's that MeguriWM does not have.
+    let number = |n: i64| match u8::try_from(n) {
+        Ok(n) if (1..=COUNT).contains(&n) => Ok(Some(WorkspaceRef::Number(n))),
+        _ if n > i64::from(COUNT) => Ok(None),
+        _ => Err(format!("Invalid workspace {n}")),
+    };
+    match v {
+        Value::Integer(i) => number(*i),
+        Value::Number(n) => number(n.trunc() as i64),
+        Value::String(s) => {
+            let s = s.to_string_lossy();
+            let s = s.trim();
+            if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-'))
+                && let Ok(n) = rest.parse::<u32>()
+            {
+                let n = i8::try_from(n).unwrap_or(i8::MAX);
+                return Ok(Some(WorkspaceRef::Relative(if s.starts_with('-') {
+                    -n
+                } else {
+                    n
+                })));
+            }
+            match s.parse::<i64>() {
+                Ok(n) => number(n),
+                Err(_) => Ok(None),
+            }
+        }
+        _ => Err("Invalid workspace".into()),
+    }
+}
+
+const WORKSPACES: &str = "hl.dsp workspace selectors other than 1 to 10, +N and -N";
+const WINDOW_SELECTORS: &str = "window selectors in hl.dsp (only the focused window)";
+
+fn exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.exec_cmd", &args, 2) {
+        return Ok(Value::Nil);
+    }
+    let Some(cmd) = args.front().and_then(string_of) else {
+        error(lua, "hl.exec_cmd: expected command as first argument");
+        return Ok(Value::Nil);
+    };
+    if args.get(1).is_some_and(|r| !r.is_nil()) {
+        notice(lua, NO_EFFECT, "window rules of hl.dsp.exec_cmd");
+    }
+    dispatcher(lua, Dsp::Exec(cmd), "exec_cmd")
+}
+
+fn exit(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.exit", &args, 0) {
+        return Ok(Value::Nil);
+    }
+    dispatcher(lua, Dsp::Exit, "exit")
+}
+
+fn reload_config(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.reload_config", &args, 0) {
+        return Ok(Value::Nil);
+    }
+    dispatcher(lua, Dsp::Reload, "reload_config")
+}
+
+fn no_op(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.no_op", &args, 0) {
+        return Ok(Value::Nil);
+    }
+    dispatcher(lua, Dsp::NoOp, "no_op")
+}
+
+fn submap(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.submap", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let name = args.front().and_then(string_of).unwrap_or_default();
+    let name = if name == "reset" { String::new() } else { name };
+    dispatcher(lua, Dsp::Submap(name), "submap")
+}
+
+fn focus(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.focus", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let t = table_arg(&args);
+    let has = |name| t.as_ref().is_some_and(|t| !field(t, name).is_nil());
+    if let Some(t) = &t
+        && has("direction")
+    {
+        return match direction(&field(t, "direction")) {
+            Some(d) => dispatcher(lua, Dsp::Command(Command::Focus(d)), "focus"),
+            None => {
+                error(lua, "hl.focus: invalid direction");
+                Ok(Value::Nil)
+            }
+        };
+    }
+    if has("monitor") {
+        return unsupported(lua, "hl.dsp.focus({ monitor })", "focus");
+    }
+    if let Some(t) = &t
+        && has("workspace")
+    {
+        if truthy(&field(t, "on_current_monitor")) {
+            notice(lua, NO_EFFECT, "on_current_monitor of hl.dsp.focus");
+        }
+        return match workspace(&field(t, "workspace")) {
+            Ok(Some(to)) => dispatcher(lua, Dsp::Command(Command::Workspace(to)), "focus"),
+            Ok(None) => unsupported(lua, WORKSPACES, "focus"),
+            Err(e) => {
+                error(lua, format!("hl.focus: {e}"));
+                Ok(Value::Nil)
+            }
+        };
+    }
+    if has("window") {
+        return unsupported(lua, "hl.dsp.focus({ window })", "focus");
+    }
+    if has("urgent_or_last") || has("last") {
+        return unsupported(
+            lua,
+            "hl.dsp.focus({ last }) and ({ urgent_or_last })",
+            "focus",
+        );
+    }
+    error(
+        lua,
+        "hl.focus: unrecognized arguments. Expected one of: direction, monitor, window, urgent_or_last, last",
+    );
+    Ok(Value::Nil)
+}
+
+fn window_float(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.window.float", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let t = table_arg(&args);
+    if t.as_ref().is_some_and(|t| !field(t, "window").is_nil()) {
+        return unsupported(lua, WINDOW_SELECTORS, "float");
+    }
+    dispatcher(
+        lua,
+        Dsp::Command(Command::Float(toggle(t.as_ref()))),
+        "float",
+    )
+}
+
+fn window_move(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.window.move", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let t = table_arg(&args).unwrap_or(lua.create_table()?);
+    let has = |name| !field(&t, name).is_nil();
+    if has("window") {
+        return unsupported(lua, WINDOW_SELECTORS, "move");
+    }
+    if has("direction") {
+        return unsupported(lua, "hl.dsp.window.move({ direction })", "move");
+    }
+    if has("x") && has("y") {
+        return unsupported(lua, "hl.dsp.window.move({ x, y })", "move");
+    }
+    if has("workspace") {
+        let follow = match field(&t, "follow") {
+            Value::Nil => true,
+            v => truthy(&v),
+        };
+        return match workspace(&field(&t, "workspace")) {
+            Ok(Some(to)) => dispatcher(
+                lua,
+                Dsp::Command(Command::MoveToWorkspace { to, follow }),
+                "move",
+            ),
+            Ok(None) => unsupported(lua, WORKSPACES, "move"),
+            Err(e) => {
+                error(lua, format!("hl.window.move: {e}"));
+                Ok(Value::Nil)
+            }
+        };
+    }
+    if has("monitor") {
+        return unsupported(lua, "hl.dsp.window.move({ monitor })", "move");
+    }
+    if has("into_group") || has("into_or_create_group") || has("out_of_group") {
+        return unsupported(lua, "groups", "move");
+    }
+    error(
+        lua,
+        "hl.window.move: unrecognized arguments. Expected one of: direction, x+y(+relative), workspace, into_group, out_of_group",
+    );
+    Ok(Value::Nil)
+}
+
+fn window_swap(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.window.swap", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let t = table_arg(&args).unwrap_or(lua.create_table()?);
+    let has = |name| !field(&t, name).is_nil();
+    if has("window") {
+        return unsupported(lua, WINDOW_SELECTORS, "swap");
+    }
+    if has("direction") {
+        return match direction(&field(&t, "direction")) {
+            Some(d) => dispatcher(lua, Dsp::Command(Command::Swap(d)), "swap"),
+            None => {
+                error(lua, "hl.window.swap: invalid direction");
+                Ok(Value::Nil)
+            }
+        };
+    }
+    if has("target") || has("with") || has("other") {
+        return unsupported(lua, "hl.dsp.window.swap({ target })", "swap");
+    }
+    if truthy(&field(&t, "next")) || truthy(&field(&t, "prev")) {
+        return unsupported(lua, "hl.dsp.window.swap({ next }) and ({ prev })", "swap");
+    }
+    error(
+        lua,
+        "hl.window.swap: unrecognized arguments. Expected one of: direction, target, next, prev",
+    );
+    Ok(Value::Nil)
+}
+
+fn window_drag(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.window.drag", &args, 0) {
+        return Ok(Value::Nil);
+    }
+    dispatcher(lua, Dsp::Drag(Grab::Move), "drag")
+}
+
+fn window_resize(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.window.resize", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let Some(t) = table_arg(&args) else {
+        return dispatcher(lua, Dsp::Drag(Grab::Resize), "resize");
+    };
+    let has = |name| !field(&t, name).is_nil();
+    if has("window") {
+        return unsupported(lua, WINDOW_SELECTORS, "resize");
+    }
+    match (number_field(&t, "x"), number_field(&t, "y")) {
+        (None, None) if !has("x") && !has("y") => {
+            if has("keep_aspect_ratio") {
+                notice(lua, NO_EFFECT, "keep_aspect_ratio of hl.dsp.window.resize");
+            }
+            dispatcher(lua, Dsp::Drag(Grab::Resize), "resize")
+        }
+        (Some(x), Some(y)) => {
+            if !truthy(&field(&t, "relative")) {
+                return unsupported(
+                    lua,
+                    "hl.dsp.window.resize({ x, y }) without relative = true",
+                    "resize",
+                );
+            }
+            dispatcher(
+                lua,
+                Dsp::Command(Command::Resize {
+                    x: x.round() as i32,
+                    y: y.round() as i32,
+                }),
+                "resize",
+            )
+        }
+        _ => {
+            error(lua, "hl.window.resize: 'x' and 'y' are required");
+            Ok(Value::Nil)
+        }
+    }
+}
+
+/// What `hl.dispatch` returns.
+fn result(lua: &Lua, failure: Option<(&str, &str, String)>) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    match failure {
+        None => {
+            t.set("ok", true)?;
+            t.set("pass_event", false)?;
+        }
+        Some((level, code, message)) => {
+            t.set("ok", false)?;
+            t.set("error", message)?;
+            t.set("level", level)?;
+            t.set("code", code)?;
+        }
+    }
+    Ok(t)
+}
+
+/// Runs a dispatcher from Lua.
+fn run_dsp(lua: &Lua, dsp: &Dsp) -> mlua::Result<Table> {
+    let host = st(lua).host.clone();
+    let failure = match dsp {
+        Dsp::Command(command) => {
+            host.command(*command);
+            None
+        }
+        Dsp::Drag(_) => Some((
+            "error",
+            "unavailable",
+            "window.drag() and window.resize() only work bound to a mouse button".to_owned(),
+        )),
+        Dsp::Submap(name) => host
+            .set_submap(name)
+            .err()
+            .map(|e| ("error", "not_found", e)),
+        Dsp::Exec(cmd) if cmd.is_empty() => Some((
+            "error",
+            "invalid_argument",
+            "Invalid process string".to_owned(),
+        )),
+        Dsp::Exec(cmd) => host.exec(cmd).err().map(|e| {
+            (
+                "error",
+                "execution_failed",
+                format!("Failed to start process: {e}"),
+            )
+        }),
+        Dsp::Exit => {
+            host.exit();
+            None
+        }
+        Dsp::Reload if st(lua).loading => Some((
+            "error",
+            "invalid_state",
+            "Cannot trigger a reload while the config is already loading!".to_owned(),
+        )),
+        Dsp::Reload => {
+            host.reload();
+            None
+        }
+        Dsp::NoOp => None,
+        Dsp::Unsupported(what) => Some((
+            "error",
+            "unavailable",
+            format!("{what} is not supported by MeguriWM"),
+        )),
+    };
+    result(lua, failure)
+}
+
+/// The dispatcher or Lua function passed to `hl.bind` or `hl.dispatch`.
+enum Handler {
+    Dsp(Dsp),
+    Lua(Function),
+}
+
+fn handler(lua: &Lua, v: &Value, name: &str) -> Result<Handler, String> {
+    match v {
+        Value::UserData(ud) => match ud.borrow::<DspUd>() {
+            Ok(d) => Ok(Handler::Dsp(d.dsp.clone())),
+            Err(_) => Err(format!(
+                "{name}: expected a dispatcher (e.g. hl.dsp.window.close()) or a lua function"
+            )),
+        },
+        Value::Function(f) => {
+            if st(lua).factories.contains(&(f.to_pointer() as usize)) {
+                return Err(format!(
+                    "{name}: dispatcher factory supplied instead of a dispatcher; call the factory first (missing parentheses?)"
+                ));
+            }
+            Ok(Handler::Lua(f.clone()))
+        }
+        _ => Err(format!(
+            "{name}: expected a dispatcher (e.g. hl.dsp.window.close()) or a lua function"
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// hl
+
+fn hl_config(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
+    let Some(Value::Table(t)) = args.front() else {
+        error(lua, "hl.config: argument must be a table");
+        return Ok(());
+    };
+    walk(lua, "", t)
+}
+
+fn walk(lua: &Lua, prefix: &str, t: &Table) -> mlua::Result<()> {
+    let mut pairs = Vec::new();
+    for pair in t.clone().pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        if let Value::String(k) = k {
+            pairs.push((k.to_string_lossy(), v));
+        }
+    }
+    for (key, value) in pairs {
+        let full = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        let known = st(lua).store.knows(&full);
+        if !known {
+            if let Value::Table(inner) = &value {
+                walk(lua, &full, inner)?;
+            } else {
+                error(lua, format!("unknown config key '{full}'"));
+            }
+            continue;
+        }
+        let set = st(lua).store.set(&full, &value);
+        if let Err(e) = set {
+            error(lua, format!("error setting '{full}': {e}"));
+        }
+    }
+    Ok(())
+}
+
+fn hl_get_config(lua: &Lua, key: Value) -> mlua::Result<MultiValue> {
+    let Some(key) = (match &key {
+        Value::String(s) => Some(s.to_string_lossy()),
+        _ => None,
+    }) else {
+        error(
+            lua,
+            format!("hl.get_config: expected a string, got {}", type_name(&key)),
+        );
+        return Ok(MultiValue::new());
+    };
+    let value = {
+        let s = st(lua);
+        s.store
+            .get(&key)
+            .or_else(|| s.store.get(&key.replace(':', ".")))
+            .cloned()
+    };
+    match value {
+        Some(v) => Ok(MultiValue::from_vec(vec![value::to_lua(lua, &v)?])),
+        None => Ok(MultiValue::from_vec(vec![
+            Value::Nil,
+            Value::String(lua.create_string(format!("unknown config key '{key}'"))?),
+        ])),
+    }
+}
+
+fn hl_curve(lua: &Lua, (name, spec): (Value, Value)) -> mlua::Result<()> {
+    let Some(name) = string_of(&name) else {
+        error(lua, "hl.curve: name must be a string");
+        return Ok(());
+    };
+    let Value::Table(spec) = spec else {
+        error(lua, "hl.curve: spec must be a table");
+        return Ok(());
+    };
+    match string_field(&spec, "type").as_deref() {
+        Some("bezier") => {
+            let points: Option<Vec<f64>> = match field(&spec, "points") {
+                Value::Table(p) if p.raw_len() == 2 => (1..=2)
+                    .map(|i| match p.raw_get::<Value>(i) {
+                        Ok(Value::Table(pt)) if pt.raw_len() == 2 => {
+                            Some(vec![number_field_at(&pt, 1)?, number_field_at(&pt, 2)?])
+                        }
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|v| v.concat()),
+                _ => None,
+            };
+            let Some(p) = points else {
+                error(
+                    lua,
+                    "hl.curve: points must be two points { { x, y }, { x, y } }",
+                );
+                return Ok(());
+            };
+            if p.iter().any(|c| !(-1.0..=2.0).contains(c)) {
+                error(lua, "hl.curve: point coordinates must be in [-1, 2]");
+                return Ok(());
+            }
+            st(lua)
+                .anims
+                .add_bezier(name, Bezier::new(p[0], p[1], p[2], p[3]));
+        }
+        Some("spring") => {
+            let get = |n: &str| number_field(&spec, n);
+            let damping = get("damping").or_else(|| get("dampening"));
+            let (Some(stiffness), Some(damping), Some(mass)) =
+                (get("stiffness"), damping, get("mass"))
+            else {
+                error(lua, "hl.curve: a spring needs stiffness, damping and mass");
+                return Ok(());
+            };
+            if stiffness <= 0.5 || damping <= 0.5 || mass <= 0.5 {
+                error(lua, "hl.curve: stiffness, damping and mass must be >= 0.5");
+                return Ok(());
+            }
+            st(lua).anims.add_spring(name, stiffness, damping, mass);
+        }
+        _ => error(lua, "hl.curve: type must be \"bezier\" or \"spring\""),
+    }
+    Ok(())
+}
+
+fn number_field_at(t: &Table, i: i64) -> Option<f64> {
+    match t.raw_get::<Value>(i).ok()? {
+        Value::Integer(i) => Some(i as f64),
+        Value::Number(n) => Some(n),
+        _ => None,
+    }
+}
+
+fn hl_animation(lua: &Lua, spec: Value) -> mlua::Result<()> {
+    let Value::Table(t) = spec else {
+        error(lua, "hl.animation: spec must be a table");
+        return Ok(());
+    };
+    let Some(leaf) = string_field(&t, "leaf") else {
+        error(lua, "hl.animation: leaf is required");
+        return Ok(());
+    };
+    // A boolean as `hl.config` takes one (`true`, or 0 and 1).
+    let enabled = match field(&t, "enabled") {
+        Value::Nil => {
+            error(lua, "hl.animation: enabled is required");
+            return Ok(());
+        }
+        v => match value::parse(value::Kind::Bool, &v) {
+            Ok(value::Value::Bool(b)) => b,
+            _ => {
+                error(
+                    lua,
+                    format!(
+                        "hl.animation(\"{leaf}\"): field \"enabled\": boolean type requires a bool, or 0/1."
+                    ),
+                );
+                return Ok(());
+            }
+        },
+    };
+    let spec = Spec {
+        leaf,
+        enabled,
+        speed: number_field(&t, "speed"),
+        bezier: string_field(&t, "bezier"),
+        spring: string_field(&t, "spring"),
+        style: string_field(&t, "style"),
+    };
+    let set = st(lua).anims.set(spec);
+    if let Err(e) = set {
+        error(lua, format!("hl.animation: {e}"));
+    }
+    Ok(())
+}
+
+fn hl_bind(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    let keys_value = args.front().cloned().unwrap_or(Value::Nil);
+    let Some(keys) = string_of(&keys_value) else {
+        error(
+            lua,
+            format!(
+                "bind: bad argument 1: expected string, got {}",
+                type_name(&keys_value)
+            ),
+        );
+        return Ok(Value::Nil);
+    };
+    let combo = match keys::parse(&keys) {
+        Ok(c) => Ok(c),
+        Err(KeyError::Bad(e)) => {
+            error(lua, format!("hl.bind: failed to parse key string: {e}"));
+            return Ok(Value::Nil);
+        }
+        Err(KeyError::Unsupported(what)) => Err(what),
+    };
+    let action = match handler(lua, args.get(1).unwrap_or(&Value::Nil), "hl.bind") {
+        Ok(h) => h,
+        Err(e) => {
+            error(lua, e);
+            return Ok(Value::Nil);
+        }
+    };
+    let (submap, reset) = st(lua).submap.clone().unwrap_or_default();
+    if matches!(
+        combo,
+        Ok(Combo {
+            trigger: Trigger::Catchall,
+            ..
+        })
+    ) && submap.is_empty()
+    {
+        error(
+            lua,
+            "hl.bind: catchall keybinds are only allowed in submaps.",
+        );
+        return Ok(Value::Nil);
+    }
+    let opts = match args.get(2) {
+        Some(Value::Table(t)) => Some(t.clone()),
+        _ => None,
+    };
+    let flag = |name: &str| opts.as_ref().is_some_and(|t| truthy(&field(t, name)));
+    let flags = Flags {
+        repeating: flag("repeating"),
+        release: flag("release"),
+        non_consuming: flag("non_consuming"),
+        ignore_mods: flag("ignore_mods"),
+        submap_universal: flag("submap_universal"),
+    };
+    let mouse = flag("mouse");
+    let mut description = None;
+    if let Some(t) = &opts {
+        for name in ["description", "desc"] {
+            match field(t, name) {
+                Value::Nil => {}
+                Value::String(s) => {
+                    description.get_or_insert(s.to_string_lossy());
+                }
+                _ => error(lua, format!("hl.bind: opts.{name} must be a string")),
+            }
+        }
+    }
+    let (click, drag, long_press, locked) = (
+        flag("click"),
+        flag("drag"),
+        flag("long_press"),
+        flag("locked"),
+    );
+    if click && drag {
+        error(lua, "hl.bind: click and drag are exclusive");
+        return Ok(Value::Nil);
+    }
+    if (long_press || flags.release || click || drag) && flags.repeating {
+        error(
+            lua,
+            "hl.bind: long_press / release is incompatible with repeat",
+        );
+        return Ok(Value::Nil);
+    }
+    if mouse && (flags.repeating || flags.release || click || drag || locked) {
+        error(lua, "hl.bind: mouse is exclusive");
+        return Ok(Value::Nil);
+    }
+    let mut left_out = None;
+    for (name, on) in [("long_press", long_press), ("click", click), ("drag", drag)] {
+        if on {
+            left_out = Some(format!("the {name} option of hl.bind"));
+        }
+    }
+    for name in [
+        "transparent",
+        "locked",
+        "dont_inhibit",
+        "allow_input_capture",
+        "device",
+        "auto_consuming",
+    ] {
+        if flag(name) {
+            notice(lua, NO_EFFECT, format!("the {name} option of hl.bind"));
+        }
+    }
+    let combo = match combo {
+        Ok(c) => c,
+        Err(what) => {
+            left_out.get_or_insert(what);
+            Combo {
+                mods: Modifiers::default(),
+                sup: false,
+                trigger: Trigger::Key(u16::MAX),
+            }
+        }
+    };
+    let action = match action {
+        Handler::Dsp(dsp) => {
+            match (&dsp, combo.trigger) {
+                (Dsp::Unsupported(what), _) => {
+                    left_out.get_or_insert((*what).to_owned());
+                }
+                (Dsp::Drag(_), Trigger::Mouse(b)) if b > 1 => {
+                    left_out.get_or_insert(
+                        "mouse buttons but the left (mouse:0) and right (mouse:1) ones".into(),
+                    );
+                }
+                (Dsp::Drag(_), Trigger::Mouse(_)) => {}
+                (Dsp::Drag(_), _) => {
+                    left_out
+                        .get_or_insert("window.drag() and window.resize() bound to a key".into());
+                }
+                (_, Trigger::Mouse(_)) => {
+                    left_out.get_or_insert(
+                        "mouse buttons bound to anything but window.drag() or window.resize()"
+                            .into(),
+                    );
+                }
+                _ => {}
+            }
+            Action::Dsp(dsp)
+        }
+        Handler::Lua(f) => {
+            if matches!(combo.trigger, Trigger::Mouse(_)) {
+                left_out.get_or_insert("mouse buttons bound to Lua functions".into());
+            }
+            let mut s = st(lua);
+            s.functions.push(f);
+            Action::Lua(s.functions.len() - 1)
+        }
+    };
+    if let Some(what) = &left_out {
+        notice(lua, LEFT_OUT, what.clone());
+    }
+    let (index, loading) = {
+        let mut s = st(lua);
+        s.binds.push(BindEntry {
+            keys,
+            combo,
+            submap,
+            reset,
+            flags,
+            mouse,
+            description,
+            action,
+            enabled: true,
+            removed: false,
+            left_out: left_out.is_some(),
+        });
+        (s.binds.len() - 1, s.loading)
+    };
+    if !loading {
+        let host = st(lua).host.clone();
+        host.rebind();
+    }
+    Ok(Value::UserData(lua.create_userdata(KeybindUd(index))?))
+}
+
+fn hl_unbind(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
+    let keys = match args.front() {
+        Some(Value::String(s)) => s.to_string_lossy(),
+        other => {
+            error(
+                lua,
+                format!(
+                    "unbind: bad argument 1: expected string, got {}",
+                    type_name(other.unwrap_or(&Value::Nil))
+                ),
+            );
+            return Ok(());
+        }
+    };
+    let all = args.len() == 1 && keys == "all";
+    let form = keys::unbind_form(&keys);
+    let loading = {
+        let mut s = st(lua);
+        for b in &mut s.binds {
+            if all || keys::unbind_form(&b.keys) == form {
+                b.removed = true;
+            }
+        }
+        s.loading
+    };
+    if !loading {
+        let host = st(lua).host.clone();
+        host.rebind();
+    }
+    Ok(())
+}
+
+fn hl_define_submap(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
+    let Some(name) = args.front().and_then(string_of) else {
+        error(lua, "hl.define_submap: name must be a string");
+        return Ok(());
+    };
+    let reset = match (args.len() >= 3, args.get(1)) {
+        (true, Some(Value::String(r))) => {
+            let r = r.to_string_lossy();
+            Some(if r == "reset" { String::new() } else { r })
+        }
+        _ => None,
+    };
+    let Some(Value::Function(f)) = args.back() else {
+        return Err(mlua::Error::runtime(
+            "bad argument to 'define_submap' (function expected)",
+        ));
+    };
+    let f = f.clone();
+    let before = st(lua).submap.replace((name.clone(), reset));
+    let result = guarded::<()>(lua, "hl.define_submap", BIND_LIMIT, &f, ());
+    st(lua).submap = before;
+    if let Err(e) = result {
+        error(
+            lua,
+            format!(
+                "hl.define_submap: error in submap \"{name}\": {}",
+                message(&e)
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn hl_dispatch(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    match handler(lua, args.front().unwrap_or(&Value::Nil), "hl.dispatch") {
+        Ok(Handler::Dsp(dsp)) => run_dsp(lua, &dsp).map(Value::Table),
+        Ok(Handler::Lua(f)) => match guarded::<Value>(lua, "hl.dispatch", DISPATCH_LIMIT, &f, ()) {
+            Ok(Value::Nil) => result(lua, None).map(Value::Table),
+            Ok(v) => Ok(v),
+            Err(e) => result(
+                lua,
+                Some((
+                    "error",
+                    "lua_error",
+                    format!("hl.dispatch: {}", message(&e)),
+                )),
+            )
+            .map(Value::Table),
+        },
+        Err(e) => {
+            error(lua, e);
+            Ok(Value::Nil)
+        }
+    }
+}
+
+fn hl_on(lua: &Lua, (event, f): (Value, Value)) -> mlua::Result<Value> {
+    let Some(event) = string_of(&event) else {
+        error(
+            lua,
+            format!(
+                "on: bad argument 1: expected string, got {}",
+                type_name(&event)
+            ),
+        );
+        return Ok(Value::Nil);
+    };
+    let Value::Function(f) = f else {
+        return Err(mlua::Error::runtime(
+            "bad argument #2 to 'on' (function expected)",
+        ));
+    };
+    if !EVENTS.contains(&event.as_str()) {
+        if !QUIET_EVENTS.contains(&event.as_str()) {
+            let mut known: Vec<&str> = EVENTS.iter().chain(&QUIET_EVENTS).copied().collect();
+            known.sort_unstable();
+            error(
+                lua,
+                format!(
+                    "hl.on: unknown event \"{event}\". Known events: {}",
+                    known.join(", ")
+                ),
+            );
+            return Ok(Value::Nil);
+        }
+        notice(
+            lua,
+            NO_EFFECT,
+            format!("the event {event}, which never fires"),
+        );
+    }
+    let index = {
+        let mut s = st(lua);
+        s.subs.push(Subscription {
+            event,
+            func: Some(f),
+        });
+        s.subs.len() - 1
+    };
+    Ok(Value::UserData(lua.create_userdata(SubUd(index))?))
+}
+
+fn hl_timer(lua: &Lua, (f, opts): (Value, Value)) -> mlua::Result<Value> {
+    let Value::Function(f) = f else {
+        return Err(mlua::Error::runtime(
+            "bad argument #1 to 'timer' (function expected)",
+        ));
+    };
+    let Value::Table(opts) = opts else {
+        return Err(mlua::Error::runtime(
+            "bad argument #2 to 'timer' (table expected)",
+        ));
+    };
+    let Some(timeout) = number_field(&opts, "timeout") else {
+        error(lua, "hl.timer: opts.timeout must be a number (ms)");
+        return Ok(Value::Nil);
+    };
+    let timeout = timeout.trunc();
+    if timeout <= 0.0 {
+        error(lua, "hl.timer: opts.timeout must be > 0");
+        return Ok(Value::Nil);
+    }
+    let repeat = match string_field(&opts, "type").as_deref() {
+        Some("repeat") => true,
+        Some("oneshot") => false,
+        _ => {
+            error(lua, "hl.timer: opts.type must be \"repeat\" or \"oneshot\"");
+            return Ok(Value::Nil);
+        }
+    };
+    let timeout = Duration::from_millis(timeout as u64);
+    let index = {
+        let mut s = st(lua);
+        s.timers.push(TimerEntry {
+            func: Some(f),
+            timeout,
+            repeat,
+            due: Some(Instant::now() + timeout),
+        });
+        s.timers.len() - 1
+    };
+    Ok(Value::UserData(lua.create_userdata(TimerUd(index))?))
+}
+
+fn hl_env(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
+    let name = args.front().cloned().unwrap_or(Value::Nil);
+    let Some(name) = string_of(&name) else {
+        error(
+            lua,
+            format!(
+                "hl.env: first argument (name) must be a string: got {}",
+                type_name(&name)
+            ),
+        );
+        return Ok(());
+    };
+    if name.is_empty() {
+        error(lua, "hl.env: name must not be empty");
+        return Ok(());
+    }
+    let value = args.get(1).cloned().unwrap_or(Value::Nil);
+    let Some(value) = string_of(&value) else {
+        error(
+            lua,
+            format!(
+                "hl.env: second argument (value) must be a string: got {}",
+                type_name(&value)
+            ),
+        );
+        return Ok(());
+    };
+    match args.get(2) {
+        None | Some(Value::Nil | Value::Boolean(false)) => {}
+        Some(Value::Boolean(true)) => notice(lua, NO_EFFECT, "the dbus argument of hl.env"),
+        Some(Value::Integer(0 | 1)) => {}
+        Some(other) => {
+            error(
+                lua,
+                format!(
+                    "hl.env: third argument (dbus) must be a boolean: got {}",
+                    type_name(other)
+                ),
+            );
+            return Ok(());
+        }
+    }
+    let host = st(lua).host.clone();
+    host.set_env(&name, &value);
+    Ok(())
+}
+
+fn hl_exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
+    let cmd = match args.front().and_then(string_of) {
+        Some(cmd) => cmd,
+        None => {
+            return Err(mlua::Error::runtime(
+                "bad argument #1 to 'exec_cmd' (string expected)",
+            ));
+        }
+    };
+    if cmd.is_empty() {
+        error(lua, "hl.exec_cmd: expected command as first argument");
+        return Ok(());
+    }
+    if args.get(1).is_some_and(|r| !r.is_nil()) {
+        notice(lua, NO_EFFECT, "window rules of hl.exec_cmd");
+    }
+    let host = st(lua).host.clone();
+    if let Err(e) = host.exec(&cmd) {
+        error(lua, format!("hl.exec_cmd: failed to start {cmd:?}: {e}"));
+    }
+    Ok(())
+}
+
+/// Functions MeguriWM has nothing behind: `(path, returns a handle)`; the others
+/// return nothing (the queries, as if there were nothing to find).
+const NOTHING_BEHIND: [(&str, bool); 37] = [
+    ("gesture", true),
+    ("window_rule", true),
+    ("layer_rule", true),
+    ("workspace_rule", true),
+    ("monitor", true),
+    ("device", true),
+    ("permission", true),
+    ("is_key_down", false),
+    ("get_active_window", false),
+    ("get_window", false),
+    ("get_windows", false),
+    ("get_last_window", false),
+    ("get_urgent_window", false),
+    ("get_workspace", false),
+    ("get_workspaces", false),
+    ("get_workspace_windows", false),
+    ("get_active_workspace", false),
+    ("get_active_special_workspace", false),
+    ("get_last_workspace", false),
+    ("get_monitor", false),
+    ("get_monitors", false),
+    ("get_active_monitor", false),
+    ("get_monitor_at", false),
+    ("get_monitor_at_cursor", false),
+    ("get_layers", false),
+    ("get_devices", false),
+    ("get_cursor_pos", false),
+    ("get_loaded_plugins", false),
+    ("get_scrolling_offset", false),
+    ("set_scrolling_offset", false),
+    ("exec_scheduled_prop_refresh_immediately", false),
+    ("clear_crashed_lockscreen", false),
+    ("layout.register", false),
+    ("notification.create", true),
+    ("notification.get", false),
+    ("plugin.load", false),
+    ("plugin.unload", false),
+];
+
+fn install(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
+    let hl = lua.create_table()?;
+    hl.set("config", lua.create_function(hl_config)?)?;
+    hl.set("get_config", lua.create_function(hl_get_config)?)?;
+    hl.set("curve", lua.create_function(hl_curve)?)?;
+    hl.set("animation", lua.create_function(hl_animation)?)?;
+    hl.set("bind", lua.create_function(hl_bind)?)?;
+    hl.set("unbind", lua.create_function(hl_unbind)?)?;
+    hl.set("define_submap", lua.create_function(hl_define_submap)?)?;
+    hl.set(
+        "get_current_submap",
+        lua.create_function(|lua, ()| {
+            let host = st(lua).host.clone();
+            Ok(host.submap())
+        })?,
+    )?;
+    hl.set("dispatch", lua.create_function(hl_dispatch)?)?;
+    hl.set("on", lua.create_function(hl_on)?)?;
+    hl.set("timer", lua.create_function(hl_timer)?)?;
+    hl.set("env", lua.create_function(hl_env)?)?;
+    hl.set("exec_cmd", lua.create_function(hl_exec_cmd)?)?;
+    hl.set(
+        "version",
+        lua.create_function(|_, _: MultiValue| Ok(VERSION))?,
+    )?;
+    let dsp = lua.create_table()?;
+    let mut factories = HashSet::new();
+    for (path, f) in FACTORIES {
+        let (table, name) = match path.split_once('.') {
+            Some((ns, name)) => {
+                let t = match dsp.raw_get::<Value>(ns)? {
+                    Value::Table(t) => t,
+                    _ => {
+                        let t = lua.create_table()?;
+                        dsp.raw_set(ns, &t)?;
+                        t
+                    }
+                };
+                (t, name)
+            }
+            None => (dsp.clone(), path),
+        };
+        let func = match f {
+            Some(f) => lua.create_function(f)?,
+            None => {
+                let what: &'static str = full_dsp_name(path);
+                lua.create_function(move |lua, _: MultiValue| unsupported(lua, what, name))?
+            }
+        };
+        factories.insert(func.to_pointer() as usize);
+        table.raw_set(name, func)?;
+    }
+    hl.set("dsp", dsp)?;
+    for (path, handle) in NOTHING_BEHIND {
+        let (table, name) = match path.split_once('.') {
+            Some((ns, name)) => {
+                let t = match hl.raw_get::<Value>(ns)? {
+                    Value::Table(t) => t,
+                    _ => {
+                        let t = lua.create_table()?;
+                        hl.raw_set(ns, &t)?;
+                        t
+                    }
+                };
+                (t, name)
+            }
+            None => (hl.clone(), path),
+        };
+        let what: &'static str = full_hl_name(path);
+        table.raw_set(
+            name,
+            lua.create_function(move |lua, _: MultiValue| {
+                notice(lua, NO_EFFECT, what);
+                if handle {
+                    Ok(Value::UserData(lua.create_userdata(Inert(name))?))
+                } else {
+                    Ok(Value::Nil)
+                }
+            })?,
+        )?;
+    }
+    globals.set("hl", hl)?;
+    let tostring: Function = globals.get("tostring")?;
+    globals.set(
+        "print",
+        lua.create_function(move |_, args: MultiValue| {
+            let mut parts = Vec::with_capacity(args.len());
+            for v in args {
+                parts.push(tostring.call::<String>(v)?);
+            }
+            crate::run::warn(format_args!("lua: {}", parts.join("\t")));
+            Ok(())
+        })?,
+    )?;
+    // A hook removed would let the watchdog's go (Hyprland removes these as well).
+    let debug: Table = globals.get("debug")?;
+    debug.set("sethook", Value::Nil)?;
+    debug.set("gethook", Value::Nil)?;
+    st(lua).factories = factories;
+    install_require(lua)
+}
+
+/// `hl.dsp.<path>`, for notices. A fixed set of names, so leaking them once per
+/// name is bounded.
+fn full_dsp_name(path: &'static str) -> &'static str {
+    static NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> =
+        std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        FACTORIES
+            .iter()
+            .map(|(p, _)| (*p, &*Box::leak(format!("hl.dsp.{p}").into_boxed_str())))
+            .collect()
+    });
+    names
+        .iter()
+        .find(|(p, _)| *p == path)
+        .map_or(path, |(_, n)| n)
+}
+
+fn full_hl_name(path: &'static str) -> &'static str {
+    static NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> =
+        std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        NOTHING_BEHIND
+            .iter()
+            .map(|(p, _)| (*p, &*Box::leak(format!("hl.{p}").into_boxed_str())))
+            .collect()
+    });
+    names
+        .iter()
+        .find(|(p, _)| *p == path)
+        .map_or(path, |(_, n)| n)
+}
+
+// ---------------------------------------------------------------------------
+// require
+
+/// A path `require` takes relative to the main config file's directory, as
+/// Hyprland's `isExplicitRequirePath`.
+fn explicit(name: &str) -> bool {
+    ["/", "./", "../", "~/"].iter().any(|p| name.starts_with(p))
+}
+
+fn has_glob(name: &str) -> bool {
+    name.contains(['*', '?', '['])
+}
+
+fn absolute(name: &str, dir: &Path) -> PathBuf {
+    if let Some(rest) = name.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        return PathBuf::from(home).join(rest);
+    }
+    if name.starts_with('/') {
+        return PathBuf::from(name);
+    }
+    dir.join(name)
+}
+
+fn track(lua: &Lua, path: PathBuf) {
+    let mut s = st(lua);
+    if !s.paths.contains(&path) {
+        s.paths.push(path);
+    }
+}
+
+fn install_require(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
+    let package: Table = globals.get("package")?;
+    let dir = st(lua).dir.clone();
+    let original: String = package.get("path")?;
+    let d = dir.display();
+    package.set(
+        "path",
+        if original.is_empty() {
+            format!("{d}/?.lua;{d}/?/init.lua")
+        } else {
+            format!("{d}/?.lua;{d}/?/init.lua;{original}")
+        },
+    )?;
+    let searchers: Table = package.get("searchers")?;
+    let lua_searcher: Function = searchers.get(2)?;
+    let searcher_dir = dir.clone();
+    searchers.set(
+        2,
+        lua.create_function(move |lua, name: String| -> mlua::Result<MultiValue> {
+            if explicit(&name) && !has_glob(&name) {
+                let base = absolute(&name, &searcher_dir);
+                let mut candidates = vec![base.clone()];
+                if !name.ends_with(".lua") {
+                    candidates.push(PathBuf::from(format!("{}.lua", base.display())));
+                }
+                candidates.push(base.join("init.lua"));
+                if let Some(file) = candidates.into_iter().find(|c| c.is_file()) {
+                    track(lua, file.clone());
+                    let text = std::fs::read(&file).map_err(mlua::Error::external)?;
+                    let chunk = lua
+                        .load(text)
+                        .set_name(format!("@{}", file.display()))
+                        .into_function()
+                        .map_err(|e| {
+                            mlua::Error::runtime(format!(
+                                "error loading module '{name}' from file '{}':\n\t{}",
+                                file.display(),
+                                message(&e)
+                            ))
+                        })?;
+                    return Ok(MultiValue::from_vec(vec![
+                        Value::Function(chunk),
+                        Value::String(lua.create_string(file.display().to_string())?),
+                    ]));
+                }
+            }
+            let found: MultiValue = lua_searcher.call(name)?;
+            if let (Some(Value::Function(_)), Some(Value::String(p))) =
+                (found.front(), found.get(1))
+            {
+                track(lua, PathBuf::from(p.to_string_lossy()));
+            }
+            Ok(found)
+        })?,
+    )?;
+    let original: Function = globals.get("require")?;
+    globals.set("__require", original.clone())?;
+    globals.set(
+        "require",
+        lua.create_function(move |lua, name: Value| -> mlua::Result<Value> {
+            let Some(name) = string_of(&name) else {
+                return original.call(name);
+            };
+            if explicit(&name) && has_glob(&name) {
+                return wildcard(lua, &name, &original);
+            }
+            match original.call::<Value>(name.clone()) {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    let msg = message(&e);
+                    if msg.starts_with(&format!("module '{name}' not found")) {
+                        return Err(mlua::Error::runtime(msg));
+                    }
+                    let package: Table = lua.globals().get("package")?;
+                    if !explicit(&name) {
+                        let path: String = package.get("path")?;
+                        let search: Function = package.get("searchpath")?;
+                        if let Ok(Value::String(p)) = search.call::<Value>((name.clone(), path)) {
+                            track(lua, PathBuf::from(p.to_string_lossy()));
+                        }
+                    }
+                    error(lua, format!("require(\"{name}\"): {msg}"));
+                    let empty = lua.create_table()?;
+                    let loaded: Table = package.get("loaded")?;
+                    loaded.set(name, &empty)?;
+                    Ok(Value::Table(empty))
+                }
+            }
+        })?,
+    )?;
+    Ok(())
+}
+
+/// `require` of a pattern: every regular file it matches, in order, as Hyprland's
+/// `requireWildcard`.
+fn wildcard(lua: &Lua, name: &str, require: &Function) -> mlua::Result<Value> {
+    let package: Table = lua.globals().get("package")?;
+    let loaded: Table = package.get("loaded")?;
+    if let v @ Value::Table(_) = loaded.get::<Value>(name)? {
+        return Ok(v);
+    }
+    let dir = st(lua).dir.clone();
+    let pattern = absolute(name, &dir);
+    let files = glob(&pattern.display().to_string()).map_err(|why| {
+        mlua::Error::runtime(format!("module '{name}' not found: wildcard {why}"))
+    })?;
+    // New files in the directory reload the config too.
+    let prefix = &name[..name.find(['*', '?', '[']).unwrap_or(name.len())];
+    if let Some(slash) = prefix.rfind('/') {
+        track(lua, absolute(&prefix[..=slash], &dir));
+    }
+    let out = lua.create_table()?;
+    for (i, file) in files.iter().enumerate() {
+        track(lua, file.clone());
+        let path = file.display().to_string();
+        let value = match require.call::<Value>(path.clone()) {
+            Ok(Value::Nil) => Value::Boolean(true),
+            Ok(v) => v,
+            Err(e) => {
+                error(lua, format!("require(\"{path}\"): {}", message(&e)));
+                Value::Table(lua.create_table()?)
+            }
+        };
+        out.raw_set(i + 1, value)?;
+    }
+    loaded.set(name, &out)?;
+    Ok(Value::Table(out))
+}
+
+/// The regular files matching a `glob(3)` pattern, sorted and without repeats.
+fn glob(pattern: &str) -> Result<Vec<PathBuf>, &'static str> {
+    let c = CString::new(pattern).map_err(|_| "found no match")?;
+    // SAFETY: `g` is zeroed as glob(3) expects and freed once read.
+    let paths = unsafe {
+        let mut g: libc::glob_t = std::mem::zeroed();
+        let rc = libc::glob(c.as_ptr(), 0, None, &mut g);
+        let result = match rc {
+            0 => Ok((0..g.gl_pathc as usize)
+                .map(|i| {
+                    let p = CStr::from_ptr(*g.gl_pathv.add(i));
+                    PathBuf::from(p.to_string_lossy().into_owned())
+                })
+                .collect::<Vec<_>>()),
+            libc::GLOB_NOMATCH => Err("found no match"),
+            libc::GLOB_ABORTED => Err("read error"),
+            _ => Err("out of memory"),
+        };
+        libc::globfree(&mut g);
+        result?
+    };
+    let mut files: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| p.is_file())
+        .map(|p| p.canonicalize().unwrap_or(p))
+        .collect();
+    files.sort();
+    files.dedup();
+    if files.is_empty() {
+        return Err("found no regular file matches");
+    }
+    Ok(files)
+}
+
+// ---------------------------------------------------------------------------
+// The state
+
+/// The text of a config and where it is from.
+pub struct Source {
+    /// The file, or `None` for the built-in default.
+    pub path: Option<PathBuf>,
+    /// The directory `require` starts from.
+    pub dir: PathBuf,
+    pub text: String,
+}
+
+impl Source {
+    fn chunk_name(&self) -> String {
+        match &self.path {
+            Some(p) => format!("@{}", p.display()),
+            None => "=default config".to_owned(),
+        }
+    }
+}
+
+/// A loaded config.
+pub struct Config {
+    lua: Lua,
+}
+
+impl Config {
+    /// Makes a state and runs the config in it. `Err` for a syntax error of the main
+    /// file: nothing ran.
+    pub fn load(source: &Source, host: Rc<dyn Host>) -> Result<Config, String> {
+        // SAFETY: the config is trusted, as Hyprland's is: it may load C modules,
+        // and the `debug` library can break what mlua relies on (a userdata's
+        // metatable, the registry). Only the config's own author is exposed.
+        let lua = unsafe { Lua::unsafe_new_with(StdLib::ALL, LuaOptions::default()) };
+        let dog = Rc::new(Watchdog::default());
+        let hook = dog.clone();
+        lua.set_hook(
+            HookTriggers::new().every_nth_instruction(10_000),
+            move |_, _| hook.check().map(|()| VmState::Continue),
+        )
+        .map_err(|e| message(&e))?;
+        lua.set_app_data(St {
+            host,
+            dog,
+            dir: source.dir.clone(),
+            loading: true,
+            store: Store::default(),
+            anims: Animations::default(),
+            binds: Vec::new(),
+            functions: Vec::new(),
+            submap: None,
+            errors: Vec::new(),
+            notices: Notices::new(),
+            paths: source.path.iter().cloned().collect(),
+            timers: Vec::new(),
+            subs: Vec::new(),
+            factories: HashSet::new(),
+        });
+        install(&lua).map_err(|e| message(&e))?;
+        let main = lua
+            .load(source.text.as_str())
+            .set_name(source.chunk_name())
+            .into_function()
+            .map_err(|e| message(&e))?;
+        if let Err(e) = guarded::<()>(&lua, "the config", LOAD_LIMIT, &main, ()) {
+            st(&lua).errors.push(message(&e));
+        }
+        st(&lua).loading = false;
+        let _ = lua.gc_collect();
+        Ok(Config { lua })
+    }
+
+    pub fn errors(&self) -> Vec<String> {
+        st(&self.lua).errors.clone()
+    }
+
+    /// The notices of the load, with the keys set that MeguriWM does not use.
+    pub fn notices(&self, used: &[&str]) -> Notices {
+        let s = st(&self.lua);
+        let mut notices = s.notices.clone();
+        let unused = s
+            .store
+            .changed()
+            .map(|o| o.key)
+            .filter(|k| !used.contains(k))
+            .map(str::to_owned);
+        let leaves = s
+            .anims
+            .unused()
+            .into_iter()
+            .map(|l| format!("the {l} animation"));
+        let set: BTreeSet<String> = unused.chain(leaves).collect();
+        if !set.is_empty() {
+            notices.entry(NO_EFFECT).or_default().extend(set);
+        }
+        notices
+    }
+
+    /// The deprecated keys the config set.
+    pub fn deprecated(&self) -> Vec<&'static str> {
+        st(&self.lua).store.deprecated().collect()
+    }
+
+    /// The files to watch for changes.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        st(&self.lua).paths.clone()
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&Store, &Animations) -> R) -> R {
+        let s = st(&self.lua);
+        f(&s.store, &s.anims)
+    }
+
+    /// The enabled bindings, with `SUPER` as `sup`.
+    pub fn keymap(&self, generation: u64, sup: Modifiers) -> Keymap {
+        let s = st(&self.lua);
+        Keymap {
+            generation,
+            binds: s
+                .binds
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.enabled && !b.removed && !b.left_out)
+                .map(|(id, b)| Bind {
+                    id,
+                    submap: b.submap.clone(),
+                    reset: b.reset.clone(),
+                    mods: b.combo.modifiers(sup),
+                    trigger: b.combo.trigger,
+                    flags: b.flags,
+                    action: b.action.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Calls the Lua function of a binding.
+    pub fn fire(&self, index: usize) {
+        let f = st(&self.lua).functions.get(index).cloned();
+        if let Some(f) = f
+            && let Err(e) = guarded::<Value>(&self.lua, "a binding", BIND_LIMIT, &f, ())
+        {
+            crate::run::warn(format_args!(
+                "config: runtime error in a binding: {}",
+                message(&e)
+            ));
+        }
+    }
+
+    /// Calls the subscribers of `event` (as they were when it fired).
+    pub fn emit(&self, event: &str, arg: Option<&str>) {
+        let funcs: Vec<Function> = st(&self.lua)
+            .subs
+            .iter()
+            .filter(|s| s.event == event)
+            .filter_map(|s| s.func.clone())
+            .collect();
+        for f in funcs {
+            let result = match arg {
+                Some(a) => guarded::<Value>(&self.lua, "an event", EVENT_LIMIT, &f, a),
+                None => guarded::<Value>(&self.lua, "an event", EVENT_LIMIT, &f, ()),
+            };
+            if let Err(e) = result {
+                crate::run::warn(format_args!(
+                    "config: runtime error in {event}: {}",
+                    message(&e)
+                ));
+            }
+        }
+    }
+
+    /// When the next timer is due.
+    pub fn next_timer(&self) -> Option<Instant> {
+        st(&self.lua).timers.iter().filter_map(|t| t.due).min()
+    }
+
+    /// Runs the timers due by `now`.
+    pub fn run_timers(&self, now: Instant) {
+        let due: Vec<(usize, Function)> = {
+            let mut s = st(&self.lua);
+            let mut due = Vec::new();
+            for (i, t) in s.timers.iter_mut().enumerate() {
+                if t.due.is_some_and(|d| d <= now)
+                    && let Some(f) = &t.func
+                {
+                    due.push((i, f.clone()));
+                    if t.repeat {
+                        t.due = Some(now + t.timeout);
+                    } else {
+                        t.due = None;
+                        t.func = None;
+                    }
+                }
+            }
+            due
+        };
+        for (_, f) in due {
+            if let Err(e) = guarded::<Value>(&self.lua, "a timer", EVENT_LIMIT, &f, ()) {
+                crate::run::warn(format_args!(
+                    "config: runtime error in a timer: {}",
+                    message(&e)
+                ));
+            }
+        }
+    }
+
+    /// Evaluates Lua code in this state, as a binding would run.
+    #[cfg(test)]
+    pub fn eval(&self, code: &str) -> Result<(), String> {
+        let f = self
+            .lua
+            .load(code)
+            .into_function()
+            .map_err(|e| message(&e))?;
+        guarded::<Value>(&self.lua, "eval", BIND_LIMIT, &f, ())
+            .map(drop)
+            .map_err(|e| message(&e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Recorder {
+        commands: RefCell<Vec<Command>>,
+        submap: RefCell<String>,
+        execs: RefCell<Vec<String>>,
+        env: RefCell<Vec<(String, String)>>,
+        rebinds: RefCell<usize>,
+    }
+
+    impl Host for Recorder {
+        fn command(&self, command: Command) {
+            self.commands.borrow_mut().push(command);
+        }
+        fn submap(&self) -> String {
+            self.submap.borrow().clone()
+        }
+        fn set_submap(&self, name: &str) -> Result<(), String> {
+            *self.submap.borrow_mut() = name.to_owned();
+            Ok(())
+        }
+        fn exit(&self) {}
+        fn reload(&self) {}
+        fn exec(&self, cmd: &str) -> Result<(), String> {
+            self.execs.borrow_mut().push(cmd.to_owned());
+            Ok(())
+        }
+        fn set_env(&self, name: &str, value: &str) {
+            self.env.borrow_mut().push((name.into(), value.into()));
+        }
+        fn rebind(&self) {
+            *self.rebinds.borrow_mut() += 1;
+        }
+    }
+
+    fn load(text: &str) -> (Config, Rc<Recorder>) {
+        let host = Rc::new(Recorder::default());
+        let source = Source {
+            path: None,
+            dir: std::env::temp_dir(),
+            text: text.into(),
+        };
+        let config = Config::load(&source, host.clone()).unwrap();
+        (config, host)
+    }
+
+    #[test]
+    fn the_research_example_loads_without_errors() {
+        let (config, _) = load(super::super::DEFAULT);
+        assert_eq!(config.errors(), Vec::<String>::new());
+        assert!(
+            config.notices(&super::super::USED).is_empty(),
+            "{:?}",
+            config.notices(&super::super::USED)
+        );
+        let keymap = config.keymap(1, Modifiers::OPTION);
+        assert_eq!(keymap.binds.len(), 8 + 1 + 2 + 20 + 2);
+        let first = &keymap.binds[0];
+        assert_eq!(first.mods, Modifiers::OPTION);
+        assert_eq!(first.trigger, Trigger::Key(0x04));
+        assert_eq!(
+            first.action,
+            Action::Dsp(Dsp::Command(Command::Focus(Direction::Left)))
+        );
+        let resize = keymap
+            .binds
+            .iter()
+            .find(|b| b.trigger == Trigger::Key(0x18))
+            .unwrap();
+        assert!(resize.flags.repeating);
+        assert_eq!(
+            resize.action,
+            Action::Dsp(Dsp::Command(Command::Resize { x: 150, y: 150 }))
+        );
+        let ten = keymap
+            .binds
+            .iter()
+            .find(|b| {
+                b.trigger == Trigger::Key(0x1d)
+                    && b.mods == Modifiers::OPTION.with(Modifiers::SHIFT)
+            })
+            .unwrap();
+        assert_eq!(
+            ten.action,
+            Action::Dsp(Dsp::Command(Command::MoveToWorkspace {
+                to: WorkspaceRef::Number(10),
+                follow: true
+            }))
+        );
+        assert!(
+            keymap.binds.iter().any(|b| b.trigger == Trigger::Mouse(1)
+                && b.action == Action::Dsp(Dsp::Drag(Grab::Resize)))
+        );
+    }
+
+    #[test]
+    fn config_takes_nested_and_dotted_keys_and_reports_bad_ones() {
+        let (config, _) = load(
+            r#"
+            hl.config({ general = { gaps_in = 8, ["col.active_border"] = "rgb(ff0000)" } })
+            hl.config({ ["general.border_size"] = 3, general = { nope = 1 } })
+            hl.config({ general = { border_size = 99 } })
+            hl.config({ decoration = { rounding = 10 } })
+            assert(hl.get_config("general.gaps_in").left == 8)
+            assert(hl.get_config("general:border_size") == 3)
+            local v, err = hl.get_config("general.nope")
+            assert(v == nil and err == "unknown config key 'general.nope'")
+            hl.config(5)
+            "#,
+        );
+        let errors = config.errors();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(
+            errors[0].contains("unknown config key 'general.nope'"),
+            "{errors:?}"
+        );
+        assert!(
+            errors[1].contains("error setting 'general.border_size'"),
+            "{errors:?}"
+        );
+        assert!(errors[2].contains("argument must be a table"), "{errors:?}");
+        assert!(errors[0].starts_with("default config:3: "), "{errors:?}");
+        config.with(|store, _| {
+            assert_eq!(store.gap("general.gaps_in"), [8; 4]);
+            assert_eq!(store.int("general.border_size"), 3);
+            assert_eq!(store.gradient("general.col.active_border").0, [0xffff0000]);
+        });
+        let notices = config.notices(&super::super::USED);
+        assert_eq!(
+            notices[NO_EFFECT].iter().collect::<Vec<_>>(),
+            ["decoration.rounding"]
+        );
+    }
+
+    #[test]
+    fn a_runtime_error_keeps_what_ran_before_it() {
+        let (config, _) = load(
+            "hl.config({ general = { gaps_in = 1 } })\nlocal x = nil\nx()\nhl.config({ general = { gaps_out = 1 } })",
+        );
+        assert_eq!(config.errors().len(), 1);
+        config.with(|store, _| {
+            assert_eq!(store.gap("general.gaps_in"), [1; 4]);
+            assert_eq!(store.gap("general.gaps_out"), [20; 4]);
+        });
+    }
+
+    #[test]
+    fn syntax_errors_load_nothing() {
+        let host = Rc::new(Recorder::default());
+        let source = Source {
+            path: None,
+            dir: std::env::temp_dir(),
+            text: "hl.config({".into(),
+        };
+        assert!(Config::load(&source, host).is_err());
+    }
+
+    #[test]
+    fn the_watchdog_stops_a_config_that_runs_forever() {
+        let start = Instant::now();
+        let (config, _) = load("while true do end");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(
+            config.errors()[0].contains("took longer than 1500 ms"),
+            "{:?}",
+            config.errors()
+        );
+        assert!(config.eval("debug.sethook()").is_err());
+    }
+
+    #[test]
+    fn unsupported_dispatchers_and_options_leave_their_bindings_out() {
+        let (config, _) = load(
+            r#"
+            local kb = hl.bind("SUPER + q", hl.dsp.window.close())
+            assert(kb ~= nil and kb.display_key == "SUPER + q")
+            hl.bind("SUPER + a + b", hl.dsp.focus({ direction = "l" }))
+            hl.bind("SUPER + c", hl.dsp.focus({ direction = "l" }), { long_press = true })
+            hl.bind("SUPER + d", hl.dsp.focus({ direction = "l" }), { transparent = true })
+            hl.bind("SUPER + mouse:2", hl.dsp.window.drag())
+            hl.bind("SUPER + e", hl.dsp.window.drag())
+            hl.bind("SUPER + f", hl.dsp.focus({ workspace = "e+1" }))
+            hl.bind("SUPER + g", hl.dsp.window.move({ workspace = 11 }))
+            hl.monitor({ output = "DP-1" }):set_enabled(false)
+            assert(hl.get_active_window() == nil)
+            "#,
+        );
+        assert_eq!(config.errors(), Vec::<String>::new());
+        let keymap = config.keymap(1, Modifiers::OPTION);
+        assert_eq!(keymap.binds.len(), 1);
+        assert_eq!(keymap.binds[0].trigger, Trigger::Key(0x02));
+        let notices = config.notices(&super::super::USED);
+        assert_eq!(notices[LEFT_OUT].len(), 6, "{notices:?}");
+        assert!(notices[NO_EFFECT].contains("hl.monitor"), "{notices:?}");
+        assert!(notices[NO_EFFECT].contains("the transparent option of hl.bind"));
+    }
+
+    #[test]
+    fn animations_take_booleans_as_hl_config_does() {
+        let (config, _) = load(
+            r#"
+            hl.animation({ leaf = "windowsMove", enabled = 0 })
+            hl.animation({ leaf = "border", enabled = 1, speed = 3, bezier = "linear" })
+            hl.animation({ leaf = "fade", enabled = "yes" })
+            "#,
+        );
+        let errors = config.errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("requires a bool, or 0/1"), "{errors:?}");
+        let (moves, border) =
+            config.with(|_, anims| (anims.animation("windowsMove"), anims.animation("border")));
+        assert!(moves.is_none(), "disabled by 0");
+        assert!(matches!(border, Some(Ok(_))), "enabled by 1");
+    }
+
+    #[test]
+    fn binding_mistakes_are_errors() {
+        let (config, _) = load(
+            r#"
+            hl.bind("SUPER + q", hl.dsp.window.close)
+            hl.bind("SUPER + q", nil)
+            hl.bind("SUPER + left", hl.dsp.no_op())
+            hl.bind("catchall", hl.dsp.no_op())
+            hl.bind("SUPER + q", hl.dsp.no_op(), { mouse = true, repeating = true })
+            hl.bind("SUPER + q", hl.dsp.focus({ direction = "top" }))
+            hl.bind("SUPER + mouse:272", hl.dsp.window.drag())
+            "#,
+        );
+        let errors = config.errors();
+        assert_eq!(errors.len(), 8, "{errors:?}");
+        assert!(errors[0].contains("missing parentheses"));
+        assert!(errors[2].contains("LeftArrow"));
+        assert!(errors[3].contains("only allowed in submaps"));
+        assert!(errors[5].contains("invalid direction"));
+        assert!(errors[6].contains("expected a dispatcher"));
+        assert!(errors[7].contains("mouse:0 is the left button"));
+    }
+
+    #[test]
+    fn submaps_record_their_name_and_reset() {
+        let (config, _) = load(
+            r#"
+            hl.bind("ALT + R", hl.dsp.submap("resize"))
+            hl.define_submap("resize", function()
+                hl.bind("RightArrow", hl.dsp.window.resize({ x = 10, y = 0, relative = true }), { repeating = true })
+                hl.bind("Escape", hl.dsp.submap("reset"))
+                hl.bind("catchall", hl.dsp.submap("reset"))
+            end)
+            hl.define_submap("oneshot", "reset", function()
+                hl.bind("a", hl.dsp.exec_cmd("thing.sh"))
+            end)
+            hl.define_submap("broken", function() error("boom") end)
+            "#,
+        );
+        assert_eq!(config.errors().len(), 1);
+        assert!(config.errors()[0].contains("error in submap \"broken\""));
+        let keymap = config.keymap(1, Modifiers::OPTION);
+        let b = &keymap.binds;
+        assert_eq!(b[0].submap, "");
+        assert_eq!(b[0].action, Action::Dsp(Dsp::Submap("resize".into())));
+        assert_eq!(b[1].submap, "resize");
+        assert_eq!(b[1].reset, None);
+        assert_eq!(b[2].action, Action::Dsp(Dsp::Submap(String::new())));
+        assert_eq!(b[3].trigger, Trigger::Catchall);
+        assert_eq!(b[4].submap, "oneshot");
+        assert_eq!(b[4].reset, Some(String::new()));
+        assert_eq!(b[4].action, Action::Dsp(Dsp::Exec("thing.sh".into())));
+    }
+
+    #[test]
+    fn lua_functions_dispatch_and_rebind_at_runtime() {
+        let (config, host) = load(
+            r#"
+            count = 0
+            local kb
+            kb = hl.bind("SUPER + x", function()
+                count = count + 1
+                hl.dispatch(hl.dsp.focus({ workspace = "+1" }))
+                local r = hl.dispatch(hl.dsp.window.close())
+                assert(r.ok == false and r.code == "unavailable")
+                kb:set_enabled(false)
+            end)
+            hl.unbind("super+Y")
+            "#,
+        );
+        assert_eq!(config.errors(), Vec::<String>::new());
+        let Action::Lua(index) = config.keymap(1, Modifiers::OPTION).binds[0].action else {
+            panic!();
+        };
+        config.fire(index);
+        assert_eq!(
+            *host.commands.borrow(),
+            [Command::Workspace(WorkspaceRef::Relative(1))]
+        );
+        assert_eq!(*host.rebinds.borrow(), 1);
+        assert!(config.keymap(1, Modifiers::OPTION).binds.is_empty());
+        config.eval("assert(count == 1)").unwrap();
+    }
+
+    #[test]
+    fn timers_and_events_run_their_functions() {
+        let (config, host) = load(
+            r#"
+            ticks = 0
+            hl.timer(function() ticks = ticks + 1 end, { timeout = 10, type = "repeat" })
+            local once = hl.timer(function() hl.exec_cmd("once") end, { timeout = 10, type = "oneshot" })
+            hl.on("hyprland.start", function() hl.env("A", 1) end)
+            local sub = hl.on("config.reloaded", function() error("never") end)
+            sub:remove()
+            assert(not sub:is_active())
+            hl.on("window.open", function() end)
+            assert(hl.on("nope", function() end) == nil)
+            "#,
+        );
+        assert_eq!(config.errors().len(), 1, "{:?}", config.errors());
+        let due = config.next_timer().unwrap();
+        config.run_timers(due);
+        config.run_timers(due + Duration::from_millis(10));
+        config.eval("assert(ticks == 2)").unwrap();
+        assert_eq!(*host.execs.borrow(), ["once"]);
+        config.emit("hyprland.start", None);
+        config.emit("config.reloaded", None);
+        assert_eq!(*host.env.borrow(), [("A".to_owned(), "1".to_owned())]);
+    }
+
+    #[test]
+    fn require_resolves_from_the_config_directory_and_protects_the_caller() {
+        let dir = std::env::temp_dir().join(format!("meguriwm-require-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        std::fs::write(
+            dir.join("gaps.lua"),
+            "hl.config({ general = { gaps_in = 3 } }) return 'gaps'",
+        )
+        .unwrap();
+        std::fs::write(dir.join("parts/a.lua"), "return 'a'").unwrap();
+        std::fs::write(dir.join("parts/b.lua"), "error('b fails')").unwrap();
+        std::fs::write(dir.join("broken.lua"), "local x = ").unwrap();
+        let host = Rc::new(Recorder::default());
+        let main = dir.join("meguriwm.lua");
+        let source = Source {
+            path: Some(main.clone()),
+            dir: dir.clone(),
+            text: r#"
+                assert(require("gaps") == "gaps")
+                assert(require("./gaps.lua") == "gaps")
+                local all = require("./parts/*")
+                assert(all[1] == "a" and type(all[2]) == "table")
+                local b = require("./broken")
+                assert(type(b) == "table")
+                assert(not pcall(require, "missing"))
+            "#
+            .into(),
+        };
+        let config = Config::load(&source, host).unwrap();
+        let errors = config.errors();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        let paths = config.paths();
+        assert!(paths.contains(&main));
+        assert!(paths.iter().any(|p| p.ends_with("gaps.lua")));
+        assert!(paths.iter().any(|p| p.ends_with("broken.lua")));
+        config.with(|store, _| assert_eq!(store.gap("general.gaps_in"), [3; 4]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lua_is_5_5() {
+        let (config, _) = load("assert(_VERSION == 'Lua 5.5')");
+        assert_eq!(config.errors(), Vec::<String>::new());
+    }
+}

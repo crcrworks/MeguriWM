@@ -54,13 +54,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MEGURIWM = ROOT / "target/debug/meguriwm"
+# The built-in config, named so that a config of your own does not change the gaps
+# and borders this expects.
+CONFIG = ROOT / "crates/meguriwm/src/config/default.lua"
 FIXTURE = ROOT / "target/fixture/MeguriFixture.app/Contents/MacOS/MeguriFixture"
 BUNDLE = "dev.meguri.fixture"
 # The layout rectangle, gaps as in meguri_core::Gaps::default(), and the border width
 # of meguri_core::Style::default().
 AREA_W, AREA_H, MARGIN = 700, 500, 20
 OUTER, INNER = 20, 5
-# Points a `resize` command grows a window by.
+# Points a `resize` command moves a divider by (or grows a floating window by).
 RESIZE = 50
 BORDER = 1
 # How far an app may lift a parked window to keep its title bar on the screen (above
@@ -443,7 +446,7 @@ def main():
     inset = (area[0] + OUTER, area[1] + OUTER, area[2] - 2 * OUTER, area[3] - 2 * OUTER)
     left, right = split(inset)
     top_right, bottom_right = split(right)
-    # The second window grown by a resize: the divider moves towards the first.
+    # The divider moved left by a resize: the second window grows.
     narrow_left, wide_right = split(inset, -RESIZE)
     left, right, top_right, bottom_right, narrow_left, wide_right = (
         share(b, inset) for b in (left, right, top_right, bottom_right, narrow_left, wide_right))
@@ -459,7 +462,7 @@ def main():
     wm = subprocess.Popen(
         [MEGURIWM, "run", "--manage", BUNDLE, "--area", ",".join(map(str, area)),
          "--pointer", ",".join(map(str, pointer)),
-         "--no-keys", "--commands-stdin", "--redact"]
+         "--config", str(CONFIG), "--no-keys", "--commands-stdin", "--redact"]
         + (["--no-animations"] if args.no_animations else [])
         + (["--no-borders"] if args.no_borders else []),
         stdin=subprocess.PIPE,
@@ -690,7 +693,7 @@ def main():
         layout("swap left exchanges the two", {"B": left, "A": right})
         command(f"float {fx.wid['A']}")
         layout("floating a tile gives its space away", {"B": inset, "A": right})
-        command(f"resize {RESIZE} {fx.wid['A']}")
+        command(f"resize {RESIZE} {RESIZE} {fx.wid['A']}")
         layout("resizing a floating window grows it about its centre",
                {"B": inset, "A": grown(right, RESIZE)})
         command(f"float {fx.wid['A']}")
@@ -711,17 +714,20 @@ def main():
             m = out.wait_for(r"^\s+anim motions=\d+ retargets=(\d+) .*", 2, mark)
             check("swapping back half way turns the motions around",
                   m and int(m[1]) >= 2 and not m[0].endswith(" cut"), m[0].strip() if m else "no anim")
-        # A is on the right: growing it moves the divider left, shrinking moves it back.
-        command(f"resize {RESIZE} {fx.wid['A']}")
-        layout("growing a tile moves the divider next to it", {"B": narrow_left, "A": wide_right})
-        command(f"resize -{RESIZE} {fx.wid['A']}")
-        layout("shrinking it moves the divider back", {"B": left, "A": right})
+        # As Hyprland's resize: negative x moves the divider next to A left, whichever
+        # side A is on (A is on the right, so it grows); A spans the area's height, so
+        # y changes nothing.
+        command(f"resize -{RESIZE} {RESIZE} {fx.wid['A']}")
+        layout("resizing a tile moves the divider next to it",
+               {"B": narrow_left, "A": wide_right})
+        command(f"resize {RESIZE} 0 {fx.wid['A']}")
+        layout("resizing it the other way moves the divider back", {"B": left, "A": right})
         mark = len(out.lines)
-        command(f"resize {RESIZE} {fx.wid['F']}")
+        command(f"resize {RESIZE} {RESIZE} {fx.wid['F']}")
         layout("resizing a fixed-size window changes nothing", {"B": left, "A": right},
                moves=False)
         check("resizing a fixed-size window reports none",
-              out.wait_for(rf"command resize\+{RESIZE} {fx.wid['F']} -> none$", 1, mark))
+              out.wait_for(rf"command resize\+{RESIZE}\+{RESIZE} {fx.wid['F']} -> none$", 1, mark))
 
         # Option + right drags, sent as the mouse tap sends them: the press picks the
         # window WindowServer finds under it and the sides nearest the press, which

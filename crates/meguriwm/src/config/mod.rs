@@ -1,0 +1,820 @@
+//! The Lua config, written as Hyprland's is (`docs/development/config.md`): where it
+//! is, what MeguriWM takes from it, and the config thread that runs it.
+//!
+//! The Lua state lives on its own thread, so nothing waits for it: the key tap
+//! decides from the [`keymap::Tap`] alone and hands Lua functions to this thread,
+//! and the core gets the settings as a message. A change to the config's files
+//! loads it again, unless `misc.disable_autoreload` is set.
+
+mod anim;
+pub mod keymap;
+pub mod keys;
+mod lua;
+#[rustfmt::skip]
+mod options;
+mod value;
+mod watch;
+
+use crate::{core::Inbox, run::warn};
+use keymap::{Keymap, Tap};
+use lua::{Config, Host, Notices, Source};
+use meguri_core::{Animation, Color, Command, Gaps, Sides, Style};
+use meguri_sys::input::Modifiers;
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    process::Stdio,
+    rc::Rc,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// The config used when there is no file: MeguriWM's built-in bindings.
+pub const DEFAULT: &str = include_str!("default.lua");
+
+/// The keys of `hl.config` MeguriWM acts on.
+pub const USED: [&str; 9] = [
+    "general.gaps_in",
+    "general.gaps_out",
+    "general.border_size",
+    "general.col.active_border",
+    "general.col.inactive_border",
+    "general.layout",
+    "animations.enabled",
+    "misc.disable_autoreload",
+    "meguriwm.super",
+];
+
+/// What MeguriWM takes from a config.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub gaps: Gaps,
+    /// `None` for no borders (`border_size = 0`).
+    pub border: Option<Style>,
+    /// How windows move (the `windowsMove` animation); `None` to place them at once.
+    pub animation: Option<Animation>,
+    pub autoreload: bool,
+    /// What `SUPER` stands for.
+    pub sup: Modifiers,
+}
+
+/// Command-line options that override the config.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Overrides {
+    pub no_animations: bool,
+    pub no_borders: bool,
+}
+
+fn sides([top, right, bottom, left]: [i64; 4]) -> Sides {
+    Sides {
+        top: top as f64,
+        right: right as f64,
+        bottom: bottom as f64,
+        left: left as f64,
+    }
+}
+
+/// The settings of a loaded config, and notices about what of it MeguriWM ignores.
+fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Settings {
+    config.with(|store, anims| {
+        let mut note = |what: String| {
+            notices.entry(lua::NO_EFFECT).or_default().insert(what);
+        };
+        let mut color = |key: &str| {
+            let (colors, angle) = store.gradient(key);
+            if colors.len() > 1 || angle != 0.0 {
+                note(format!("{key} as a gradient (its first colour is used)"));
+            }
+            Color::argb(colors[0])
+        };
+        let active = color("general.col.active_border");
+        let inactive = color("general.col.inactive_border");
+        let layout = store.str("general.layout");
+        if layout != "dwindle" {
+            note(format!(
+                "general.layout = \"{layout}\" (MeguriWM lays out as dwindle)"
+            ));
+        }
+        let animate = store.bool("animations.enabled") && !overrides.no_animations;
+        let mut leaf = |name: &str| match anims.animation(name) {
+            Some(Ok(a)) => Some(a),
+            Some(Err(fallback)) => {
+                note(format!(
+                    "the spring curve of the {name} animation (the default bezier is used)"
+                ));
+                Some(fallback)
+            }
+            None => None,
+        };
+        let moves = leaf("windowsMove");
+        let fades = leaf("border");
+        let width = store.int("general.border_size") as f64;
+        Settings {
+            gaps: Gaps {
+                inner: sides(store.gap("general.gaps_in")),
+                outer: sides(store.gap("general.gaps_out")),
+            },
+            border: (width > 0.0 && !overrides.no_borders).then(|| Style {
+                width,
+                active,
+                inactive,
+                fade: fades.filter(|_| animate).unwrap_or(Animation {
+                    duration: Duration::ZERO,
+                    ..Animation::default()
+                }),
+            }),
+            animation: moves.filter(|_| animate),
+            autoreload: !store.bool("misc.disable_autoreload"),
+            sup: if store.str("meguriwm.super") == "command" {
+                Modifiers::COMMAND
+            } else {
+                Modifiers::OPTION
+            },
+        }
+    })
+}
+
+/// Where the config is: `explicit` (`--config`), else `MEGURIWM_CONFIG`, else
+/// `meguriwm/meguriwm.lua` in `$XDG_CONFIG_HOME` or `~/.config`. `Ok(None)` when the
+/// usual place has no file: the built-in config is used then. A file named
+/// explicitly must exist.
+pub fn locate(explicit: Option<PathBuf>) -> Result<(Option<PathBuf>, PathBuf), String> {
+    let named = explicit.or_else(|| std::env::var_os("MEGURIWM_CONFIG").map(PathBuf::from));
+    if let Some(path) = named {
+        if !path.is_file() {
+            return Err(format!("no config file at {}", path.display()));
+        }
+        let path = path.canonicalize().unwrap_or(path);
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        return Ok((Some(path), dir));
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_default();
+    let dir = base.join("meguriwm");
+    let path = dir.join("meguriwm.lua");
+    Ok((path.is_file().then_some(path), dir))
+}
+
+fn read(path: Option<&Path>, dir: &Path) -> Result<Source, String> {
+    let text = match path {
+        Some(p) => std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?,
+        None => DEFAULT.to_owned(),
+    };
+    Ok(Source {
+        path: path.map(Path::to_path_buf),
+        dir: dir.to_path_buf(),
+        text,
+    })
+}
+
+/// Prints the errors and notices of a load.
+fn report(errors: &[String], notices: &Notices, deprecated: &[&str]) {
+    for e in errors {
+        for (i, line) in e.lines().enumerate() {
+            if i == 0 {
+                warn(format_args!("config: {line}"));
+            } else {
+                warn(format_args!("config:   {line}"));
+            }
+        }
+    }
+    for (kind, items) in notices {
+        let items: Vec<&str> = items.iter().map(String::as_str).collect();
+        warn(format_args!("config: {kind}: {}", items.join(", ")));
+    }
+    if !deprecated.is_empty() {
+        warn(format_args!(
+            "config: deprecated: {}",
+            deprecated.join(", ")
+        ));
+    }
+}
+
+/// Messages to the config thread.
+pub enum Msg {
+    /// Run the Lua function of a binding of keymap `generation`.
+    Fire {
+        generation: u64,
+        index: usize,
+    },
+    Exec(String),
+    /// Load the config again.
+    Reload,
+    /// The submap changed.
+    Submap(String),
+    /// Something to print.
+    Report(String),
+    Exit,
+    /// The core started: commands go to it from now on.
+    Attach(Arc<Inbox>),
+}
+
+/// The running config: its first settings, and what the key tap needs.
+pub struct Handle {
+    pub settings: Settings,
+    pub tap: Arc<Mutex<Tap>>,
+    pub tx: mpsc::Sender<Msg>,
+}
+
+/// The `Host` of the config thread.
+struct Thread {
+    tx: mpsc::Sender<Msg>,
+    tap: Arc<Mutex<Tap>>,
+    inbox: RefCell<Option<Arc<Inbox>>>,
+    /// Commands from before the core started.
+    early: RefCell<Vec<Command>>,
+    env: RefCell<Vec<(String, String)>>,
+    rebind: Cell<bool>,
+}
+
+impl Thread {
+    fn tap(&self) -> std::sync::MutexGuard<'_, Tap> {
+        self.tap.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Host for Thread {
+    fn command(&self, command: Command) {
+        match &*self.inbox.borrow() {
+            Some(inbox) => inbox.command(command, None),
+            None => self.early.borrow_mut().push(command),
+        }
+    }
+
+    fn submap(&self) -> String {
+        self.tap().submap.clone()
+    }
+
+    fn set_submap(&self, name: &str) -> Result<(), String> {
+        self.tap().set_submap(name)?;
+        let _ = self.tx.send(Msg::Submap(name.to_owned()));
+        Ok(())
+    }
+
+    fn exit(&self) {
+        let _ = self.tx.send(Msg::Exit);
+    }
+
+    fn reload(&self) {
+        let _ = self.tx.send(Msg::Reload);
+    }
+
+    fn exec(&self, cmd: &str) -> Result<(), String> {
+        exec(cmd, &self.env.borrow())
+    }
+
+    fn set_env(&self, name: &str, value: &str) {
+        let mut env = self.env.borrow_mut();
+        env.retain(|(n, _)| n != name);
+        env.push((name.to_owned(), value.to_owned()));
+    }
+
+    fn rebind(&self) {
+        self.rebind.set(true);
+    }
+}
+
+/// Starts `/bin/sh -c cmd` with `env` added, in its own process group, without
+/// waiting for it (a thread reaps it).
+fn exec(cmd: &str, env: &[(String, String)]) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    thread::Builder::new()
+        .name("meguri-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// A config loaded on the config thread.
+struct Loaded {
+    config: Config,
+    generation: u64,
+    settings: Settings,
+    /// The files of the config written: the main one and those it loaded with
+    /// `require`, also when the built-in config stands in for it.
+    files: Vec<PathBuf>,
+}
+
+struct Runner {
+    path: Option<PathBuf>,
+    dir: PathBuf,
+    overrides: Overrides,
+    host: Rc<Thread>,
+    watch: Option<watch::Watch>,
+    generation: u64,
+}
+
+impl Runner {
+    /// Loads the config, falling back to the built-in one when it has errors and
+    /// no binding at all (so the keys still work), or, with `fall_back`, when it
+    /// cannot be read or does not parse. `Err` for that otherwise.
+    fn load(&mut self, fall_back: bool) -> Result<Loaded, String> {
+        let host: Rc<dyn Host> = self.host.clone();
+        // A syntax error names the file and line itself.
+        let loaded = read(self.path.as_deref(), &self.dir)
+            .and_then(|source| Config::load(&source, host.clone()));
+        let (mut config, mut errors, mut notices, mut deprecated) = match loaded {
+            Ok(config) => {
+                let (errors, notices, deprecated) =
+                    (config.errors(), config.notices(&USED), config.deprecated());
+                (Some(config), errors, notices, deprecated)
+            }
+            Err(e) if fall_back => (None, vec![e], Notices::new(), Vec::new()),
+            Err(e) => return Err(e),
+        };
+        self.generation += 1;
+        let mut files: Vec<PathBuf> = self.path.iter().cloned().collect();
+        for p in config.as_ref().map(Config::paths).unwrap_or_default() {
+            if !files.contains(&p) {
+                files.push(p);
+            }
+        }
+        let bound = config.as_ref().is_some_and(|c| {
+            !c.keymap(self.generation, Modifiers::OPTION)
+                .binds
+                .is_empty()
+        });
+        if !errors.is_empty() && !bound {
+            report(&errors, &notices, &deprecated);
+            warn(format_args!(
+                "config: it has errors and no binding; using the built-in config until it is fixed"
+            ));
+            let fallback = read(None, &self.dir)?;
+            let built_in =
+                Config::load(&fallback, host).map_err(|e| format!("built-in config: {e}"))?;
+            errors = built_in.errors();
+            notices = built_in.notices(&USED);
+            deprecated = Vec::new();
+            config = Some(built_in);
+        }
+        let config = config.expect("a config or the built-in one");
+        let settings = settings(&config, self.overrides, &mut notices);
+        report(&errors, &notices, &deprecated);
+        Ok(Loaded {
+            config,
+            generation: self.generation,
+            settings,
+            files,
+        })
+    }
+
+    /// Puts a load in place: its bindings in the tap, its files watched.
+    fn install(&self, loaded: &Loaded) {
+        self.publish(loaded);
+        if let Some(watch) = &self.watch {
+            // When the built-in config stands in for a broken one, the broken one's
+            // files are watched: fixing them reloads.
+            watch.set(if loaded.settings.autoreload {
+                loaded.files.clone()
+            } else {
+                Vec::new()
+            });
+        }
+    }
+
+    fn publish(&self, loaded: &Loaded) {
+        let keymap = loaded.config.keymap(loaded.generation, loaded.settings.sup);
+        let changed = {
+            let mut tap = self.host.tap();
+            let before = tap.submap.clone();
+            tap.replace(Arc::new(keymap));
+            before != tap.submap
+        };
+        if changed {
+            let _ = self.host.tx.send(Msg::Submap(String::new()));
+        }
+        self.host.rebind.set(false);
+    }
+
+    /// Loads the config again, keeping the one loaded if the new one cannot be.
+    fn reload(&mut self, current: &mut Loaded, first: &Settings) {
+        current.config.emit("config.unload", None);
+        match self.load(false) {
+            Ok(new) => {
+                restart_notes(first, &new.settings);
+                *current = new;
+                self.install(current);
+                if let Some(inbox) = &*self.host.inbox.borrow() {
+                    inbox.configure(current.settings.clone());
+                }
+            }
+            // The files watched stay as the config kept has them (the watch opens a
+            // file replaced again by itself).
+            Err(e) => {
+                warn(format_args!("config: {e}"));
+                warn(format_args!("config: keeping the config loaded before"));
+            }
+        }
+        current.config.emit("config.reloaded", None);
+    }
+}
+
+/// Warns about settings that only a restart applies.
+fn restart_notes(first: &Settings, new: &Settings) {
+    let mut later = Vec::new();
+    if first.border.map(|b| b.width) != new.border.map(|b| b.width) {
+        later.push("general.border_size");
+    }
+    if first.animation.is_some() != new.animation.is_some() {
+        later.push("turning animations on or off");
+    }
+    if !later.is_empty() {
+        warn(format_args!(
+            "config: {} take effect once MeguriWM restarts",
+            later.join(" and ")
+        ));
+    }
+}
+
+/// Loads the config on a new thread and keeps running it there. Returns once the
+/// first load is done, with its settings.
+pub fn start(explicit: Option<PathBuf>, overrides: Overrides) -> Result<Handle, String> {
+    let (path, dir) = locate(explicit)?;
+    match &path {
+        Some(p) => eprintln!("meguriwm: config: {}", p.display()),
+        None => eprintln!(
+            "meguriwm: config: built-in (no {})",
+            dir.join("meguriwm.lua").display()
+        ),
+    }
+    let (tx, rx) = mpsc::channel();
+    let tap = Arc::new(Mutex::new(Tap::default()));
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let thread_tx = tx.clone();
+    let thread_tap = tap.clone();
+    thread::Builder::new()
+        .name("meguri-config".into())
+        .spawn(move || {
+            let host = Rc::new(Thread {
+                tx: thread_tx.clone(),
+                tap: thread_tap,
+                inbox: RefCell::new(None),
+                early: RefCell::new(Vec::new()),
+                env: RefCell::new(Vec::new()),
+                rebind: Cell::new(false),
+            });
+            let watch_tx = thread_tx.clone();
+            let watch = match watch::Watch::spawn(move || {
+                let _ = watch_tx.send(Msg::Reload);
+            }) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    warn(format_args!("config: no automatic reload: {e}"));
+                    None
+                }
+            };
+            let mut runner = Runner {
+                path,
+                dir,
+                overrides,
+                host,
+                watch,
+                generation: 0,
+            };
+            let mut loaded = match runner.load(true) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            runner.install(&loaded);
+            let first = loaded.settings.clone();
+            if ready_tx.send(Ok(first.clone())).is_err() {
+                return;
+            }
+            loaded.config.emit("config.reloaded", None);
+            run(&mut runner, &mut loaded, &first, &rx);
+        })
+        .map_err(|e| format!("config thread: {e}"))?;
+    let settings = ready_rx
+        .recv()
+        .map_err(|_| "the config thread exited while loading".to_owned())??;
+    Ok(Handle { settings, tap, tx })
+}
+
+/// The next message, or `Ok(None)` when a timer is due. `Err` once every sender is
+/// gone.
+fn next(loaded: &Loaded, rx: &mpsc::Receiver<Msg>) -> Result<Option<Msg>, ()> {
+    match loaded.config.next_timer() {
+        Some(due) => match rx.recv_timeout(due.saturating_duration_since(Instant::now())) {
+            Ok(m) => Ok(Some(m)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(()),
+        },
+        None => rx.recv().map(Some).map_err(|_| ()),
+    }
+}
+
+fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Receiver<Msg>) {
+    // A message read while gathering reloads, handled next.
+    let mut pending = None;
+    loop {
+        let msg = match pending.take() {
+            Some(m) => Some(m),
+            None => match next(loaded, rx) {
+                Ok(m) => m,
+                Err(()) => return,
+            },
+        };
+        match msg {
+            None => loaded.config.run_timers(Instant::now()),
+            Some(Msg::Fire { generation, index }) => {
+                if generation == loaded.generation {
+                    loaded.config.fire(index);
+                }
+            }
+            Some(Msg::Exec(cmd)) => {
+                if cmd.is_empty() {
+                    warn(format_args!("config: exec_cmd: Invalid process string"));
+                } else if let Err(e) = exec(&cmd, &runner.host.env.borrow()) {
+                    warn(format_args!(
+                        "config: exec_cmd: failed to start {cmd:?}: {e}"
+                    ));
+                }
+            }
+            Some(Msg::Reload) => {
+                // Changes that came together reload once; what came after them waits.
+                loop {
+                    match rx.try_recv() {
+                        Ok(Msg::Reload) => {}
+                        Ok(m) => {
+                            pending = Some(m);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                runner.reload(loaded, first);
+            }
+            Some(Msg::Submap(name)) => loaded.config.emit("keybinds.submap", Some(&name)),
+            Some(Msg::Report(message)) => warn(format_args!("config: {message}")),
+            Some(Msg::Exit) => {
+                loaded.config.emit("config.unload", None);
+                loaded.config.emit("hyprland.shutdown", None);
+                match &*runner.host.inbox.borrow() {
+                    Some(inbox) => inbox.quit(0),
+                    None => crate::run::exit(0),
+                }
+            }
+            Some(Msg::Attach(inbox)) => {
+                // The core started with the first settings: a reload since then
+                // has not reached it.
+                if loaded.settings != *first {
+                    inbox.configure(loaded.settings.clone());
+                }
+                for command in runner.host.early.borrow_mut().drain(..) {
+                    inbox.command(command, None);
+                }
+                *runner.host.inbox.borrow_mut() = Some(inbox);
+                loaded.config.emit("hyprland.start", None);
+            }
+        }
+        if runner.host.rebind.get() {
+            runner.publish(loaded);
+        }
+    }
+}
+
+/// `meguriwm config check`: loads the config without running anything it asks
+/// for, and prints what is wrong. `Ok(false)` if it has errors.
+pub fn check(explicit: Option<PathBuf>) -> Result<bool, String> {
+    struct Dry;
+    impl Host for Dry {
+        fn command(&self, _: Command) {}
+        fn submap(&self) -> String {
+            String::new()
+        }
+        fn set_submap(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn exit(&self) {}
+        fn reload(&self) {}
+        fn exec(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_env(&self, _: &str, _: &str) {}
+        fn rebind(&self) {}
+    }
+    let (path, dir) = locate(explicit)?;
+    let source = read(path.as_deref(), &dir)?;
+    let config = Config::load(&source, Rc::new(Dry))?;
+    let errors = config.errors();
+    let mut notices = config.notices(&USED);
+    let settings = settings(&config, Overrides::default(), &mut notices);
+    report(&errors, &notices, &config.deprecated());
+    let keymap: Keymap = config.keymap(1, settings.sup);
+    println!(
+        "{}: {} error{}, {} binding{}",
+        path.as_ref()
+            .map_or("built-in config".to_owned(), |p| p.display().to_string()),
+        errors.len(),
+        if errors.len() == 1 { "" } else { "s" },
+        keymap.binds.len(),
+        if keymap.binds.len() == 1 { "" } else { "s" },
+    );
+    Ok(errors.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Null;
+    impl Host for Null {
+        fn command(&self, _: Command) {}
+        fn submap(&self) -> String {
+            String::new()
+        }
+        fn set_submap(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn exit(&self) {}
+        fn reload(&self) {}
+        fn exec(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_env(&self, _: &str, _: &str) {}
+        fn rebind(&self) {}
+    }
+
+    fn settings_of(text: &str, overrides: Overrides) -> (Settings, Notices) {
+        let source = Source {
+            path: None,
+            dir: std::env::temp_dir(),
+            text: text.into(),
+        };
+        let config = Config::load(&source, Rc::new(Null)).unwrap();
+        let mut notices = config.notices(&USED);
+        (settings(&config, overrides, &mut notices), notices)
+    }
+
+    #[test]
+    fn the_built_in_config_has_meguriwm_s_defaults() {
+        let (s, notices) = settings_of(DEFAULT, Overrides::default());
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(
+            s,
+            Settings {
+                gaps: Gaps::default(),
+                border: Some(Style::default()),
+                animation: Some(Animation::default()),
+                autoreload: true,
+                sup: Modifiers::OPTION,
+            }
+        );
+    }
+
+    #[test]
+    fn settings_follow_the_config_and_the_overrides() {
+        let (s, notices) = settings_of(
+            r#"
+            hl.config({
+                general = {
+                    gaps_in = { top = 1, right = 2, bottom = 3, left = 4 },
+                    border_size = 2,
+                    col = { active_border = { colors = { "rgb(ff0000)", "rgb(00ff00)" }, angle = 45 } },
+                    layout = "master",
+                },
+                misc = { disable_autoreload = true },
+                meguriwm = { super = "command" },
+            })
+            hl.animation({ leaf = "windowsMove", enabled = true, speed = 3, bezier = "linear" })
+            hl.animation({ leaf = "border", enabled = false })
+            "#,
+            Overrides::default(),
+        );
+        assert_eq!(
+            s.gaps.inner,
+            Sides {
+                top: 1.0,
+                right: 2.0,
+                bottom: 3.0,
+                left: 4.0
+            }
+        );
+        let border = s.border.unwrap();
+        assert_eq!(border.width, 2.0);
+        assert_eq!(border.active, Color::argb(0xffff0000));
+        assert_eq!(border.fade.duration, Duration::ZERO);
+        assert_eq!(s.animation.unwrap().duration, Duration::from_millis(300));
+        assert!(!s.autoreload);
+        assert_eq!(s.sup, Modifiers::COMMAND);
+        assert_eq!(notices[lua::NO_EFFECT].len(), 2, "{notices:?}");
+        let (s, _) = settings_of(
+            "hl.config({ general = { border_size = 0 } })",
+            Overrides::default(),
+        );
+        assert_eq!(s.border, None);
+        let (s, _) = settings_of(
+            DEFAULT,
+            Overrides {
+                no_animations: true,
+                no_borders: false,
+            },
+        );
+        assert_eq!(s.animation, None);
+        assert_eq!(s.border.unwrap().fade.duration, Duration::ZERO);
+        let (s, _) = settings_of(
+            "hl.config({ animations = { enabled = false } })",
+            Overrides::default(),
+        );
+        assert_eq!(s.animation, None);
+    }
+
+    #[test]
+    fn a_changed_file_is_loaded_again_and_a_broken_one_keeps_the_last() {
+        let dir = std::env::temp_dir().join(format!("meguriwm-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meguriwm.lua");
+        std::fs::write(&path, "hl.bind('SUPER + h', hl.dsp.no_op())").unwrap();
+        let handle = start(Some(path.clone()), Overrides::default()).unwrap();
+        let binds = || handle.tap.lock().unwrap().keymap.binds.len();
+        let generation = || handle.tap.lock().unwrap().keymap.generation;
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !what() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+            }
+            what()
+        };
+        assert_eq!(binds(), 1);
+        std::fs::write(
+            &path,
+            "hl.bind('SUPER + h', hl.dsp.no_op())\nhl.bind('SUPER + j', hl.dsp.no_op())",
+        )
+        .unwrap();
+        assert!(wait_for(&|| binds() == 2), "not reloaded");
+        let loaded = generation();
+        std::fs::write(&path, "hl.bind(").unwrap();
+        handle.tx.send(Msg::Reload).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!((binds(), generation()), (2, loaded));
+        std::fs::write(&path, "hl.bind('SUPER + k', hl.dsp.no_op())").unwrap();
+        assert!(
+            wait_for(&|| binds() == 1 && generation() > loaded),
+            "not reloaded"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_files_of_a_broken_config_and_a_deleted_one_are_still_watched() {
+        let dir = std::env::temp_dir().join(format!("meguriwm-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meguriwm.lua");
+        let binds_file = dir.join("binds.lua");
+        std::fs::write(&path, "require('binds')").unwrap();
+        std::fs::write(&binds_file, "hl.bind(").unwrap();
+        let handle = start(Some(path.clone()), Overrides::default()).unwrap();
+        let binds = || handle.tap.lock().unwrap().keymap.binds.len();
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !what() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(20));
+            }
+            what()
+        };
+        // The module does not parse: no binding, so the built-in config stands in.
+        assert!(binds() > 2, "the built-in config");
+        std::fs::write(&binds_file, "hl.bind('SUPER + h', hl.dsp.no_op())").unwrap();
+        assert!(
+            wait_for(&|| binds() == 1),
+            "fixing the module did not reload"
+        );
+        std::fs::remove_file(&path).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(binds(), 1, "a missing file keeps the config");
+        std::fs::write(
+            &path,
+            "require('binds')\nhl.bind('SUPER + j', hl.dsp.no_op())",
+        )
+        .unwrap();
+        assert!(
+            wait_for(&|| binds() == 2),
+            "the file made again did not reload"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_named_config_must_exist() {
+        assert!(locate(Some(PathBuf::from("/nonexistent/meguriwm.lua"))).is_err());
+    }
+}

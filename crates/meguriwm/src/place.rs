@@ -652,6 +652,14 @@ impl Placer {
         self.animation.is_some()
     }
 
+    /// Animates with `animation` from now on, if it animates at all. Motions under
+    /// way take its timing as they go.
+    pub fn set_animation(&mut self, animation: Animation) {
+        if self.animation.is_some() {
+            self.animation = Some(animation);
+        }
+    }
+
     /// Places windows at once from now on (no frame clock).
     pub fn stop_animating(&mut self) {
         self.animation = None;

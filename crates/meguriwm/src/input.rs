@@ -1,14 +1,22 @@
-//! Commands from the keyboard and the mouse (fixed bindings, until configuration
-//! exists) and from a line-based input on stdin for tests and scripts.
+//! Commands from the keyboard and the mouse, as the config binds them
+//! ([`crate::config`]), and from a line-based input on stdin for tests and scripts.
 //!
-//! The key tap only matches the bound combinations, and only while an app in scope
-//! is frontmost; every other key passes through untouched, and no key is ever
-//! logged. The mouse tap takes drags with Option held ([`DRAG_MODIFIERS`]): of the
-//! left button to move a window, of the right one to resize it. It gives a plain
-//! click back to the app.
+//! The key tap matches key events against the config's keymap, and only while an
+//! app in scope is frontmost; every other key passes through untouched, and no key
+//! is ever logged. It decides from the keymap alone whether a key is swallowed, and
+//! never waits for a binding to run: commands go to the core, Lua functions to the
+//! config thread. The mouse tap takes the presses that a binding of
+//! `window.drag()` (move) or `window.resize()` takes, and gives a plain click back
+//! to the app.
 
-use crate::core::{Drag, Inbox};
-use meguri_core::{Command, Direction, Grab, Point, WindowId};
+use crate::{
+    config::{
+        self,
+        keymap::{Action, Dsp, Move, Tap},
+    },
+    core::{Drag, Inbox},
+};
+use meguri_core::{Command, Direction, Grab, Point, Toggle, WindowId, WorkspaceRef};
 use meguri_sys::{
     input::{self, Button, KeyPress, Modifiers, MouseDrag},
     thread::{Qos, set_current_qos},
@@ -17,136 +25,67 @@ use objc2_core_foundation::{CFRunLoop, CGPoint};
 use std::{
     io::BufRead,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
 };
 
-/// Virtual key codes of the bound keys (ANSI positions, whatever the layout).
-mod key {
-    pub const H: u16 = 0x04;
-    pub const J: u16 = 0x26;
-    pub const K: u16 = 0x28;
-    pub const L: u16 = 0x25;
-    pub const SPACE: u16 = 0x31;
-    pub const MINUS: u16 = 0x1b;
-    pub const EQUAL: u16 = 0x18;
-    /// 1 to 9, then 0.
-    pub const DIGITS: [u16; 10] = [0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d];
-}
-
-const OPTION: Modifiers = Modifiers::OPTION;
-const OPTION_SHIFT: Modifiers = Modifiers::OPTION.with(Modifiers::SHIFT);
-
-/// Points Option + = grows the focused window by, and Option + - shrinks it.
-const RESIZE_STEP: i32 = 150;
-
-/// Held with the left mouse button, a drag moves the window under the pointer, and
-/// with the right one resizes it (Hyprland's `bindm = SUPER, mouse:272,
-/// movewindow` and `bindm = SUPER, mouse:273, resizewindow`).
-pub const DRAG_MODIFIERS: Modifiers = OPTION;
-
-/// What a drag with `button` does.
-pub fn grab(button: Button) -> Grab {
+/// The `CGMouseButton` number of a button (`mouse:N` in the config).
+fn number(button: Button) -> u32 {
     match button {
-        Button::Left => Grab::Move,
-        Button::Right => Grab::Resize,
+        Button::Left => 0,
+        Button::Right => 1,
     }
 }
 
-/// The built-in bindings: Option + h/j/k/l moves focus, Option + Shift + h/j/k/l
-/// swaps, Option + Shift + Space toggles floating, Option + - and = shrink and grow
-/// the window. The digits are bound as well ([`workspace_binding`]).
-pub const BINDINGS: [(&str, Modifiers, u16, Command); 11] = [
-    ("alt-h", OPTION, key::H, Command::Focus(Direction::Left)),
-    ("alt-j", OPTION, key::J, Command::Focus(Direction::Down)),
-    ("alt-k", OPTION, key::K, Command::Focus(Direction::Up)),
-    ("alt-l", OPTION, key::L, Command::Focus(Direction::Right)),
-    (
-        "alt-shift-h",
-        OPTION_SHIFT,
-        key::H,
-        Command::Swap(Direction::Left),
-    ),
-    (
-        "alt-shift-j",
-        OPTION_SHIFT,
-        key::J,
-        Command::Swap(Direction::Down),
-    ),
-    (
-        "alt-shift-k",
-        OPTION_SHIFT,
-        key::K,
-        Command::Swap(Direction::Up),
-    ),
-    (
-        "alt-shift-l",
-        OPTION_SHIFT,
-        key::L,
-        Command::Swap(Direction::Right),
-    ),
-    (
-        "alt-shift-space",
-        OPTION_SHIFT,
-        key::SPACE,
-        Command::ToggleFloat,
-    ),
-    (
-        "alt-minus",
-        OPTION,
-        key::MINUS,
-        Command::Resize(-RESIZE_STEP),
-    ),
-    (
-        "alt-equal",
-        OPTION,
-        key::EQUAL,
-        Command::Resize(RESIZE_STEP),
-    ),
-];
-
-/// The command bound to a key press. Modifiers must match exactly, so Option + Cmd +
-/// h is not Option + h.
-pub fn binding(press: KeyPress) -> Option<Command> {
-    BINDINGS
-        .iter()
-        .find(|(_, m, k, _)| *m == press.modifiers && *k == press.keycode)
-        .map(|(_, _, _, c)| *c)
-        .or_else(|| workspace_binding(press))
+fn lock(tap: &Mutex<Tap>) -> std::sync::MutexGuard<'_, Tap> {
+    tap.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// As Hyprland binds them: Option + 1 to 9 and 0 shows workspace 1 to 10, and with
-/// Shift moves the focused window there (and shows it).
-pub fn workspace_binding(press: KeyPress) -> Option<Command> {
-    let n = key::DIGITS.iter().position(|&k| k == press.keycode)? as u8 + 1;
-    match press.modifiers {
-        OPTION => Some(Command::Workspace(n)),
-        OPTION_SHIFT => Some(Command::MoveToWorkspace(n)),
-        _ => None,
+/// Runs the bindings a key event set off and moves to the submap they lead to.
+fn run(tap: &mut Tap, fire: &[usize], inbox: &Inbox, to_config: &mpsc::Sender<config::Msg>) {
+    let keymap = tap.keymap.clone();
+    for &i in fire {
+        let send = |msg| {
+            let _ = to_config.send(msg);
+        };
+        match &keymap.binds[i].action {
+            Action::Dsp(Dsp::Command(command)) => inbox.command(*command, None),
+            Action::Dsp(Dsp::Exec(cmd)) => send(config::Msg::Exec(cmd.clone())),
+            Action::Dsp(Dsp::Exit) => send(config::Msg::Exit),
+            Action::Dsp(Dsp::Reload) => send(config::Msg::Reload),
+            Action::Dsp(Dsp::Submap(_) | Dsp::NoOp | Dsp::Drag(_) | Dsp::Unsupported(_)) => {}
+            Action::Lua(index) => send(config::Msg::Fire {
+                generation: keymap.generation,
+                index: *index,
+            }),
+        }
+        match tap.ran(i) {
+            Some(Move::To(name)) => send(config::Msg::Submap(name)),
+            Some(Move::Missing(name)) => send(config::Msg::Report(format!(
+                "Cannot set submap {name}, submap doesn't exist (wasn't registered!)"
+            ))),
+            None => {}
+        }
     }
-}
-
-/// Whether holding the key down runs the command again with every repeat, as a
-/// Hyprland `binde` binding: only resizing does.
-pub fn repeats(command: Command) -> bool {
-    matches!(command, Command::Resize(_))
 }
 
 /// Starts the key and mouse taps on their own thread. While `active` is set (an app
-/// in scope is frontmost, kept by the core), bound keys are swallowed and run their
-/// command; holding one down repeats only the commands that [`repeats`]. Otherwise
-/// every key passes through, so MeguriWM takes no shortcut away from the other apps
-/// (Option + L types @ on some layouts). Drags with [`DRAG_MODIFIERS`] go to the
-/// core whatever app is frontmost: the window under the pointer decides.
-/// `left_ours` is set while the left button is down for a drag of the tap's
+/// in scope is frontmost, kept by the core), key bindings act and swallow their keys
+/// unless they are `non_consuming`. Otherwise every key passes through, so MeguriWM
+/// takes no shortcut away from the other apps (Option + L types @ on some layouts);
+/// a key held from before still comes up as it went down. Drags go to the core
+/// whatever app is frontmost: the window under the pointer decides. `left_ours` is
+/// set while the left button is down for a drag of the tap's
 /// ([`input::install_drag_tap`]).
 pub fn spawn_keys(
     inbox: Arc<Inbox>,
     active: Arc<AtomicBool>,
     left_ours: Arc<AtomicBool>,
+    tap: Arc<Mutex<Tap>>,
+    to_config: mpsc::Sender<config::Msg>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -155,25 +94,32 @@ pub fn spawn_keys(
             // The tap delays every key press of the session until it returns.
             set_current_qos(Qos::UserInteractive);
             let keys = inbox.clone();
-            let handler = Box::new(move |press: KeyPress| match binding(press) {
-                Some(command) if active.load(Ordering::Relaxed) => {
-                    if !press.repeat || repeats(command) {
-                        keys.command(command, None);
-                    }
-                    true
+            let key_tap = tap.clone();
+            let handler = Box::new(move |press: KeyPress| {
+                let mut tap = lock(&key_tap);
+                let decision = tap.key(press, active.load(Ordering::Relaxed));
+                if !decision.fire.is_empty() {
+                    run(&mut tap, &decision.fire, &keys, &to_config);
                 }
-                _ => false,
+                decision.swallow
+            });
+            let filter_tap = tap.clone();
+            let takes = Box::new(move |button: Button, modifiers: Modifiers| {
+                lock(&filter_tap).grab(number(button), modifiers).is_some()
             });
             let point = |p: CGPoint| Point { x: p.x, y: p.y };
-            let drags = Box::new(move |drag| {
-                inbox.drag(match drag {
-                    MouseDrag::Press(button, at) => Drag::Press(grab(button), point(at)),
-                    MouseDrag::Move(at) => Drag::Move(point(at)),
-                    MouseDrag::Release { at, .. } => Drag::Release(point(at)),
-                });
+            let drags = Box::new(move |drag| match drag {
+                MouseDrag::Press(button, modifiers, at) => {
+                    let grab = lock(&tap).grab(number(button), modifiers);
+                    // The keymap may have changed since the tap took the press; the
+                    // drag that follows still needs a press.
+                    inbox.drag(Drag::Press(grab.unwrap_or(Grab::Move), point(at)));
+                }
+                MouseDrag::Move(at) => inbox.drag(Drag::Move(point(at))),
+                MouseDrag::Release { at, .. } => inbox.drag(Drag::Release(point(at))),
             });
             let installed = input::install_key_tap(handler)
-                .and_then(|()| input::install_drag_tap(DRAG_MODIFIERS, left_ours, drags));
+                .and_then(|()| input::install_drag_tap(takes, left_ours, drags));
             let ok = installed.is_ok();
             let _ = ready_tx.send(installed);
             if ok {
@@ -194,19 +140,21 @@ pub enum Line {
     Drag(Drag),
 }
 
-/// Parses `focus|swap <left|right|up|down> [window]`, `float [window]`,
-/// `workspace <1-10> [window]`, `movetoworkspace <1-10> [window]`,
-/// `resize <points> [window]` (negative points shrink), or
-/// `drag <left|right> <press|move|release> <x> <y>` (as Option + that mouse button
-/// does at that point: the left one moves, the right one resizes). Without a window
-/// id the command acts on the focused window (a workspace is shown on its Space).
+/// Parses `focus|swap <left|right|up|down> [window]`, `float [toggle|on|off]
+/// [window]`, `workspace <1-10|+N|-N> [window]`, `movetoworkspace <1-10|+N|-N>
+/// [window]` (and `movetoworkspacesilent`, which stays), `resize <x> <y> [window]`
+/// (as Hyprland's `resize({ x, y, relative = true })`: positive values move the
+/// split to the right and down), or `drag <left|right> <press|move|release> <x> <y>`
+/// (as a binding of that mouse button does at that point: the left one moves, the
+/// right one resizes). Without a window id the command acts on the focused window (a
+/// workspace is shown on its Space).
 pub fn parse(line: &str) -> Result<Line, String> {
-    let mut words = line.split_whitespace();
+    let mut words = line.split_whitespace().peekable();
     let verb = words.next().ok_or("empty command")?;
     if verb == "drag" {
-        let button = match words.next() {
-            Some("left") => Button::Left,
-            Some("right") => Button::Right,
+        let grab = match words.next() {
+            Some("left") => Grab::Move,
+            Some("right") => Grab::Resize,
             other => return Err(format!("expected left or right, got {other:?}")),
         };
         let phase = words.next();
@@ -221,7 +169,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
             y: coordinate()?,
         };
         let drag = match phase {
-            Some("press") => Drag::Press(grab(button), point),
+            Some("press") => Drag::Press(grab, point),
             Some("move") => Drag::Move(point),
             Some("release") => Drag::Release(point),
             other => return Err(format!("expected press, move or release, got {other:?}")),
@@ -238,32 +186,54 @@ pub fn parse(line: &str) -> Result<Line, String> {
         Some("down") => Ok(Direction::Down),
         other => Err(format!("expected left, right, up or down, got {other:?}")),
     };
-    let number = |word: Option<&str>| {
-        word.and_then(|w| w.parse::<u8>().ok())
-            .filter(|n| (1..=meguri_core::workspace::COUNT).contains(n))
-            .ok_or_else(|| {
-                format!(
-                    "expected a workspace from 1 to {}, got {word:?}",
-                    meguri_core::workspace::COUNT
-                )
-            })
+    let workspace = |word: Option<&str>| {
+        let count = meguri_core::workspace::COUNT;
+        let bad = || format!("expected a workspace from 1 to {count}, +N or -N, got {word:?}");
+        let w = word.ok_or_else(bad)?;
+        if w.starts_with(['+', '-']) {
+            return w
+                .parse::<i8>()
+                .map(WorkspaceRef::Relative)
+                .map_err(|_| bad());
+        }
+        w.parse::<u8>()
+            .ok()
+            .filter(|n| (1..=count).contains(n))
+            .map(WorkspaceRef::Number)
+            .ok_or_else(bad)
+    };
+    let points = |word: Option<&str>| {
+        word.and_then(|w| w.parse::<i32>().ok())
+            .ok_or_else(|| format!("expected a number of points, got {word:?}"))
     };
     let command = match verb {
         "focus" => Command::Focus(direction(words.next())?),
         "swap" => Command::Swap(direction(words.next())?),
-        "float" => Command::ToggleFloat,
-        "workspace" => Command::Workspace(number(words.next())?),
-        "movetoworkspace" => Command::MoveToWorkspace(number(words.next())?),
-        "resize" => {
-            let word = words.next();
-            Command::Resize(
-                word.and_then(|w| w.parse().ok())
-                    .ok_or_else(|| format!("expected a number of points, got {word:?}"))?,
-            )
+        "float" => {
+            let action = match words.peek() {
+                Some(&"toggle") => Some(Toggle::Toggle),
+                Some(&"on") => Some(Toggle::On),
+                Some(&"off") => Some(Toggle::Off),
+                _ => None,
+            };
+            if action.is_some() {
+                words.next();
+            }
+            Command::Float(action.unwrap_or(Toggle::Toggle))
         }
+        "workspace" => Command::Workspace(workspace(words.next())?),
+        "movetoworkspace" | "movetoworkspacesilent" => Command::MoveToWorkspace {
+            to: workspace(words.next())?,
+            follow: verb == "movetoworkspace",
+        },
+        "resize" => Command::Resize {
+            x: points(words.next())?,
+            y: points(words.next())?,
+        },
         other => {
             return Err(format!(
-                "unknown command {other:?}; use focus, swap, float, workspace, movetoworkspace, resize or drag"
+                "unknown command {other:?}; use focus, swap, float, workspace, movetoworkspace, \
+                 movetoworkspacesilent, resize or drag"
             ));
         }
     };
@@ -304,69 +274,6 @@ pub fn spawn_stdin(inbox: Arc<Inbox>) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    fn press(keycode: u16, modifiers: Modifiers) -> KeyPress {
-        KeyPress {
-            keycode,
-            modifiers,
-            repeat: false,
-        }
-    }
-
-    #[test]
-    fn bindings_need_exact_modifiers() {
-        assert_eq!(
-            binding(press(key::H, OPTION)),
-            Some(Command::Focus(Direction::Left))
-        );
-        assert_eq!(
-            binding(press(key::L, OPTION_SHIFT)),
-            Some(Command::Swap(Direction::Right))
-        );
-        assert_eq!(
-            binding(press(key::SPACE, OPTION_SHIFT)),
-            Some(Command::ToggleFloat)
-        );
-        assert_eq!(binding(press(key::H, Modifiers::default())), None);
-        assert_eq!(
-            binding(press(key::H, OPTION.with(Modifiers::COMMAND))),
-            None
-        );
-        assert_eq!(binding(press(key::SPACE, OPTION)), None);
-        assert_eq!(
-            binding(press(key::EQUAL, OPTION)),
-            Some(Command::Resize(RESIZE_STEP))
-        );
-        assert_eq!(
-            binding(press(key::MINUS, OPTION)),
-            Some(Command::Resize(-RESIZE_STEP))
-        );
-        assert_eq!(binding(press(key::EQUAL, OPTION_SHIFT)), None);
-    }
-
-    #[test]
-    fn only_resizing_repeats_while_the_key_is_held() {
-        assert!(repeats(Command::Resize(RESIZE_STEP)));
-        for (_, _, _, command) in BINDINGS {
-            if !matches!(command, Command::Resize(_)) {
-                assert!(!repeats(command), "{command:?}");
-            }
-        }
-        assert!(!repeats(Command::Workspace(1)));
-    }
-
-    #[test]
-    fn digits_show_and_move_to_workspaces_one_to_ten() {
-        assert_eq!(binding(press(0x12, OPTION)), Some(Command::Workspace(1)));
-        assert_eq!(binding(press(0x19, OPTION)), Some(Command::Workspace(9)));
-        assert_eq!(binding(press(0x1d, OPTION)), Some(Command::Workspace(10)));
-        assert_eq!(
-            binding(press(0x13, OPTION_SHIFT)),
-            Some(Command::MoveToWorkspace(2))
-        );
-        assert_eq!(binding(press(0x12, Modifiers::default())), None);
-        assert_eq!(binding(press(0x12, OPTION.with(Modifiers::COMMAND))), None);
-    }
-
     #[test]
     fn command_lines_parse_with_and_without_a_window() {
         assert_eq!(
@@ -382,22 +289,63 @@ mod tests {
         );
         assert_eq!(
             parse("float"),
-            Ok(Line::Command(Command::ToggleFloat, None))
+            Ok(Line::Command(Command::Float(Toggle::Toggle), None))
+        );
+        assert_eq!(
+            parse("float on 7"),
+            Ok(Line::Command(Command::Float(Toggle::On), Some(WindowId(7))))
+        );
+        assert_eq!(
+            parse("float 7"),
+            Ok(Line::Command(
+                Command::Float(Toggle::Toggle),
+                Some(WindowId(7))
+            ))
         );
         assert_eq!(
             parse("workspace 10"),
-            Ok(Line::Command(Command::Workspace(10), None))
+            Ok(Line::Command(
+                Command::Workspace(WorkspaceRef::Number(10)),
+                None
+            ))
+        );
+        assert_eq!(
+            parse("workspace -1"),
+            Ok(Line::Command(
+                Command::Workspace(WorkspaceRef::Relative(-1)),
+                None
+            ))
         );
         assert_eq!(
             parse("movetoworkspace 2 42"),
             Ok(Line::Command(
-                Command::MoveToWorkspace(2),
+                Command::MoveToWorkspace {
+                    to: WorkspaceRef::Number(2),
+                    follow: true
+                },
                 Some(WindowId(42))
             ))
         );
         assert_eq!(
-            parse("resize 50"),
-            Ok(Line::Command(Command::Resize(50), None))
+            parse("movetoworkspacesilent +2"),
+            Ok(Line::Command(
+                Command::MoveToWorkspace {
+                    to: WorkspaceRef::Relative(2),
+                    follow: false
+                },
+                None
+            ))
+        );
+        assert_eq!(
+            parse("resize 50 0"),
+            Ok(Line::Command(Command::Resize { x: 50, y: 0 }, None))
+        );
+        assert_eq!(
+            parse("resize -50 -20 42"),
+            Ok(Line::Command(
+                Command::Resize { x: -50, y: -20 },
+                Some(WindowId(42))
+            ))
         );
         assert_eq!(
             parse("drag right press 10.5 -20"),
@@ -417,10 +365,6 @@ mod tests {
             parse("drag left release 3 4"),
             Ok(Line::Drag(Drag::Release(Point { x: 3.0, y: 4.0 })))
         );
-        assert_eq!(
-            parse("resize -50 42"),
-            Ok(Line::Command(Command::Resize(-50), Some(WindowId(42))))
-        );
         for bad in [
             "",
             "swap",
@@ -431,11 +375,13 @@ mod tests {
             "workspace",
             "workspace 0",
             "workspace 11",
+            "workspace e+1",
             "movetoworkspace x",
             "resize",
-            "resize big",
-            "resize 1.5",
-            "resize 50 42 1",
+            "resize 50",
+            "resize big 0",
+            "resize 1.5 0",
+            "resize 50 0 42 1",
             "drag",
             "drag press 1 2",
             "drag middle press 1 2",

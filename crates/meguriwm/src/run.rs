@@ -2,12 +2,15 @@
 //! `--exclude`, or only of the apps named with `--manage`. Prints what the core sees
 //! and does, like `debug watch`.
 //!
-//! Windows move through the Dock bridge of this build. When Dock has none, `run`
-//! injects it first (the helper alone is elevated, through `sudo`); when Dock has
-//! another build's, it stops that one and injects this one. They animate
-//! as Hyprland's `windowsMove` does by default (800 ms along its `default` curve),
-//! by their look only ([`crate::place`]), unless `--no-animations` is given, and
-//! have Hyprland's default borders ([`crate::border`]) unless `--no-borders` is.
+//! The Lua config ([`crate::config`]) gives the bindings, the gaps, the borders and
+//! the animations; without a config file, MeguriWM's built-in one does (Hyprland's
+//! defaults). Windows move through the Dock bridge of this build. When Dock has
+//! none, `run` injects it first (the helper alone is elevated, through `sudo`); when
+//! Dock has another build's, it stops that one and injects this one. They animate
+//! as the config's `windowsMove` says (Hyprland's default: 800 ms along its
+//! `default` curve), by their look only ([`crate::place`]), unless
+//! `--no-animations` is given, and have borders ([`crate::border`]) unless
+//! `--no-borders` is.
 //!
 //! On SIGHUP, SIGINT or SIGTERM, the windows parked by workspace switches are put
 //! back first ([`meguri_core::workspace`]); a second signal, or [`STOP_PATIENCE`]
@@ -16,13 +19,14 @@
 use crate::{
     bridge,
     clock::Screen,
+    config,
     core::{self, Tiler},
     debug::{self, Printer},
     input,
     observe::{server, workspace},
     place::Placer,
 };
-use meguri_core::{Animation, Pid, Point, Rect, Scope, Settings, Style, Tiling};
+use meguri_core::{Pid, Point, Rect, Scope, Settings, Tiling};
 use meguri_dock::{BUILD_ID, DockBridge, DockClient, Error, Preflight, Result, SudoMode};
 use meguri_sys::{ax, signal::Termination, skylight};
 use objc2::MainThreadMarker;
@@ -71,6 +75,8 @@ pub struct Options {
     pub pointer: Option<Point>,
     pub keys: bool,
     pub commands_stdin: bool,
+    /// The config file, instead of the usual place.
+    pub config: Option<std::path::PathBuf>,
     pub redact: bool,
     /// Place windows at once.
     pub no_animations: bool,
@@ -89,9 +95,18 @@ pub fn run(options: Options) -> Result<()> {
                 .into(),
         ));
     }
+    let config = config::start(
+        options.config.clone(),
+        config::Overrides {
+            no_animations: options.no_animations,
+            no_borders: options.no_borders,
+        },
+    )
+    .map_err(|e| Error::Precondition(format!("config: {e}")))?;
+    let settings = config.settings.clone();
     let dock = bridge::check(connect_dock()?)?;
     let mut screen = None;
-    let animation = if options.no_animations {
+    let animation = if settings.animation.is_none() {
         None
     } else if !dock.hello().can_update() {
         eprintln!(
@@ -106,9 +121,9 @@ pub fn run(options: Options) -> Result<()> {
                 "meguriwm: no screen to take frames from; windows are placed without animations"
             );
         }
-        screen.as_ref().map(|_| Animation::default())
+        screen.as_ref().and(settings.animation)
     };
-    let border = (!options.no_borders).then(Style::default);
+    let border = settings.border;
     let keys_active = Arc::new(AtomicBool::new(false));
     let left_ours = Arc::new(AtomicBool::new(false));
     let mut tiling = Tiling::new(
@@ -120,7 +135,7 @@ pub fn run(options: Options) -> Result<()> {
         Settings {
             area: options.area,
             border: border.map_or(0.0, |b| b.width),
-            ..Settings::default()
+            gaps: settings.gaps,
         },
     );
     match options.pointer {
@@ -170,8 +185,16 @@ pub fn run(options: Options) -> Result<()> {
         })
         .map_err(|e| Error::Precondition(format!("signal thread: {e}")))?;
     server::register(cid, inbox.clone()).map_err(Error::Precondition)?;
+    let _ = config.tx.send(config::Msg::Attach(inbox.clone()));
     if options.keys {
-        input::spawn_keys(inbox.clone(), keys_active, left_ours).map_err(Error::Precondition)?;
+        input::spawn_keys(
+            inbox.clone(),
+            keys_active,
+            left_ours,
+            config.tap.clone(),
+            config.tx.clone(),
+        )
+        .map_err(Error::Precondition)?;
     }
     if options.commands_stdin {
         input::spawn_stdin(inbox.clone())

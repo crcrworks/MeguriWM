@@ -1,0 +1,243 @@
+# Lua の設定
+
+`meguriwm run` は、Lua の設定ファイルを読んで、隙間、ボーダー、アニメーション、キーとマウスのバインドを決める。書き方は Hyprland 0.57.0（`0767f6347`）の Lua の設定と同じで、グローバルの `hl` の関数を呼んで登録する。MeguriWM にある機能については、Hyprland の設定をそのまま流用できる。キー名、マウスボタン、`SUPER` の意味は macOS に合わせる（[キー文字列](#キー文字列)）。
+
+Hyprland の仕様は [hyprland-lua-config.md](../research/hyprland-lua-config.md) に調べてある。この文書の「Hyprland の」という記述は、断りがなければその調査による。配置の規則は [tiling.md](tiling.md)、ワークスペースは [workspace.md](workspace.md)、アニメーションは [animation.md](animation.md)、ボーダーは [border.md](border.md) にある。
+
+## 構成
+
+| 場所 | 内容 |
+|---|---|
+| `meguriwm/src/config/mod.rs` | 設定ファイルの場所、MeguriWM が使う値（`Settings`）、設定のスレッド（`meguri-config`）、リロード、`config check` |
+| `meguriwm/src/config/lua.rs` | Lua のステート、`hl` の関数と `hl.dsp`、実行時間の制限、`require`、エラーと通知 |
+| `meguriwm/src/config/value.rs` | `hl.config` の値の型と検証（色、グラデーション、隙間など）、値の置き場所（`Store`） |
+| `meguriwm/src/config/options.rs` | Hyprland の 408 個の設定キーの型・範囲・既定値。`tools/config/gen_options.py` が調査の表から生成する（手で直さない） |
+| `meguriwm/src/config/anim.rs` | `hl.curve` と `hl.animation`、アニメーションの木 |
+| `meguriwm/src/config/keys.rs` | キー文字列の解析、macOS のキー名（`kVK_` の名前）の表 |
+| `meguriwm/src/config/keymap.rs` | バインドの表と照合。キーのタップから呼ぶ（`Tap`） |
+| `meguriwm/src/config/watch.rs` | 自動リロードのためのファイルの監視（kqueue） |
+| `meguriwm/src/config/default.lua` | 設定ファイルがないときの設定（バイナリに埋め込む） |
+| `meguriwm/src/input.rs` | キーとマウスのタップから `Tap` を引き、コマンドをコアへ、Lua の関数を設定のスレッドへ渡す。標準入力のコマンド |
+| `meguriwm/src/core.rs` | `Input::Configure`: リロードした設定（隙間、ボーダーの色、アニメーションの時間）を当てる |
+
+## 設定ファイル
+
+- 次の順に探し、最初に見つかったものを読む。
+  1. `--config <ファイル>`
+  2. 環境変数 `MEGURIWM_CONFIG`
+  3. `$XDG_CONFIG_HOME/meguriwm/meguriwm.lua`（`XDG_CONFIG_HOME` が絶対パスのときだけ）
+  4. `~/.config/meguriwm/meguriwm.lua`
+- 1 と 2 で指定したファイルがなければ、起動しない。3 と 4 になければ、組み込みの設定（`default.lua`）を使う。Hyprland と違い、ファイルは書き出さない。組み込みの設定は、今までの固定のキー操作と同じ内容で、そのまま設定ファイルの見本になる（`cp crates/meguriwm/src/config/default.lua ~/.config/meguriwm/meguriwm.lua`）。
+- 起動時に、使う設定を `meguriwm: config: <パス>` か `meguriwm: config: built-in (no <パス>)` と標準エラーに出す。
+- Hyprland の設定ファイル（`~/.config/hypr/hyprland.lua`）は読まない。流用するときは、そのファイルを `--config` で指すか、MeguriWM の設定から `require` する。どちらでも、キー名などは macOS の名前に書き直す必要がある（`config check` が書き直す先を示す）。
+- 起動時の設定に構文エラーがあるか、読めないとき、またはエラーがあってバインドが 1 つもないときは、警告して組み込みの設定で動く。キー操作が全部なくなるのを避けるためである。直したファイルは、自動リロードで読み直す。
+
+## 実行
+
+- Lua 5.5 を使う（mlua 0.12 の `lua55`、`vendored` で処理系を組み込む）。Hyprland と同じ版なので、5.4 との違い（数値の `for` の制御変数が読み取り専用など）も同じに動く。標準ライブラリはすべて使える。サンドボックスはない（Hyprland と同じ）。
+- Lua のステートは、専用のスレッド（`meguri-config`）に 1 つだけある。コアもキーのタップも Lua を待たない。タップは、設定のスレッドが作ったバインドの表（`Tap`）だけを見てキーを飲み込むか決め、コマンドはコアへ直接、Lua の関数は設定のスレッドへ渡す（[照合](#照合)）。
+- 設定ファイルは上から 1 回だけ実行する。途中で Lua のエラーが起きたら、そこで止め、それまでに登録したものは残す（Hyprland と同じ）。構文エラーなら何も登録しない。
+- 実行時間の制限は Hyprland と同じで、設定全体 1500ms、バインドの Lua の関数 100ms、`hl.dispatch` 100ms、イベントとタイマー 50ms である。10000 命令ごとに時刻を見て、超えたら Lua のエラーにする。C 関数の中（`os.execute` など）では止まらない。`debug.sethook` と `debug.gethook` は消す（制限を外せないように。Hyprland と同じ）。
+- `require` は Hyprland と同じく、主設定ファイルのディレクトリを基準にする（`package.path` の先頭）。`/`、`./`、`../`、`~/` で始まる名前は、そのパス（`.lua` を付けたもの、`/init.lua` を付けたもの）を探す。`*` などのワイルドカードを含む名前は、当たったファイルをすべて読み込み、結果のテーブルを返す。読み込んだモジュールのエラーは記録して `{}` を返し、設定の残りは続ける。見つからないときだけ Lua のエラーにする。元の `require` は `__require` に残す。
+- `print` は標準エラーに `lua: …` と出す。
+
+### エラーと通知
+
+Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエラーにしない。記録して、その値かバインドだけを捨てて続ける。記録したものは、読み込んだときに標準エラーへまとめて出す。
+
+- **エラー**（`config: <ファイル>:<行>: <内容>`）: 綴りの誤り、型の違い、範囲外の値、解析できないキー文字列、Lua のエラーなど。Hyprland でもエラーになるものと、macOS にない名前（`left` → `LeftArrow`、`mouse:272` → `mouse:0` など）である。分かるときは、macOS での名前を添える。
+- **効果なし**（`config: no effect in MeguriWM: …`）: Hyprland のキーや関数として正しいが、MeguriWM では何もしないもの。`decoration.rounding` などの設定キーは、既定と違う値を入れたときだけ出す。Hyprland の設定を読んだだけで通知が並ばないようにするためである。
+- **バインドを外した**（`config: not supported by MeguriWM, so their bindings are left out: …`）: MeguriWM にない dispatcher や、キー文字列の書き方（スクロール、修飾キーそのもの、2 つ以上のキーの chord など）を使ったバインド。エラーにはせず、そのバインドだけを登録しない（`hl.bind` は、何もしない Keybind を返す）。
+- **非推奨**（`config: deprecated: …`）: Hyprland が非推奨にした 4 つのキー（そのまま受け付ける）。
+
+通知は種類ごとに 1 行にまとめ、同じものは 1 回だけ出す。読み込んだ後に（バインドやタイマーの中で）初めて出た通知は、そのとき 1 行で出し、2 回目からは出さない。
+
+## hl の API
+
+| 関数 | MeguriWM での扱い |
+|---|---|
+| `hl.config`、`hl.get_config` | 408 キーすべてを型と範囲付きで受け付ける（[設定値](#設定値)） |
+| `hl.curve`、`hl.animation` | 受け付ける。使うのは窓の動きとボーダーの色の 2 つ（[アニメーション](#アニメーション)） |
+| `hl.bind`、`hl.unbind` | 受け付ける（[キーバインド](#キーバインド)）。返す Keybind の `set_enabled`、`is_enabled`、`remove` なども同じ |
+| `hl.define_submap`、`hl.get_current_submap`、`hl.dsp.submap` | 受け付ける（[submap](#submap)） |
+| `hl.dispatch` | 受け付ける。dispatcher か Lua の関数を、その場で実行する |
+| `hl.on` | 受け付ける。発火するのは 5 つのイベントだけ（[イベントとタイマー](#イベントとタイマー)） |
+| `hl.timer` | 受け付ける |
+| `hl.env` | 受け付ける。以後 `exec_cmd` で起動するプロセスの環境変数に足す。`dbus` は効果なし |
+| `hl.exec_cmd`、`hl.dsp.exec_cmd` | `/bin/sh -c` で起動する。標準入出力は閉じ、自分のプロセスグループにする。待たない。ウィンドウのルールの引数は効果なし |
+| `hl.version()` | `"0.57.0"`（対応する Hyprland の版） |
+| `hl.window_rule`、`hl.layer_rule`、`hl.workspace_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
+| `hl.get_*`（ウィンドウ、ワークスペース、モニタなどの問い合わせ）、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
+
+## 設定値
+
+- `hl.config` は Hyprland と同じく、入れ子のテーブル（`{ general = { gaps_in = 5 } }`）でも、ドットのキー（`{ ["general.gaps_in"] = 5 }`）でも受け付ける。部分的に何度呼んでもよく、後の呼び出しが勝つ。値の検証（色の書式、整数の範囲、真偽値の書き方、隙間の 1〜4 個の値など）は Hyprland の規則に合わせた。
+- MeguriWM が使うのは次のキーである。ほかのキーは値を検証して覚え、`hl.get_config` で読めるが、効果はない（既定と違う値なら通知）。
+
+| キー | 使い方 |
+|---|---|
+| `general.gaps_in`、`general.gaps_out` | 内側と外側の隙間。1 つの数か、辺ごとのテーブル（`{ top = 5, right = 10 }`。書かない辺は 0）。`"5"` のような数の文字列も数として読む（Hyprland と同じ）。`"5 10"` はエラー |
+| `general.border_size` | ボーダーの幅。0 でボーダーを描かない |
+| `general.col.active_border`、`general.col.inactive_border` | ボーダーの色。グラデーションは最初の色だけを使う（通知が出る） |
+| `general.layout` | `dwindle` 以外は効果なし（通知が出る） |
+| `animations.enabled` | false でアニメーションなし |
+| `misc.disable_autoreload` | true で自動リロードしない |
+| `meguriwm.super` | MeguriWM だけのキー。`"option"`（既定）か `"command"`。`SUPER` の意味を決める（[キー文字列](#キー文字列)） |
+
+- `meguriwm.super` は `hl.config({ meguriwm = { super = "command" } })` と書く。Hyprland はこのキーを知らないので、同じファイルを Hyprland で読むと、このキーだけがエラーとして記録される（ほかの設定は効く）。両方で使うなら、MeguriWM 用のファイルに書き、共通の部分を `require` する。
+- コマンドラインの `--no-animations` と `--no-borders` は、設定より優先する。
+
+## アニメーション
+
+- `hl.curve` は bezier と spring を受け付ける。`hl.animation` はアニメーションの木（Hyprland の `animationTree`）をそのまま持ち、親の設定を子が受け継ぐ。`leaf` の名前、`speed`（100ms 単位）、`bezier`、`style` を Hyprland と同じく検証する。曲線はリロードで既定に戻る。
+- MeguriWM が使う葉は 2 つである。
+  - `windowsMove`: タイルと浮動のウィンドウの動き（[animation.md](animation.md)）。親の `windows`、`global` の設定も効く。
+  - `border`: ボーダーの色のフェード（[border.md](border.md#色)）。
+- そのほかの葉（`fade`、`workspaces`、`layers` など）に既定と違う設定をすると、効果なしの通知になる。
+- spring の曲線は、まだ使えない。spring を指定した葉は既定の bezier で動かし、通知する。
+
+## キーバインド
+
+`hl.bind(keys, dispatcher, opts)` で登録する。`dispatcher` は `hl.dsp.*` が返すものか、Lua の関数である。
+
+### キー文字列
+
+文法は Hyprland と同じで、修飾キー、キーの順に `+` でつなぐ（`"SUPER + SHIFT + h"`。空白は無視し、大文字小文字を区別しない）。名前は macOS のものにする（[hyprland-lua-config.md §6.1](../research/hyprland-lua-config.md#61-決めたこと)）。
+
+- **修飾キー。**
+  - `SUPER`（`WIN`、`LOGO`、`MOD4`、`META` も同じ）: 既定は Option。`meguriwm.super = "command"` で Command になる。Hyprland の設定の `SUPER` のバインドは、そのまま Option のバインドになり、macOS の Command のショートカットとぶつからない。
+  - `ALT`、`MOD1`、`OPT`、`OPTION`: Option。
+  - `CMD`、`COMMAND`: Command。
+  - `SHIFT`、`CTRL`、`CONTROL`: Hyprland と同じ。
+  - `CAPS`、`MOD2`、`MOD3`、`MOD5`: macOS の修飾キーにないので、エラー。
+  - 左右付きの名前（`SUPER_L`、`SHIFT_R` など）と、修飾キーそのものをトリガーにするバインド（`Command`、`RightOption` などのキー名）: 外す。
+  - 修飾キーは完全に一致する必要がある（`SUPER + h` は Option + Command + h では動かない）。`ignore_mods` を付けると、修飾キーを見ない。
+- **キー。** 仮想キーコードの定数の名前から `kVK_ANSI_` か `kVK_` を除いたもの（`A`、`1`、`Minus`、`Equal`、`Return`、`Space`、`Tab`、`Escape`、`LeftArrow`、`F1`、`Keypad1`、`JIS_Yen` など。110 個）。物理的な位置で照合するので、キーボードの配列に左右されない（JIS 配列の `Equal` は ^ のキー）。英字、数字、`space`、`Return`、`Tab`、`Escape` などは Hyprland の名前のまま当たる。
+  - `code:N` は仮想キーコード（10 進）。
+  - Hyprland だけの名前（xkb の keysym 名）はエラーにし、macOS の名前が分かるものは添える（`left` → `LeftArrow`、`BackSpace` → `Delete`、`XF86AudioMute` → `Mute` など）。
+- **マウス。** `mouse:N` は `CGMouseButton` の番号（0〜31。`mouse:0` が左、`mouse:1` が右）。Hyprland の `mouse:272` などはエラーにし、書き直す先を示す。マウスに付けられるのは `window.drag()` と `window.resize()` だけで、左と右のボタンだけである。
+- **外すもの。** スクロール（`mouse_up` など）、`switch:`、2 つ以上のキーの chord。
+- `catchall` は submap の中だけで使える（Hyprland と同じ）。
+
+### dispatcher
+
+`hl.dsp` の 53 個はすべてあり、呼べる。MeguriWM にあるものは次のとおりで、ほかのものと、下の表にない引数の書き方を使ったバインドは外す（[エラーと通知](#エラーと通知)）。`hl.dispatch` でその場で呼ぶと、`{ ok = false, code = "unavailable", error = … }` を返す。
+
+| dispatcher | MeguriWM での動作 |
+|---|---|
+| `focus({ direction })` | その方向のウィンドウにフォーカスを移す。方向は `left`/`right`/`up`/`down`（`l`/`r`/`u`/`d` も） |
+| `focus({ workspace })` | ワークスペースを表示する。1〜10 の番号か、`"+N"`/`"-N"`（今のワークスペースからの相対。1〜10 で止まる）。11 以上と、ほかの書き方（`e+1`、`name:` など）は外す。`on_current_monitor` は効果なし |
+| `window.move({ workspace, follow })` | フォーカスのあるウィンドウを、そのワークスペースへ移す。`follow = false` なら表示は変えない（旧 `movetoworkspacesilent`） |
+| `window.swap({ direction })` | その方向のウィンドウと入れ替える |
+| `window.float({ action })` | 浮動化を切り替える。`action` は `toggle`（既定）、`enable`/`on`、`disable`/`off` |
+| `window.resize({ x, y, relative = true })` | フォーカスのあるウィンドウをリサイズする。向きは Hyprland と同じで、正の値はタイルの境界を右（下）へ動かす。右や下にあるタイルは正の値で縮む。浮動のウィンドウは中心を保って `x` だけ広く、`y` だけ高くなる（[tiling.md](tiling.md#リサイズ)）。`relative = true` のない絶対の指定は外す |
+| `window.drag()`、`window.resize()`（引数なし） | マウスのボタンに付けたとき、ポインタの下のウィンドウを動かす / サイズを変える（[tiling.md](tiling.md#マウスでの移動)） |
+| `exec_cmd(cmd)` | コマンドを起動する |
+| `submap(name)` | submap に入る（`"reset"` で既定に戻る） |
+| `reload_config()` | 設定を読み直す |
+| `exit()` | meguriwm を終える（隅に置いたウィンドウを戻してから） |
+| `no_op()` | 何もしない |
+
+ウィンドウを選ぶ引数（`window = …`）は使えない。対象はいつもフォーカスのあるウィンドウである（外す）。
+
+### オプション
+
+| オプション | 扱い |
+|---|---|
+| `repeating` | 押しっぱなしの自動リピートでも実行する（Hyprland の `binde`） |
+| `release` | 離したときに実行する |
+| `non_consuming` | キーを飲み込まず、アプリにも渡す |
+| `ignore_mods` | 修飾キーを見ない |
+| `submap_universal` | どの submap でも効く |
+| `mouse` | マウスのバインド。付けなくても、`mouse:N` と `window.drag()`/`window.resize()` の組なら同じに動く |
+| `description`、`desc` | 受け付ける（Keybind から読める） |
+| `long_press`、`click`、`drag` | 外す |
+| `transparent`、`locked`、`dont_inhibit`、`allow_input_capture`、`device`、`auto_consuming` | 効果なし |
+
+両立しないオプションの組（`click` と `drag`、`repeating` と `release` など）は、Hyprland と同じくエラーにする。
+
+### 照合
+
+キーのタップのコールバックの中で、Lua も IPC も WindowServer も呼ばずに決める。キーを飲み込むかは、バインドを実行する前に、表とフラグだけで決める（[hyprland-lua-config.md §6.1](../research/hyprland-lua-config.md#61-決めたこと)）。
+
+- 押したキーに当たるバインド（今の submap か `submap_universal` で、キーと修飾キーが一致するもの）をすべて、登録順に実行する（Hyprland と同じく、同じキーの 2 つのバインドはどちらも動く）。当たるものがなく、既定でない submap にいれば、その submap の `catchall` が当たる。
+- 当たったバインドのうち 1 つでも `non_consuming` でなければ、キーを飲み込む。Lua の関数のバインドも同じで、関数が何を返しても変わらない。Hyprland の `pass_event` と `auto_consuming`（実行の結果で渡すかを決める）には対応しない。
+- 自動リピートと離したキーは、押したときの判定に従う。飲み込んだキーは、リピートも離したことも飲み込む。リピートで実行するのは `repeating` のバインドだけ、離したときに実行するのは `release` のバインドだけである。押している間にリロードしたら、その後のリピートと離したことは飲み込むが、何も実行しない。
+- キーのバインドが働くのは、配置の対象のアプリが前面にあるときだけである（今までと同じ。[tiling.md](tiling.md#キーバインド)）。それ以外のときは、どのキーも飲み込まない。Hyprland と違い、`exec_cmd` などのバインドも、対象外のアプリが前面にあると動かない。押している間に前面が変わっても、押したキーは最後まで同じに扱う。
+- コマンド（フォーカス、入れ替え、リサイズなど）は、タップからコアの受信箱へ直接渡す。Lua の関数、`exec_cmd`、`exit`、`reload_config` は、設定のスレッドへ渡して、そこで実行する。キーを押してからコマンドがコアに届くまでに、Lua は挟まらない。
+- マウスは、今の submap で、そのボタンと修飾キーに `window.drag()` か `window.resize()` のバインドがあるときだけ、押下を飲み込む。前面のアプリによらない（今までと同じ）。
+
+### submap
+
+- `hl.define_submap(name, [reset,] function)` の中で登録したバインドは、その submap に入る。`reset` を付けると、その submap のバインドを実行した後に、その submap へ移る（Hyprland と同じ）。
+- `hl.dsp.submap(name)` で入る。`"reset"` で既定の submap に戻る。バインドのない submap には入れない（エラーを記録する）。
+- submap が変わると、`keybinds.submap` のイベントが発火する。リロードで、新しい設定にない submap にいたら、既定に戻る。
+
+## イベントとタイマー
+
+- `hl.on(event, function)` は、Hyprland の 36 のイベントすべてを受け付ける。MeguriWM で発火するのは、次の 5 つだけである。ほかのイベント（`window.open` など）を購読しても、効果なしの通知が出て、発火しない。
+  - `hyprland.start`: コアが動き始めたとき（最初の 1 回）
+  - `hyprland.shutdown`: `exit()` で終えるとき
+  - `config.reloaded`: 設定を読み込み終えたとき（起動時とリロードのたび）
+  - `config.unload`: リロードか `exit()` で、今の設定を捨てる前
+  - `keybinds.submap`: submap が変わったとき（引数は submap の名前。既定は `""`）
+- `hl.timer(function, { timeout = ms, type = "repeat" | "oneshot" })` は、設定のスレッドで時刻が来たら呼ぶ。返すハンドルの `set_enabled`、`is_enabled`、`set_timeout` が使える。
+- イベントもタイマーも、設定のスレッドで動き、制限は 50ms である。
+
+## リロード
+
+- Hyprland と同じく、全部やり直す。新しい Lua のステートで設定を最初から実行し、値、曲線、バインド、タイマー、購読をすべて作り直す。差分は適用しない。
+- 自動リロード: 主設定ファイルと、`require` で読み込んだファイルを kqueue で監視する（`EVFILT_VNODE`）。変更が 100ms 続けてなければ、1 回だけ読み直す。エディタの保存（書き込み、置き換え）でリロードが何度も走らないようにするためである。置き換えられたファイルは、読み直すときに開き直す。消えたファイルは、そのディレクトリを監視し、作り直されたら読み直す。`misc.disable_autoreload = true` なら監視しない。設定ファイルがなく、組み込みの設定で動いているときは監視しない。壊れた設定の代わりに組み込みの設定で動いているときは、壊れた設定のファイル（`require` したものを含む）を監視する。
+- 手動: `hl.dsp.reload_config()` のバインドか、`hl.dispatch`。
+- 新しい設定に構文エラーがあるか、読めないときは、前の設定をそのまま残す（Hyprland と同じ）。監視するファイルも、残した設定のまま（`misc.disable_autoreload` も残した設定に従う）。エラーがあってバインドが 1 つもないときは、組み込みの設定にする（[設定ファイル](#設定ファイル)）。
+- リロードで当たり直すのは、隙間（タイルをすぐ配置し直す）、ボーダーの色とフェードの時間、ウィンドウの動きの時間と曲線、`SUPER` の意味、バインドである。ボーダーの幅と、アニメーションの有無は、再起動まで変わらない（警告が出る）。アニメーションなしで始めたら、リロードでアニメーションを入れても動かない。
+- 新しい設定が入り終わるまで、コアは前の設定のまま動く（値が既定に戻った瞬間の配置は起きない）。起動の途中（Dock への注入を待つ間など）にリロードした設定は、コアが動き始めたときに当てる。
+- 押しているキーの間にバインドが変わったとき: リロードなら、そのキーのリピートと離したことは飲み込むだけで、何も実行しない。設定の実行中の再登録（`hl.bind`、`remove`、`set_enabled`）なら、押したときに当たったバインドのうち、残っているものだけを実行する。
+
+## 使い方
+
+```sh
+cargo run --release -- run [--config <ファイル>] …   # 設定ファイルを指定して動かす
+cargo run -- config check [--config <ファイル>]      # 設定を確かめる（何も実行しない）
+```
+
+- `config check` は、設定の Lua を実行して、設定値とバインドを集め、エラーと通知を出し、最後に `<ファイル>: <n> errors, <m> bindings` を出す。`hl.exec_cmd`、バインド、タイマー、イベントは実行しない。設定の Lua のコードそのもの（`os.execute`、`io` など）は実行する。エラーがあれば終了コード 1 で終わる。WindowServer にも Dock にも触らないので、権限なしで動く。
+- `run --no-keys` でも設定は読む（隙間、ボーダー、アニメーション、タイマー、イベント）。キーとマウスのタップを作らないので、バインドは働かない。
+- `--commands-stdin` のコマンドは残す。文法は [tiling.md](tiling.md#使い方) にある。`resize` は `resize <x> <y> [wid]` で、向きは `window.resize({ x, y, relative = true })` と同じである。
+
+Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通すと、16 個のエラーになった。どれも macOS の名前への書き直し（矢印、`mouse:272`/`mouse:273`、音量や明るさのキー）である。ウィンドウのルール、モニタ、ジェスチャー、`decoration` の値などは効果なし、`window.close`・`window.pseudo`・`layout`・`workspace.toggle_special`・スクロールのバインドなどは外した、と通知される。残りの 25 個のバインドが動く。
+
+## 実装で選んだこと
+
+[hyprland-lua-config.md §6.2](../research/hyprland-lua-config.md#62-まだ決めていないこと) の項目は、実装で次のようにした。
+
+| 項目 | 選んだこと |
+|---|---|
+| グローバルの名前と場所 | `hl`。場所は MeguriWM のもの（[設定ファイル](#設定ファイル)）。Hyprland の場所は読まない。ファイルがなければ組み込みの設定（今までのキー操作）を使い、書き出さない |
+| Lua の版 | 5.5（mlua 0.12.2、`lua55`、`vendored`） |
+| MeguriWM にない設定 | 408 キーすべてを型と範囲付きで登録して検証する。誤りはエラー、使わないキーは既定と違う値のときだけ効果なしの通知。関数も同じく、何もしないハンドルか `nil` を返す |
+| 修飾キー | `SUPER` を Command にする設定は `meguriwm.super`。`ALT`/`MOD1` は Option。`CMD`/`COMMAND`、`OPT`/`OPTION` も受け付ける。`CAPS`/`MOD2`/`MOD3`/`MOD5` はエラー。左右付きの名前と、修飾キーそのもののトリガーは外す |
+| モニタの名前、バンドル ID のないウィンドウ | まだない（ルールとモニタの設定がないため、決めていない） |
+| Lua のスレッド | 専用のスレッド。`hl.get_*` とカスタムレイアウトは、まだない |
+| リロード | ステートを作り直す。kqueue で監視し、100ms まとめる |
+| ワークスペース | 1〜10 の番号と `"+N"`/`"-N"`。ほかの書き方（`e+1`、`name:`、`special` など）は外す |
+| 外からの操作 | `--commands-stdin` を残す。`hyprctl dispatch`/`eval` に当たるものは、まだない |
+| Hyprland の不具合 | 再現しない。設定が頼る意味（後の `hl.config` が勝つ、部分適用、エラーの後も続ける）は合わせた |
+
+## 確かめ方
+
+- 単体テスト（`cargo test -p meguriwm config`）: 値の解析（色、整数、真偽値、隙間、グラデーション）、全 408 キーの表、組み込みの設定にエラーも通知もないこと、入れ子とドットのキー、エラーの位置（`ファイル:行`）、実行時のエラーの前に登録したものが残ること、構文エラーで何も登録しないこと、実行時間の制限、バインドの誤りと外すもの、submap、Lua の関数のバインドと `hl.dispatch`、実行中の再登録、タイマーとイベント、`require`、Lua 5.5 であること、キーの照合（修飾キー、リピート、離したとき、`non_consuming`、`catchall`、リロードを挟んだキー）、ファイルの監視によるリロード、壊れた設定で前の設定が残ること。
+- `config check` で、組み込みの設定（0 errors、33 bindings）と、Hyprland の `example/hyprland.lua`（上記）。
+- E2E（`tools/fixture/tile_e2e.py`）は、組み込みの設定を `--config` で指して動かす（自分の設定ファイルで隙間やボーダーが変わらないように）。リサイズの手順は Hyprland の向きに書き直した。この変更の後には、まだ実行していない（Dock への注入に sudo が要る）。
+
+## 既知の課題
+
+- **キーのバインドは、配置の対象のアプリが前面にあるときだけ働く。** `exec_cmd` のような、ウィンドウに関係ないバインドも同じである。Hyprland ではいつも働く。
+- **Hyprland の機能の多くがない。** ウィンドウのルール、モニタ、入力デバイス、ジェスチャー、`hl.get_*` の問い合わせ、カスタムレイアウト、グループ、全画面、閉じる操作など。バインドは外し、設定は効果なしと通知する。
+- **spring の曲線は使えない。** 既定の bezier で動かす。
+- **ボーダーの幅と、アニメーションの有無は、リロードで変わらない。**
+- **設定ファイルを新しく作っても、読み込まない。** 組み込みの設定で動いている間は何も監視しないので、再起動が要る。
+- **キーのタップは、設定のスレッドとロックを共有する。** タップのコールバックは、どのキーでも `Tap` の Mutex を取る。設定のスレッドがそれを持つのは、表を差し替えるとき、submap を変えるとき、`hl.get_current_submap()` で読むときだけで、短い。当たったキーでは、小さな `Vec` を確保する。
+- **`code:N` は macOS の仮想キーコードで、Hyprland の番号（xkb のキーコード）とは違う。** Hyprland の設定の `code:10`〜`code:19`（数字の列）などは、エラーにならずに別のキー（`code:12` は Q）に当たる。名前でも、Hyprland の `Delete`（前方削除）は、macOS の `Delete`（後退）に当たる（前方削除は `ForwardDelete`）。
+- **設定の読み込み中に `hl.dispatch(hl.dsp.submap(...))` で submap に入れない。** 読み込み中のバインドではなく、前の設定のバインドで submap の有無を確かめるためである（Hyprland は入れる）。バインドから入るのは問題ない。
+- **実機での確認がまだ。** 実際のイベントタップでの submap、`release`、`non_consuming`、`SUPER` を Command にしたときの動作は、単体テストだけで確かめた。

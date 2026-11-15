@@ -47,7 +47,7 @@
 6. **Dock 注入は 2 段階に分け、壊れやすい方（T2b）は使わない**（§3）。
    - **T2a（SLS 代理）**: Dock の中で SLS 関数を呼ぶだけ。
    - **T2b（Dock 内部関数のパッチ）**: Space の作成・削除・即時切替など。yabai は macOS のマイナー更新ごと（26.2 / 26.4 / 26.6 …）にパターン修正を出している。
-7. **設定は Lua を推奨する。** Hyprland は 2026-11-09 に hyprlang を廃止して Lua 専用になった（`6170b35b3`）。dispatcher は `hl.dsp.*`、ルールは `hl.window_rule{}`、カスタムレイアウトは `hl.layout.register`。MeguriWM も Lua（`mlua`）にすると、Hyprland の設計を最も素直に移植できる。
+7. **設定は Lua を推奨する。** Hyprland は 2026-07-22 に hyprlang の設定を削除して Lua 専用になった（`a9902ea65`。2026-11-09 の `6170b35b3` は残っていた参照の削除）。仕様は [hyprland-lua-config.md](hyprland-lua-config.md) にまとめた。dispatcher は `hl.dsp.*`、ルールは `hl.window_rule{}`、カスタムレイアウトは `hl.layout.register`。MeguriWM も Lua（`mlua`）にすると、Hyprland の設計を最も素直に移植できる。
 
 ---
 

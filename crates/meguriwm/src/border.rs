@@ -206,6 +206,14 @@ impl Borders {
         })
     }
 
+    /// Colours the borders, and fades between colours, as these say from now on:
+    /// each border fades to its new colour at the next update.
+    pub fn set_colors(&mut self, active: Color, inactive: Color, fade: meguri_core::Animation) {
+        self.style.active = active;
+        self.style.inactive = inactive;
+        self.style.fade = fade;
+    }
+
     /// Changes colours at once from now on (no frame clock).
     pub fn stop_fading(&mut self) {
         self.style.fade.duration = Duration::ZERO;

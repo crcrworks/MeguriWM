@@ -1,6 +1,7 @@
 mod border;
 mod bridge;
 mod clock;
+mod config;
 mod core;
 mod cover;
 mod debug;
@@ -105,6 +106,9 @@ fn run() -> Result<()> {
                             ))
                         })?);
                     }
+                    "--config" => {
+                        options.config = Some(value(flags.next(), flag)?.into());
+                    }
                     "--no-keys" => options.keys = false,
                     "--commands-stdin" => options.commands_stdin = true,
                     "--no-animations" => options.no_animations = true,
@@ -123,6 +127,21 @@ fn run() -> Result<()> {
                 ));
             }
             run::run(options)?;
+        }
+        ["config", "check", flags @ ..] => {
+            let explicit = match flags {
+                [] => None,
+                ["--config", path] => Some((*path).into()),
+                _ => {
+                    return Err(meguri_dock::Error::Precondition(
+                        "config check takes only --config <file>; use --help".into(),
+                    ));
+                }
+            };
+            let ok = config::check(explicit).map_err(meguri_dock::Error::Precondition)?;
+            if !ok {
+                std::process::exit(1);
+            }
         }
         ["dock", "status"] => info(DockBridge::status()?),
         ["dock", "stop"] => {
@@ -144,22 +163,14 @@ fn value<'a>(v: Option<&&'a str>, flag: &str) -> Result<&'a str> {
 }
 
 fn help() {
-    let mut bindings: Vec<String> = input::BINDINGS
-        .iter()
-        .map(|(keys, _, _, command)| format!("    {keys:<16} {}", debug::command_label(*command)))
-        .collect();
-    bindings.push("    alt-1 .. alt-0   workspace-1 .. workspace-10".to_owned());
-    bindings
-        .push("    alt-shift-1 .. alt-shift-0  movetoworkspace-1 .. movetoworkspace-10".to_owned());
-    bindings.push("    alt-leftdrag     move the window under the pointer".to_owned());
-    bindings.push("    alt-rightdrag    resize the window under the pointer".to_owned());
     println!(
         "MeguriWM
 
   meguriwm doctor
-  meguriwm run [--manage <bundle-id>]... [--exclude <bundle-id>]... [--area x,y,w,h]
-               [--pointer x,y] [--no-keys] [--commands-stdin] [--no-animations]
-               [--no-borders] [--redact]
+  meguriwm run [--config <file>] [--manage <bundle-id>]... [--exclude <bundle-id>]...
+               [--area x,y,w,h] [--pointer x,y] [--no-keys] [--commands-stdin]
+               [--no-animations] [--no-borders] [--redact]
+  meguriwm config check [--config <file>]
   meguriwm debug windows [--redact]
   meguriwm debug watch [--redact]
   meguriwm dock prepare
@@ -174,22 +185,35 @@ No security settings or scripting additions are installed.
 `run` tiles the windows of every regular app but the ones named with --exclude, or, with
 --manage, of the apps named that way only. It needs the Dock bridge of this build, and
 injects it (asking sudo for the helper) when Dock has none or another build's. --area
-lays out in that rectangle instead of the display's visible frame. Windows animate into
-place (Hyprland's default, 800 ms) unless --no-animations is given, and have Hyprland's
-default borders (1 pt, white around the focused window, grey around the others) unless
---no-borders is.
+lays out in that rectangle instead of the display's visible frame.
+The config is Lua, written as Hyprland's is (hl.config, hl.bind, hl.dsp, ...; SUPER is
+Option unless meguriwm.super = \"command\"). It is read from --config, else
+$MEGURIWM_CONFIG, else $XDG_CONFIG_HOME/meguriwm/meguriwm.lua or
+~/.config/meguriwm/meguriwm.lua, and loaded again when it changes. Without a file, the
+built-in config gives Hyprland's defaults (gaps 5 and 20, a 1 pt border, 800 ms
+animations) and these bindings, which act while an app in scope is frontmost:
+    alt-h/j/k/l              focus left/down/up/right
+    alt-shift-h/j/k/l        swap left/down/up/right
+    alt-shift-space          toggle-float
+    alt-equal, alt-minus     resize +150+150, -150-150 (the split right and down)
+    alt-1 .. alt-0           workspace-1 .. workspace-10
+    alt-shift-1 .. alt-0     movetoworkspace-1 .. movetoworkspace-10
+    alt-leftdrag             move the window under the pointer
+    alt-rightdrag            resize the window under the pointer
+`config check` runs the config to see what it sets and binds, but starts no command
+and runs no binding, timer or event (its own Lua code, os.execute included, does
+run), and prints its errors and what in it has no effect in MeguriWM.
+--no-animations places windows at once and --no-borders draws no borders, whatever the
+config says; --no-keys turns the key and mouse bindings off.
 A new window splits the focused tile, or the tile nearest the pointer, and takes the half
 of it on the pointer's side (Hyprland's dwindle); --pointer uses that point instead of the
 pointer, for tests.
 Every Space has 10 workspaces; the windows of the hidden ones are parked in a corner
 of their display, one point left on it, and put back when `run` stops.
---commands-stdin reads `focus|swap <left|right|up|down> [window]`, `float [window]`,
-`workspace <1-10> [window]`, `movetoworkspace <1-10> [window]`, `resize <points> [window]`
-and `drag <left|right> <press|move|release> <x> <y>` lines. Key and mouse bindings (off
-with --no-keys; key bindings act while an app in scope is frontmost, the mouse ones over
-any window):
-{}",
-        bindings.join("\n")
+--commands-stdin reads `focus|swap <left|right|up|down> [window]`,
+`float [toggle|on|off] [window]`, `workspace <1-10|+N|-N> [window]`,
+`movetoworkspace|movetoworkspacesilent <1-10|+N|-N> [window]`, `resize <x> <y> [window]`
+and `drag <left|right> <press|move|release> <x> <y>` lines."
     );
 }
 

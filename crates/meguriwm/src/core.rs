@@ -10,6 +10,7 @@ use crate::{
     border::{self, Borders},
     bridge,
     clock::{Clock, Screen},
+    config,
     cover::{self, Covers},
     observe::{
         app::AppHandle,
@@ -97,6 +98,8 @@ enum Input {
     Quit {
         code: i32,
     },
+    /// The config was loaded again: lay out, border and animate as it says.
+    Configure(Box<config::Settings>),
 }
 
 /// A drag with the mouse: the window under the press follows the pointer until the
@@ -201,6 +204,15 @@ impl Inbox {
             at: Instant::now(),
             source: Source::Platform,
             input: Input::FocusFailed { id, reason },
+        });
+    }
+
+    /// New settings from the config. Ignored unless tiling is on.
+    pub fn configure(&self, settings: config::Settings) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::Configure(Box::new(settings)),
         });
     }
 
@@ -343,6 +355,8 @@ pub struct Tiler {
     /// How the windows in scope are bordered; `None` for no borders. The borders
     /// themselves are made on the core thread (their windows stay there).
     border: Option<Style>,
+    /// The config changed the layout's settings: lay out again.
+    reconfigured: bool,
 }
 
 impl Tiler {
@@ -369,6 +383,7 @@ impl Tiler {
             stopping: None,
             screen,
             border,
+            reconfigured: false,
         }
     }
 
@@ -850,6 +865,7 @@ impl Core {
                 Input::Quit { code } => {
                     quit.get_or_insert(code);
                 }
+                Input::Configure(settings) => self.configure(*settings),
             }
         }
         self.inputs = inputs;
@@ -925,6 +941,31 @@ impl Core {
         }
     }
 
+    /// Takes the settings of a config loaded again. The border width, and whether
+    /// windows animate at all, stay as they started (they need a restart): gaps,
+    /// border colours and fades, and the animation's timing change at once.
+    fn configure(&mut self, settings: config::Settings) {
+        let Some(tiler) = &mut self.tiler else {
+            return;
+        };
+        tiler.tiling.set_gaps(settings.gaps);
+        tiler.reconfigured = true;
+        if let Some(animation) = settings.animation {
+            tiler.placer.set_animation(animation);
+        }
+        if let (Some(borders), Some(style)) = (&mut self.borders, settings.border) {
+            let fade = if self.clock.is_some() {
+                style.fade
+            } else {
+                meguri_core::Animation {
+                    duration: Duration::ZERO,
+                    ..style.fade
+                }
+            };
+            borders.set_colors(style.active, style.inactive, fade);
+        }
+    }
+
     /// Works out where the parked windows go when stopping. Nothing is placed from
     /// now on.
     fn quit(&mut self, code: i32, actions: &mut Vec<Action>) {
@@ -977,14 +1018,15 @@ impl Core {
         }
         let begin = Instant::now();
         let due = tiler.placer.due(begin);
-        let mut relayout = changes.iter().any(|c| {
-            !matches!(
-                c,
-                Change::WindowTitle(_)
-                    | Change::AppObservationFailed(_)
-                    | Change::WindowSkipped { .. }
-            )
-        });
+        let mut relayout = std::mem::take(&mut tiler.reconfigured)
+            || changes.iter().any(|c| {
+                !matches!(
+                    c,
+                    Change::WindowTitle(_)
+                        | Change::AppObservationFailed(_)
+                        | Change::WindowSkipped { .. }
+                )
+            });
         // Pointer moves alone wait for the drag's pace: a mouse reports up to 1000
         // times a second, and the layout follows at most once a display frame.
         let moves = commands.is_empty() && drags.iter().all(|d| matches!(d, Drag::Move(_)));
@@ -1010,7 +1052,7 @@ impl Core {
                 stale = false;
             }
             // Floating or tiling a window ends its drag first, as in Hyprland.
-            if command == Command::ToggleFloat
+            if matches!(command, Command::Float(_))
                 && let Some(ended) = tiler.end_drag(&self.world, actions)
             {
                 released = Some(ended);

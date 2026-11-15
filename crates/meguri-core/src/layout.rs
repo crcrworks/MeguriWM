@@ -17,22 +17,51 @@ pub enum Direction {
     Down,
 }
 
+/// Points on each side of a rectangle, as Hyprland's `CssGap` holds a gap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sides {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+impl Sides {
+    /// The same on every side.
+    pub const fn all(points: f64) -> Self {
+        Self {
+            top: points,
+            right: points,
+            bottom: points,
+            left: points,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gaps {
     /// Kept by every window on each side that faces another window, so neighbours
-    /// are twice this apart (Hyprland's `gaps_in`).
-    pub inner: f64,
+    /// are the sum of the two sides apart (Hyprland's `gaps_in`): its left side
+    /// keeps `left`, and so on.
+    pub inner: Sides,
     /// Between the windows and the edges of the area (Hyprland's `gaps_out`).
-    pub outer: f64,
+    pub outer: Sides,
+}
+
+impl Gaps {
+    /// `inner` and `outer` the same on every side.
+    pub const fn even(inner: f64, outer: f64) -> Self {
+        Self {
+            inner: Sides::all(inner),
+            outer: Sides::all(outer),
+        }
+    }
 }
 
 impl Default for Gaps {
     /// Hyprland's defaults.
     fn default() -> Self {
-        Self {
-            inner: 5.0,
-            outer: 20.0,
-        }
+        Self::even(5.0, 20.0)
     }
 }
 
@@ -124,34 +153,31 @@ impl Node {
         }
     }
 
-    /// Moves the divider of the closest split of each orientation above `id`, so
-    /// that `id` gains `delta` points along it. `r` is this node's box, and `done`
-    /// the orientations already handled below. Returns whether `id` is in this node.
-    fn resize(&mut self, r: Rect, id: WindowId, delta: f64, done: &mut Resized) -> bool {
+    /// Moves the divider of the closest split of each orientation above `id`: one
+    /// side by side `dx` points right, one on top of the other `dy` points down.
+    /// `r` is this node's box, and `done` the orientations already handled below.
+    /// Returns whether `id` is in this node.
+    fn resize(&mut self, r: Rect, id: WindowId, dx: f64, dy: f64, done: &mut Resized) -> bool {
         let Node::Split { ratio, children } = self else {
             return *self == Node::Leaf(id);
         };
         let (a, b) = halves(r, *ratio);
-        let first = if children[0].resize(a, id, delta, done) {
-            true
-        } else if children[1].resize(b, id, delta, done) {
-            false
-        } else {
+        if !children[0].resize(a, id, dx, dy, done) && !children[1].resize(b, id, dx, dy, done) {
             return false;
-        };
-        let (handled, length) = if across(r) {
-            (&mut done.across, r.size.width)
+        }
+        let (handled, length, delta) = if across(r) {
+            (&mut done.across, r.size.width, dx)
         } else {
-            (&mut done.down, r.size.height)
+            (&mut done.down, r.size.height, dy)
         };
         if *handled {
             return true;
         }
         *handled = true;
         if length > 0.0 {
-            // The first part grows with the ratio, the second as it shrinks.
-            let step = if first { delta } else { -delta } / length;
-            let new = (*ratio + step).clamp(MIN_RATIO, MAX_RATIO);
+            // Whichever part the window is in, the divider moves right (down) with a
+            // positive delta: the first part grows with the ratio.
+            let new = (*ratio + delta / length).clamp(MIN_RATIO, MAX_RATIO);
             if new != *ratio {
                 *ratio = new;
                 done.changed = true;
@@ -228,14 +254,19 @@ impl Step {
 
     /// Where the side it makes of the window below lies: the gap before or after
     /// the divider.
-    fn edge(&self, inner: f64) -> f64 {
+    fn edge(&self, inner: Sides) -> f64 {
         let (start, length) = self.span();
         (start + length * self.ratio).round() + self.gap(inner)
     }
 
-    /// From the divider to the side of the window below.
-    fn gap(&self, inner: f64) -> f64 {
-        if self.second { inner } else { -inner }
+    /// From the divider to the side of the window below: that side's inner gap.
+    fn gap(&self, inner: Sides) -> f64 {
+        match (self.across(), self.second) {
+            (true, true) => inner.left,
+            (true, false) => -inner.right,
+            (false, true) => inner.top,
+            (false, false) => -inner.bottom,
+        }
     }
 }
 
@@ -284,21 +315,21 @@ fn halves(r: Rect, ratio: f64) -> (Rect, Rect) {
 }
 
 /// The share of a window whose box is `b`, in the area `work` (the layout area
-/// less the outer gap): the box with its sides rounded, less `inner` on every side
-/// that is not on the border of `work`. Sides within 2 points of the border count as
-/// on it (Hyprland's `STICKS`).
-fn share(b: Rect, work: Rect, inner: f64) -> Rect {
-    let gap = |side: f64, border: f64| {
+/// less the outer gap): the box with its sides rounded, less the inner gap of that
+/// side on every side that is not on the border of `work`. Sides within 2 points of
+/// the border count as on it (Hyprland's `STICKS`).
+fn share(b: Rect, work: Rect, inner: Sides) -> Rect {
+    let gap = |side: f64, border: f64, gap: f64| {
         if (side - border).abs() < 2.0 {
             0.0
         } else {
-            inner
+            gap
         }
     };
-    let x0 = b.origin.x.round() + gap(b.origin.x, work.origin.x);
-    let y0 = b.origin.y.round() + gap(b.origin.y, work.origin.y);
-    let x1 = b.max_x().round() - gap(b.max_x(), work.max_x());
-    let y1 = b.max_y().round() - gap(b.max_y(), work.max_y());
+    let x0 = b.origin.x.round() + gap(b.origin.x, work.origin.x, inner.left);
+    let y0 = b.origin.y.round() + gap(b.origin.y, work.origin.y, inner.top);
+    let x1 = b.max_x().round() - gap(b.max_x(), work.max_x(), inner.right);
+    let y1 = b.max_y().round() - gap(b.max_y(), work.max_y(), inner.bottom);
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
@@ -420,19 +451,21 @@ impl Dwindle {
         }
     }
 
-    /// Grows `id` by `delta` points on each axis (shrinks it when negative), as
-    /// Hyprland's `resizeactive` does in dwindle: the closest split of each
-    /// orientation above it moves its divider, and the windows on the other side
-    /// give or take the room. An axis without such a split (the window spans the
-    /// area) stays. A split keeps 5% to 95% for its first part. `area` and `gaps`
-    /// are those of [`Dwindle::layout`], which decides how each split is oriented.
-    /// Returns whether a split moved.
-    pub fn resize(&mut self, id: WindowId, area: Rect, gaps: Gaps, delta: f64) -> bool {
+    /// Moves the dividers next to `id` as Hyprland's `resizeactive` does in dwindle:
+    /// the closest split side by side above it moves its divider `dx` points right
+    /// (left when negative), and the closest split on top of each other `dy` points
+    /// down, whichever part `id` is in. So `id` grows when it is on the left (top)
+    /// of the split and shrinks when it is on the right (bottom); the windows on
+    /// the other side give or take the room. An axis without such a split (the
+    /// window spans the area) stays. A split keeps 5% to 95% for its first part.
+    /// `area` and `gaps` are those of [`Dwindle::layout`], which decides how each
+    /// split is oriented. Returns whether a split moved.
+    pub fn resize(&mut self, id: WindowId, area: Rect, gaps: Gaps, dx: f64, dy: f64) -> bool {
         let Some(root) = &mut self.root else {
             return false;
         };
         let mut done = Resized::default();
-        root.resize(inset(area, gaps), id, delta, &mut done);
+        root.resize(inset(area, gaps), id, dx, dy, &mut done);
         done.changed
     }
 
@@ -495,11 +528,12 @@ impl Dwindle {
 
 /// `area` less the outer gap.
 fn inset(area: Rect, gaps: Gaps) -> Rect {
+    let o = gaps.outer;
     Rect::new(
-        area.origin.x + gaps.outer,
-        area.origin.y + gaps.outer,
-        (area.size.width - 2.0 * gaps.outer).max(0.0),
-        (area.size.height - 2.0 * gaps.outer).max(0.0),
+        area.origin.x + o.left,
+        area.origin.y + o.top,
+        (area.size.width - o.left - o.right).max(0.0),
+        (area.size.height - o.top - o.bottom).max(0.0),
     )
 }
 
@@ -568,10 +602,7 @@ mod tests {
     use super::*;
 
     const AREA: Rect = Rect::new(0.0, 0.0, 1000.0, 600.0);
-    const GAPS: Gaps = Gaps {
-        inner: 5.0,
-        outer: 5.0,
-    };
+    const GAPS: Gaps = Gaps::even(5.0, 5.0);
 
     fn w(id: u32) -> WindowId {
         WindowId(id)
@@ -713,12 +744,13 @@ mod tests {
     }
 
     #[test]
-    fn resizing_moves_the_divider_so_the_window_gains_or_loses_room() {
+    fn resizing_moves_the_divider_right_or_down_whichever_side_the_window_is_on() {
         let mut d = Dwindle::default();
         d.insert(w(1), None, None, AREA, GAPS);
         d.insert(w(2), Some(w(1)), None, AREA, GAPS);
-        // The divider halves 990 points, then moves 50 to the right.
-        assert!(d.resize(w(1), AREA, GAPS, 50.0));
+        // The divider halves 990 points, then moves 50 to the right: the window on
+        // the left grows.
+        assert!(d.resize(w(1), AREA, GAPS, 50.0, 50.0));
         assert_eq!(
             frames(&d),
             [
@@ -726,11 +758,11 @@ mod tests {
                 (2, Rect::new(555.0, 5.0, 440.0, 590.0)),
             ]
         );
-        // The second window grows towards the first.
-        assert!(d.resize(w(2), AREA, GAPS, 50.0));
-        assert_eq!(frames(&d)[0].1, Rect::new(5.0, 5.0, 490.0, 590.0));
-        assert!(d.resize(w(2), AREA, GAPS, -50.0));
-        assert_eq!(frames(&d)[1].1, Rect::new(555.0, 5.0, 440.0, 590.0));
+        // So does the second window's: it shrinks, as in Hyprland.
+        assert!(d.resize(w(2), AREA, GAPS, 50.0, 50.0));
+        assert_eq!(frames(&d)[1].1, Rect::new(605.0, 5.0, 390.0, 590.0));
+        assert!(d.resize(w(2), AREA, GAPS, -100.0, -100.0));
+        assert_eq!(frames(&d)[1].1, Rect::new(505.0, 5.0, 490.0, 590.0));
     }
 
     #[test]
@@ -739,8 +771,19 @@ mod tests {
         for (id, near) in [(1, None), (2, Some(1)), (3, Some(2))] {
             d.insert(w(id), near.map(w), None, AREA, GAPS);
         }
-        // 1 | 2 over 3: 2 gets taller (2 over 3) and wider (1 | the rest).
-        assert!(d.resize(w(2), AREA, GAPS, 30.0));
+        // 1 | 2 over 3: both dividers next to 2 move, right and down. 2 is on the
+        // right of the first and on top in the second.
+        assert!(d.resize(w(2), AREA, GAPS, 30.0, 30.0));
+        assert_eq!(
+            frames(&d),
+            [
+                (1, Rect::new(5.0, 5.0, 520.0, 590.0)),
+                (2, Rect::new(535.0, 5.0, 460.0, 320.0)),
+                (3, Rect::new(535.0, 335.0, 460.0, 260.0)),
+            ]
+        );
+        // 1 spans the height: only its width changes.
+        assert!(d.resize(w(1), AREA, GAPS, -60.0, -60.0));
         assert_eq!(
             frames(&d),
             [
@@ -749,35 +792,69 @@ mod tests {
                 (3, Rect::new(475.0, 335.0, 520.0, 260.0)),
             ]
         );
-        // 1 spans the height: only its width changes.
-        assert!(d.resize(w(1), AREA, GAPS, -60.0));
-        assert_eq!(
-            frames(&d),
-            [
-                (1, Rect::new(5.0, 5.0, 400.0, 590.0)),
-                (2, Rect::new(415.0, 5.0, 580.0, 320.0)),
-                (3, Rect::new(415.0, 335.0, 580.0, 260.0)),
-            ]
-        );
+        // Each axis moves by its own delta.
+        assert!(d.resize(w(3), AREA, GAPS, 0.0, -40.0));
+        assert_eq!(frames(&d)[1].1, Rect::new(475.0, 5.0, 520.0, 280.0));
+        assert_eq!(frames(&d)[0].1, Rect::new(5.0, 5.0, 460.0, 590.0));
+        assert!(!d.resize(w(1), AREA, GAPS, 0.0, 40.0), "no split on top");
     }
 
     #[test]
     fn resizing_stops_at_the_bounds_of_the_split_and_needs_a_neighbour() {
         let mut d = Dwindle::default();
-        assert!(!d.resize(w(1), AREA, GAPS, 50.0));
+        assert!(!d.resize(w(1), AREA, GAPS, 50.0, 50.0));
         d.insert(w(1), None, None, AREA, GAPS);
         assert!(
-            !d.resize(w(1), AREA, GAPS, 50.0),
+            !d.resize(w(1), AREA, GAPS, 50.0, 50.0),
             "alone, it spans the area"
         );
         d.insert(w(2), Some(w(1)), None, AREA, GAPS);
-        assert!(!d.resize(w(9), AREA, GAPS, 50.0), "not in the tree");
-        assert!(d.resize(w(1), AREA, GAPS, 5000.0));
+        assert!(!d.resize(w(9), AREA, GAPS, 50.0, 50.0), "not in the tree");
+        assert!(d.resize(w(1), AREA, GAPS, 5000.0, 5000.0));
         // 95% of 990, less the gap.
         assert_eq!(frames(&d)[0].1, Rect::new(5.0, 5.0, 936.0, 590.0));
-        assert!(!d.resize(w(1), AREA, GAPS, 50.0));
-        assert!(d.resize(w(1), AREA, GAPS, -5000.0));
+        assert!(!d.resize(w(1), AREA, GAPS, 50.0, 50.0));
+        assert!(d.resize(w(1), AREA, GAPS, -5000.0, -5000.0));
         assert_eq!(frames(&d)[0].1, Rect::new(5.0, 5.0, 45.0, 590.0));
+    }
+
+    #[test]
+    fn gaps_can_differ_per_side() {
+        let gaps = Gaps {
+            inner: Sides {
+                top: 1.0,
+                right: 2.0,
+                bottom: 3.0,
+                left: 4.0,
+            },
+            outer: Sides {
+                top: 10.0,
+                right: 20.0,
+                bottom: 30.0,
+                left: 40.0,
+            },
+        };
+        let mut d = Dwindle::default();
+        for (id, near) in [(1, None), (2, Some(1)), (3, Some(2))] {
+            d.insert(w(id), near.map(w), None, AREA, gaps);
+        }
+        let mut out = Vec::new();
+        d.layout(AREA, gaps, &mut out);
+        // Inside the outer gap: 40 to 980 across, 10 to 570 down. The divider falls
+        // at 510 across and 290 down; each side facing another window keeps the
+        // inner gap of that side.
+        assert_eq!(
+            out.iter().map(|(_, r)| *r).collect::<Vec<_>>(),
+            [
+                Rect::new(40.0, 10.0, 468.0, 560.0),
+                Rect::new(514.0, 10.0, 466.0, 277.0),
+                Rect::new(514.0, 291.0, 466.0, 279.0),
+            ]
+        );
+        assert_eq!(d.edge(w(1), AREA, gaps, Direction::Right), Some(508.0));
+        assert_eq!(d.edge(w(2), AREA, gaps, Direction::Left), Some(514.0));
+        assert_eq!(d.edge(w(2), AREA, gaps, Direction::Down), Some(287.0));
+        assert_eq!(d.edge(w(3), AREA, gaps, Direction::Up), Some(291.0));
     }
 
     #[test]

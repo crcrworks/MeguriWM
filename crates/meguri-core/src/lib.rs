@@ -20,9 +20,10 @@ pub use event::{
     WindowId, WindowTags,
 };
 pub use geometry::{Point, Rect, Size};
-pub use layout::{Direction, Dwindle, Gaps};
+pub use layout::{Direction, Dwindle, Gaps, Sides};
 pub use tiling::{
-    Command, Effect, Grab, PointerSource, Scope, Settings, Target, Tiling, Workspace,
+    Command, Effect, Grab, PointerSource, Scope, Settings, Target, Tiling, Toggle, Workspace,
+    WorkspaceRef,
 };
 pub use world::{
     App, Change, FloatReason, IgnoreReason, Manage, Observation, Reads, Window, World,

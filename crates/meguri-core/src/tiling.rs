@@ -73,17 +73,45 @@ pub struct Settings {
 pub enum Command {
     Focus(Direction),
     Swap(Direction),
-    ToggleFloat,
-    /// Shows this workspace (from 1) on the Space of the subject: with an area, the
-    /// Space of its display.
-    Workspace(u8),
-    /// Moves the subject to this workspace of its Space and shows it there, as
-    /// Hyprland's `movetoworkspace` does.
-    MoveToWorkspace(u8),
-    /// Grows the subject by this many points on each axis it can (shrinks it when
-    /// negative), as Hyprland's `resizeactive`: a tile moves the dividers next to
-    /// it ([`Dwindle::resize`]), a floating window grows about its centre.
-    Resize(i32),
+    /// Floats the subject, or tiles it, as Hyprland's `float({ action })`.
+    Float(Toggle),
+    /// Shows this workspace on the Space of the subject: with an area, the Space of
+    /// its display.
+    Workspace(WorkspaceRef),
+    /// Moves the subject to this workspace of its Space. With `follow`, shows it
+    /// there, as Hyprland's `movetoworkspace` does; without, the workspace shown
+    /// stays and the focus moves on within it (`movetoworkspacesilent`).
+    MoveToWorkspace {
+        to: WorkspaceRef,
+        follow: bool,
+    },
+    /// Moves the dividers next to a tile by these many points, as Hyprland's
+    /// `resizeactive`: `x` right (left when negative) and `y` down, so the subject
+    /// grows on the left or top of a split and shrinks on the right or bottom
+    /// ([`Dwindle::resize`]). A floating window grows by them about its centre
+    /// (shrinks when negative).
+    Resize {
+        x: i32,
+        y: i32,
+    },
+}
+
+/// What to do with an on-off state, as Hyprland's dispatchers take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toggle {
+    Toggle,
+    On,
+    Off,
+}
+
+/// A workspace of the subject's Space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceRef {
+    /// The workspace with this number, from 1 to [`workspace::COUNT`].
+    Number(u8),
+    /// This many after the one shown (before, when negative), as Hyprland's `+N` and
+    /// `-N`: no further than the first and the last.
+    Relative(i8),
 }
 
 /// What the platform layer has to do after [`Tiling::command`].
@@ -95,9 +123,10 @@ pub enum Effect {
     Focus(WindowId),
     /// The trees changed; call [`Tiling::update`] and apply the new targets.
     Relayout,
-    /// Another workspace is shown: relayout as for [`Effect::Relayout`], and focus
-    /// this window, if any. One is given only when the focused window was in the
-    /// workspace that is now hidden.
+    /// Another workspace is shown, or the focused window left the one shown:
+    /// relayout as for [`Effect::Relayout`], and focus this window, if any. One is
+    /// given only when the focused window was in the workspace that is now hidden,
+    /// or is the one that left.
     Switched(Option<WindowId>),
 }
 
@@ -466,6 +495,11 @@ impl Tiling {
         out
     }
 
+    /// Changes the gaps; the next update lays out with them.
+    pub fn set_gaps(&mut self, gaps: Gaps) {
+        self.settings.gaps = gaps;
+    }
+
     /// Brings the trees in line with the world and returns the targets: the frame of
     /// every tiled window of a shown workspace, of every floating one coming back
     /// with its workspace, and the parked frame of every window of the other
@@ -756,8 +790,8 @@ impl Tiling {
         command: Command,
         subject: Option<WindowId>,
     ) -> Effect {
-        if let Command::Workspace(number) = command {
-            return self.switch(world, number, subject);
+        if let Command::Workspace(to) = command {
+            return self.switch(world, to, subject);
         }
         let Some(subject) = subject.or_else(|| world.focused_window()) else {
             return Effect::None;
@@ -794,10 +828,14 @@ impl Tiling {
                     Effect::None
                 }
             }
-            Command::ToggleFloat => {
+            Command::Float(toggle) => {
                 let tileable = matches!(world.manage(subject), Some(Manage::Tile));
                 let floating = matches!(world.manage(subject), Some(Manage::Float(_)));
-                if self.is_tiled(subject) {
+                let tiled = self.is_tiled(subject);
+                if (toggle == Toggle::On && !tiled) || (toggle == Toggle::Off && tiled) {
+                    return Effect::None;
+                }
+                if tiled {
                     if tileable {
                         self.floated.insert(subject);
                     } else {
@@ -829,18 +867,18 @@ impl Tiling {
                 }
                 Effect::Relayout
             }
-            Command::MoveToWorkspace(number) => self.move_to(world, subject, number),
-            Command::Resize(delta) => self.resize(world, subject, f64::from(delta)),
+            Command::MoveToWorkspace { to, follow } => self.move_to(world, subject, to, follow),
+            Command::Resize { x, y } => self.resize(world, subject, f64::from(x), f64::from(y)),
             Command::Workspace(_) => unreachable!("handled above"),
         }
     }
 
-    /// Grows `subject` by `delta` points on each axis it can. A tile moves the
-    /// dividers next to it in its tree, laid out where it is shown. A floating
-    /// window that can be resized (a tile floated by the user) gets a new target
-    /// about its centre; others, and those still on their way back from their
-    /// corner, stay.
-    fn resize(&mut self, world: &World, subject: WindowId, delta: f64) -> Effect {
+    /// Resizes `subject` by `dx` and `dy` points. A tile moves the dividers next to
+    /// it in its tree, laid out where it is shown, right and down. A floating window
+    /// that can be resized (a tile floated by the user) gets a new target about its
+    /// centre, wider by `dx` and taller by `dy`; others, and those still on their
+    /// way back from their corner, stay.
+    fn resize(&mut self, world: &World, subject: WindowId, dx: f64, dy: f64) -> Effect {
         if let Some(&ws) = self.placed.get(&subject) {
             let Some(area) = self.area_of(world, ws.space) else {
                 return Effect::None;
@@ -848,7 +886,7 @@ impl Tiling {
             let tree = self.trees.get_mut(&ws).expect("placed windows have a tree");
             return if tree
                 .dwindle
-                .resize(subject, area, self.settings.gaps, delta)
+                .resize(subject, area, self.settings.gaps, dx, dy)
             {
                 Effect::Relayout
             } else {
@@ -863,7 +901,7 @@ impl Tiling {
         };
         // Repeated presses add up, even before the window has caught up.
         let from = self.resized.get(&subject).map_or(w.frame, |r| r.frame);
-        let frame = grown(from, delta, display.visible);
+        let frame = grown(from, dx, dy, display.visible);
         if frame == from {
             return Effect::None;
         }
@@ -1202,15 +1240,26 @@ impl Tiling {
         done
     }
 
-    /// Shows workspace `number` of the Space the command acts on.
-    fn switch(&mut self, world: &World, number: u8, subject: Option<WindowId>) -> Effect {
-        if !(1..=workspace::COUNT).contains(&number) {
-            return Effect::None;
-        }
+    /// Shows workspace `to` of the Space the command acts on.
+    fn switch(&mut self, world: &World, to: WorkspaceRef, subject: Option<WindowId>) -> Effect {
         let Some(space) = self.command_space(world, subject) else {
             return Effect::None;
         };
+        let Some(number) = self.resolve(space, to) else {
+            return Effect::None;
+        };
         self.switch_to(world, Workspace { space, number })
+    }
+
+    /// The number of the workspace `to` names on `space`, if there is one.
+    fn resolve(&self, space: SpaceId, to: WorkspaceRef) -> Option<u8> {
+        match to {
+            WorkspaceRef::Number(n) => (1..=workspace::COUNT).contains(&n).then_some(n),
+            WorkspaceRef::Relative(by) => Some(
+                (i16::from(self.shown(space)) + i16::from(by)).clamp(1, i16::from(workspace::COUNT))
+                    as u8,
+            ),
+        }
     }
 
     /// The Space a workspace command acts on: with an area, the one of its display;
@@ -1286,14 +1335,25 @@ impl Tiling {
             })
     }
 
-    /// Moves `subject` to workspace `number` of its Space, then shows it. A tile
-    /// splits the window of that tree closest to the pointer: the active window is
-    /// the subject itself, as in Hyprland's `movetoworkspace`.
-    fn move_to(&mut self, world: &World, subject: WindowId, number: u8) -> Effect {
+    /// Moves `subject` to workspace `to` of its Space, then shows it if `follow`. A
+    /// tile splits the window of that tree closest to the pointer: the active window
+    /// is the subject itself, as in Hyprland's `movetoworkspace`. Without `follow`,
+    /// a focused subject leaves the focus to the window its workspace focused last,
+    /// else to its first tile or one of its floating windows.
+    fn move_to(
+        &mut self,
+        world: &World,
+        subject: WindowId,
+        to: WorkspaceRef,
+        follow: bool,
+    ) -> Effect {
         let Some(from) = self.workspace_of(subject) else {
             return Effect::None;
         };
-        if !(1..=workspace::COUNT).contains(&number) || from.number == number {
+        let Some(number) = self.resolve(from.space, to) else {
+            return Effect::None;
+        };
+        if from.number == number {
             return Effect::None;
         }
         let to = Workspace {
@@ -1309,6 +1369,13 @@ impl Tiling {
             self.floating.insert(subject, to);
         }
         self.recent.insert(to, subject);
+        if !follow {
+            let focused = world.focused_window() == Some(subject);
+            return match focused.then(|| self.preferred(world, from)).flatten() {
+                Some(next) => Effect::Switched(Some(next)),
+                None => Effect::Relayout,
+            };
+        }
         match self.switch_to(world, to) {
             Effect::None => Effect::Relayout,
             effect => effect,
@@ -1386,22 +1453,22 @@ fn display_of(displays: &[Display], frame: Rect) -> Option<&Display> {
         })
 }
 
-/// `frame` grown by `delta` points on each axis about its centre (shrunk when
+/// `frame` grown by `dx` points across and `dy` down about its centre (shrunk when
 /// negative), as Hyprland resizes floating windows. It grows no larger than
 /// `visible` (the visible frame of its display) and shrinks no smaller than
 /// [`MIN_FLOATING`], and a side that was inside `visible` stays inside. Whole points.
-fn grown(frame: Rect, delta: f64, visible: Rect) -> Rect {
+fn grown(frame: Rect, dx: f64, dy: f64, visible: Rect) -> Rect {
     let (x, width) = grown_along(
         frame.origin.x,
         frame.size.width,
-        delta,
+        dx,
         visible.origin.x,
         visible.max_x(),
     );
     let (y, height) = grown_along(
         frame.origin.y,
         frame.size.height,
-        delta,
+        dy,
         visible.origin.y,
         visible.max_y(),
     );
@@ -1464,10 +1531,7 @@ mod tests {
 
     const STANDARD: u64 = WindowTags::DOCUMENT | WindowTags::TILE_CAPABLE;
     const VISIBLE: Rect = Rect::new(0.0, 30.0, 1000.0, 600.0);
-    const GAPS: Gaps = Gaps {
-        inner: 5.0,
-        outer: 0.0,
-    };
+    const GAPS: Gaps = Gaps::even(5.0, 0.0);
 
     #[test]
     fn the_whole_scope_takes_regular_apps_but_the_excluded_ones_and_its_own() {
@@ -1796,10 +1860,24 @@ mod tests {
         // the window by the pointer there, on the pointer's side.
         focus(&mut world, 1);
         t.update(&world);
-        t.command(&world, Command::MoveToWorkspace(2), Some(WindowId(1)));
+        t.command(
+            &world,
+            Command::MoveToWorkspace {
+                to: WorkspaceRef::Number(2),
+                follow: true,
+            },
+            Some(WindowId(1)),
+        );
         focus(&mut world, 2);
         t.update(&world);
-        t.command(&world, Command::MoveToWorkspace(2), Some(WindowId(2)));
+        t.command(
+            &world,
+            Command::MoveToWorkspace {
+                to: WorkspaceRef::Number(2),
+                follow: true,
+            },
+            Some(WindowId(2)),
+        );
         assert_eq!(
             sorted(frames(&mut t, &world))[..2],
             [
@@ -1846,14 +1924,17 @@ mod tests {
         open(&mut world, 2, 20, STANDARD);
         t.update(&world);
         for command in [
-            Command::ToggleFloat,
+            Command::Float(Toggle::Toggle),
             Command::Swap(Direction::Left),
             Command::Focus(Direction::Left),
         ] {
             assert_eq!(t.command(&world, command, Some(WindowId(2))), Effect::None);
         }
         // No focused window: nothing to act on.
-        assert_eq!(t.command(&world, Command::ToggleFloat, None), Effect::None);
+        assert_eq!(
+            t.command(&world, Command::Float(Toggle::Toggle), None),
+            Effect::None
+        );
     }
 
     #[test]
@@ -1865,26 +1946,26 @@ mod tests {
         let both = frames(&mut t, &world);
         settle(&mut t, &mut world);
         assert_eq!(
-            t.command(&world, Command::ToggleFloat, Some(WindowId(2))),
+            t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2))),
             Effect::Relayout
         );
         // It floats at its frame, which is its tile.
         assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
         assert_eq!(
-            t.command(&world, Command::ToggleFloat, Some(WindowId(2))),
+            t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2))),
             Effect::Relayout
         );
         assert_eq!(frames(&mut t, &world), both);
         // A fixed-size window floats until the user tiles it.
         open(&mut world, 3, 10, WindowTags::DOCUMENT);
         assert_eq!(
-            t.command(&world, Command::ToggleFloat, Some(WindowId(3))),
+            t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(3))),
             Effect::Relayout
         );
         assert_eq!(frames(&mut t, &world).len(), 3);
         settle(&mut t, &mut world);
         assert_eq!(
-            t.command(&world, Command::ToggleFloat, Some(WindowId(3))),
+            t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(3))),
             Effect::Relayout
         );
         assert_eq!(frames(&mut t, &world), both);
@@ -1929,14 +2010,14 @@ mod tests {
         let mut t = tiling();
         open(&mut world, 1, 10, STANDARD);
         assert_eq!(
-            t.command(&world, Command::Resize(50), Some(WindowId(1))),
+            t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(1))),
             Effect::None,
             "alone, it fills the area"
         );
         open(&mut world, 2, 10, STANDARD);
         t.update(&world);
         assert_eq!(
-            t.command(&world, Command::Resize(50), Some(WindowId(1))),
+            t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(1))),
             Effect::Relayout
         );
         assert_eq!(
@@ -1946,19 +2027,29 @@ mod tests {
                 (2, Rect::new(555.0, 30.0, 445.0, 600.0)),
             ]
         );
-        // Shrinking the other window grows this one further.
+        // A positive resize of the window on the right moves the same divider right,
+        // as in Hyprland: that one shrinks, and this one grows further.
         assert_eq!(
-            t.command(&world, Command::Resize(-50), Some(WindowId(2))),
+            t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(2))),
             Effect::Relayout
         );
         assert_eq!(
-            frames(&mut t, &world)[0].1,
-            Rect::new(0.0, 30.0, 595.0, 600.0)
+            frames(&mut t, &world),
+            [
+                (1, Rect::new(0.0, 30.0, 595.0, 600.0)),
+                (2, Rect::new(605.0, 30.0, 395.0, 600.0)),
+            ]
+        );
+        // Only the axis given moves.
+        assert_eq!(
+            t.command(&world, Command::Resize { x: 0, y: 50 }, Some(WindowId(2))),
+            Effect::None,
+            "no split on top of the other"
         );
         // Out of scope: nothing.
         open(&mut world, 3, 20, STANDARD);
         assert_eq!(
-            t.command(&world, Command::Resize(50), Some(WindowId(3))),
+            t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(3))),
             Effect::None
         );
     }
@@ -1972,13 +2063,13 @@ mod tests {
         float_at(&mut t, &mut world, 1, at);
         assert_eq!(frames(&mut t, &world), []);
         assert_eq!(
-            t.command(&world, Command::Resize(50), Some(WindowId(1))),
+            t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(1))),
             Effect::Relayout
         );
         let grown = Rect::new(575.0, 75.0, 350.0, 250.0);
         assert_eq!(frames(&mut t, &world), [(1, grown)]);
         // A second press before the window got there adds to the first.
-        t.command(&world, Command::Resize(50), Some(WindowId(1)));
+        t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(1)));
         let twice = Rect::new(550.0, 50.0, 400.0, 300.0);
         assert_eq!(frames(&mut t, &world), [(1, twice)]);
         // Moved there, then resized: the target stays while it is there.
@@ -1996,7 +2087,11 @@ mod tests {
         let dragged = Rect::new(550.0, 50.0, 420.0, 300.0);
         open_with(&mut world, 1, STANDARD, dragged);
         assert_eq!(frames(&mut t, &world), []);
-        t.command(&world, Command::Resize(-50), Some(WindowId(1)));
+        t.command(
+            &world,
+            Command::Resize { x: -50, y: -50 },
+            Some(WindowId(1)),
+        );
         assert_eq!(
             frames(&mut t, &world),
             [(1, Rect::new(575.0, 75.0, 370.0, 250.0))]
@@ -2022,28 +2117,28 @@ mod tests {
         open_with(&mut world, 2, STANDARD, at);
         float_at(&mut t, &mut world, 2, at);
         assert_eq!(
-            t.command(&world, Command::Resize(50), Some(WindowId(1))),
+            t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(1))),
             Effect::None
         );
         assert_eq!(
-            t.command(&world, Command::Resize(50), Some(WindowId(2))),
+            t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(2))),
             Effect::Relayout
         );
         // Hiding its workspace drops the resize: it comes back where it was.
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         assert_eq!(sorted(frames(&mut t, &world)), [(1, PARKED), (2, PARKED)]);
         assert_eq!(
-            t.command(&world, Command::Resize(50), Some(WindowId(2))),
+            t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(2))),
             Effect::None
         );
         open_with(&mut world, 2, STANDARD, PARKED);
         t.update(&world);
-        t.command(&world, Command::Workspace(1), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
         open_with(&mut world, 1, WindowTags::DOCUMENT, PARKED);
         assert_eq!(sorted(frames(&mut t, &world)), [(1, at), (2, at)]);
         // On its way back from its corner: not yet.
         assert_eq!(
-            t.command(&world, Command::Resize(50), Some(WindowId(2))),
+            t.command(&world, Command::Resize { x: 50, y: 50 }, Some(WindowId(2))),
             Effect::None
         );
         open_with(&mut world, 2, STANDARD, at);
@@ -2054,26 +2149,26 @@ mod tests {
     fn floating_windows_grow_within_the_visible_frame_and_shrink_to_a_minimum() {
         // At the top-left corner: grows right and down.
         assert_eq!(
-            grown(Rect::new(0.0, 30.0, 300.0, 200.0), 50.0, VISIBLE),
+            grown(Rect::new(0.0, 30.0, 300.0, 200.0), 50.0, 50.0, VISIBLE),
             Rect::new(0.0, 30.0, 350.0, 250.0)
         );
         // No wider than the visible frame; a side already outside may stay so.
         assert_eq!(
-            grown(Rect::new(100.0, 100.0, 990.0, 200.0), 50.0, VISIBLE),
+            grown(Rect::new(100.0, 100.0, 990.0, 200.0), 50.0, 50.0, VISIBLE),
             Rect::new(95.0, 75.0, 1000.0, 250.0)
         );
         assert_eq!(
-            grown(Rect::new(0.0, 30.0, 1000.0, 600.0), 50.0, VISIBLE),
+            grown(Rect::new(0.0, 30.0, 1000.0, 600.0), 50.0, 50.0, VISIBLE),
             Rect::new(0.0, 30.0, 1000.0, 600.0)
         );
         assert_eq!(
-            grown(Rect::new(100.0, 100.0, 30.0, 300.0), -50.0, VISIBLE),
+            grown(Rect::new(100.0, 100.0, 30.0, 300.0), -50.0, -50.0, VISIBLE),
             Rect::new(105.0, 125.0, 20.0, 250.0)
         );
         // Already smaller than the minimum: kept, fractions and all.
         let small = Rect::new(100.5, 100.0, 10.0, 300.0);
         assert_eq!(
-            grown(small, -50.0, VISIBLE),
+            grown(small, -50.0, -50.0, VISIBLE),
             Rect::new(100.5, 125.0, 10.0, 250.0)
         );
     }
@@ -2181,7 +2276,7 @@ mod tests {
             [(1, Rect::new(880.0, 280.0, 20.0, 20.0))]
         );
         // Tiled again mid-drag: the drag ends.
-        t.command(&world, Command::ToggleFloat, Some(WindowId(1)));
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(1)));
         t.update(&world);
         assert_eq!(t.drag_to(&world, at(600.0, 100.0)), Effect::None);
         assert_eq!(t.dragging(), None);
@@ -2214,7 +2309,7 @@ mod tests {
         );
         assert!(t.begin_drag(&world, Grab::Resize, WindowId(3), at(150.0, 150.0)));
         // A switch parks it: the drag ends.
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         t.update(&world);
         assert_eq!(t.drag_to(&world, at(300.0, 150.0)), Effect::None);
         assert_eq!(t.dragging(), None);
@@ -2229,7 +2324,7 @@ mod tests {
     /// at `at`, as the user moving it there.
     fn float_at(t: &mut Tiling, world: &mut World, id: u32, at: Rect) {
         settle(t, world);
-        t.command(world, Command::ToggleFloat, Some(WindowId(id)));
+        t.command(world, Command::Float(Toggle::Toggle), Some(WindowId(id)));
         t.update(world);
         open_with(world, id, STANDARD, at);
         t.update(world);
@@ -2318,7 +2413,7 @@ mod tests {
         assert_eq!(t.end_drag(&world), Some((WindowId(2), Grab::Move)));
         t.update(&world);
         assert_eq!(
-            t.command(&world, Command::ToggleFloat, Some(WindowId(2))),
+            t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2))),
             Effect::Relayout
         );
         assert_eq!(world.window(WindowId(2)).unwrap().frame, RIGHT);
@@ -2340,16 +2435,16 @@ mod tests {
         let mut t = tiling();
         tiles(&mut t, &mut world, &[1, 2]);
         settle(&mut t, &mut world);
-        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
         assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
-        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
         settle(&mut t, &mut world);
         let small = Rect::new(505.0, 30.0, 300.0, 200.0);
         open_with(&mut world, 2, STANDARD, small);
         t.update(&world);
-        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
         assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
-        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
         settle(&mut t, &mut world);
         open_with(
             &mut world,
@@ -2358,7 +2453,7 @@ mod tests {
             Rect::new(100.0, 100.0, 300.0, 200.0),
         );
         t.update(&world);
-        t.command(&world, Command::ToggleFloat, Some(WindowId(2)));
+        t.command(&world, Command::Float(Toggle::Toggle), Some(WindowId(2)));
         assert_eq!(
             sorted(frames(&mut t, &world)),
             [(1, VISIBLE), (2, Rect::new(602.5, 230.0, 300.0, 200.0))]
@@ -2411,7 +2506,7 @@ mod tests {
         assert!(t.begin_drag(&world, Grab::Move, WindowId(2), at(700.0, 300.0)));
         t.drag_to(&world, at(500.0, 330.0));
         assert_eq!(
-            t.command(&world, Command::Workspace(2), None),
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
             Effect::Switched(None)
         );
         let parked = Rect::new(999.0, 629.0, 495.0, 600.0);
@@ -2495,7 +2590,7 @@ mod tests {
         }
         assert!(t.begin_drag(&world, Grab::Move, WindowId(3), at(150.0, 150.0)));
         // Parked before it was picked up: the move ends, and it cannot start again.
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         t.update(&world);
         assert_eq!(t.drag_to(&world, at(300.0, 150.0)), Effect::None);
         assert_eq!(t.dragging(), None);
@@ -2527,7 +2622,7 @@ mod tests {
         open(&mut world, 2, 10, STANDARD);
         let first = sorted(frames(&mut t, &world));
         assert_eq!(
-            t.command(&world, Command::Workspace(2), None),
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
             Effect::Switched(None)
         );
         assert_eq!(
@@ -2553,7 +2648,7 @@ mod tests {
             [(1, lifted), (2, PARKED), (3, VISIBLE)]
         );
         assert_eq!(
-            t.command(&world, Command::Workspace(1), None),
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None),
             Effect::Switched(None)
         );
         let mut back = first.clone();
@@ -2561,7 +2656,10 @@ mod tests {
         assert_eq!(sorted(frames(&mut t, &world)), back);
         // Already shown, or out of range: nothing.
         for n in [1, 0, workspace::COUNT + 1] {
-            assert_eq!(t.command(&world, Command::Workspace(n), None), Effect::None);
+            assert_eq!(
+                t.command(&world, Command::Workspace(WorkspaceRef::Number(n)), None),
+                Effect::None
+            );
         }
     }
 
@@ -2571,7 +2669,7 @@ mod tests {
         let mut t = tiling();
         open(&mut world, 1, 10, STANDARD);
         t.update(&world);
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         t.update(&world);
         open(&mut world, 2, 10, STANDARD);
         open(&mut world, 3, 10, STANDARD);
@@ -2581,14 +2679,14 @@ mod tests {
         t.update(&world);
         // Focus on 2 in workspace 2; 1 is alone in workspace 1.
         assert_eq!(
-            t.command(&world, Command::Workspace(1), None),
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None),
             Effect::Switched(Some(WindowId(1)))
         );
         t.update(&world);
         // Focus is still on 2 (not on screen): back on 2, it stays there; workspace 2
         // focuses the window focused there last.
         assert_eq!(
-            t.command(&world, Command::Workspace(2), None),
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
             Effect::Switched(None)
         );
         // Focus moving to 1 shows workspace 1 again; the switch to 2 then hides 1,
@@ -2597,14 +2695,14 @@ mod tests {
         t.update(&world);
         assert_eq!(t.shown(SPACE), 1);
         assert_eq!(
-            t.command(&world, Command::Workspace(2), None),
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None),
             Effect::Switched(Some(WindowId(2)))
         );
         focus(&mut world, 2);
         t.update(&world);
         // An empty workspace leaves focus where it is.
         assert_eq!(
-            t.command(&world, Command::Workspace(5), None),
+            t.command(&world, Command::Workspace(WorkspaceRef::Number(5)), None),
             Effect::Switched(None)
         );
     }
@@ -2617,7 +2715,7 @@ mod tests {
         focus(&mut world, 1);
         t.update(&world);
         // Switched away with 1 focused: focus stays on 1, which shows nothing back.
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         assert_eq!(frames(&mut t, &world), [(1, PARKED)]);
         assert_eq!(t.shown(SPACE), 2);
         // Focus leaves and comes back to 1, as when the user switches to its app.
@@ -2643,7 +2741,14 @@ mod tests {
         t.update(&world);
         // 1 is focused and stays behind: focus goes along with 2.
         assert_eq!(
-            t.command(&world, Command::MoveToWorkspace(3), Some(WindowId(2))),
+            t.command(
+                &world,
+                Command::MoveToWorkspace {
+                    to: WorkspaceRef::Number(3),
+                    follow: true,
+                },
+                Some(WindowId(2))
+            ),
             Effect::Switched(Some(WindowId(2)))
         );
         assert_eq!(t.shown(SPACE), 3);
@@ -2652,7 +2757,14 @@ mod tests {
         focus(&mut world, 2);
         t.update(&world);
         assert_eq!(
-            t.command(&world, Command::MoveToWorkspace(1), None),
+            t.command(
+                &world,
+                Command::MoveToWorkspace {
+                    to: WorkspaceRef::Number(1),
+                    follow: true,
+                },
+                None
+            ),
             Effect::Switched(None)
         );
         let both = sorted(frames(&mut t, &world));
@@ -2661,10 +2773,85 @@ mod tests {
         // Into its own workspace, or out of range: nothing.
         for n in [1, workspace::COUNT + 1] {
             assert_eq!(
-                t.command(&world, Command::MoveToWorkspace(n), None),
+                t.command(
+                    &world,
+                    Command::MoveToWorkspace {
+                        to: WorkspaceRef::Number(n),
+                        follow: true,
+                    },
+                    None,
+                ),
                 Effect::None
             );
         }
+    }
+
+    #[test]
+    fn relative_workspaces_count_from_the_one_shown_and_stop_at_the_ends() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        t.update(&world);
+        let go = |t: &mut Tiling, by| {
+            t.command(&world, Command::Workspace(WorkspaceRef::Relative(by)), None)
+        };
+        assert_eq!(go(&mut t, -1), Effect::None, "already the first");
+        assert_eq!(go(&mut t, 3), Effect::Switched(None));
+        assert_eq!(t.shown(SPACE), 4);
+        go(&mut t, -2);
+        assert_eq!(t.shown(SPACE), 2);
+        go(&mut t, 100);
+        assert_eq!(t.shown(SPACE), workspace::COUNT);
+        assert_eq!(go(&mut t, 1), Effect::None, "already the last");
+    }
+
+    #[test]
+    fn a_window_moved_without_following_leaves_the_focus_behind() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        focus(&mut world, 1);
+        t.update(&world);
+        focus(&mut world, 2);
+        t.update(&world);
+        let silently = |to| Command::MoveToWorkspace { to, follow: false };
+        // The focused window goes; the workspace shown stays, and focuses 1.
+        assert_eq!(
+            t.command(&world, silently(WorkspaceRef::Relative(1)), None),
+            Effect::Switched(Some(WindowId(1)))
+        );
+        assert_eq!(t.shown(SPACE), 1);
+        assert_eq!(t.take_switches(), []);
+        assert_eq!(sorted(frames(&mut t, &world)), [(1, VISIBLE), (2, PARKED)]);
+        assert_eq!(t.workspace_of(WindowId(2)).map(|ws| ws.number), Some(2));
+        // Another window than the focused one leaves the focus alone.
+        open(&mut world, 3, 10, STANDARD);
+        t.update(&world);
+        assert_eq!(
+            t.command(&world, silently(WorkspaceRef::Number(5)), Some(WindowId(3))),
+            Effect::Relayout
+        );
+        assert_eq!(t.shown(SPACE), 1);
+    }
+
+    #[test]
+    fn floating_can_be_set_as_well_as_toggled() {
+        let mut world = world();
+        let mut t = tiling();
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        settle(&mut t, &mut world);
+        let float =
+            |t: &mut Tiling, toggle| t.command(&world, Command::Float(toggle), Some(WindowId(2)));
+        assert_eq!(float(&mut t, Toggle::Off), Effect::None, "already tiled");
+        assert_eq!(float(&mut t, Toggle::On), Effect::Relayout);
+        t.update(&world);
+        assert!(!t.is_tiled(WindowId(2)));
+        assert_eq!(float(&mut t, Toggle::On), Effect::None, "already floating");
+        assert_eq!(float(&mut t, Toggle::Off), Effect::Relayout);
+        t.update(&world);
+        assert!(t.is_tiled(WindowId(2)));
     }
 
     #[test]
@@ -2673,15 +2860,18 @@ mod tests {
         let mut t = tiling();
         open(&mut world, 1, 10, STANDARD);
         t.update(&world);
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         t.update(&world);
         open(&mut world, 2, 10, STANDARD);
         t.update(&world);
         for command in [
-            Command::ToggleFloat,
+            Command::Float(Toggle::Toggle),
             Command::Swap(Direction::Right),
             Command::Focus(Direction::Right),
-            Command::MoveToWorkspace(2),
+            Command::MoveToWorkspace {
+                to: WorkspaceRef::Number(2),
+                follow: true,
+            },
         ] {
             assert_eq!(t.command(&world, command, Some(WindowId(1))), Effect::None);
         }
@@ -2705,7 +2895,7 @@ mod tests {
         let float = Rect::new(600.0, 100.0, 300.0, 200.0);
         open_with(&mut world, 1, WindowTags::DOCUMENT, float);
         assert_eq!(frames(&mut t, &world), []);
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         assert_eq!(frames(&mut t, &world), [(1, PARKED)]);
         open_with(&mut world, 1, WindowTags::DOCUMENT, PARKED);
         assert_eq!(frames(&mut t, &world), [(1, PARKED)]);
@@ -2717,7 +2907,7 @@ mod tests {
                 frame: float
             }]
         );
-        t.command(&world, Command::Workspace(1), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
         // Back where it was while it is still parked; then it is left alone.
         assert_eq!(frames(&mut t, &world), [(1, float)]);
         open_with(&mut world, 1, WindowTags::DOCUMENT, float);
@@ -2732,7 +2922,7 @@ mod tests {
         open(&mut world, 1, 10, STANDARD);
         open(&mut world, 2, 10, STANDARD);
         let first = sorted(frames(&mut t, &world));
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         t.update(&world);
         open(&mut world, 3, 10, STANDARD);
         t.update(&world);
@@ -2757,7 +2947,7 @@ mod tests {
         open(&mut world, 1, 10, STANDARD);
         open_with(&mut world, 2, WindowTags::DOCUMENT, float);
         t.update(&world);
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         assert_eq!(sorted(frames(&mut t, &world)), [(1, PARKED), (2, PARKED)]);
         // In their corner, then minimized (as when their app is hidden, or they are
         // on another Space): they leave workspace 1.
@@ -2800,7 +2990,7 @@ mod tests {
             ),
             [(1, VISIBLE), (2, float)]
         );
-        t.command(&world, Command::Workspace(1), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
         assert_eq!(
             sorted(frames(&mut t, &world)),
             [(1, VISIBLE), (2, float), (4, PARKED)]
@@ -2814,10 +3004,10 @@ mod tests {
         let float = Rect::new(600.0, 100.0, 300.0, 200.0);
         open_with(&mut world, 1, WindowTags::DOCUMENT, float);
         t.update(&world);
-        t.command(&world, Command::Workspace(2), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         assert_eq!(frames(&mut t, &world), [(1, PARKED)]);
         // Shown again before the move to its corner is seen: nothing to do yet.
-        t.command(&world, Command::Workspace(1), None);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(1)), None);
         assert_eq!(frames(&mut t, &world), []);
         // The move lands after all: it goes back.
         open_with(&mut world, 1, WindowTags::DOCUMENT, PARKED);

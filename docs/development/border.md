@@ -6,7 +6,7 @@
 
 ## 見た目
 
-Hyprland の組み込みの既定値を使う。
+既定は Hyprland の組み込みの既定値で、幅・色・フェードは Lua の設定で変えられる（[config.md](config.md#設定値)）。
 
 | 項目 | 値 | 出典 |
 |---|---|---|
@@ -194,4 +194,4 @@ tools/fixture/tile_e2e.py [--no-borders] [--no-animations] [--focus] [--log PATH
 - **ウィンドウが開いた直後、コアの問い合わせが遅くなる。** 上の「コスト」を参照。
 - **画素は読み戻せない。** 輪の色や形は、描いた値と WindowServer の frame・重ね順で確かめ、画面の画素は見ていない。
 - **フェードは、途中で目標が変わると Hyprland と違う。** 上の「見た目」を参照。
-- **色・幅は固定。** 設定ファイルがない。グラデーションや、グループ・ロックの色もない。
+- **グラデーションや、グループ・ロックの色はない。** 色と幅は Lua の設定の `general.col.active_border`・`general.col.inactive_border`・`general.border_size` で決め、フェードの時間は `border` のアニメーションで決める（[config.md](config.md#設定値)）。グラデーションは最初の色だけを使う。幅はリロードでは変わらず、再起動が要る。

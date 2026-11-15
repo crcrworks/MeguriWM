@@ -66,7 +66,9 @@ WindowServer がウィンドウを右下隅へ動かすと、アプリ（AppKit�
 - `movetoworkspace` は、ウィンドウを同じ Space の別のワークスペースへ移し、そのワークスペースを表示する（Hyprland の `movetoworkspace` と同じ。rift のキーは表示を変えない）。
 - タイルは、移した先の木で最後に入れたか、フォーカスしたウィンドウの隣に入る。移したウィンドウは、そのワークスペースで最後にフォーカスしたウィンドウになる。
 - フォーカスの規則は切り替えと同じである。フォーカスのあるウィンドウを移すと、フォーカスはそのまま付いていく。フォーカスのあるウィンドウが残るときは、移したウィンドウにフォーカスを移す。
+- `movetoworkspacesilent`（設定では `hl.dsp.window.move({ workspace, follow = false })`）は、表示を変えずに移す（Hyprland の `movetoworkspacesilent` と同じ）。フォーカスのあるウィンドウを移したときは、今のワークスペースで最後にフォーカスしたウィンドウ、なければ木の最初のタイル、なければ浮動のウィンドウの 1 つにフォーカスを移す。
 - 今のワークスペースへ移すコマンドは何もしない（`-> none`）。
+- 行き先は 1〜10 の番号か、今表示しているワークスペースからの相対（`+N`、`-N`）で指定する。相対の指定は 1〜10 で止まり、回り込まない（Hyprland の `+1` も数字の ID の相対で、回り込まない）。
 
 ### 停止
 
@@ -89,6 +91,8 @@ cargo run -- run [--manage <bundle-id>] [--commands-stdin] …
 
 ### キーバインド
 
+組み込みの設定のもの（[config.md](config.md)）。設定では `hl.dsp.focus({ workspace = n })` と `hl.dsp.window.move({ workspace = n })` で書く。
+
 | キー | 操作 |
 |---|---|
 | Option + 1〜9、0 | ワークスペース 1〜9、10 を表示する |
@@ -100,12 +104,12 @@ cargo run -- run [--manage <bundle-id>] [--commands-stdin] …
 
 `--commands-stdin` で、次のコマンドも読む。
 
-- `workspace <1-10> [wid]`: wid のウィンドウ（省くとフォーカスのあるウィンドウ）の Space で、そのワークスペースを表示する。`--area` を付けたときは、矩形のディスプレイの Space で表示する。ウィンドウがなければ、最初のディスプレイの Space で表示する。
-- `movetoworkspace <1-10> [wid]`: wid のウィンドウ（省くとフォーカスのあるウィンドウ）を移す。
+- `workspace <1-10|+N|-N> [wid]`: wid のウィンドウ（省くとフォーカスのあるウィンドウ）の Space で、そのワークスペースを表示する。`--area` を付けたときは、矩形のディスプレイの Space で表示する。ウィンドウがなければ、最初のディスプレイの Space で表示する。
+- `movetoworkspace <1-10|+N|-N> [wid]`: wid のウィンドウ（省くとフォーカスのあるウィンドウ）を移す。`movetoworkspacesilent` は、表示を変えずに移す。
 
 出力には、次の行が加わる。
 
-- `command workspace-<n> <wid|focused> -> none|switched|switched, focus <wid>`（`movetoworkspace-<n>` も同じ）
+- `command workspace-<n> <wid|focused> -> none|switched|switched, focus <wid>`（`movetoworkspace-<n>`、`movetoworkspacesilent-<n>` も同じ。相対の指定では `<n>` が `+1` などになる）
 - `workspace <n> space=<id>`: その Space がワークスペース n を表示した（コマンドでも、フォーカスの移動でも出る）
 - `stop unpark=<n>`: 停止するとき、n 枚のウィンドウを戻す
 
@@ -158,4 +162,4 @@ tools/fixture/tile_e2e.py [--no-animations] [--no-borders] [--focus] [--log PATH
 - **ミッションコントロールと App Exposé には、置いておいたウィンドウも出る。**
 - **停止するときは、位置だけを戻す。** 隠れている間に、同じワークスペースのウィンドウが閉じるなどして配置が変わると、戻したウィンドウのサイズが配置と合わない。
 - **切り替えのアニメーションはない。** Hyprland の `workspaces`（slide）には、まだ対応していない。
-- **ワークスペースの名前や、ワークスペースごとの設定はない。** 数も 10 で固定。
+- **ワークスペースの名前や、ワークスペースごとの設定はない。** 数も 10 で固定。Hyprland の `e+1`、`r-1`、`name:`、`special`、`previous` などのセレクタを使うバインドは、設定で外す（[config.md](config.md#dispatcher)）。

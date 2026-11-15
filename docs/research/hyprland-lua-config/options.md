@@ -1,0 +1,1223 @@
+# `hl.config` と設定値、アニメーション、モニタ・デバイス
+
+親の文書: [Hyprland の Lua 設定（調査）](../hyprland-lua-config.md)。対象の版はそちらに書いた。
+
+調べた版は次のとおり。
+
+| 対象 | 版 |
+| --- | --- |
+| Hyprland | `0767f6347`（2026-11-13）。Lua 5.5 をリンクする（`CMakeLists.txt:294`） |
+| hyprutils | `ab978a3`（0.14.3）。Hyprland の `HYPRUTILS_MINIMUM_VERSION` と同じ（`CMakeLists.txt:154`） |
+| wiki | `3d598ab` |
+
+パスは断りがなければ Hyprland リポジトリからの相対パスである。hyprutils のファイルは「hyprutils `…`」と書く。
+
+## 1. `hl.config(tbl)`
+
+### 名前の対応
+
+設定値はすべて `src/config/values/ConfigValues.cpp` に `"general:border_size"` の形で定義される。Lua 側の名前は `luaConfigValueName` で作る（`src/config/lua/ConfigManager.cpp:1114-1119`）。
+
+- `:` を `.` に置き換える。
+- `-` を `_` に置き換える。
+
+| 内部名 | Lua 名 |
+| --- | --- |
+| `general:col.active_border` | `general.col.active_border` |
+| `input:touchpad:tap-to-click` | `input.touchpad.tap_to_click` |
+| `input-capture:enforce_barriers` | `input_capture.enforce_barriers` |
+
+値は `m_configValues`（`unordered_map<string, UP<ILuaConfigValue>>`）に Lua 名をキーとして入る。コンストラクタが `CONFIG_VALUES` を全件登録する（`ConfigManager.cpp:413-415`）。
+
+### 走査の手順
+
+`hlConfig`（`src/config/lua/bindings/LuaBindingsConfigRules.cpp:943-992`）は次のように動く。
+
+1. 引数が表でなければ `"hl.config: argument must be a table"` を記録して終わる（946-949）。
+2. 表を `lua_next` で回す。キーが文字列でない要素は黙って飛ばす（956-959）。
+3. `fullKey = prefix .. "." .. key` を作る（prefix が空なら `key`）。
+4. `fullKey` が登録済みでなく、値が表なら、その表を `fullKey` を prefix にして再帰する（972-973）。
+5. それ以外で未登録なら `"<src>: unknown config key '<fullKey>'"` を記録する（976）。
+6. 登録済みなら、その値の `parse` を呼ぶ。失敗したら `"<src>: error setting '<key>': <msg>"` を記録する（978-980）。
+7. 成功し、かつ動的パース中なら、その値のリフレッシュビットを予約する（981-982）。
+
+ここから次のことが言える。
+
+- 入れ子の表、ドット付きのキー、その混在のどれでも書ける。
+- 登録済みのキーに表を渡すと、表は値として解釈される。Gradient、CssGap、Vec2 がこれに当たる。入れ子として降りることはない。
+- 未登録のキーに空の表を渡すとエラーにならない。降りた先に要素がないためである。
+- 配列部分（整数キー）は無視される。`hl.config({ 1, 2 })` は何もしない。
+- 1 回の呼び出しの中での適用順は `lua_next` の順で、決まっていない。同じキーを 2 通りに書いた場合、どちらが勝つかは不定である。
+- `nil` は `lua_next` に現れない。`border_size = nil` と書いても既定値には戻らない。
+- 内部名（`general:border_size`）はそのままでは通らない。`hl.config` は名前を変換しないので、未知のキーになる。
+
+```lua
+-- 3 つとも同じ意味になる
+hl.config({ general = { snap = { enabled = true } } })
+hl.config({ ["general.snap.enabled"] = true })
+hl.config({ general = { ["snap.enabled"] = true } })
+
+-- 登録済みキーへの表は値として読む（Gradient）
+hl.config({ general = { col = { active_border = { colors = { "rgba(33ccffee)", "rgba(00ff99ee)" }, angle = 45 } } } })
+```
+
+### 複数回の呼び出し
+
+呼ぶたびに、書いたキーだけを上書きする。書かなかったキーは前の値のままである。値は呼び出しの時点ですぐに書き換わる。後から呼んだ方が勝つ。
+
+### 不正な値の扱い
+
+`hl.config` は Lua のエラーを投げない。エラーは記録だけされ、残りのキーの処理は続く。
+
+| 状況 | 結果 | 根拠 |
+| --- | --- | --- |
+| 引数が表でない | エラーを記録。何もしない | `LuaBindingsConfigRules.cpp:946-949` |
+| 未知のキー | エラーを記録。そのキーだけ飛ばす | 同 976 |
+| 型が違う | エラーを記録。その値は変わらない | 同 978-980、各型の `parse` |
+| 範囲外 | エラーを記録。その値は変わらない。丸め（clamp）はしない | `src/config/lua/types/LuaConfigInt.cpp:49-61`、`LuaConfigFloat.cpp:27-53` |
+| 文字列の選択肢にない | エラーを記録。その値は変わらない | `src/config/values/ConfigValues.hpp:35-61` |
+
+部分的な適用は起きる。1 回の呼び出しで 10 個のキーのうち 1 個が不正なら、残りの 9 個は反映される。1 個の値の中（例えば Gradient の色の 1 つが不正）では、全体が失敗して値は変わらない。
+
+エラーの行き先は時期で変わる（`ConfigManager.cpp:829-842`）。
+
+- 設定ファイルの実行中、または eval 中は `m_errors` にためる。リロード後にエラー表示のオーバーレイに出る（`ConfigManager.cpp:750-772`）。`debug.suppress_errors` が true なら出さない。
+- それ以外（実行時のコールバックなど）は、その場で `"Runtime error in lua:\n…"` の通知を 5 秒出す。
+
+エラーが 1 つでもあると、設定の検証は失敗扱いになる（`ConfigManager.cpp:722`）。
+
+`src` の部分は `Internal::getSourceInfo` が作る呼び出し元の位置である。
+
+### リロード時の扱い
+
+リロードの流れは [runtime.md](runtime.md) にある。ここでは値に関わる点だけ書く。
+
+1. まず `luaL_loadfile` で構文だけ確かめる。失敗したら何もリセットせず、前の状態を保つ（`ConfigManager.cpp:630-672`）。
+2. 構文が通ったら、アニメーションの木、モニタ規則、デバイス設定などを消す（`ConfigManager.cpp:675-692`）。
+3. すべての設定値を既定値に戻し、`setByUser` も消す（`ConfigManager.cpp:706-709`）。
+4. 設定ファイルを最初から実行する。上限は 1500 ms（`ConfigManager.cpp:717`、`src/config/lua/LuaCaller.hpp:36`）。
+
+このため次のようになる。
+
+- 設定ファイルから消したキーは、次のリロードで既定値に戻る。
+- 実行時に `hl.config` で変えた値も、次のリロードで消える。
+- 実行の途中で Lua エラーが起きると、そこまでに設定した値だけが残る。残りは既定値のままになる。
+- ベジエ曲線とスプリング曲線は消えない（4 節）。
+
+### 実行時の呼び出し
+
+`isDynamicParse()` は `!m_isParsingConfig || m_isEvaluating` である（`ConfigManager.cpp:1326-1328`）。設定ファイルの実行中でなければ真になる。真のとき `hl.config` は値ごとのリフレッシュビット（レイアウト、ウィンドウ状態、入力デバイスなど）を予約する。設定ファイルの実行が終わった後は、`postConfigReload` がまとめて `REFRESH_ALL` を予約する（`ConfigManager.cpp:822`）。
+
+### `hl.get_config(key)`
+
+`hlGetConfig`（`LuaBindingsConfigRules.cpp:994-1018`）。
+
+1. 引数が文字列でなければ設定エラーにし、何も返さない（997-999）。
+2. まずキーをそのまま探す。
+3. 見つからなければ `:` だけを `.` に置き換えて探し直す（1003-1007）。`-` は置き換えない。
+4. それでもなければ `nil, "unknown config key '<key>'"` の 2 値を返す（1009-1014）。
+5. 見つかれば、型ごとの `push` で 1 値を返す（1016）。
+
+`hl.get_config("input:touchpad:tap-to-click")` は `nil` になる。`-` が `_` に変わらないためである。`"input:touchpad:tap_to_click"` か `"input.touchpad.tap_to_click"` なら通る。
+
+返る値の形は 2 節の表に書く。呼んだ時点の現在値を返す。設定ファイルの中で、前の行で設定した値も読める。
+
+```lua
+local gaps = hl.get_config("general.gaps_out")   -- { top = 20, right = 20, bottom = 20, left = 20 }
+local v, err = hl.get_config("general.nope")     -- nil, "unknown config key 'general.nope'"
+```
+
+### 隠しキーとプラグインのキー
+
+- `autogenerated`（Int、既定 0）が別に登録される（`ConfigManager.cpp:417`）。1 にすると、リロード後に「自動生成された設定」という警告を出す（`ConfigManager.cpp:773-778`）。`hl.config({ autogenerated = 1 })` で設定でき、`hl.get_config` でも読める。
+- プラグインは `registerPluginValue` で値を足す。名前は同じ変換を通る。既にある名前ならエラーで登録されない（`ConfigManager.cpp:1125-1142`）。
+
+### 非推奨のキーと使われないキー
+
+非推奨の印がついたキーは 4 つある。
+
+| キー | 根拠 |
+| --- | --- |
+| `misc.layers_hog_keyboard_focus` | `ConfigValues.cpp:576-577` |
+| `debug.invalidate_fp16` | `ConfigValues.cpp:760-764` |
+| `dwindle.special_scale_factor` | `ConfigValues.cpp:784-785` |
+| `master.special_scale_factor` | `ConfigValues.cpp:797-798` |
+
+設定しても値は受け付ける。ユーザーが設定した非推奨キーは `deprecationNotices` が集め（`ConfigManager.cpp:1350-1367`）、起動時の通知で件数を出す（`src/Compositor.cpp:920`）。
+
+`src/config/values/` の外のどこからも読まれないキーは 6 つある。設定しても効果がない。
+
+- `misc.layers_hog_keyboard_focus`
+- `misc.animate_mouse_windowdragging`
+- `layers.layers_hog_keyboard_focus`
+- `debug.invalidate_fp16`
+- `dwindle.special_scale_factor`
+- `master.special_scale_factor`
+
+## 2. 値の型
+
+型は `src/config/lua/types/` にある。既定値の変換は `src/config/lua/types/LuaConfigUtils.cpp:24-54` が行う。
+
+| 型 | 受け付ける Lua 値 | 受け付けないもの・注意 | `hl.get_config` が返すもの | 根拠 |
+| --- | --- | --- | --- | --- |
+| Int | 整数。真偽値（true=1、false=0。範囲も確かめる）。キーに文字列の対応表（map）があれば、その名前の文字列 | 小数（`5.0` も不可）。数字の文字列（`"5"`）は map の名前として探すので、普通は失敗する。map の名前は大文字と小文字を区別する | 整数 | `LuaConfigInt.cpp:11-64`、`:78-79` |
+| Float | 真偽値（1/0）、整数、数値、数値に変換できる文字列（`"0.5"`） | | 数値 | `LuaConfigFloat.cpp:10-56`、`:70-71` |
+| Bool | 真偽値。値が 0 か 1 の数値（`1.0` や文字列 `"1"` も通る） | 2 などの数値。`"true"`、`"yes"` などの文字列 | 真偽値 | `LuaConfigBool.cpp:10-28`、`:42-43` |
+| String | 文字列。数値（文字列に変換される）。キーによっては選択肢の検証がある | 表、真偽値 | 文字列。内部の空値 `[[EMPTY]]` は `""` で返す | `LuaConfigString.cpp:13-29`、`:43-48` |
+| Color | 色の文字列。数値（10 進の文字列に変換してから解釈する） | 表。負の数。小数 | `"0xAARRGGBB"` の文字列 | `LuaConfigColor.cpp:25-40`、`:50-57` |
+| Gradient | 色 1 つ（文字列か数値）。または `{ colors = { 色, … }, angle = 度 }` | `colors` が空。`colors` の要素が文字列でも数値でもない。`angle` が数値でない | `{ colors = { "0xAARRGGBB", … }, angle = 度 }` | `LuaConfigGradient.cpp:21-86`、`:113-126` |
+| Vec2 | 数値をちょうど 2 つ含む文字列（空白かカンマ区切り）。長さ 2 の配列 `{ x, y }` | `{ x = 1, y = 2 }`（配列長が 0 になる）。数値が 3 つ以上の文字列 | `{ [1] = x, [2] = y, x = x, y = y }` | `LuaConfigVec2.cpp:14-64`、`:78-91` |
+| CssGap | 数値（4 辺すべて。小数は切り捨て）。`{ top, right, bottom, left }` の表（ない辺は 0） | `"5 10"` のような文字列。配列 `{ 5, 10 }` はエラーにならず全辺 0 になる。表の各辺は `lua_tointeger` で読むので、`2.5` は 0 になる | `{ top, right, bottom, left }`（整数） | `LuaConfigCssGap.cpp:18-68`、`:82-96` |
+| FontWeight | 0 以上の数値（数字の文字列も数値扱い）。太さの名前（大文字と小文字を区別しない） | 負の数 | 整数 | `LuaConfigFontWeight.cpp:16-45`、`:59-60` |
+| ExpressionVec2 | 最初の空白で 2 つに分けた文字列。または文字列か数値を 2 つ持つ配列。各要素は空でないこと | | — | `LuaConfigExpressionVec2.cpp:26-64`、`src/helpers/math/Expression.cpp:31-47` |
+
+ExpressionVec2 は設定キーには使われない。ウィンドウルールの `move`、`size`、`max_size`、`min_size` だけが使う（`src/config/lua/bindings/LuaBindingsInternal.hpp:59-78`）。詳しくは [rules.md](rules.md) にある。
+
+FontWeight の名前は次のとおり（`src/config/shared/complex/ComplexDataTypes.hpp:158-161`）。
+
+| 名前 | 値 | 名前 | 値 |
+| --- | --- | --- | --- |
+| `thin` | 100 | `medium` | 500 |
+| `ultralight` | 200 | `semibold` | 600 |
+| `light` | 300 | `bold` | 700 |
+| `semilight` | 350 | `ultrabold` | 800 |
+| `book` | 380 | `heavy` | 900 |
+| `normal` | 400 | `ultraheavy` | 1000 |
+
+wiki は 100〜1000 の整数と書く（wiki: content/configuring/naming-conventions.md）。ソースは 0 以上なら上限なく受け付ける。
+
+### 色の書式
+
+Color と Gradient の色はどちらも `ParserUtils::parseColor` で解釈する（`src/config/shared/parserUtils/ParserUtils.cpp:23-132`）。内部の表現は ARGB（`0xAARRGGBB`）である。書式によってバイト順が違う。
+
+| 書式 | 例 | バイト順 | アルファ | 行 |
+| --- | --- | --- | --- | --- |
+| `#rgb` | `"#DDD"` | RGB を 2 桁に広げる | 0xFF | 25-41 |
+| `#rrggbb` | `"#FAFC32"` | RGB | 0xFF | 43-52 |
+| `#rrggbbaa` | `"#FA3D7BFF"` | RGBA（末尾がアルファ） | 指定どおり | 54-64 |
+| `0x…` | `"0xeeb3ff1a"` | ARGB（先頭がアルファ） | 指定どおり | 67-68 |
+| `rgba(r,g,b,a)` | `"rgba(87, 187, 255, 0.933)"` | 10 進。r、g、b は 0〜255 の整数、a は 0〜1 の小数 | `floor(a*255)` | 70-99 |
+| `rgba(RRGGBBAA)` | `"rgba(57BBFFEE)"` | 16 進 8 桁、RGBA | 指定どおり | 70-99 |
+| `rgb(r,g,b)` | `"rgb(255,68,16)"` | 10 進 | 0xFF | 101-124 |
+| `rgb(RRGGBB)` | `"rgb(FF4410)"` | 16 進 6 桁 | 0xFF | 101-124 |
+| 10 進の整数 | `"4279308561"` | ARGB を 10 進にしたもの（uint32 に収まること） | 指定どおり | 126-129 |
+
+- `rgba()` と `rgb()` の 10 進の各成分は前後の空白を除いてから読む。空白を入れてもよい。wiki は空白を入れないよう書く（wiki: content/configuring/naming-conventions.md）。
+- Lua の整数リテラル `0xee1a1a1a` はそのまま使える。`lua_tostring` で 10 進の文字列になり、最後の書式で読まれるためである。例の設定もこう書く（`example/hyprland.lua` の `shadow.color`）。
+- 接頭辞のない 16 進（`"ee1a1a1a"`）、負の数、小数は失敗する。
+
+### Gradient の形
+
+```lua
+-- 色 1 つ（角度は 0 になる）
+inactive_border = "rgba(595959aa)"
+-- 複数色と角度（度）
+active_border = { colors = { "rgba(33ccffee)", "rgba(00ff99ee)" }, angle = 45 }
+```
+
+- `colors` は配列で、1 つ以上必要である（`LuaConfigGradient.cpp:44-48`）。パーサに色数の上限はない。描画側の上限は未確認。
+- `angle` は省略できる。度で受け取り、内部ではラジアンで持つ（`LuaConfigGradient.cpp:69-77`）。
+- 色は OkLab に変換して保持する（`ComplexDataTypes.hpp:37-45`）。補間が OkLab で行われるかは描画側の話で、未確認。
+- hyprlang の書き方 `"rgba(…) rgba(…) 45deg"` は通らない。1 つの色として解釈しようとして失敗する。
+
+### Vec2 と CssGap の形
+
+```lua
+shadow = { offset = { 2, 2 } }       -- Vec2: 配列
+shadow = { offset = "2 2" }          -- Vec2: 文字列（"2,2" も可）
+gaps_out = 20                        -- CssGap: 4 辺とも 20
+gaps_out = { top = 10, right = 20 }  -- CssGap: bottom と left は 0
+```
+
+Lua の型スタブは `HL.Vec2Like` に `{ x, y }` の名前付きフィールドを含める（スタブ `hl.meta.lua:456`）。ソースは名前付きフィールドを受け付けない。
+
+### 文字列の選択肢
+
+一部の String キーには `strChoice` の検証がつく（`ConfigValues.hpp:35-61`）。
+
+- 選択肢のどれかと完全に一致すれば通る。
+- 末尾が `*` の選択肢は前方一致になる（例: `"custom*"`）。
+- 空文字列は通らない。選択肢に空があっても飛ばされる（`ConfigValues.hpp:38-39`）。
+
+`input.accel_profile`、`input.scroll_method`、`input.touchpad.tap_button_map` は既定値が空だが、一度設定すると空には戻せない。戻すには設定ファイルから消してリロードする。
+
+### 未設定を表す既定値
+
+`-1` を既定値にして「未設定」を表すキーがある。
+
+- Gradient: `decoration.shadow.color_inactive`、`decoration.glow.color_inactive`。使う側は `setByUser` で判定する（`src/render/decorations/CHyprDropShadowDecoration.cpp:70`）。
+- Color: `group.groupbar.text_color_inactive`、`text_color_locked_active`、`text_color_locked_inactive`。使う側は `-1` と比べる（`src/render/decorations/CHyprGroupBarDecoration.cpp:307-310`）。
+
+色の書式は負の数を受け付けないので、ユーザーが `-1` を書くことはできない。Color の `hl.get_config` は `(uint32_t)` に変換して返すので、未設定の `-1` は `"0xFFFFFFFF"` になり、白と区別できない（`LuaConfigColor.cpp:50-52`）。
+
+## 3. 設定キー一覧
+
+`ConfigValues.cpp` には 408 個のキーがある。カテゴリごとの数は次のとおり。`monocle` のキーはない。
+
+| カテゴリ | 数 | カテゴリ | 数 | カテゴリ | 数 |
+| --- | --- | --- | --- | --- | --- |
+| `general` | 23 | `group` | 47 | `xwayland` | 4 |
+| `decoration` | 85 | `misc` | 44 | `opengl` | 1 |
+| `animations` | 2 | `layers` | 2 | `render` | 19 |
+| `input` | 62 | `binds` | 16 | `cursor` | 23 |
+| `gestures` | 14 | `layout` | 2 | `ecosystem` | 3 |
+| `dwindle` | 11 | `master` | 14 | `debug` | 22 |
+| `scrolling` | 9 | `experimental` | 1 | `input_capture` | 2 |
+| `quirks` | 2 | | | | |
+
+表の読み方は次のとおり。
+
+- 「既定値」の `[[EMPTY]]` は内部の空値で、`hl.get_config` では `""` になる。
+- 「範囲・文字列」の `[a, b]` は Int と Float の範囲である。範囲外はエラーになる。
+- 「文字列: `"x"`=n」は Int のキーが受け付ける文字列名である。数値でも書ける。
+- 「選択肢」は String の `strChoice` である。
+- Vec2 の範囲は `vec2Range` で、x と y を別に確かめる。
+- 「行」は `src/config/values/ConfigValues.cpp` の行番号である。
+- 意味は、ソースの説明文（`MS<…>(name, description, …)` の第 2 引数）を元にし、必要に応じて使う側のコードで確かめた。
+
+### 3.1 `general`
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `general.border_size` | Int | `1` | [0, 20] | ウィンドウ枠の太さ（px）。 | :169 |
+| `general.gaps_in` | CssGap | `5` |  | ウィンドウ同士の隙間。 | :170 |
+| `general.gaps_out` | CssGap | `20` |  | ウィンドウとモニタ端の隙間。 | :171 |
+| `general.float_gaps` | CssGap | `0` |  | フローティングウィンドウとモニタ端の隙間。どれか 1 辺でも負なら `gaps_out` を使う（`src/layout/space/Space.cpp:88-92`）。 | :172 |
+| `general.gaps_workspaces` | Int | `0` | [0, 100] | ワークスペース同士の隙間（切り替えアニメーション時）。`gaps_out` に加算される。 | :173 |
+| `general.col.inactive_border` | Gradient | `0xff444444` |  | 非アクティブウィンドウの枠色。 | :174 |
+| `general.col.active_border` | Gradient | `0xffffffff` |  | アクティブウィンドウの枠色。 | :175 |
+| `general.col.nogroup_border` | Gradient | `0xffffaaff` |  | グループに入れられないウィンドウの、非アクティブ時の枠色。 | :176 |
+| `general.col.nogroup_border_active` | Gradient | `0xffff00ff` |  | グループに入れられないウィンドウの、アクティブ時の枠色。 | :178 |
+| `general.layout` | String | `"dwindle"` |  | 使うレイアウト。`dwindle` / `master` / `scrolling` / `monocle` / `lua:<name>`。未知の名前はエラーにならず dwindle になる（`src/layout/supplementary/WorkspaceAlgoMatcher.cpp:22-45,95,105`）。 | :180 |
+| `general.no_focus_fallback` | Bool | `false` |  | true なら、方向指定のフォーカス移動で候補がないとき、別のウィンドウへ移らない。 | :181 |
+| `general.resize_on_border` | Bool | `false` |  | 枠と隙間をドラッグしてリサイズできるようにする。 | :182 |
+| `general.extend_border_grab_area` | Int | `15` | [0, 100] | 枠の外側でつかめる幅（px）。`resize_on_border` が true のときだけ使う。 | :183 |
+| `general.hover_icon_on_border` | Bool | `true` |  | 枠の上でリサイズ用カーソルを出す。`resize_on_border` が true のときだけ使う。 | :185 |
+| `general.allow_tearing` | Bool | `false` |  | テアリングを許す総スイッチ。Linux 固有。 | :186 |
+| `general.resize_corner` | Int | `0` | [0, 4]; 文字列: `"disable"`=0, `"top_left"`=1, `"top_right"`=2, `"bottom_right"`=3, `"bottom_left"`=4 | フローティングウィンドウのリサイズで使う角を固定する。1〜4 は左上から時計回り。0 は無効。 | :187 |
+| `general.snap.enabled` | Bool | `false` |  | フローティングウィンドウのスナップを有効にする。 | :189 |
+| `general.snap.window_gap` | Int | `10` | [0, 100] | ウィンドウ同士がスナップする距離（px）。 | :190 |
+| `general.snap.monitor_gap` | Int | `10` | [0, 100] | ウィンドウがモニタ端にスナップする距離（px）。 | :191 |
+| `general.snap.border_overlap` | Bool | `false` |  | true なら、枠 1 本分だけ空けてスナップする。 | :192 |
+| `general.snap.respect_gaps` | Bool | `false` |  | true なら、スナップ位置にギャップを含める。 | :193 |
+| `general.modal_parent_blocking` | Bool | `true` |  | true なら、モーダルの親ウィンドウを操作できなくする。wiki は逆の説明（後述）。 | :194 |
+| `general.locale` | String | `""` |  | システムのロケールを上書きする。 | :195 |
+
+### 3.2 `decoration`（角丸、不透明度、影、暗くする設定、枠）
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `decoration.rounding` | Int | `0` | [0, 100] | 角丸の半径（レイアウト px）。 | :201 |
+| `decoration.rounding_power` | Float | `2` | [1, 10] | 角丸の曲線の指数。2 で円弧。 | :203 |
+| `decoration.active_opacity` | Float | `1` | [0, 1] | アクティブウィンドウの不透明度。 | :205 |
+| `decoration.inactive_opacity` | Float | `1` | [0, 1] | 非アクティブウィンドウの不透明度。 | :206 |
+| `decoration.fullscreen_opacity` | Float | `1` | [0, 1] | フルスクリーンウィンドウの不透明度。 | :207 |
+| `decoration.shadow.enabled` | Bool | `true` |  | ウィンドウに影を描く。 | :208 |
+| `decoration.shadow.range` | Int | `4` | [0, 100] | 影の大きさ（レイアウト px）。 | :209 |
+| `decoration.shadow.render_power` | Int | `3` | [1, 4] | 影の減衰の指数。大きいほど早く薄くなる。 | :210 |
+| `decoration.shadow.sharp` | Bool | `false` |  | 影をぼかさず、くっきり描く。 | :212 |
+| `decoration.shadow.color` | Gradient | `0xee1a1a1a` |  | 影の色。アルファが影の濃さになる。 | :213 |
+| `decoration.shadow.color_inactive` | Gradient | 未設定（-1） |  | 非アクティブ時の影の色。未設定なら `shadow.color` を使う。判定は `setByUser`（`src/render/decorations/CHyprDropShadowDecoration.cpp:70`）。 | :214 |
+| `decoration.shadow.offset` | Vec2 | `{0, 0}` | x∈[-250, 250], y∈[-250, 250] | 影の描画位置のずれ。 | :216 |
+| `decoration.shadow.scale` | Float | `1` | [0.01, 2] | 影の拡大率。 | :218 |
+| `decoration.dim_modal` | Bool | `true` |  | モーダルの親ウィンドウを暗くする。 | :226 |
+| `decoration.dim_inactive` | Bool | `false` |  | 非アクティブウィンドウを暗くする。 | :227 |
+| `decoration.dim_strength` | Float | `0.5` | [0, 1] | `dim_inactive` の暗さ。 | :228 |
+| `decoration.dim_special` | Float | `0.2` | [0, 1] | special ワークスペースを開いている間、他の部分を暗くする量。 | :229 |
+| `decoration.dim_around` | Float | `0.4` | [0, 1] | ウィンドウルール `dimaround` の暗さ。 | :231 |
+| `decoration.screen_shader` | String | `[[EMPTY]]` |  | 描画の最後にかけるシェーダのファイルパス（GLSL 前提）。 | :232 |
+| `decoration.border_part_of_window` | Bool | `true` |  | 枠をウィンドウの一部として扱うか。 | :233 |
+
+### 3.3 `animations`
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `animations.enabled` | Bool | `true` |  | アニメーション全体の有効・無効。 | :348 |
+| `animations.workspace_wraparound` | Bool | `false` |  | 最初と最後のワークスペースの間を切り替えるとき、スライドの向きを変える。 | :349 |
+
+アニメーションの曲線と木は `hl.curve` と `hl.animation` で設定する（4 節）。
+
+### 3.4 `input`（キーボード、ポインタ、フォーカス）
+
+サブカテゴリ（`touchpad`、`touchdevice`、`virtualkeyboard`、`tablet`、`tablettool`）は 3.12 に分けた。
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `input.kb_model` | String | `[[EMPTY]]` |  | XKB キーマップの model。Linux 固有（XKB）。 | :355 |
+| `input.kb_layout` | String | `"us"` |  | XKB キーマップの layout。Linux 固有（XKB）。 | :356 |
+| `input.kb_variant` | String | `[[EMPTY]]` |  | XKB キーマップの variant。Linux 固有（XKB）。 | :357 |
+| `input.kb_options` | String | `[[EMPTY]]` |  | XKB キーマップの options。Linux 固有（XKB）。 | :358 |
+| `input.kb_rules` | String | `[[EMPTY]]` |  | XKB キーマップの rules。Linux 固有（XKB）。 | :359 |
+| `input.kb_file` | String | `[[EMPTY]]` |  | XKB キーマップファイルのパス。Linux 固有（XKB）。 | :360 |
+| `input.numlock_by_default` | Bool | `false` |  | 起動時に NumLock を入れる。 | :361 |
+| `input.resolve_binds_by_sym` | Bool | `false` |  | 複数レイアウトのときの bind の解決方法。false なら常に最初のレイアウトとして照合する。true ならシンボル指定の bind を、今のレイアウトで打ったシンボルで照合する。 | :362 |
+| `input.repeat_rate` | Int | `25` | [0, 200] | キーリピートの回数（毎秒）。 | :363 |
+| `input.repeat_delay` | Int | `600` | [0, 2000] | キーリピートが始まるまでの時間（ms）。 | :364 |
+| `input.sensitivity` | Float | `0` | [-1, 1] | ポインタの感度。Linux 固有（libinput の accel speed）。 | :365 |
+| `input.accel_profile` | String | `[[EMPTY]]` | 選択肢: `"adaptive"`, `"flat"`, `"custom*"` | ポインタ加速のプロファイル。`adaptive` / `flat` / `custom <step> <points...>`。空なら libinput の既定。Linux 固有（libinput）。 | :367 |
+| `input.force_no_accel` | Bool | `false` |  | ポインタ加速を完全に切る。 | :369 |
+| `input.rotation` | Int | `0` | [0, 359] | デバイスの回転（度、時計回り）。Linux 固有（libinput）。 | :370 |
+| `input.left_handed` | Bool | `false` |  | 左右のボタンを入れ替える。 | :372 |
+| `input.scroll_points` | String | `[[EMPTY]]` |  | `accel_profile` が custom のときのスクロール加速の点列。Linux 固有（libinput）。 | :373 |
+| `input.scroll_method` | String | `[[EMPTY]]` | 選択肢: `"2fg"`, `"edge"`, `"on_button_down"`, `"no_scroll"` | スクロール方式。Linux 固有（libinput）。 | :375 |
+| `input.scroll_button` | Int | `0` | [0, 300] | `on_button_down` で使うボタン。0 は既定。Linux 固有（libinput）。 | :377 |
+| `input.scroll_button_lock` | Bool | `false` |  | スクロールボタンを押し続けなくてよくする。Linux 固有（libinput）。 | :378 |
+| `input.scroll_factor` | Float | `1` | [0, 100] | 外付けマウスのスクロール量に掛ける倍率。 | :380 |
+| `input.natural_scroll` | Bool | `false` |  | スクロール方向を反転する。 | :381 |
+| `input.follow_mouse` | Int | `1` | [0, 3]; 文字列: `"disabled"`=0, `"follow"`=1, `"detached"`=2, `"separate"`=3 | カーソル移動がフォーカスに与える影響。0: 変えない。1: 常にカーソル下のウィンドウへ移す。2: カーソルのフォーカスをキーボードのフォーカスと分ける。クリックでキーボードのフォーカスが移る。3: 完全に分ける。クリックしてもキーボードのフォーカスは移らない（wiki: content/configuring/core/config-options.md の follow mouse 節）。 | :382 |
+| `input.follow_mouse_threshold` | Float | `0` |  | カーソル下のウィンドウにフォーカスが移るまでに必要な移動量（論理 px）。`follow_mouse = 1` のときだけ効く。 | :384 |
+| `input.swallow_focus_click` | Bool | `false` |  | true なら、フォーカスを変えたクリックをウィンドウに渡さない。wiki は `follow_mouse` が 0 か 2 のときだけ関係すると書く。 | :385 |
+| `input.focus_on_close` | Int | `0` | [0, 2]; 文字列: `"next"`=0, `"cursor"`=1, `"mru"`=2 | ウィンドウを閉じたときの次のフォーカス。0: 次の候補。1: カーソル下。2: 最近使ったウィンドウ（MRU）。 | :386 |
+| `input.mouse_refocus` | Bool | `true` |  | false なら `follow_mouse = 1` でも、ウィンドウの境界を越えるまでフォーカスを移さない。 | :388 |
+| `input.float_switch_override_focus` | Int | `1` | [0, 2] | 0: 無効。1: タイルとフロートの間でフォーカスを切り替えたとき、カーソル下のウィンドウへフォーカスを移す。2: 1 に加えて、フロートからフロートへの切り替えでもマウスに従う。 | :389 |
+| `input.special_fallthrough` | Bool | `false` |  | true なら、special ワークスペースにフローティングしかないとき、通常ワークスペースのウィンドウにもフォーカスできる。 | :393 |
+| `input.off_window_axis_events` | Int | `1` | [0, 3]; 文字列: `"ignore"`=0, `"send"`=1, `"clamp"`=2, `"warp"`=3 | フォーカス中のウィンドウの外（ギャップ、枠、ドラッグ領域）でのスクロールの扱い。0: 捨てる。1: 範囲外の座標のまま送る。2: ウィンドウ内の最も近い点の座標にして送る。3: カーソルをその点へワープする。 | :394 |
+| `input.emulate_discrete_scroll` | Int | `1` | [0, 2]; 文字列: `"disable"`=0, `"non_standard"`=1, `"force_all"`=2 | 高分解能スクロールから離散スクロールを合成する。0: しない。1: 非標準のイベントだけ。2: すべて。Linux 固有（Wayland の軸イベント）。 | :396 |
+| `input.follow_mouse_shrink` | Int | `0` | [0, 300] | フォーカス判定に使う非アクティブウィンドウの当たり判定を縮める量（px）。ギャップに不感帯ができる。`follow_mouse = 1` のときだけ効く。 | :398 |
+
+`follow_mouse` の文字列名は `"disabled"`、`"follow"`、`"detached"`、`"separate"` である。wiki の説明（content/configuring/core/config-options.md の follow mouse 節）とソースの対応表は一致する。
+
+### 3.5 `binds`
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `binds.pass_mouse_when_bound` | Bool | `false` |  | false なら、bind が発火したマウスイベントをアプリやウィンドウのドラッグに渡さない。 | :628 |
+| `binds.scroll_event_delay` | Int | `300` | [0, 2000] | スクロールの bind を次に発火させるまでの待ち時間（ms）。 | :629 |
+| `binds.workspace_back_and_forth` | Int | `0` | [0, 2]; 文字列: `"disabled"`=0, `"all_monitors"`=1, `"per_monitor"`=2 | 今のワークスペースへ切り替えようとしたら、直前のワークスペースへ移る。0: 無効。1: 全モニタ共通。2: モニタごと。 | :630 |
+| `binds.hide_special_on_workspace_change` | Bool | `false` |  | アクティブなワークスペースを切り替えたら、そのモニタの special ワークスペースを隠す。 | :632 |
+| `binds.allow_workspace_cycles` | Bool | `false` |  | true なら、ワークスペースが直前のワークスペースを忘れない。行き来を繰り返せる。 | :633 |
+| `binds.workspace_center_on` | Int | `1` | [0, 1] | ワークスペース切り替えでカーソルを置く場所。0: ワークスペースの中央。1: そのワークスペースで最後にアクティブだったウィンドウ。 | :634 |
+| `binds.focus_preferred_method` | Int | `0` | [0, 1] | 方向指定のフォーカスや移動で候補を選ぶ方法。0: 最近アクティブだったものを優先。1: 接する辺が長いものを優先。 | :636 |
+| `binds.ignore_group_lock` | Bool | `false` |  | true なら、グループへの出し入れのディスパッチャがグループのロックを無視する。 | :637 |
+| `binds.movefocus_cycles_fullscreen` | Bool | `false` |  | true なら、フルスクリーンのウィンドウ上で方向フォーカスを使うと、フルスクリーンを順に切り替える。 | :638 |
+| `binds.movefocus_cycles_groupfirst` | Bool | `false` |  | true なら、グループ内では方向フォーカスがまずグループ内を巡る。 | :639 |
+| `binds.disable_keybind_grabbing` | Bool | `false` |  | true なら、アプリからの bind 無効化要求を受け付けない。Linux 固有（Wayland の keyboard-shortcuts-inhibit）。 | :640 |
+| `binds.window_direction_monitor_fallback` | Bool | `true` |  | true なら、方向指定の移動やフォーカスがモニタ端を越えると隣のモニタへ移る。 | :641 |
+| `binds.allow_pin_fullscreen` | Bool | `false` |  | ピン留めしたウィンドウのフルスクリーンを許し、解除後にピン留めを戻す。 | :643 |
+| `binds.client_requested_fs_uses_layout_handler` | Bool | `true` |  | false なら、クライアントが要求したフルスクリーンはレイアウトではなく既定の処理で扱う。 | :644 |
+| `binds.drag_threshold` | Int | `0` | [0, INT_MAX] | ウィンドウのドラッグと bind の click / drag フラグに使う移動量の閾値（px）。0 は無効。 | :645 |
+| `binds.drag_center_window` | Bool | `true` |  | true なら、タイルやフルスクリーンのウィンドウをドラッグしてフロートにしたとき、カーソル位置へ中央寄せする。 | :647 |
+
+### 3.6 `misc`
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `misc.disable_hyprland_logo` | Bool | `false` |  | 背景のロゴや既定の壁紙を出さない。 | :564 |
+| `misc.disable_splash_rendering` | Bool | `false` |  | 背景のスプラッシュ文字を出さない。 | :565 |
+| `misc.col.splash` | Color | `0x55ffffff` |  | スプラッシュ文字の色。 | :566 |
+| `misc.font_family` | String | `"Sans"` |  | 文字描画の全体の既定フォント。 | :567 |
+| `misc.splash_font_family` | String | `[[EMPTY]]` |  | スプラッシュ文字のフォント。 | :568 |
+| `misc.force_default_wallpaper` | Int | `-1` | [-1, 2] | 既定の壁紙 3 種のどれかを強制する。各値の意味は未確認。 | :569 |
+| `misc.vrr` | Int | `0` | [0, 3]; 文字列: `"off"`=0, `"on"`=1, `"fullscreen"`=2, `"fullscreen_game"`=3 | VRR（Adaptive Sync）。0: 切。1: 入。2: フルスクリーンのとき。3: フルスクリーンかつゲームか動画のとき。モニタ規則の `vrr` が未指定のときに使う。Linux 固有。 | :570 |
+| `misc.mouse_move_enables_dpms` | Bool | `false` |  | DPMS で消えた画面をマウス移動で戻す。Linux 固有（DPMS）。 | :572 |
+| `misc.key_press_enables_dpms` | Bool | `false` |  | DPMS で消えた画面をキー入力で戻す。Linux 固有（DPMS）。 | :573 |
+| `misc.name_vk_after_proc` | Bool | `true` |  | 仮想キーボードを、作ったプロセスの名前で名付ける。Linux 固有（Wayland の仮想キーボード）。 | :574 |
+| `misc.always_follow_on_dnd` | Bool | `true` |  | ドラッグアンドドロップ中は、マウスのフォーカスをマウスに追従させる。 | :575 |
+| `misc.layers_hog_keyboard_focus` | Bool | `true` | 非推奨 | 非推奨。`src` のどこからも読まれない。 | :576 |
+| `misc.animate_manual_resizes` | Bool | `false` |  | 手動のリサイズと移動をアニメーションする。 | :578 |
+| `misc.animate_mouse_windowdragging` | Bool | `false` |  | マウスでドラッグ中のウィンドウをアニメーションする。`src` のどこからも読まれない。 | :579 |
+| `misc.disable_autoreload` | Bool | `false` |  | 設定ファイルの保存時に自動でリロードしない。 | :580 |
+| `misc.enable_swallow` | Bool | `false` |  | ウィンドウの swallow（端末を子ウィンドウで置き換える）を有効にする。 | :581 |
+| `misc.swallow_regex` | String | `[[EMPTY]]` |  | swallow する側（親）のクラスの正規表現。 | :582 |
+| `misc.swallow_exception_regex` | String | `[[EMPTY]]` |  | swallow しないウィンドウのタイトルの正規表現。 | :583 |
+| `misc.focus_on_activate` | Bool | `false` |  | アプリからの activate 要求でフォーカスを移す。 | :584 |
+| `misc.mouse_move_focuses_monitor` | Bool | `true` |  | マウスが別のモニタに入ったら、そのモニタにフォーカスする。 | :585 |
+| `misc.allow_session_lock_restore` | Bool | `false` |  | ロック画面アプリが落ちたとき再起動を許す。Linux 固有（ext-session-lock）。 | :586 |
+| `misc.session_lock_xray` | Bool | `false` |  | ロック画面の下でもワークスペースを描き続ける。Linux 固有（ext-session-lock）。 | :587 |
+| `misc.session_lock_blur` | Bool | `false` |  | ロック画面にぼかしをかける。Linux 固有（ext-session-lock）。 | :588 |
+| `misc.background_color` | Color | `0xff111111` |  | 背景色。 | :589 |
+| `misc.close_special_on_empty` | Bool | `true` |  | 最後のウィンドウが消えたら special ワークスペースを閉じる。 | :590 |
+| `misc.on_focus_under_fullscreen` | Int | `2` | [0, 2]; 文字列: `"ignore"`=0, `"take_over"`=1, `"exit_fullscreen"`=2 | フルスクリーンか最大化のウィンドウがあるとき、タイルのウィンドウがフォーカスを要求した場合の扱い。0: 無視する。1: 取って代わる。2: フルスクリーンや最大化を解く。 | :591 |
+| `misc.exit_window_retains_fullscreen` | Int | `0` | [0, 3]; 文字列: `"disable"`=0, `"enable"`=1, `"only_when_grouped"`=2, `"only_when_nongrouped"`=3 | フルスクリーンのウィンドウを閉じたとき、次にフォーカスするウィンドウをフルスクリーンにする。0: しない。1: する。2: グループ内のときだけ。3: グループ外のときだけ。 | :593 |
+| `misc.initial_workspace_tracking` | Int | `1` | [0, 2] | 起動したワークスペースでウィンドウを開く。0: 無効。1: 一度だけ。2: 永続（子プロセスも）。 | :595 |
+| `misc.initial_workspace_token_timeout` | Int | `10` | [1, 3600] | 起動元ワークスペースの追跡トークンが切れるまでの秒数。 | :596 |
+| `misc.middle_click_paste` | Bool | `true` |  | 中クリック貼り付け（primary selection）を有効にする。Linux 固有。 | :598 |
+| `misc.render_unfocused_fps` | Int | `15` | [1, 120] | ルール `renderunfocused` のウィンドウを裏で描くときの fps の上限。 | :599 |
+| `misc.disable_xdg_env_checks` | Bool | `false` |  | XDG 環境が外部で管理されているときの警告を出さない。Linux 固有。 | :600 |
+| `misc.disable_hyprland_guiutils_check` | Bool | `false` |  | hyprland-guiutils がないときの警告を出さない。Linux 固有。 | :601 |
+| `misc.disable_watchdog_warning` | Bool | `false` |  | start-hyprland を使っていないときの警告を出さない。Linux 固有。 | :602 |
+| `misc.lockdead_screen_delay` | Int | `1000` | [0, 5000] | ロック画面アプリが死んだときの画面を出すまでの遅延（ms）。Linux 固有（ext-session-lock）。 | :603 |
+| `misc.enable_anr_dialog` | Bool | `true` |  | アプリが応答しないときのダイアログを出す。 | :604 |
+| `misc.anr_missed_pings` | Int | `5` | [1, 20] | ダイアログを出すまでに許す ping の取りこぼし回数。 | :605 |
+| `misc.screencopy_force_8b` | Bool | `true` |  | スクリーンコピーを 8bit に固定する。Linux 固有。 | :606 |
+| `misc.disable_scale_notification` | Bool | `false` |  | モニタに合うスケールを設定できなかったときの通知を出さない。 | :607 |
+| `misc.size_limits_tiled` | Bool | `false` |  | minsize / maxsize のルールをタイルのウィンドウにも適用する。 | :608 |
+| `misc.bell_sound` | String | `"default"` |  | システムベルの音（wav / ogg のパス）。`none` か空文字で無音。`default` はシステムの音。 | :609 |
+| `misc.new_float_force_onscreen` | Int | `2` |  | 新しいフローティングウィンドウを画面内に収める。0: しない。1: 一部が入ればよい。2: 全体を入れる。範囲チェックはなく、他の値は 0 と同じ（`src/layout/algorithm/floating/DefaultFloatingAlgorithm.cpp:94-99`）。 | :610 |
+| `misc.float_force_onscreen` | Int | `0` |  | 既存のフローティングウィンドウを画面内に保つ。値の意味は `new_float_force_onscreen` と同じ（`DefaultFloatingAlgorithm.cpp:288-299`）。 | :611 |
+| `misc.transaction_timeout` | Int | `50` | [0, 250] | レイアウト更新時にクライアントの応答を待つ時間（ms）。過ぎたら新しいレイアウトを強制する。0 でトランザクションを使わない（`src/output/MonitorWindowTransaction.cpp:88`）。 | :612 |
+
+### 3.7 `cursor`
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `cursor.invisible` | Bool | `false` |  | カーソルを描かない。 | :699 |
+| `cursor.no_hardware_cursors` | Int | `2` | [0, 2]; 文字列: `"Disabled"`=0, `"Enabled"`=1, `"Auto"`=2 | ハードウェアカーソルを使わない。0: 使う。1: 使わない。2: 自動。文字列名は先頭が大文字（`"Disabled"` など）で、大文字と小文字を区別する。Linux 固有（DRM のカーソルプレーン）。 | :700 |
+| `cursor.no_break_fs_vrr` | Int | `2` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"auto"`=2 | VRR のフルスクリーンアプリでは、カーソルが動いても新しいフレームを出さない。Linux 固有（VRR）。 | :701 |
+| `cursor.min_refresh_rate` | Int | `24` | [10, 500] | `no_break_fs_vrr` が効いている間のカーソル移動の最低リフレッシュレート。Linux 固有（VRR）。 | :703 |
+| `cursor.hotspot_padding` | Int | `0` | [0, 20] | 画面端とカーソルの間の余白（論理 px）。 | :704 |
+| `cursor.inactive_timeout` | Float | `0` | [0, 1000] | 無操作のままこの秒数がたつとカーソルを隠す。0 は隠さない。 | :705 |
+| `cursor.no_warps` | Bool | `false` |  | true なら、フォーカスや bind などの多くの場面でカーソルをワープしない。 | :706 |
+| `cursor.persistent_warps` | Bool | `false` |  | ウィンドウに再びフォーカスしたとき、中央ではなく前回の相対位置へカーソルを戻す。 | :707 |
+| `cursor.warp_on_change_workspace` | Int | `0` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"force"`=2 | ワークスペースを切り替えたら、最後にフォーカスしたウィンドウへカーソルを移す。0: しない。1: する。2: 強制（`no_warps` を無視）。 | :708 |
+| `cursor.warp_on_monitor_change` | Int | `-1` | [-1, 2]; 文字列: `"same_as_warp_on_change_workspace"`=-1, `"disable"`=0, `"enable"`=1, `"force"`=2 | 別のモニタへフォーカスしたら、最後にフォーカスしたウィンドウへカーソルを移す。-1: `warp_on_change_workspace` に従う。0〜2 は同上。 | :710 |
+| `cursor.warp_on_toggle_special` | Int | `0` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"force"`=2 | special ワークスペースを開閉したら、最後にフォーカスしたウィンドウへカーソルを移す。0〜2 は同上。 | :712 |
+| `cursor.default_monitor` | String | `[[EMPTY]]` |  | 起動時にカーソルを置くモニタの名前。 | :714 |
+| `cursor.zoom_factor` | Float | `1` | [1, 50] | カーソル周辺の拡大率。1 で拡大なし。 | :715 |
+| `cursor.zoom_rigid` | Bool | `false` |  | 拡大の表示範囲をカーソルに厳密に追従させる。 | :716 |
+| `cursor.zoom_disable_aa` | Bool | `false` |  | 拡大時にアンチエイリアスを使わない。 | :717 |
+| `cursor.zoom_detached_camera` | Bool | `true` |  | 拡大中は表示範囲をマウスから切り離す。 | :718 |
+| `cursor.enable_hyprcursor` | Bool | `true` |  | hyprcursor 形式のカーソルテーマを使う。 | :719 |
+| `cursor.hide_on_key_press` | Bool | `false` |  | キーを押したら、マウスを動かすまでカーソルを隠す。 | :720 |
+| `cursor.hide_on_touch` | Bool | `true` |  | 最後の入力がタッチなら、マウス入力があるまでカーソルを隠す。 | :721 |
+| `cursor.hide_on_tablet` | Bool | `false` |  | 最後の入力がタブレットなら、マウス入力があるまでカーソルを隠す。 | :722 |
+| `cursor.use_cpu_buffer` | Int | `2` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"auto"`=2 | ハードウェアカーソルに CPU 側のバッファを使う。Linux 固有。 | :723 |
+| `cursor.sync_gsettings_theme` | Bool | `true` |  | xcursor のテーマを gsettings と同期する。Linux 固有。 | :724 |
+| `cursor.warp_back_after_non_mouse_input` | Bool | `false` |  | マウス以外の入力でカーソルを動かした後、元の位置へ戻す。 | :725 |
+
+### 3.8 `group` と `group.groupbar`
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `group.insert_after_current` | Bool | `true` |  | グループに入る新しいウィンドウを、今のウィンドウの後ろに置く。false なら末尾。 | :505 |
+| `group.focus_removed_window` | Bool | `true` |  | グループから出したウィンドウにフォーカスする。 | :506 |
+| `group.merge_groups_on_drag` | Bool | `true` |  | グループを別のグループへドラッグして結合できる。 | :507 |
+| `group.merge_groups_on_groupbar` | Bool | `true` |  | グループを別グループの groupbar へドラッグしたら結合する。 | :508 |
+| `group.col.border_active` | Gradient | `0x66ffff00` |  | アクティブなグループの枠色。 | :509 |
+| `group.col.border_inactive` | Gradient | `0x66777700` |  | 非アクティブなグループの枠色。 | :510 |
+| `group.col.border_locked_inactive` | Gradient | `0x66ff5500` |  | ロックした非アクティブなグループの枠色。 | :511 |
+| `group.col.border_locked_active` | Gradient | `0x66775500` |  | ロックしたアクティブなグループの枠色。 | :512 |
+| `group.auto_group` | Bool | `true` |  | 新しいウィンドウを自動でグループに入れる。 | :513 |
+| `group.drag_into_group` | Int | `1` | [0, 2]; 文字列: `"disabled"`=0, `"enabled"`=1, `"only_into_groupbar"`=2 | ロックされていないグループへウィンドウをドラッグしたら入れる。0: しない。1: する。2: groupbar へドラッグしたときだけ。 | :514 |
+| `group.merge_floated_into_tiled_on_groupbar` | Bool | `false` |  | フローティングウィンドウをタイルの groupbar へドラッグしたら結合する。 | :516 |
+| `group.group_on_movetoworkspace` | Bool | `false` |  | ワークスペースへ移したウィンドウを、そのワークスペースにただ 1 つあるロックなしのグループへ入れる。 | :517 |
+| `group.groupbar.enabled` | Bool | `true` |  | groupbar を出す。 | :523 |
+| `group.groupbar.disable_when_only` | Bool | `false` |  | ウィンドウが 1 つだけなら出さない。`enabled` が true のときだけ意味がある。 | :524 |
+| `group.groupbar.font_family` | String | `[[EMPTY]]` |  | タイトルのフォント。 | :526 |
+| `group.groupbar.font_weight_active` | FontWeight | `400` |  | アクティブなタイトルのフォントの太さ。 | :527 |
+| `group.groupbar.font_weight_inactive` | FontWeight | `400` |  | 非アクティブなタイトルのフォントの太さ。 | :528 |
+| `group.groupbar.font_size` | Int | `8` | [2, 64] | タイトルのフォントサイズ。 | :529 |
+| `group.groupbar.gradients` | Bool | `false` |  | タブの背景（グラデーション）を描く。 | :530 |
+| `group.groupbar.height` | Int | `14` | [1, 64] | groupbar の高さ。 | :531 |
+| `group.groupbar.indicator_gap` | Int | `0` | [0, 64] | インジケータとタイトルの間の隙間。 | :532 |
+| `group.groupbar.indicator_height` | Int | `3` | [0, 64] | インジケータの高さ。 | :533 |
+| `group.groupbar.stacked` | Bool | `false` |  | 縦に積んで描く。 | :534 |
+| `group.groupbar.priority` | Int | `3` | [0, 6] | 装飾としての優先度。 | :535 |
+| `group.groupbar.render_titles` | Bool | `true` |  | タイトルを描く。 | :536 |
+| `group.groupbar.scrolling` | Bool | `true` |  | groupbar 上のスクロールでアクティブなウィンドウを切り替える。 | :537 |
+| `group.groupbar.middle_click_close` | Bool | `true` |  | 中クリックしたウィンドウを閉じる。 | :538 |
+| `group.groupbar.rounding` | Int | `1` | [0, 40] | groupbar の角丸。 | :539 |
+| `group.groupbar.rounding_power` | Float | `2` | [1, 10] | groupbar の角丸の指数。2 で円弧。 | :540 |
+| `group.groupbar.gradient_rounding` | Int | `2` | [0, 40] | グラデーション部分の角丸。 | :541 |
+| `group.groupbar.gradient_rounding_power` | Float | `2` | [1, 10] | グラデーション部分の角丸の指数。 | :542 |
+| `group.groupbar.round_only_edges` | Bool | `true` |  | groupbar の両端だけ丸める。 | :543 |
+| `group.groupbar.gradient_round_only_edges` | Bool | `true` |  | グラデーション部分の両端だけ丸める。 | :544 |
+| `group.groupbar.text_color` | Color | `0xffffffff` |  | タイトルの色。 | :545 |
+| `group.groupbar.text_color_inactive` | Color | 未設定（-1） |  | 非アクティブなタイトルの色。未設定なら `text_color`（`src/render/decorations/CHyprGroupBarDecoration.cpp:308`）。 | :546 |
+| `group.groupbar.text_color_locked_active` | Color | 未設定（-1） |  | ロックしたグループのアクティブなタイトルの色。未設定なら `text_color`（同 :309）。 | :547 |
+| `group.groupbar.text_color_locked_inactive` | Color | 未設定（-1） |  | ロックしたグループの非アクティブなタイトルの色。未設定なら非アクティブの色（同 :310）。 | :548 |
+| `group.groupbar.col.active` | Gradient | `0x66ffff00` |  | アクティブなタブの色。 | :549 |
+| `group.groupbar.col.inactive` | Gradient | `0x66777700` |  | 非アクティブなタブの色。 | :550 |
+| `group.groupbar.col.locked_active` | Gradient | `0x66ff5500` |  | ロックしたグループのアクティブなタブの色。 | :551 |
+| `group.groupbar.col.locked_inactive` | Gradient | `0x66775500` |  | ロックしたグループの非アクティブなタブの色。 | :552 |
+| `group.groupbar.gaps_out` | Int | `2` | [0, 20] | タブとウィンドウの間の隙間。 | :553 |
+| `group.groupbar.gaps_in` | Int | `2` | [0, 20] | タブ同士の隙間。 | :554 |
+| `group.groupbar.keep_upper_gap` | Bool | `true` |  | タブの上にも隙間を残す。 | :555 |
+| `group.groupbar.text_offset` | Int | `0` | [-20, 20] | タイトルの位置のずれ。 | :556 |
+| `group.groupbar.text_padding` | Int | `0` | [0, 22] | タイトルの左右の余白。 | :557 |
+| `group.groupbar.blur` | Bool | `false` |  | groupbar の背景をぼかす。 | :558 |
+
+`group.col.border_locked_*` の既定値は、`group.groupbar.col.locked_*` と比べて active と inactive が入れ替わっている。ソースのとおりに実装する。
+
+### 3.9 `layout`、`dwindle`、`master`、`scrolling`
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `layout.single_window_aspect_ratio` | Vec2 | `{0, 0}` | x∈[0, 1000], y∈[0, 1000] | ウィンドウが 1 枚だけのとき、余白を足してこの縦横比に合わせる。`{0, 0}` で無効。 | :770 |
+| `layout.single_window_aspect_ratio_tolerance` | Float | `0.1` | [0, 1] | `single_window_aspect_ratio` を効かせる最小の差。 | :772 |
+| `dwindle.force_split` | Int | `0` | [0, 2]; 文字列: `"follow_mouse"`=0, `"left"`=1, `"right"`=2 | 新しいウィンドウの分割方向を固定する。0: マウス位置に従う。1: 常に左か上。2: 常に右か下。 | :779 |
+| `dwindle.preserve_split` | Bool | `false` |  | コンテナが変わっても分割方向（横か縦か）を変えない。 | :780 |
+| `dwindle.smart_split` | Bool | `false` |  | ウィンドウを 4 つの三角形に分け、カーソルがある三角形で分割方向を決める。wiki は `preserve_split` も有効になると書く。 | :781 |
+| `dwindle.smart_resizing` | Bool | `true` |  | リサイズの方向を、ウィンドウ上のマウスの位置で決める。 | :782 |
+| `dwindle.permanent_direction_override` | Bool | `false` |  | preselect した方向を持続させる。 | :783 |
+| `dwindle.special_scale_factor` | Float | `1` | [0, 1]; 非推奨 | 非推奨。`src` のどこからも読まれない。 | :784 |
+| `dwindle.split_width_multiplier` | Float | `1` | [0.1, 3] | 自動分割の判定で幅に掛ける倍率。 | :786 |
+| `dwindle.use_active_for_splits` | Bool | `true` |  | 分割の対象にアクティブウィンドウを使う。false ならマウス位置。 | :787 |
+| `dwindle.default_split_ratio` | Float | `1` | [0.1, 1.9] | ウィンドウを開いたときの分割比。1 で 50/50。 | :788 |
+| `dwindle.split_bias` | Int | `0` | [0, 1]; 文字列: `"directional"`=0, `"current"`=1 | 分割比を受け取るウィンドウ。0: 方向で決める（上か左）。1: 今のウィンドウ。 | :789 |
+| `dwindle.precise_mouse_move` | Bool | `false` |  | マウスでの移動（movewindow）で、落とす位置をマウスの位置でより細かく決める。 | :790 |
+| `master.allow_small_split` | Bool | `false` |  | マスターを追加するとき、横に分割して足す。 | :796 |
+| `master.special_scale_factor` | Float | `1` | [0, 1]; 非推奨 | 非推奨。`src` のどこからも読まれない。 | :797 |
+| `master.mfact` | Float | `0.55` | [0, 1] | マスター領域の割合。 | :799 |
+| `master.new_status` | String | `"slave"` |  | 新しいウィンドウの役割。`master`: マスターになる。`slave`: スタックに入る。`inherit`: フォーカス中のウィンドウに合わせる。判定は `== "master"` と `== "inherit"` だけで、他の文字列は slave と同じ（`src/layout/algorithm/tiled/master/MasterAlgorithm.cpp:69,225`）。 | :800 |
+| `master.new_on_top` | Bool | `false` |  | 新しいウィンドウをスタックの先頭に置く。 | :801 |
+| `master.new_on_active` | String | `"none"` |  | `before` / `after`: フォーカス中のウィンドウの前か後ろに置く。`none`: `new_on_top` に従う。`none` と `before` 以外は after と同じ（`MasterAlgorithm.cpp:68,72`）。 | :802 |
+| `master.orientation` | String | `"left"` |  | マスター領域の位置。`left` / `right` / `top` / `bottom` / `center`。他の値は left（`MasterAlgorithm.cpp:938-960`）。 | :803 |
+| `master.slave_count_for_center_master` | Int | `2` | [0, 10] | `orientation = center` のとき、スレーブがこの数以上あればマスターを中央に置く。 | :804 |
+| `master.center_master_fallback` | String | `"left"` |  | スレーブが `slave_count_for_center_master` 未満のときの位置。`left` / `right` / `top` / `bottom`（`MasterAlgorithm.cpp:1064-1071`）。他の値の扱いは未確認。 | :806 |
+| `master.center_ignores_reserved` | Bool | `false` |  | 中央のマスターを、予約領域を無視してモニタ中央に置く。wiki に記載がない。 | :808 |
+| `master.smart_resizing` | Bool | `true` |  | リサイズの方向を、ウィンドウ上のマウスの位置で決める。 | :809 |
+| `master.drop_at_cursor` | Bool | `true` |  | ドラッグで落としたウィンドウをカーソル位置に入れる。 | :810 |
+| `master.always_keep_position` | Bool | `false` |  | スレーブがないときも、マスターを設定した位置に保つ。 | :811 |
+| `master.focus_master_on_close` | Bool | `false` |  | ウィンドウを閉じたらマスターにフォーカスする。 | :813 |
+| `scrolling.fullscreen_on_one_column` | Bool | `true` |  | 列が 1 つだけなら画面全体に広げる。 | :819 |
+| `scrolling.column_width` | Float | `0.5` | [0.1, 1.0] | 列の既定の幅（モニタ幅に対する割合）。 | :821 |
+| `scrolling.focus_fit_method` | Int | `1` | [0, 2]; 文字列: `"center"`=0, `"fit"`=1, `"clamped_center"`=2 | フォーカスした列の見せ方。0: 中央に置く。1: 収まるだけ動かす。2: 中央に置くが端で止める。 | :822 |
+| `scrolling.follow_focus` | Int | `1` |  | フォーカス時のテープの動き。0: 動かさない。1: 動くことがあり、クリックでは常に動く。2: 動くことがある。範囲チェックはない（`src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.cpp:647-658`）。 | :824 |
+| `scrolling.follow_min_visible` | Float | `0.4` | [0.0, 1.0] | フォーカスに追従させるために、ウィンドウが見えていなければならない割合。 | :828 |
+| `scrolling.explicit_column_widths` | String | `"0.333, 0.5, 0.667, 1.0"` |  | `colresize +conf` / `-conf` で使う幅の一覧（カンマ区切り）。各値は [0.05, 1] に丸める（`ScrollingAlgorithm.cpp:38-39`）。 | :830 |
+| `scrolling.direction` | String | `"right"` |  | 新しいウィンドウが現れ、テープが進む向き。`right` / `left` / `down` / `up`。他の値は right（`ScrollingAlgorithm.cpp:625-633`）。 | :831 |
+| `scrolling.wrap_focus` | Bool | `true` |  | 列のフォーカス移動を端で折り返す。 | :832 |
+| `scrolling.wrap_swapcol` | Bool | `true` |  | 列の入れ替えを端で折り返す。 | :833 |
+
+`general.layout` で選ぶ名前は `dwindle`、`master`、`scrolling`、`monocle` と `lua:<name>` である（`src/layout/supplementary/WorkspaceAlgoMatcher.cpp:22-45`、`src/config/lua/layout/LuaLayoutProvider.cpp:24-25`）。カスタムレイアウトは [queries-layouts.md](queries-layouts.md) にある。
+
+### 3.10 `gestures`
+
+| キー | 型 | 既定値 | 範囲・文字列 | 意味 | 行 |
+| --- | --- | --- | --- | --- | --- |
+| `gestures.workspace_swipe_distance` | Int | `300` | [0, 2000] | タッチパッドでのワークスペーススワイプの距離（px）。 | :487 |
+| `gestures.workspace_swipe_touch` | Bool | `false` |  | タッチスクリーンの端からのスワイプを使う。 | :488 |
+| `gestures.workspace_swipe_invert` | Bool | `true` |  | スワイプの向きを反転する（タッチパッドだけ）。 | :489 |
+| `gestures.workspace_swipe_touch_invert` | Bool | `false` |  | スワイプの向きを反転する（タッチスクリーンだけ）。 | :490 |
+| `gestures.workspace_swipe_min_speed_to_force` | Int | `30` | [0, 200] | この速度（px / タイムポイント）以上なら `cancel_ratio` を無視して切り替える。 | :491 |
+| `gestures.workspace_swipe_cancel_ratio` | Float | `0.5` | [0, 1] | 切り替えに必要なスワイプの進み具合。 | :492 |
+| `gestures.workspace_swipe_create_new` | Bool | `true` |  | 最後のワークスペースで右へスワイプしたら新しいワークスペースを作る。 | :493 |
+| `gestures.workspace_swipe_direction_lock` | Bool | `true` |  | 閾値を越えてスワイプしたら向きを固定する。 | :494 |
+| `gestures.workspace_swipe_direction_lock_threshold` | Int | `10` | [0, 200] | 向きを固定するまでの距離（px）。 | :495 |
+| `gestures.workspace_swipe_forever` | Bool | `false` |  | 隣のワークスペースで止めず、さらに先へ進める。 | :496 |
+| `gestures.workspace_swipe_use_r` | Bool | `false` |  | ワークスペースを探すとき、接頭辞 `m` ではなく `r` を使う。 | :497 |
+| `gestures.close_max_timeout` | Int | `1000` | [10, 2000] | close ジェスチャでウィンドウを閉じるときのタイムアウト（ms）。 | :498 |
+| `gestures.scrolling.move_snap_to_grid` | Bool | `true` |  | scrolling レイアウトの移動ジェスチャを離したとき、グリッドにスナップする。 | :499 |
+| `gestures.scrolling.move_snap_cursor` | Bool | `true` |  | 同じく離したとき、新しくフォーカスしたウィンドウへカーソルを移す。 | :500 |
+
+ジェスチャそのものの割り当ては `hl.gesture` で行う（[binds.md](binds.md)）。
+
+### 3.11 簡易表: `decoration.blur`、`glow`、`motion_blur`、`wobble`
+
+`decoration.blur.variant` は Int で、文字列名でも書ける。種類ごとのパラメータは `decoration.blur.<種類>.*` にある。`glass.*` は `variant` の名前にないが、複数の種類が共有するパラメータである（`src/render/gl/blur/Glass.cpp:45-47`、`src/render/gl/blur/Drops.cpp:37`）。描画はすべて GL シェーダ前提である。
+
+| キー | 型 | 既定値 | 範囲・文字列 | 行 |
+| --- | --- | --- | --- | --- |
+| `decoration.glow.enabled` | Bool | `false` |  | :219 |
+| `decoration.glow.range` | Int | `10` | [0, 100] | :220 |
+| `decoration.glow.render_power` | Int | `3` | [1, 4] | :221 |
+| `decoration.glow.color` | Gradient | `0xee33ccff` |  | :223 |
+| `decoration.glow.color_inactive` | Gradient | 未設定（-1） |  | :224 |
+| `decoration.blur.enabled` | Bool | `true` |  | :239 |
+| `decoration.blur.variant` | Int | `0` | [0, 10]; 文字列: `"kawase"`=0, `"frost"`=1, `"ripple"`=2, `"drops"`=3, `"water"`=4, `"fluid_jar"`=5, `"prism"`=6, `"heat_shimmer"`=7, `"acrylic"`=8, `"aurora"`=9, `"haze"`=10 | :240 |
+| `decoration.blur.size` | Int | `8` | [0, 100] | :259 |
+| `decoration.blur.passes` | Int | `1` | [0, 10] | :260 |
+| `decoration.blur.ignore_opacity` | Bool | `true` |  | :261 |
+| `decoration.blur.new_optimizations` | Bool | `true` |  | :262 |
+| `decoration.blur.xray` | Bool | `false` |  | :263 |
+| `decoration.blur.proportional` | Bool | `false` |  | :264 |
+| `decoration.blur.noise` | Float | `0.0117` | [0, 1] | :265 |
+| `decoration.blur.contrast` | Float | `0.8916` | [0, 2] | :266 |
+| `decoration.blur.brightness` | Float | `1` | [0, 2] | :267 |
+| `decoration.blur.vibrancy` | Float | `0.1696` | [0, 1] | :268 |
+| `decoration.blur.vibrancy_darkness` | Float | `0` | [0, 1] | :269 |
+| `decoration.blur.special` | Bool | `false` |  | :270 |
+| `decoration.blur.popups` | Bool | `false` |  | :271 |
+| `decoration.blur.popups_ignorealpha` | Float | `0.2` | [0, 1] | :272 |
+| `decoration.blur.input_methods` | Bool | `false` |  | :274 |
+| `decoration.blur.input_methods_ignorealpha` | Float | `0.2` | [0, 1] | :275 |
+| `decoration.blur.glass.refraction` | Float | `20` | [0, 20] | :279 |
+| `decoration.blur.glass.size` | Float | `40` | [4, 512] | :281 |
+| `decoration.blur.glass.roughness` | Float | `1` | [0, 1] | :282 |
+| `decoration.blur.acrylic.refraction` | Float | `24` | [0, 48] | :284 |
+| `decoration.blur.acrylic.bulb` | Float | `48` | [4, 256] | :285 |
+| `decoration.blur.acrylic.clarity` | Float | `0.82` | [0, 1] | :286 |
+| `decoration.blur.acrylic.aberration` | Float | `0.025` | [0, 0.25] | :288 |
+| `decoration.blur.acrylic.tint` | Color | `0x14EEF5FF` |  | :290 |
+| `decoration.blur.drops.speed` | Float | `3` | [0, 10] | :292 |
+| `decoration.blur.heat_shimmer.speed` | Float | `1` | [0, 10] | :295 |
+| `decoration.blur.aurora.speed` | Float | `1` | [0, 10] | :298 |
+| `decoration.blur.aurora.intensity` | Float | `0.35` | [0, 1] | :300 |
+| `decoration.blur.aurora.color1` | Color | `0x29F0A0FF` |  | :301 |
+| `decoration.blur.aurora.color2` | Color | `0x7A4DFFFF` |  | :302 |
+| `decoration.blur.haze.intensity` | Float | `0.35` | [0, 1] | :304 |
+| `decoration.blur.haze.iridescence` | Float | `0.7` | [0, 1] | :305 |
+| `decoration.blur.ripple.strength` | Float | `30` | [0, 32] | :307 |
+| `decoration.blur.ripple.radius` | Float | `400` | [1, 1000] | :309 |
+| `decoration.blur.ripple.width` | Float | `32` | [1, 200] | :310 |
+| `decoration.blur.ripple.duration` | Float | `0.45` | [0.05, 5] | :311 |
+| `decoration.blur.water.strength` | Float | `32` | [0, 32] | :313 |
+| `decoration.blur.water.radius` | Float | `20` | [1, 1000] | :315 |
+| `decoration.blur.water.speed` | Float | `0.76` | [0, 10] | :316 |
+| `decoration.blur.water.damping` | Float | `0.95` | [0, 1] | :317 |
+| `decoration.blur.water.duration` | Float | `12` | [0.5, 60] | :318 |
+| `decoration.blur.fluid_jar.color` | Color | `0xCC3399FF` |  | :320 |
+| `decoration.blur.fluid_jar.speed` | Float | `3.7` | [0, 10] | :321 |
+| `decoration.blur.fluid_jar.fill_amount` | Float | `0.5` | [0, 1] | :322 |
+| `decoration.blur.fluid_jar.mass` | Float | `1.4` | [0.1, 10] | :323 |
+| `decoration.blur.fluid_jar.precision` | Float | `2` | [0.5, 8] | :324 |
+| `decoration.blur.fluid_jar.turbulence` | Float | `1.2` | [0, 5] | :326 |
+| `decoration.blur.fluid_jar.distortion` | Float | `8` | [0, 10] | :327 |
+| `decoration.motion_blur.enabled` | Bool | `false` |  | :333 |
+| `decoration.motion_blur.samples` | Int | `7` | [1, 64] | :334 |
+| `decoration.wobble.enabled` | Bool | `false` |  | :335 |
+| `decoration.wobble.mesh` | Int | `12` | [2, 32] | :336 |
+| `decoration.wobble.stiffness` | Float | `200` | [0.0001, 1000] | :337 |
+| `decoration.wobble.damping` | Float | `12` | [0, 1000] | :338 |
+| `decoration.wobble.mass` | Float | `1` | [0.0001, 1000] | :339 |
+| `decoration.wobble.intensity` | Float | `0.2` | [0, 2] | :340 |
+| `decoration.wobble.value_epsilon` | Float | `0.25` | [0, 100] | :341 |
+| `decoration.wobble.velocity_epsilon` | Float | `2` | [0, 1000] | :342 |
+
+### 3.12 簡易表: `input` のサブカテゴリ
+
+すべて Linux 固有である。`touchpad` は libinput、`tablet` と `tablettool` は Wayland のタブレットプロトコル、`virtualkeyboard` は Wayland の仮想キーボードプロトコルに依存する。
+
+| キー | 型 | 既定値 | 範囲・文字列 | 行 |
+| --- | --- | --- | --- | --- |
+| `input.touchpad.disable_while_typing` | Bool | `true` |  | :407 |
+| `input.touchpad.natural_scroll` | Bool | `false` |  | :408 |
+| `input.touchpad.scroll_factor` | Float | `1` | [0, 100] | :409 |
+| `input.touchpad.middle_button_emulation` | Bool | `false` |  | :411 |
+| `input.touchpad.tap_button_map` | String | `[[EMPTY]]` | 選択肢: `"lrm"`, `"lmr"` | :413 |
+| `input.touchpad.clickfinger_behavior` | Bool | `false` |  | :415 |
+| `input.touchpad.tap_to_click` | Bool | `true` |  | :417 |
+| `input.touchpad.drag_lock` | Int | `0` | [0, 2] | :419 |
+| `input.touchpad.tap_and_drag` | Bool | `true` |  | :421 |
+| `input.touchpad.flip_x` | Bool | `false` |  | :422 |
+| `input.touchpad.flip_y` | Bool | `false` |  | :423 |
+| `input.touchpad.drag_3fg` | Int | `0` | [0, 2]; 文字列: `"disable"`=0, `"3_finger"`=1, `"4_finger"`=2 | :424 |
+| `input.touchdevice.transform` | Int | `0` | [0, 6] | :431 |
+| `input.touchdevice.output` | String | `"[[Auto]]"` |  | :432 |
+| `input.touchdevice.enabled` | Bool | `true` |  | :433 |
+| `input.virtualkeyboard.share_states` | Int | `2` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"only_non_ime"`=2 | :439 |
+| `input.virtualkeyboard.release_pressed_on_close` | Bool | `false` |  | :441 |
+| `input.tablet.enabled` | Bool | `true` |  | :448 |
+| `input.tablet.transform` | Int | `0` | [0, 6] | :449 |
+| `input.tablet.output` | String | `[[EMPTY]]` |  | :450 |
+| `input.tablet.region_position` | Vec2 | `{0, 0}` | x∈[-100000, 100000], y∈[-100000, 100000] | :451 |
+| `input.tablet.absolute_region_position` | Bool | `false` |  | :453 |
+| `input.tablet.region_size` | Vec2 | `{0, 0}` | x∈[1, 100000], y∈[1, 100000] | :455 |
+| `input.tablet.relative_input` | Bool | `false` |  | :457 |
+| `input.tablet.left_handed` | Bool | `false` |  | :458 |
+| `input.tablet.active_area_size` | Vec2 | `{0, 0}` | x∈[0, 5000], y∈[0, 5000] | :459 |
+| `input.tablet.active_area_position` | Vec2 | `{0, 0}` | x∈[0, 5000], y∈[0, 5000] | :461 |
+| `input.tablettool.eraser_button_mode` | Int | `0` | [0, 6] | :468 |
+| `input.tablettool.eraser_button_override` | Int | `0` | [0, …] | :472 |
+| `input.tablettool.pressure_range_min` | Float | `-1.0` | [-1.0, 1.0] | :476 |
+| `input.tablettool.pressure_range_max` | Float | `-1.0` | [-1.0, 1.0] | :479 |
+
+### 3.13 簡易表: その他のカテゴリ
+
+- `render`、`opengl`、`xwayland`、`experimental`、`quirks`、`input_capture` はすべて Linux 固有である（DRM、色管理、直接スキャンアウト、GL、XWayland、Wayland プロトコル）。
+- `layers` は layer-shell に関わるので Linux 固有である。
+- `ecosystem` は Hyprland の周辺ツール（更新ニュース、寄付の案内、権限）に関わる。
+- `debug` の多くは Hyprland の描画とログの内部向けである。`suppress_errors`、`error_limit`、`error_position` は設定エラーの表示に関わる。
+
+| キー | 型 | 既定値 | 範囲・文字列 | 行 |
+| --- | --- | --- | --- | --- |
+| `layers.allow_new_top_layers_over_existing_fullscreen` | Bool | `true` |  | :618 |
+| `layers.layers_hog_keyboard_focus` | Bool | `true` |  | :622 |
+| `xwayland.enabled` | Bool | `true` |  | :653 |
+| `xwayland.use_nearest_neighbor` | Bool | `true` |  | :654 |
+| `xwayland.force_zero_scaling` | Bool | `false` |  | :655 |
+| `xwayland.create_abstract_socket` | Bool | `false` |  | :656 |
+| `opengl.nvidia_anti_flicker` | Bool | `true` |  | :662 |
+| `render.direct_scanout` | Int | `0` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"auto"`=2 | :668 |
+| `render.expand_undersized_textures` | Bool | `true` |  | :669 |
+| `render.xp_mode` | Bool | `false` |  | :670 |
+| `render.ctm_animation` | Int | `2` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"auto"`=2 | :671 |
+| `render.cm_enabled` | Bool | `true` |  | :673 |
+| `render.send_content_type` | Bool | `true` |  | :674 |
+| `render.cm_auto_hdr` | Int | `1` | [0, 2]; 文字列: `"disable"`=0, `"hdr"`=1, `"hdredid"`=2 | :675 |
+| `render.new_render_scheduling` | Bool | `false` |  | :677 |
+| `render.async_commit` | Bool | `false` |  | :678 |
+| `render.non_shader_cm` | Int | `3` | [0, 3]; 文字列: `"disable"`=0, `"always"`=1, `"ondemand"`=2, `"ignore"`=3 | :679 |
+| `render.cm_sdr_eotf` | String | `"default"` |  | :680 |
+| `render.commit_timing_enabled` | Bool | `true` |  | :681 |
+| `render.icc_vcgt_enabled` | Bool | `true` |  | :682 |
+| `render.use_shader_blur_blend` | Bool | `false` |  | :683 |
+| `render.use_fp16` | Int | `2` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"auto"`=2 | :684 |
+| `render.keep_unmodified_copy` | Int | `2` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"auto"`=2 | :685 |
+| `render.non_shader_cm_interop` | Int | `2` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"auto"`=2 | :687 |
+| `render.fp16_sdr_tf` | Int | `0` | [0, 1]; 文字列: `"monitor"`=0, `"linear"`=1 | :689 |
+| `render.not_shown_fifo_lock` | Int | `0` | [0, 2]; 文字列: `"always"`=0, `"ignore_unfocused"`=1, `"never"`=2 | :690 |
+| `ecosystem.no_update_news` | Bool | `false` |  | :731 |
+| `ecosystem.no_donation_nag` | Bool | `false` |  | :732 |
+| `ecosystem.enforce_permissions` | Bool | `false` |  | :733 |
+| `debug.overlay` | Bool | `false` |  | :739 |
+| `debug.damage_blink` | Bool | `false` |  | :740 |
+| `debug.gl_debugging` | Bool | `false` |  | :741 |
+| `debug.disable_logs` | Bool | `true` |  | :742 |
+| `debug.disable_time` | Bool | `true` |  | :743 |
+| `debug.damage_tracking` | Int | `2` | [0, 2]; 文字列: `"disable"`=0, `"monitor"`=1, `"full"`=2 | :744 |
+| `debug.enable_stdout_logs` | Bool | `false` |  | :745 |
+| `debug.manual_crash` | Int | `0` | [0, 1] | :746 |
+| `debug.suppress_errors` | Bool | `false` |  | :747 |
+| `debug.disable_scale_checks` | Bool | `false` |  | :748 |
+| `debug.error_limit` | Int | `5` | [0, 20] | :749 |
+| `debug.error_position` | Int | `0` | [0, 1]; 文字列: `"top"`=0, `"bottom"`=1 | :750 |
+| `debug.colored_stdout_logs` | Bool | `true` |  | :751 |
+| `debug.log_damage` | Bool | `false` |  | :752 |
+| `debug.pass` | Bool | `false` |  | :753 |
+| `debug.full_cm_proto` | Bool | `false` |  | :754 |
+| `debug.ds_handle_same_buffer` | Bool | `true` |  | :755 |
+| `debug.ds_handle_same_buffer_fifo` | Bool | `true` |  | :756 |
+| `debug.render_solitary_wo_damage` | Bool | `false` |  | :757 |
+| `debug.vfr` | Bool | `true` |  | :758 |
+| `debug.invalidate_buffers` | Int | `1` | [0, 1]; 文字列: `"disable"`=0, `"enable"`=1 | :759 |
+| `debug.invalidate_fp16` | Int | `1` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"auto"`=2; 非推奨 | :760 |
+| `experimental.wp_cm_1_2` | Bool | `true` |  | :839 |
+| `input_capture.capture_modifiers` | Bool | `false` |  | :844 |
+| `input_capture.enforce_barriers` | Bool | `true` |  | :845 |
+| `quirks.prefer_hdr` | Int | `0` | [0, 2]; 文字列: `"disable"`=0, `"enable"`=1, `"gamescope_only"`=2 | :851 |
+| `quirks.skip_non_kms_dmabuf_formats` | Bool | `false` |  | :852 |
+
+### 3.14 wiki とソースの食い違い
+
+wiki は content/configuring/core/config-options.md と content/configuring/layouts/*.md である。ソースに従う。
+
+既定値や範囲の違い:
+
+| キー | wiki | ソース |
+| --- | --- | --- |
+| `decoration.shadow.scale` の下限 | 0.05 | 0.01（:218） |
+| `decoration.glow.color` の既定値 | `0xee1a1a1a` | `0xee33ccff`（:223） |
+| `decoration.dim_special` の範囲 | なし | [0, 1]（:229） |
+| `decoration.blur.size` の範囲 | なし | [0, 100]（:259） |
+| `decoration.blur.variant` の型 | string | Int と文字列名。数値でも書ける（:240） |
+| `group.col.border_locked_active` の既定値 | `0x66ff5500` | `0x66775500`（:512） |
+| `group.col.border_locked_inactive` の既定値 | `0x66775500` | `0x66ff5500`（:511） |
+| `group.groupbar.height` の下限 | 0 | 1（:531） |
+| `group.groupbar.gradient_rounding` の上限 | 100 | 40（:541） |
+| `misc.background_color` の既定値 | `0x111111`（アルファ 0） | `0xff111111`（:589） |
+| `misc.new_float_force_onscreen` の範囲 | [0, 2] | なし。他の値は 0 扱い（:610） |
+| `misc.float_force_onscreen` の範囲 | [0, 2] | なし。他の値は 0 扱い（:611） |
+| `misc.initial_workspace_tracking` の範囲 | なし | [0, 2]（:595） |
+| `render.non_shader_cm` の既定値 | 2 | 3（:679） |
+| `cursor.inactive_timeout` の上限 | 20 | 1000（:705） |
+| `cursor.zoom_factor` の上限 | 10 | 50（:715） |
+| `scrolling.follow_focus` の範囲 | [0, 2] | なし（:824） |
+| `experimental.wp_cm_1_2` の既定値 | false | true（:839） |
+| `quirks.prefer_hdr` の上限 | 1 | 2（:851） |
+
+片方にしかないキー:
+
+| キー | 状態 |
+| --- | --- |
+| `debug.fifo_pending_workaround` | wiki だけにある。設定すると未知のキーのエラーになる |
+| `misc.transaction_timeout` | ソースだけにある（:612） |
+| `master.center_ignores_reserved` | ソースだけにある（:808） |
+| `misc.layers_hog_keyboard_focus` | ソースだけにある。非推奨で、読まれない（:576） |
+| `debug.invalidate_fp16` | ソースだけにある。非推奨で、読まれない（:760） |
+
+その他の違い:
+
+- `general.modal_parent_blocking`: wiki は「Whether parent windows of modals will be interactive」（既定 true）と書く。ソースの説明は「true なら親は操作できない」で、逆である（:194）。実際に true のとき、モーダルの子を持つウィンドウへのフォーカスを拒む（`src/desktop/state/FocusState.cpp:88-93`）。
+- `general.layout`: wiki は `lua:<name>` に触れない。
+- wiki のカテゴリ名 `input-capture` は Lua ではそのまま使えない。`input_capture` と書く。`hl.get_config` も `-` を変換しない。
+- `input.sensitivity` と `input.rotation` の説明文は「範囲に丸める」と書くが、Lua の設定では範囲外はエラーになる。丸めるのはデバイスごとの値を使う側（`src/managers/input/InputManager.cpp` の `std::clamp`）だけである。
+
+## 4. アニメーション
+
+### `hl.curve(name, spec)`
+
+`hlCurve`（`LuaBindingsConfigRules.cpp:283-398`）。曲線の種類は `bezier` と `spring` の 2 つだけである。
+
+| 項目 | 規則 | 行 |
+| --- | --- | --- |
+| `name` | 第 1 引数。String として読むので数値も通る | 285-289 |
+| `spec` | 第 2 引数。表でなければエラー | 293-294 |
+| `spec.type` | 必須。`"bezier"` か `"spring"`。他はエラー | 296-299、395 |
+| `points`（bezier） | 必須。ちょうど 2 点の表。各点は数値 2 つの表 `{ x, y }` | 304-341 |
+| 点の座標 | Float、x も y も [-1, 2] | 327 |
+| `stiffness`（spring） | 必須の数値。0.5 より大きいこと | 349-357 |
+| `damping`（spring） | 必須の数値。0.5 より大きいこと。ないときは古い名前 `dampening` を読む（367） | 363-376 |
+| `mass`（spring） | 必須の数値。0.5 より大きいこと | 382-390 |
+
+- spring の 3 つの値は `<= 0.5` でエラーになる。エラー文は「`>= 0.5`」と書くが、0.5 ちょうどは通らない（356、375、389）。
+- bezier は `addBezierWithName`（341）、spring は `addSpringWithName`（393）で登録する。同じ名前があれば上書きする。
+- bezier の x を [0, 1] に制限していない。x が単調でない曲線も登録できる。そのときの動きは未確認。
+- エラーのとき、曲線は登録されない。
+
+```lua
+hl.curve("easeOutQuint", { type = "bezier", points = { { 0.23, 1 }, { 0.32, 1 } } })
+hl.curve("easy",         { type = "spring", mass = 1, stiffness = 238.1191, damping = 24.21279333 })
+```
+
+### 既定の曲線
+
+| 名前 | 種類 | 値 | 根拠 |
+| --- | --- | --- | --- |
+| `default` | bezier | `(0, 0.75)`, `(0.15, 1.0)` | hyprutils `src/animation/AnimationManager.cpp:13,20` |
+| `default` | spring | stiffness 250、damping 25、mass 1、値と速度の収束判定 0.001 | hyprutils `src/animation/AnimationManager.cpp:14,21`、`include/hyprutils/animation/AnimationManager.hpp:16-22` |
+| `linear` | bezier | `(0, 0)`, `(1, 1)` | `src/animation/AnimationManager.cpp:43` |
+
+ベジエとスプリングは名前空間が別である。どちらにも `default` がある。見つからない名前を引くと `default` に落ちる（hyprutils `src/animation/AnimationManager.cpp:106-116`）。
+
+曲線はリロードで消えない。`src` に曲線を消す処理がない。設定ファイルから `hl.curve` を消しても、再起動するまで残る。`default` や `linear` を上書きした場合も同じである。
+
+### `hl.animation(spec)`
+
+`hlAnimation`（`LuaBindingsConfigRules.cpp:400-486`）。
+
+| フィールド | 型 | 必須 | 規則 | 行 |
+| --- | --- | --- | --- | --- |
+| `leaf` | String | 必須 | 木にある名前。ないとエラー | 404-412 |
+| `enabled` | Bool | 必須 | 省略するとエラー | 414-417 |
+| `speed` | Float | `enabled = true` のとき必須 | [0, 100] で、0 より大きいこと | 426-434 |
+| `bezier` | String | `bezier` か `spring` のどちらか | 登録済みのベジエ名 | 438-449 |
+| `spring` | String | 同上 | 登録済みのスプリング名。内部では `"spring:<名前>"` で持つ | 450-461 |
+| `style` | String | 任意 | 葉ごとに検証する | 465-482 |
+
+- `enabled = false` なら、他のフィールドを見ずに `setConfigForNode(leaf, false, 1, "default")` として終わる（421-424）。
+- `bezier` と `spring` の両方があれば `bezier` を使う（438、450）。どちらもなければ `"bezier or spring is required"` のエラーになる（463）。
+- 知らないフィールドは黙って無視する。wiki の例にある `curve = "default"` は無視され、`bezier` も `spring` もないのでエラーになる。
+- 曲線は名前で持つ。後から同じ名前の曲線を定義し直すと、その定義が使われる。
+- `style` の検証は大文字と小文字を区別する。使う側は小文字にしてから読むが、検証で `"Slide"` は落ちる。
+
+### アニメーションの木
+
+木は `src/config/shared/animation/AnimationTree.cpp:14-67` で作る。
+
+| 葉 | 親 | 用途 | style |
+| --- | --- | --- | --- |
+| `global` | なし（根） | すべての既定 | なし |
+| `__internal_fadeCTM` | なし（根） | 内部用。CTM（色変換行列）の切り替え | なし |
+| `windows` | `global` | ウィンドウの位置と大きさ | window 系 |
+| `windowsIn` | `windows` | ウィンドウを開くとき | window 系 |
+| `windowsOut` | `windows` | ウィンドウを閉じるとき | window 系 |
+| `windowsMove` | `windows` | 移動、ドラッグ、リサイズ | window 系 |
+| `layers` | `global` | layer-shell の面。Linux 固有 | layer 系 |
+| `layersIn` | `layers` | 面を開くとき | layer 系 |
+| `layersOut` | `layers` | 面を閉じるとき | layer 系 |
+| `fade` | `global` | フェード全般 | なし |
+| `fadeIn` | `fade` | ウィンドウを開くときのフェード | なし |
+| `fadeOut` | `fade` | ウィンドウを閉じるときのフェード | なし |
+| `fadeSwitch` | `fade` | アクティブウィンドウの切り替えと不透明度 | なし |
+| `fadeShadow` | `fade` | アクティブウィンドウの切り替え時の影 | なし |
+| `fadeGlow` | `fade` | アクティブウィンドウの切り替え時のグロー | なし |
+| `fadeDim` | `fade` | 非アクティブウィンドウを暗くするとき | なし |
+| `fadeLayers` | `fade` | 面のフェード | なし |
+| `fadeLayersIn` | `fadeLayers` | 面を開くとき | なし |
+| `fadeLayersOut` | `fadeLayers` | 面を閉じるとき | なし |
+| `fadePopups` | `fade` | ポップアップのフェード | なし |
+| `fadePopupsIn` | `fadePopups` | ポップアップを開くとき | なし |
+| `fadePopupsOut` | `fadePopups` | ポップアップを閉じるとき | なし |
+| `fadeDpms` | `fade` | DPMS の切り替え。Linux 固有 | なし |
+| `border` | `global` | 枠の色の切り替え | なし |
+| `borderangle` | `global` | 枠のグラデーションの角度 | `once` / `loop` |
+| `shadowangle` | `global` | 影のグラデーションの角度 | `once` / `loop` |
+| `glowangle` | `global` | グローのグラデーションの角度 | `once` / `loop` |
+| `workspaces` | `global` | ワークスペースの切り替え | workspace 系 |
+| `workspacesIn` | `workspaces` | 入ってくる側 | workspace 系 |
+| `workspacesOut` | `workspaces` | 出ていく側 | workspace 系 |
+| `specialWorkspace` | `workspaces` | special ワークスペース | workspace 系 |
+| `specialWorkspaceIn` | `specialWorkspace` | 開くとき | workspace 系 |
+| `specialWorkspaceOut` | `specialWorkspace` | 閉じるとき | workspace 系 |
+| `zoomFactor` | `global` | 画面の拡大 | なし |
+| `monitorAdded` | `global` | モニタ追加時の拡大 | なし |
+
+用途の列は wiki（content/configuring/core/animations.md）による。木の形は wiki とソースで一致する。
+
+初期値は次のとおり（`AnimationTree.cpp:62-66`）。
+
+| 葉 | enabled | speed | 曲線 |
+| --- | --- | --- | --- |
+| `global` | true | 8 | `default` |
+| `__internal_fadeCTM` | true | 5 | `linear` |
+| `borderangle`、`shadowangle`、`glowangle` | false | 1 | `default` |
+
+### 継承の規則
+
+hyprutils の `CAnimationConfigTree` が実装する（hyprutils `src/animation/AnimationConfig.cpp`）。
+
+1. 各ノードは `pValues` を持つ。作った直後は親の値を指す（9-29）。
+2. `setConfigForNode` は、そのノードを「上書き済み」にし、enabled、speed、曲線、style の 4 つをまとめて自分の値にする（35-51）。一部だけ上書きすることはできない。
+3. その後、上書きされていない子孫に、自分の値を再帰的に配る（61-70）。
+
+このため次のようになる。
+
+- 別の葉への `hl.animation` は、呼ぶ順番が結果に関係しない。`windows` を先に設定してから `global` を設定しても、`windows` は上書き済みなので変わらない。同じ葉を 2 回設定したら後が勝つ。
+- `style` を省略すると空の style になる。子にも空が配られる。
+- `borderangle`、`shadowangle`、`glowangle` は初期化の時点で上書き済みになっている。`global` を設定しても無効のままである。使うには自分で設定する。
+- `__internal_fadeCTM` も根なので `global` の影響を受けない。`hl.animation` で設定はできる。
+- 木はリロードのたびに作り直す（`ConfigManager.cpp:675-692`）。設定ファイルから消した `hl.animation` は効かなくなる。
+
+`animations.enabled = false` は木とは別のスイッチである。
+
+### style の文法
+
+検証は `styleValidInConfigVar`（`src/animation/AnimationManager.cpp:395-467`）が葉の名前の接頭辞で行う。
+
+| 葉の名前 | 通る style | 根拠 |
+| --- | --- | --- |
+| `window` で始まる | `slide…` で始まるもの、`gnome`、`gnomed`、`popin`、`popin N%` | 396-416 |
+| `workspaces` か `specialWorkspace` で始まる | `slide`、`slidevert`、`fade`、`slide…` で始まるもの（末尾に `N%` を付けてよい） | 417-437 |
+| `angle` で終わる | `loop`、`once` | 438-441 |
+| `layers` で始まる | 空、`fade`、`slide…` で始まるもの、`popin`、`popin N%` | 442-461 |
+| それ以外 | 空でない style はすべて `"animation has no styles"` のエラー | 462-463 |
+
+`fadeLayers…` は `fade` で始まるので、style を持てない。
+
+使う側の解釈は次のとおり。
+
+window 系（`src/desktop/view/animationControllers/WindowAnimationController.cpp:124-150`）:
+
+- style を小文字にし、空白で区切る。
+- 1 語目が `slide`: スライドする。2 語目が `bottom`、`left`、`right` ならその向き、それ以外の語があれば上から。2 語目がなければ、ウィンドウの中心に最も近いモニタ端から（67-122）。
+- 1 語目が `gnome` か `gnomed`: 縦方向に潰れた状態から広がる（52-65）。
+- それ以外（`popin`、空、`slidefade` などの未知の語）: popin。最後の語が `N%` なら N/100 の大きさから始める。なければ 0%。どちらでも最小 5 px（18-50）。
+- 検証は `slidevert` や `slidefade` を通すが、window 系では popin として動く。
+
+workspace 系（`src/animation/WorkspaceAnimationController.cpp:20-120`）:
+
+- `slidevert` か `slidefadevert` で始まれば縦方向。
+- 2 語目が `top`、`bottom`、`left`、`right` なら向きと縦横をそれで決める（56-71）。
+- 最後の語が `N%` なら移動量を N% にする。既定は 100%（73-78）。
+- `slidefade` で始まれば、スライドとフェードを両方行う（81）。
+- ちょうど `fade` ならフェードだけ（108）。
+- それ以外はスライド。移動量はモニタの大きさに `general.gaps_workspaces` を足したもの。
+
+layer 系（`src/desktop/view/animationControllers/LayerSurfaceAnimationController.cpp`）:
+
+- `slide` で始まればスライド。2 語目が `top`、`bottom`、`left`、`right` ならその端から。なければ面の中心に最も近い端から（33-93）。端の基準点のうち「左」は `(0, モニタの高さ)` になっており、左下の角である（61-66）。
+- `popin` で始まれば、`N%` の大きさから広げつつフェードする（95-110、125-128）。
+- それ以外（空や `fade`）はフェードだけ。
+
+angle 系: style が `loop` のときだけ繰り返す（`src/render/decorations/AnimatedDecorationGradient.cpp:78`）。
+
+### speed の単位
+
+- ベジエでは、所要時間は `speed × 100 ms` である。`getPercent` が経過ミリ秒を 100 で割り、speed で割る（hyprutils `src/animation/AnimatedVariable.cpp:73-80`）。`speed = 8` なら 0.8 秒。
+- スプリングでは speed を使わない。前回からの経過時間で減衰振動の解析解を進め、値と速度がともに収束判定より小さくなったら終わる（hyprutils `src/animation/AnimatedVariable.cpp:119-137`、`src/animation/Spring.cpp:9-60`）。式は `m·x'' + c·x' + k·(x − 1) = 0`（m = mass、c = damping、k = stiffness、時間は秒）である。
+- それでも `enabled = true` なら speed は必須で、0 より大きくなければならない。
+
+```lua
+hl.animation({ leaf = "global",     enabled = true, speed = 10,   bezier = "default" })
+hl.animation({ leaf = "windowsIn",  enabled = true, speed = 4.1,  spring = "easy", style = "popin 87%" })
+hl.animation({ leaf = "workspaces", enabled = true, speed = 1.94, bezier = "almostLinear", style = "slidefade 20%" })
+hl.animation({ leaf = "borderangle", enabled = true, speed = 50, bezier = "linear", style = "loop" })
+hl.animation({ leaf = "fadeDim",    enabled = false })
+```
+
+wiki との違い（wiki: content/configuring/core/animations.md）:
+
+- 書式の行と例の多くが `curve = …` を使う。ソースは `curve` を読まないので、これらはエラーになる。
+- window 系の style の一覧に `gnome` がない（`gnomed` だけ）。
+- speed の範囲 (0, 100]、`enabled` が必須なこと、スプリングが speed を使わないことに触れない。
+- 曲線がリロードで消えないことに触れない。
+
+## 5. `hl.monitor(spec)`
+
+`hlMonitor`（`LuaBindingsConfigRules.cpp:1077-1139`）。フィールドの定義は `MONITOR_FIELDS`（同 81-178）。
+
+### フィールド
+
+「省略時」は、フィールドを書かなかったときの規則の値である（`src/config/shared/monitor/MonitorRule.hpp:41-69`）。`MONITOR_FIELDS` の中の既定値はパーサの初期値で、書いたときにしか使われない。
+
+| フィールド | 型 | 範囲・書式 | 省略時 | 意味 |
+| --- | --- | --- | --- | --- |
+| `output` | String（必須） | 名前、`desc:<説明の先頭>`、空文字 | — | 対象のモニタ |
+| `mode` | String | 後述 | preferred | 解像度とリフレッシュレート |
+| `position` | String | 後述 | 自動（右へ並べる） | 仮想空間での位置 |
+| `scale` | String（数値も可） | 後述 | 自動 | 拡大率 |
+| `transform` | Int | [0, 7] | 0 | 回転と反転。Wayland の `wl_output_transform`。0: なし、1: 90°、2: 180°、3: 270°、4: 反転、5〜7: 反転して 90°/180°/270° |
+| `disabled` | Bool | | false | true ならモニタを切る |
+| `mirror` | String | モニタ名 | 空 | このモニタに映す元のモニタ（`Parser.cpp:290-292`） |
+| `reserved_area` | CssGap | | 0 | タイルのウィンドウが使わない領域。バーなどが予約した領域に足される |
+| `reserved` | CssGap | | 0 | `reserved_area` の別名。wiki に記載がない |
+| `vrr` | Int | [-1, 3] | 未指定 | VRR。-1 は未指定に戻し、`misc.vrr` に従う。Linux 固有 |
+| `bitdepth` | Int | 10 のときだけ意味がある | 8 | 10 なら 10bit を有効にする。他の値はすべて 8bit 扱い。Linux 固有 |
+| `cm` | String | 後述 | `srgb` | 色管理のプリセット。Linux 固有 |
+| `sdr_eotf` | String | 後述 | `default` | SDR の伝達関数。Linux 固有 |
+| `sdrbrightness` | Float | | 1 | HDR 時の SDR の明るさ。Linux 固有 |
+| `sdrsaturation` | Float | | 1 | HDR 時の SDR の彩度。Linux 固有 |
+| `sdr_min_luminance` | Float | | 0.2 | SDR→HDR 変換の最小輝度。Linux 固有 |
+| `sdr_max_luminance` | Int | | 80 | SDR→HDR 変換の最大輝度。Linux 固有 |
+| `min_luminance` | Float | | -1 | モニタの最小輝度。0 以上で EDID を上書き。Linux 固有 |
+| `max_luminance` | Int | | -1 | モニタの最大輝度。同上。Linux 固有 |
+| `max_avg_luminance` | Int | | -1 | モニタの最大平均輝度。同上。Linux 固有 |
+| `supports_wide_color` | Int | [-1, 1] | 0 | 広色域の扱い。-1: 無効、0: 自動、1: 強制。Linux 固有 |
+| `supports_hdr` | Int | [-1, 1] | 0 | HDR の扱い。同上。Linux 固有 |
+| `icc` | String | 空はエラー | 空 | ICC プロファイルのパス。Linux 固有 |
+
+`cm` の値は `auto`、`srgb`、`wide`、`edid`、`hdr`、`hdredid`、`dcip3`、`dp3`、`adobe`（`src/helpers/CMType.cpp:6-8`）。他はエラーになる。
+
+`sdr_eotf` の値は `default`（`"0"`）、`auto`、`srgb`（`"3"`）、`gamma22`（`"1"`）、`gamma22force`（`"2"`）（`src/helpers/TransferFunction.cpp:9-11`）。知らない値はエラーにならず `default` になる。
+
+### `output` の選び方
+
+- 判定は `CMonitor::matchesStaticSelector`（`src/output/Monitor.cpp:1152-1162`）。
+- `desc:` で始まれば、残りの前後の空白を除き、モニタの説明の前方一致で比べる。説明は 2 種類ある。完全な説明と、`make model serial` を並べた短い説明のどちらかに一致すればよい。どちらもカンマを取り除いてある（`Monitor.cpp:269-275`）。セレクタ側のカンマは取り除かないので、カンマを含むセレクタは一致しない。
+- それ以外はコネクタ名（`DP-1` など）の完全一致。
+- 空文字の規則は、名前付きの規則がどれも一致しないときの予備になる。
+
+規則の選び方（`src/config/shared/monitor/MonitorRuleManager.cpp:43-116`）:
+
+1. 安全用の仮のモニタなら、1920x1080、スケール 1、右へ並べる規則を使う。
+2. 規則を後ろから見て、最初に一致したもの 1 つを使う。後から足した規則が勝つ。
+3. なければ、空文字の規則のうち最初のものを使う。
+4. それもなければ、preferred、右へ並べる、スケール自動の規則を使う。
+5. 最後に wlr-output-management で外から変えた値（有効・無効、モード、位置、回転、スケール、VRR）を上に重ねる。Linux 固有。
+
+一致する規則は 1 つだけ選ばれる。名前の規則と `desc:` の規則の両方が同じモニタに一致しても、フィールドは混ざらない。
+
+### 同じ `output` への複数回の呼び出し
+
+`m_name` が `output` と完全に同じ規則が既にあれば、それをコピーしてからフィールドを上書きする（`LuaBindingsConfigRules.cpp:1096-1100`）。追加するときは同じ名前の規則を消してから足す（`MonitorRuleManager.cpp:36-41`）。このため、同じ `output` への呼び出しはフィールド単位でマージされる。名前の比較は文字列の完全一致なので、`"DP-1"` と `"desc:…"` は別の規則になる。
+
+規則はリロードのたびに消える（`ConfigManager.cpp:675-692`）。最後に `REFRESH_MONITOR_STATES` を予約する（1136）。
+
+### `mode` の文法
+
+`CMonitorRuleParser::parseMode`（`src/config/shared/monitor/Parser.cpp:112-145`）。
+
+| 書き方 | 意味 |
+| --- | --- |
+| 空、`pref` で始まる（`preferred`） | モニタの推奨モード |
+| `highrr` で始まる | 最高リフレッシュレート優先 |
+| `highres` で始まる | 最高解像度優先 |
+| `maxwidth` で始まる | 最大幅優先 |
+| `modeline <clock> <hdisp> <hsync_start> <hsync_end> <htotal> <vdisp> <vsync_start> <vsync_end> <vtotal> [flags…]` | カスタムモード。clock は MHz。Linux 固有（DRM） |
+| `<W>x<H>` | 解像度。リフレッシュレートは 60 |
+| `<W>x<H>@<R>` | 解像度とリフレッシュレート（小数可） |
+
+- `<W>x<H>@<R>` は `stoi` と `stof` で読む。数字の後ろの余分な文字は無視されるので、`"1920x1080@120Hz"` も通る。
+- `x` を含まない文字列はエラーになる。
+- modeline の数値が 9 個に足りないか、数値として読めないと、modeline としては失敗する。その文字列は `x` を含まないので、結局 `"invalid resolution"` のエラーになる（15-30）。
+- modeline のフラグは `+hsync`、`-hsync`、`+vsync`、`-vsync`、`Interlace`。フラグを小文字にしてから表を引くので、`Interlace` は一致せず、使えない。知らないフラグはログに出すだけで、エラーにしない（67-86）。
+
+### `position` の文法
+
+`parsePosition`（`Parser.cpp:147-193`）。
+
+| 書き方 | 意味 |
+| --- | --- |
+| 空、`auto`、`auto-right` | 既存のモニタの右に並べる |
+| `auto-left`、`auto-up`、`auto-down` | 左、上、下に並べる |
+| `auto-center-right`、`auto-center-left`、`auto-center-up`、`auto-center-down` | 中央をそろえて並べる |
+| 上記以外の `auto…` | エラー |
+| `<X>x<Y>` | 位置（論理座標）。負の値も書ける |
+
+`position` を省略すると、方向は「なし」になる。なしは右として扱う（`src/state/MonitorPositionController.cpp:70`）。
+
+### `scale` の文法
+
+`parseScale`（`Parser.cpp:195-213`）。
+
+- 空か `auto` で始まれば自動（内部では -1）。
+- それ以外は数値。0.25 未満はエラーになり、スケールは 1 になる。
+- 型は String だが、Lua の数値も文字列に変換されて通る（`scale = 1.5`）。
+- 適用時のスケールの丸めや検証は `CMonitor::applyMonitorRule`（`src/output/Monitor.cpp:665-`）の仕事で、`debug.disable_scale_checks` が関わる。詳細は未確認。
+
+### エラー
+
+| 状況 | 結果 |
+| --- | --- |
+| 引数が表でない | エラー。規則を足さない（1080-1083） |
+| `output` がない、または文字列でない（数値は可） | エラー。規則を足さない（1087-1094） |
+| 知らないフィールド | エラー。そのフィールドだけ飛ばす（1116-1121） |
+| 型が違う | エラー。そのフィールドだけ飛ばす（1124-1126） |
+| 書式の誤り（`mode`、`position`、`scale`、`cm`、`icc`） | `"error applying field"` のエラー（1127-1128） |
+
+エラーがあっても規則は足される。`parseMode` などは失敗時に値を既定に戻すことがある（`mode` は preferred、`position` は自動、`scale` は 1）。フィールドの処理順は `lua_next` の順で決まっていない。`reserved` と `reserved_area` を両方書くと、どちらが勝つかは不定である。
+
+```lua
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "auto" })
+hl.monitor({ output = "DP-1", mode = "2560x1440@144", position = "0x0", scale = 1.25 })
+hl.monitor({ output = "desc:Chimei Innolux Corporation 0x150C", mode = "highrr", position = "auto-left" })
+hl.monitor({ output = "DP-1", reserved_area = { top = 30 } })   -- 上の DP-1 の規則にマージされる
+hl.monitor({ output = "HDMI-A-1", disabled = true })
+```
+
+wiki との違い（wiki: content/configuring/core/monitors/_index.md）:
+
+- `vrr` の既定値を 0 と書く。ソースの既定は未指定で、`misc.vrr` に従う。
+- `reserved` の別名に触れない。
+- `sdr_eotf` の値に `auto`、`gamma22force`、数字の別名が載っていない。
+
+## 6. `hl.device(spec)`
+
+`hlDevice`（`LuaBindingsConfigRules.cpp:1020-1075`）。フィールドの定義は `DEVICE_FIELDS`（同 235-279）。
+
+### `name` の決め方
+
+- `name` は必須の文字列（数値も可）。ないとエラーで、何も設定しない（1030-1036）。
+- 空白を `-` に置き換える。大文字と小文字はそのまま（1038）。
+- デバイス側の名前は `deviceNameToInternalString` で作る（`src/helpers/MiscFunctions.cpp:413-425`）。小文字にし、空白、改行、カンマを `-` にする。
+- 名前が空なら `unknown-device` になる。同じ名前のデバイスがあれば `-N` を足す（`src/managers/input/InputManager.cpp:2180-2193`）。
+- 仮想キーボードの名前は `hl-virtual-keyboard` である。`misc.name_vk_after_proc` が true なら `-<プロセス名>`（上と同じ正規化）を足す（`src/protocols/VirtualKeyboard.cpp:11-25`）。`share_states` と `release_pressed_on_close` は、`-N` を足す前のこの名前で引く（`src/devices/VirtualKeyboard.cpp:47-49`、`src/protocols/VirtualKeyboard.cpp:138`）。
+- 照合は完全一致である。設定側は小文字にしないので、大文字を含む `name` はどのデバイスにも一致しない。`hyprctl devices` が出す名前（小文字）をそのまま書く。
+
+### フィールド
+
+デバイスごとの値は、ユーザーが設定したときだけ使われる（`ConfigManager.cpp:957-993`）。設定しなければ「代わりに使う値」の列のグローバルな値を使う。
+
+| フィールド | 型 | 範囲 | 意味 | 代わりに使う値 |
+| --- | --- | --- | --- | --- |
+| `sensitivity` | Float | [-1, 1] | ポインタ感度 | `input.sensitivity` |
+| `accel_profile` | String | 検証なし | 加速のプロファイル | `input.accel_profile` |
+| `rotation` | Int | [0, 359] | 回転（度） | `input.rotation` |
+| `kb_file` | String | | XKB キーマップファイル | `input.kb_file` |
+| `kb_layout` | String | | XKB layout | `input.kb_layout` |
+| `kb_variant` | String | | XKB variant | `input.kb_variant` |
+| `kb_options` | String | | XKB options | `input.kb_options` |
+| `kb_rules` | String | | XKB rules | `input.kb_rules` |
+| `kb_model` | String | | XKB model | `input.kb_model` |
+| `repeat_rate` | Int | [0, 200] | キーリピートの回数（毎秒） | `input.repeat_rate` |
+| `repeat_delay` | Int | [0, 2000] | キーリピートまでの時間（ms） | `input.repeat_delay` |
+| `natural_scroll` | Bool | | スクロール反転 | タッチパッドは `input.touchpad.natural_scroll`、他は `input.natural_scroll` |
+| `tap_button_map` | String | 検証なし | タップのボタン割り当て | `input.touchpad.tap_button_map` |
+| `numlock_by_default` | Bool | | 起動時の NumLock | `input.numlock_by_default` |
+| `resolve_binds_by_sym` | Bool | | bind の照合方法 | `input.resolve_binds_by_sym` |
+| `disable_while_typing` | Bool | | 入力中はタッチパッドを止める | `input.touchpad.disable_while_typing` |
+| `clickfinger_behavior` | Bool | | 指の本数でボタンを決める | `input.touchpad.clickfinger_behavior` |
+| `middle_button_emulation` | Bool | | 左右同時押しを中ボタンにする | `input.touchpad.middle_button_emulation` |
+| `tap_to_click` | Bool | | タップでクリック | `input.touchpad.tap_to_click` |
+| `tap_and_drag` | Bool | | タップしてドラッグ | `input.touchpad.tap_and_drag` |
+| `drag_lock` | Int | [0, 2] | ドラッグロック | `input.touchpad.drag_lock` |
+| `left_handed` | Bool | | 左右ボタンの入れ替え | タブレットは `input.tablet.left_handed`、他は `input.left_handed` |
+| `scroll_method` | String | 検証なし | スクロール方式 | `input.scroll_method` |
+| `scroll_button` | Int | [0, 300] | スクロール用ボタン | `input.scroll_button` |
+| `scroll_button_lock` | Bool | | ボタンを押し続けなくてよい | `input.scroll_button_lock` |
+| `scroll_points` | String | | custom 加速の点列 | `input.scroll_points` |
+| `scroll_factor` | Float | [0, 100] | スクロール量の倍率 | 設定したときだけ使う（`InputManager.cpp:1381-1382`） |
+| `transform` | Int | 範囲なし。使う側で [-1, 7] に丸める。-1 は未設定 | 回転と反転 | `input.tablet.transform`、`input.touchdevice.transform` |
+| `output` | String | | 割り当てるモニタ | `input.tablet.output`、`input.touchdevice.output` |
+| `enabled` | Bool | | デバイスを使うか | キーボードとポインタは設定したときだけ。タブレットは `input.tablet.enabled`、タッチは `input.touchdevice.enabled` |
+| `region_position` | Vec2 | | タブレットの領域の位置 | `input.tablet.region_position` |
+| `region_size` | Vec2 | | タブレットの領域の大きさ | `input.tablet.region_size` |
+| `active_area_position` | Vec2 | | タブレットの有効領域の位置 | `input.tablet.active_area_position` |
+| `active_area_size` | Vec2 | | タブレットの有効領域の大きさ | `input.tablet.active_area_size` |
+| `absolute_region_position` | Bool | | 領域の位置を絶対座標にする | `input.tablet.absolute_region_position` |
+| `relative_input` | Bool | | タブレットを相対入力にする | `input.tablet.relative_input` |
+| `flip_x` | Bool | | タッチパッドの x を反転 | `input.touchpad.flip_x` |
+| `flip_y` | Bool | | タッチパッドの y を反転 | `input.touchpad.flip_y` |
+| `drag_3fg` | Int | [0, 2]、文字列名なし | 3 本指ドラッグ | `input.touchpad.drag_3fg` |
+| `keybinds` | Bool | | このデバイスで bind を発火させるか | 設定したときだけ（既定 true） |
+| `share_states` | Int | [0, 2]、文字列名なし | 仮想キーボードの状態共有 | `input.virtualkeyboard.share_states` |
+| `release_pressed_on_close` | Bool | | 仮想キーボードを閉じたとき押下中のキーを離す | `input.virtualkeyboard.release_pressed_on_close` |
+| `tags` | String | | per-device bind 用のタグ（カンマ区切り） | なし |
+
+- 使う側は `InputManager.cpp:1218-1523`、`2033-2143`、`src/protocols/VirtualKeyboard.cpp:138`、`src/devices/VirtualKeyboard.cpp:49`、`src/devices/IKeyboard.cpp:121` にある。
+- `sensitivity`、`accel_profile`、`rotation`、`scroll_*`、タッチパッド系、`left_handed` は Linux 固有（libinput）。`kb_*` は Linux 固有（XKB）。タブレット系、`share_states`、`release_pressed_on_close` は Linux 固有（Wayland のプロトコル）。
+- グローバルの `input.accel_profile` などは選択肢を検証するが、デバイスごとの値は検証しない。
+- `input.tablettool.*`（`eraser_button_mode`、`eraser_button_override`、`pressure_range_min`、`pressure_range_max`）は `InputManager` がデバイスごとに読みにいくが、`DEVICE_FIELDS` にない。`hl.device` に書くと未知のフィールドのエラーになり、常にグローバルの値が使われる。
+- `force_no_accel` やフォーカス関係（`follow_mouse` など）は書けない。
+
+### マージとエラー
+
+- 値は `m_deviceConfigs[name].values` に `insert_or_assign` する（1062-1067）。同じ `name` への呼び出しはフィールド単位でマージされ、後の値が勝つ。
+- 知らないフィールドは `"hl.device: unknown field '<key>'"` のエラーで、そのフィールドだけ飛ばす（1054-1060）。
+- 型や範囲の誤りは `"hl.device: field '<key>': …"` のエラーで、そのフィールドだけ飛ばす。
+- 最後に `REFRESH_INPUT_DEVICES` を予約する（1072）。
+- デバイス設定はリロードのたびに消える（`ConfigManager.cpp:675-692`）。
+
+```lua
+hl.device({ name = "epic-mouse-v1", sensitivity = -0.5, accel_profile = "flat" })
+hl.device({ name = "at-translated-set-2-keyboard", kb_layout = "us,jp", kb_options = "grp:alt_shift_toggle" })
+hl.device({ name = "epic-mouse-v1", natural_scroll = true })   -- 上の設定にマージされる
+```
+
+wiki（content/configuring/core/devices.md）は「`input` の設定はほぼどれでも書ける」と書く。ソースは上の 43 個しか受け付けない。
+
+## 7. `hl.permission`
+
+`hl.permission({ binary = 正規表現, type = …, mode = … })` か `hl.permission(binary, type, mode)` で書く（`LuaBindingsConfigRules.cpp:566-632`）。`type` は `screencopy`、`cursorpos`、`plugin`、`keyboard`（`keeb`）、`input-capture`、`mode` は `ask`、`allow`、`deny` で、初回起動時の設定でしか登録されない（628-629）。

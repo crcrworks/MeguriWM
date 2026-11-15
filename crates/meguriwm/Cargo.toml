@@ -7,9 +7,11 @@ publish.workspace = true
 
 [dependencies]
 block2 = "0.6"
+libc = "0.2"
 meguri-core.workspace = true
 meguri-dock.workspace = true
 meguri-sys.workspace = true
+mlua = { version = "0.12", features = ["lua55", "vendored"] }
 objc2 = "0.6"
 objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
