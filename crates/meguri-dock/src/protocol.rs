@@ -29,13 +29,16 @@ pub const CAPABILITY_SKYLIGHT: u32 = 1;
 pub const CAPABILITY_MOVE: u32 = 2;
 /// HELLO capability: the payload resolved everything UPDATE needs.
 pub const CAPABILITY_UPDATE: u32 = 4;
-pub(crate) const UPDATE_ENTRY: usize = 60;
+/// HELLO capability: UPDATE can also set a window's system alpha.
+pub const CAPABILITY_ALPHA: u32 = 8;
+pub(crate) const UPDATE_ENTRY: usize = 64;
 pub(crate) const UPDATE_MOVE: u32 = 1;
 pub(crate) const UPDATE_SHOW: u32 = 2;
 pub(crate) const UPDATE_RESET: u32 = 4;
 pub(crate) const UPDATE_ABOVE: u32 = 8;
 pub(crate) const UPDATE_OUT: u32 = 16;
 pub(crate) const UPDATE_RAISE: u32 = 32;
+pub(crate) const UPDATE_ALPHA: u32 = 64;
 /// Most windows one connection may show elsewhere at a time (not reset since); the
 /// bridge refuses to show more and resets them all when the connection closes.
 pub const MAX_SHOWN: usize = 256;

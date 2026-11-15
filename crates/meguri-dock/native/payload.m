@@ -51,6 +51,11 @@ typedef struct {
     // Windows this client showed elsewhere (UPDATE SHOW) and has not reset.
     uint32_t shown[MG_MAX_SHOWN];
     uint32_t shown_count;
+    // Windows whose system alpha this client set (UPDATE ALPHA) and no applied RESET
+    // set back. Kept apart from `shown`, which forgets a window that reads miss,
+    // though it may still be there with its alpha.
+    uint32_t faded[MG_MAX_SHOWN];
+    uint32_t faded_count;
 } Client;
 typedef struct {
     int fd, cid;
@@ -61,8 +66,9 @@ typedef struct {
     bool running;
 } Server;
 // SkyLight entry points, resolved at start. Window moves are offered only when all
-// but `iterator_attributes`, `transaction_transform` and `transaction_order` resolve
-// (MG_CAP_MOVE); UPDATE needs those too (MG_CAP_UPDATE).
+// but `iterator_attributes`, `transaction_transform`, `transaction_order` and
+// `transaction_system_alpha` resolve (MG_CAP_MOVE); UPDATE needs those too but the
+// last (MG_CAP_UPDATE), and its ALPHA the last as well (MG_CAP_ALPHA).
 typedef struct {
     int (*window_owner)(int cid, uint32_t wid, int *owner);
     int (*connection_pid)(int cid, pid_t *pid);
@@ -86,10 +92,13 @@ typedef struct {
     // window shown at its bounds.
     void (*transaction_transform)(CFTypeRef tx, uint32_t wid, int, int, CGAffineTransform t);
     void (*transaction_order)(CFTypeRef tx, uint32_t wid, int order, uint32_t relative);
+    // WindowServer's own alpha of the window, apart from the one its app sets
+    // (`docs/research/poc-results.md`, 1-2).
+    void (*transaction_system_alpha)(CFTypeRef tx, uint32_t wid, float alpha);
 } Sky;
 static Server server = {.fd = -1};
 static Sky sky;
-static bool can_move, can_update;
+static bool can_move, can_update, can_fade;
 static Client clients[MG_CLIENTS];
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static double now(void) {
@@ -264,27 +273,81 @@ static void verify_moves(const uint8_t *entries, uint32_t count, uint32_t stride
         if (status[i] == MG_OK && (!moving || moving[i]) && !found[i])
             status[i] = MG_MOVE_NOT_APPLIED;
 }
-static bool is_shown(const Client *c, uint32_t wid) {
-    for (uint32_t i = 0; i < c->shown_count; i++)
-        if (c->shown[i] == wid)
+static bool listed(const uint32_t *list, uint32_t n, uint32_t wid) {
+    for (uint32_t i = 0; i < n; i++)
+        if (list[i] == wid)
             return true;
     return false;
 }
-// Records that `wid` is shown elsewhere; false when the client has too many.
-static bool add_shown(Client *c, uint32_t wid) {
-    if (is_shown(c, wid))
+// Adds `wid` to a list of MG_MAX_SHOWN; false when it is full.
+static bool list_add(uint32_t *list, uint32_t *n, uint32_t wid) {
+    if (listed(list, *n, wid))
         return true;
-    if (c->shown_count == MG_MAX_SHOWN)
+    if (*n == MG_MAX_SHOWN)
         return false;
-    c->shown[c->shown_count++] = wid;
+    list[(*n)++] = wid;
     return true;
 }
-static void forget_shown(Client *c, uint32_t wid) {
-    for (uint32_t i = 0; i < c->shown_count; i++)
-        if (c->shown[i] == wid) {
-            c->shown[i] = c->shown[--c->shown_count];
-            return;
+// Removes `wid` from a list; returns whether it was there.
+static bool list_remove(uint32_t *list, uint32_t *n, uint32_t wid) {
+    for (uint32_t i = 0; i < *n; i++)
+        if (list[i] == wid) {
+            list[i] = list[--(*n)];
+            return true;
         }
+    return false;
+}
+static bool is_shown(const Client *c, uint32_t wid) {
+    return listed(c->shown, c->shown_count, wid);
+}
+// Records that `wid` is shown elsewhere; false when the client has too many.
+static bool add_shown(Client *c, uint32_t wid) {
+    return list_add(c->shown, &c->shown_count, wid);
+}
+static void forget_shown(Client *c, uint32_t wid) {
+    list_remove(c->shown, &c->shown_count, wid);
+}
+static bool is_faded(const Client *c, uint32_t wid) {
+    return listed(c->faded, c->faded_count, wid);
+}
+// Drops the faded windows that two reads in a row do not return: they are gone.
+static void prune_faded(Client *c) {
+    bool seen[MG_MAX_SHOWN] = {false}, *s = seen;
+    const uint32_t *faded = c->faded;
+    uint32_t n = c->faded_count;
+    void (^take)(uint32_t, CGRect, uint64_t) = ^(uint32_t wid, CGRect r, uint64_t a) {
+        (void)r;
+        (void)a;
+        for (uint32_t i = 0; i < n; i++)
+            if (faded[i] == wid)
+                s[i] = true;
+    };
+    NSMutableArray *wids = [NSMutableArray arrayWithCapacity:n];
+    for (uint32_t i = 0; i < n; i++)
+        [wids addObject:@(faded[i])];
+    read_windows(wids, take);
+    NSMutableArray *missed = [NSMutableArray array];
+    for (uint32_t i = 0; i < n; i++)
+        if (!seen[i])
+            [missed addObject:@(faded[i])];
+    if (missed.count)
+        read_windows(missed, take);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (seen[i])
+            c->faded[kept++] = c->faded[i];
+    c->faded_count = kept;
+}
+// Records that the client sets the system alpha of `wid`; false when it has too
+// many, even without the ones gone.
+static bool add_faded(Client *c, uint32_t wid) {
+    if (!is_faded(c, wid) && c->faded_count == MG_MAX_SHOWN)
+        prune_faded(c);
+    return list_add(c->faded, &c->faded_count, wid);
+}
+// Forgets `wid` as faded; returns whether it was.
+static bool forget_faded(Client *c, uint32_t wid) {
+    return list_remove(c->faded, &c->faded_count, wid);
 }
 static CGAffineTransform own_transform(CGRect bounds) {
     // Built by hand: the payload links only Foundation.
@@ -322,17 +385,22 @@ static void redo_moved_resets(const uint32_t *wids, const CGRect *before, uint32
     }
 }
 // Gives every window the client still shows elsewhere its own transform back, at
-// the origin read now: the client went away (closed, failed, timed out, or STOP).
+// the origin read now, and every window whose system alpha it set an alpha of 1:
+// the client went away (closed, failed, timed out, or STOP).
 static void restore_shown(Client *c) {
-    if (!c->shown_count || !can_update) {
-        c->shown_count = 0;
+    if ((!c->shown_count && !c->faded_count) || !can_update) {
+        c->shown_count = c->faded_count = 0;
         return;
     }
     @autoreleasepool {
         @try {
-            NSMutableArray *wids = [NSMutableArray arrayWithCapacity:c->shown_count];
+            NSMutableArray *wids =
+                [NSMutableArray arrayWithCapacity:c->shown_count + c->faded_count];
             for (uint32_t i = 0; i < c->shown_count; i++)
                 [wids addObject:@(c->shown[i])];
+            for (uint32_t i = 0; i < c->faded_count; i++)
+                if (!is_shown(c, c->faded[i]))
+                    [wids addObject:@(c->faded[i])];
             CFTypeRef tx = sky.transaction(server.cid);
             if (tx) {
                 uint32_t reset[MG_MAX_SHOWN], *rs = reset;
@@ -340,7 +408,9 @@ static void restore_shown(Client *c) {
                 __block uint32_t n = 0;
                 read_windows(wids, ^(uint32_t wid, CGRect bounds, uint64_t attributes) {
                     (void)attributes;
-                    if (n == MG_MAX_SHOWN)
+                    if (is_faded(c, wid) && can_fade)
+                        sky.transaction_system_alpha(tx, wid, 1);
+                    if (!is_shown(c, wid) || n == MG_MAX_SHOWN)
                         return;
                     sky.transaction_transform(tx, wid, 0, 0, own_transform(bounds));
                     rs[n] = wid;
@@ -354,7 +424,7 @@ static void restore_shown(Client *c) {
             NSLog(@"Meguri Dock bridge restoring transforms: %@", e);
         }
     }
-    c->shown_count = 0;
+    c->shown_count = c->faded_count = 0;
 }
 // Moves windows and sets what they look like, in one transaction (see protocol.h).
 // SHOW scales the window's current size to the visual rectangle; RESET restores the
@@ -365,7 +435,9 @@ static void restore_shown(Client *c) {
 // after its owner left the managed set. ABOVE and OUT order windows after every
 // transform, so that a stand-in comes in or goes with the change it covers; only
 // windows of the client's own process are ordered so. RAISE brings a managed window
-// to the front, read as for SHOW, and only if that read finds it on screen.
+// to the front, read as for SHOW, and only if that read finds it on screen. ALPHA
+// sets the system alpha of a window shown (in the transform's pass); a reset puts
+// it back to 1.
 static uint32_t handle_update(Client *c, uint32_t length) {
     const uint8_t *b = c->in + MG_HEADER_SIZE;
     if (length < 8)
@@ -376,7 +448,7 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         return MG_BAD_REQUEST;
     const uint8_t *entries = b + 8;
     uint32_t all = MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_ABOVE |
-                   MG_UPDATE_OUT | MG_UPDATE_RAISE;
+                   MG_UPDATE_OUT | MG_UPDATE_RAISE | (can_fade ? MG_UPDATE_ALPHA : 0);
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
         uint32_t op = mg_u32(e + 4);
@@ -384,7 +456,8 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             ((op & MG_UPDATE_RESET) && (op & (MG_UPDATE_MOVE | MG_UPDATE_SHOW))) ||
             ((op & MG_UPDATE_ABOVE) && ((op & MG_UPDATE_RESET) || !mg_u32(e + 8))) ||
             ((op & MG_UPDATE_OUT) && op != (MG_UPDATE_RESET | MG_UPDATE_OUT)) ||
-            ((op & MG_UPDATE_RAISE) && op != MG_UPDATE_RAISE))
+            ((op & MG_UPDATE_RAISE) && op != MG_UPDATE_RAISE) ||
+            ((op & MG_UPDATE_ALPHA) && (op & ~MG_UPDATE_MOVE) != (MG_UPDATE_SHOW | MG_UPDATE_ALPHA)))
             return MG_BAD_REQUEST;
     }
     uint32_t status[MG_MAX_MOVES], ops[MG_MAX_MOVES];
@@ -405,12 +478,20 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             valid = valid && isfinite(mg_f64(e + 28)) && isfinite(mg_f64(e + 36)) && isfinite(w) &&
                     isfinite(h) && w > 0 && h > 0;
         }
-        bool allowed = (op & ~MG_UPDATE_OUT) == MG_UPDATE_RESET ? is_shown(c, wid) || may_move(c, wid)
-                                                                : may_move(c, wid);
+        if (op & MG_UPDATE_ALPHA) {
+            float a = mg_f32(e + 60);
+            valid = valid && isfinite(a) && a >= 0 && a <= 1;
+        }
+        bool allowed = (op & ~MG_UPDATE_OUT) == MG_UPDATE_RESET
+                           ? is_shown(c, wid) || is_faded(c, wid) || may_move(c, wid)
+                           : may_move(c, wid);
         if (op & (MG_UPDATE_ABOVE | MG_UPDATE_OUT))
             allowed = allowed && owned_by_peer(c, wid);
         status[i] = valid && allowed ? MG_OK : MG_MOVE_REFUSED;
         if (status[i] == MG_OK && (op & MG_UPDATE_SHOW) && !add_shown(c, wid))
+            status[i] = MG_MOVE_REFUSED;
+        // Recorded before it is set, so that nothing set goes unrecorded.
+        if (status[i] == MG_OK && (op & MG_UPDATE_ALPHA) && !add_faded(c, wid))
             status[i] = MG_MOVE_REFUSED;
         if (status[i] == MG_OK && (op & reads))
             [read addObject:@(wid)];
@@ -436,7 +517,9 @@ static uint32_t handle_update(Client *c, uint32_t length) {
     for (uint32_t i = 0; i < count; i++) {
         if (status[i] != MG_OK || !(ops[i] & reads))
             continue;
-        // Gone: what was read for it is not there.
+        // Gone: what was read for it is not there. Its system alpha stays recorded
+        // (a window both reads miss may still be there): only a RESET applied to it,
+        // or the client going away, sets it back.
         if (!found[i]) {
             status[i] = MG_MOVE_NOT_APPLIED;
             forget_shown(c, mg_u32(entries + i * MG_UPDATE_ENTRY));
@@ -471,9 +554,13 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             double sy = bounds[i].size.height / mg_f64(e + 52);
             CGAffineTransform t = {sx, 0, 0, sy, -mg_f64(e + 28) * sx, -mg_f64(e + 36) * sy};
             sky.transaction_transform(tx, wid, 0, 0, t);
+            if (ops[i] & MG_UPDATE_ALPHA)
+                sky.transaction_system_alpha(tx, wid, mg_f32(e + 60));
         } else if (ops[i] & MG_UPDATE_RESET) {
             sky.transaction_transform(tx, wid, 0, 0, own_transform(bounds[i]));
             forget_shown(c, wid);
+            if (forget_faded(c, wid) && can_fade)
+                sky.transaction_system_alpha(tx, wid, 1);
             reset[resets] = wid;
             reset_bounds[resets++] = bounds[i];
         }
@@ -564,7 +651,8 @@ static void handle(Client *c) {
                 mg_put32(b + 4, server.identity.uid);
                 mg_put32(b + 8, (uint32_t)server.cid);
                 mg_put32(b + 12, MG_CAP_SKYLIGHT | (can_move ? MG_CAP_MOVE : 0) |
-                                     (can_update ? MG_CAP_UPDATE : 0));
+                                     (can_update ? MG_CAP_UPDATE : 0) |
+                                     (can_fade ? MG_CAP_ALPHA : 0));
                 mg_put64(b + 16, server.identity.start_us);
                 memcpy(b + 24, MG_BUILD_ID, strlen(MG_BUILD_ID));
                 respond(c, MG_OK, MG_HELLO_SIZE);
@@ -750,6 +838,7 @@ static void resolve_skylight(void) {
         .iterator_attributes = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetAttributes"),
         .transaction_transform = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowTransform"),
         .transaction_order = dlsym(RTLD_DEFAULT, "SLSTransactionOrderWindow"),
+        .transaction_system_alpha = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowSystemAlpha"),
     };
     can_move = sky.window_owner && sky.connection_pid && sky.move && sky.transaction &&
                sky.transaction_move && sky.commit && sky.reassociate && sky.query &&
@@ -757,6 +846,7 @@ static void resolve_skylight(void) {
                sky.iterator_wid && sky.iterator_bounds;
     can_update = can_move && sky.iterator_attributes && sky.transaction_transform &&
                  sky.transaction_order;
+    can_fade = can_update && sky.transaction_system_alpha;
 }
 static int start_locked(void) {
     if (server.running)

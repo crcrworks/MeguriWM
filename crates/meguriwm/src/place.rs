@@ -41,7 +41,14 @@
 //! - Nothing is sent while the left mouse button is held, so a drag is not fought.
 //!
 //! A window parked in a corner by a workspace switch, or brought back from it, is
-//! placed without a motion ([`meguri_core::workspace`]).
+//! placed without a motion ([`meguri_core::workspace`]), unless the switch slides
+//! it ([`Placer::slide`], [`meguri_core::switch`]), as Hyprland's `workspaces`
+//! animations do. Coming in, it moves to its target and is shown off by the slide's
+//! offset, and its motion takes it to the target. Going out, it moves to its corner
+//! and is shown where it is, and its motion takes its look by the offset, whatever
+//! its target does meanwhile (its app lifts it in the corner); its reset then shows
+//! it in its corner. A slide that fades also sets the window's alpha every frame,
+//! which the reset puts back.
 //!
 //! While a resize drag goes on ([`Follow::Drag`]), nothing is sent: the windows
 //! whose targets change are only shown there, with their companions, and keep their
@@ -77,7 +84,8 @@ use crate::{
     observe::app::AppHandle,
 };
 use meguri_core::{
-    Animation, Motion, Pid, Point, Rect, Size, Target, WindowId, World, border, workspace::hidden,
+    Animation, Motion, Pid, Point, Rect, Size, Slide, Target, WindowId, World, border,
+    workspace::hidden,
 };
 use meguri_dock::{DockClient, MAX_SHOWN, Move, MoveStatus, Show, WindowUpdate};
 use std::{
@@ -114,6 +122,70 @@ const HOLD: Duration = SETTLE;
 /// before would leave a hole (`docs/development/animation.md`).
 const COVER_SETTLE: Duration = Duration::from_millis(50);
 
+/// A window on its way, and the workspace switch it is part of, if any.
+#[derive(Clone, Copy, Debug)]
+struct Moving {
+    motion: Motion,
+    slide: Option<Sliding>,
+    /// The bridge set its alpha: frames show it with one until its reset.
+    faded: bool,
+}
+
+/// A window a workspace switch slides in or out ([`Slide`]).
+#[derive(Clone, Copy, Debug)]
+struct Sliding {
+    /// Its own timing (`workspacesIn` or `workspacesOut`), not the placer's.
+    animation: Animation,
+    incoming: bool,
+    /// Its alpha goes from 0 to 1 coming in, from 1 to 0 going out, from `start`.
+    fade: bool,
+    start: Instant,
+}
+
+impl Moving {
+    fn new(motion: Motion) -> Self {
+        Self {
+            motion,
+            slide: None,
+            faded: false,
+        }
+    }
+
+    fn animation(&self, base: &Animation) -> Animation {
+        self.slide.map_or(*base, |s| s.animation)
+    }
+
+    fn at(&self, base: &Animation, now: Instant) -> Rect {
+        self.motion.at(&self.animation(base), now)
+    }
+
+    fn done(&self, base: &Animation, now: Instant) -> bool {
+        self.motion.done(&self.animation(base), now)
+    }
+
+    /// Heads for `to` ([`Motion::retarget`]).
+    fn retarget(&mut self, base: &Animation, to: Rect, now: Instant) -> bool {
+        let animation = self.animation(base);
+        self.motion.retarget(&animation, to, now)
+    }
+
+    /// Going out with its workspace: its look heads away from its target.
+    fn outgoing(&self) -> bool {
+        self.slide.is_some_and(|s| !s.incoming)
+    }
+
+    /// Its alpha at `now`, if the bridge is to set it.
+    fn alpha(&self, now: Instant) -> Option<f32> {
+        match self.slide {
+            Some(s) if s.fade => {
+                let k = s.animation.progress(s.start, now).clamp(0.0, 1.0) as f32;
+                Some(if s.incoming { k } else { 1.0 - k })
+            }
+            _ => self.faded.then_some(1.0),
+        }
+    }
+}
+
 /// How a pass stands to a drag ([`Placer::apply`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Follow {
@@ -149,6 +221,9 @@ struct Held {
     /// What the last frame showed: the rectangle, the window's size it was scaled
     /// from (the bridge reads it), and the companion. Unchanged, nothing is sent.
     shown: Option<(Rect, Option<Size>, Option<Companion>)>,
+    /// The bridge set its alpha (it slid with a fade before): frames show it, and
+    /// its companion, with an alpha of 1 until its reset.
+    faded: bool,
 }
 
 /// The stand-in of a held window ([`crate::cover`]).
@@ -221,6 +296,12 @@ pub struct Companion {
 pub trait Companions {
     /// The companion of `id`, if it has one that is shown.
     fn companion(&self, id: WindowId) -> Option<Companion>;
+    /// The companion of `id`, also one ordered out: the frames of a window that
+    /// slides in with its workspace show it where the window is before it comes on
+    /// screen ([`Placer::keeps_border_out`]).
+    fn any_companion(&self, id: WindowId) -> Option<Companion> {
+        self.companion(id)
+    }
     /// `id` is being shown at its own frame `frame` again: put its companion back
     /// around that frame. Returns whether that is reported later
     /// ([`Placer::companion_settled`]); if not, the companion is reset at once.
@@ -242,6 +323,10 @@ impl Companions for () {
 impl<C: Companions> Companions for Option<C> {
     fn companion(&self, id: WindowId) -> Option<Companion> {
         self.as_ref()?.companion(id)
+    }
+
+    fn any_companion(&self, id: WindowId) -> Option<Companion> {
+        self.as_ref()?.any_companion(id)
     }
 
     fn settle(&mut self, id: WindowId, frame: Rect) -> bool {
@@ -512,6 +597,10 @@ pub struct Placer {
     up: bool,
     /// The bridge can update windows, which a raise needs ([`Placer::raise`]).
     raises: bool,
+    /// The bridge can set the alpha of windows, which a fading slide needs.
+    fades: bool,
+    /// How the windows of this pass's workspace switches slide ([`Placer::slide`]).
+    slides: HashMap<WindowId, Slide>,
     /// A pass is due at once (the bridge came back).
     kick: bool,
     /// Pids last sent to the bridge thread.
@@ -527,7 +616,7 @@ pub struct Placer {
     /// The window a move drag let go of in this pass: it goes to its target from
     /// where it is shown.
     dropped: Option<WindowId>,
-    motions: HashMap<WindowId, Motion>,
+    motions: HashMap<WindowId, Moving>,
     /// Windows shown at a rectangle while a drag resizes or carries them, and after
     /// it until they get there.
     held: HashMap<WindowId, Held>,
@@ -582,8 +671,10 @@ impl Placer {
     /// to update windows ([`meguri_dock::DockInfo::can_update`]).
     pub fn new(dock: DockClient, animation: Option<Animation>) -> Self {
         let raises = dock.hello().can_update();
+        let fades = dock.hello().can_fade();
         Self {
             raises,
+            fades,
             ..Self::with_link(Link::Ready(dock), animation)
         }
     }
@@ -593,6 +684,8 @@ impl Placer {
             link,
             up: true,
             raises: true,
+            fades: true,
+            slides: HashMap::new(),
             kick: false,
             managed: None,
             schedule: Schedule::default(),
@@ -652,11 +745,38 @@ impl Placer {
         self.animation.is_some()
     }
 
+    /// Whether windows move with motions of their own: not when only workspace
+    /// switches animate (`windowsMove` disabled, an animation without a duration).
+    fn moves(&self) -> bool {
+        self.animation.is_some_and(|a| !a.duration.is_zero())
+    }
+
     /// Animates with `animation` from now on, if it animates at all. Motions under
     /// way take its timing as they go.
     pub fn set_animation(&mut self, animation: Animation) {
         if self.animation.is_some() {
             self.animation = Some(animation);
+        }
+    }
+
+    /// Slides `id` as part of a workspace switch, if this pass sends it its corner
+    /// (going out) or brings it back from there (coming in). The latest slide given
+    /// for a window before the pass counts.
+    pub fn slide(&mut self, id: WindowId, slide: Slide) {
+        self.slides.insert(id, slide);
+    }
+
+    /// Whether the border of `id` stays off screen, `parked` saying whether the
+    /// window is parked, or in (or on its way to) its corner. A window sliding with
+    /// its workspace has the frames show its border with it: going out, from the
+    /// start; coming in, once a frame has shown the border where the window is shown,
+    /// and not before, though the window is at its place already, so that the border
+    /// does not come on screen around it there.
+    pub fn keeps_border_out(&self, id: WindowId, parked: bool) -> bool {
+        match self.motions.get(&id).and_then(|m| m.slide) {
+            Some(s) if s.incoming => !self.companions.contains_key(&id),
+            Some(_) => false,
+            None => parked,
         }
     }
 
@@ -777,8 +897,10 @@ impl Placer {
         press: Option<Point>,
         out: &mut Vec<Placed>,
     ) {
-        self.follow = follow;
-        self.dropped = dropped;
+        // Without motions, a drag goes as without animations: windows move at once.
+        let moves = self.moves();
+        self.follow = if moves { follow } else { Follow::No };
+        self.dropped = dropped.filter(|_| moves);
         self.apply_at(world, targets, pids, apps, now, press, out);
         self.follow = Follow::No;
         self.dropped = None;
@@ -798,6 +920,8 @@ impl Placer {
     ) {
         self.kick = false;
         if !self.up {
+            // The switches of this pass are over by the time it is back.
+            self.slides.clear();
             return;
         }
         if self.managed.as_deref() != Some(pids) && self.send(Request::Manage(pids.to_vec())) {
@@ -807,11 +931,13 @@ impl Placer {
         sends.clear();
         // A resize drag shown by transforms holds every send back until it ends; a
         // move drag only the window it carries, while there is room to show it.
-        let shows_drag = self.follow == Follow::Drag && self.animation.is_some();
+        // Without motions, `follow` is `Follow::No`.
+        let shows_drag = self.follow == Follow::Drag;
         // The carried window is shown with its companion.
-        let carried = self.follow.carried().filter(|id| {
-            self.animation.is_some() && (self.held.contains_key(id) || self.room_for(2))
-        });
+        let carried = self
+            .follow
+            .carried()
+            .filter(|id| self.held.contains_key(id) || self.room_for(2));
         self.schedule.plan(
             targets,
             |id| world.window(id).map(|w| w.frame),
@@ -837,6 +963,7 @@ impl Placer {
             None => self.place(&sends, apps, now, out),
         }
         self.sends = sends;
+        self.slides.clear();
         self.resize_unblocked(apps, now);
     }
 
@@ -952,9 +1079,15 @@ impl Placer {
             && !h.rect.approx_eq(&t.frame, EPSILON)
             && showable(t.frame)
         {
-            let from = h.rect;
+            let (from, faded) = (h.rect, h.faded);
             self.held.remove(&id);
-            self.motions.insert(id, Motion::new(from, t.frame, now));
+            self.motions.insert(
+                id,
+                Moving {
+                    faded,
+                    ..Moving::new(Motion::new(from, t.frame, now))
+                },
+            );
             self.stats.started += 1;
             self.began.get_or_insert(now);
             self.last_frame = now;
@@ -1123,7 +1256,8 @@ impl Placer {
     /// Shows `id` at `rect` from the next frame on, instead of where its motion has
     /// it, or of a reset still owed.
     fn show_held(&mut self, id: WindowId, rect: Rect, released: Option<Instant>) {
-        self.motions.remove(&id);
+        let faded = self.motions.remove(&id).is_some_and(|m| m.faded)
+            | self.held.get(&id).is_some_and(|h| h.faded);
         self.resets.retain(|r| *r != id);
         self.reset_failures.remove(&id);
         self.held.insert(
@@ -1132,6 +1266,7 @@ impl Placer {
                 rect,
                 released,
                 shown: None,
+                faded,
             },
         );
     }
@@ -1142,9 +1277,16 @@ impl Placer {
     }
 
     /// Whether the bridge can show `n` more windows elsewhere: a held window can
-    /// bring its companion and its stand-in.
+    /// bring its companion and its stand-in. A slide made room for its companion,
+    /// which its first frame brings.
     fn room_for(&self, n: usize) -> bool {
+        let coming = self
+            .motions
+            .iter()
+            .filter(|(id, m)| m.slide.is_some() && !self.companions.contains_key(id))
+            .count();
         self.motions.len()
+            + coming
             + self.held.len()
             + self.resets.len()
             + self.companions.len()
@@ -1174,6 +1316,10 @@ impl Placer {
                 resets.push(*id);
                 return false;
             };
+            // Going out, its look heads away from wherever its target is.
+            if motion.outgoing() {
+                return true;
+            }
             let there = frame(*id).is_some_and(|f| f.approx_eq(&t.frame, EPSILON));
             if there
                 && !sends.iter().any(|s| s.id == *id)
@@ -1219,21 +1365,52 @@ impl Placer {
                 || world
                     .window(s.id)
                     .is_some_and(|w| hidden(w.frame, displays));
+            // A workspace switch slides it in or out instead.
             if jump
-                && (self.motions.remove(&s.id).is_some() | self.held.remove(&s.id).is_some()
-                    || self.resets.contains(&s.id))
+                && let Some(&slide) = self.slides.get(&s.id)
+                && let Some(update) = self.start_slide(world, s, slide, animation, now)
             {
-                if !self.resets.contains(&s.id) {
-                    self.resets.push(s.id);
-                }
-                self.reset_failures.remove(&s.id);
-                updates.push(WindowUpdate {
-                    window: s.id.0,
-                    move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
-                    show: show_at(s.frame),
-                });
+                updates.push(update);
                 orders.push(*s);
                 continue;
+            }
+            // Sliding out already: moving it in its corner changes nothing on screen.
+            // A move takes its transform along, so it is shown again where its slide
+            // has it, in the same update.
+            if jump
+                && hidden(s.frame, displays)
+                && let Some(motion) = self.motions.get(&s.id).filter(|m| m.outgoing())
+            {
+                if s.moved {
+                    updates.push(WindowUpdate {
+                        window: s.id.0,
+                        move_to: Some((s.frame.origin.x, s.frame.origin.y)),
+                        show: show_with(motion.at(animation, now), motion.alpha(now)),
+                    });
+                    orders.push(*s);
+                } else {
+                    out.push(s.placed());
+                    self.resize(s, apps, now);
+                }
+                continue;
+            }
+            if jump {
+                let (motion, held) = (self.motions.remove(&s.id), self.held.remove(&s.id));
+                if motion.is_some() || held.is_some() || self.resets.contains(&s.id) {
+                    if !self.resets.contains(&s.id) {
+                        self.resets.push(s.id);
+                    }
+                    self.reset_failures.remove(&s.id);
+                    // Faded, at full alpha until the reset sets it back.
+                    let faded = motion.is_some_and(|m| m.faded) || held.is_some_and(|h| h.faded);
+                    updates.push(WindowUpdate {
+                        window: s.id.0,
+                        move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
+                        show: show_with(s.frame, faded.then_some(1.0)),
+                    });
+                    orders.push(*s);
+                    continue;
+                }
             }
             // The end of a drag takes the windows there at once, as Hyprland does:
             // each is shown at its target until it gets there.
@@ -1247,6 +1424,7 @@ impl Placer {
             if let Some(h) = self.held.get_mut(&s.id) {
                 // Shown at the target already: the move changes nothing on screen.
                 h.rect = s.frame;
+                let alpha = h.faded.then_some(1.0);
                 self.cover_send(s);
                 if !s.moved {
                     out.push(s.placed());
@@ -1257,13 +1435,24 @@ impl Placer {
                 updates.push(WindowUpdate {
                     window: s.id.0,
                     move_to: Some((s.frame.origin.x, s.frame.origin.y)),
-                    show: show_at(if hidden { point_in(s.frame) } else { s.frame }),
+                    show: show_with(if hidden { point_in(s.frame) } else { s.frame }, alpha),
                 });
                 orders.push(*s);
                 continue;
             }
             let from = match self.motions.get_mut(&s.id) {
                 _ if jump => None,
+                // Out of its corner again (its app moved it): it goes on from its look
+                // as a window does, no longer with its workspace.
+                Some(motion) if motion.outgoing() => {
+                    let from = motion.at(animation, now);
+                    *motion = Moving {
+                        faded: motion.faded,
+                        ..Moving::new(Motion::new(from, s.frame, now))
+                    };
+                    self.stats.retargeted += 1;
+                    Some(from)
+                }
                 Some(motion) => {
                     let from = motion.at(animation, now);
                     if motion.retarget(animation, s.frame, now) {
@@ -1271,12 +1460,15 @@ impl Placer {
                     }
                     Some(from)
                 }
-                None if room && s.attempt == 1 => world
+                // Moves without a duration are placed as without animations; the
+                // placer animates for the workspace switches only.
+                None if room && s.attempt == 1 && !animation.duration.is_zero() => world
                     .window(s.id)
                     .map(|w| w.frame)
                     .filter(|f| showable(*f))
                     .inspect(|&from| {
-                        self.motions.insert(s.id, Motion::new(from, s.frame, now));
+                        self.motions
+                            .insert(s.id, Moving::new(Motion::new(from, s.frame, now)));
                         self.stats.started += 1;
                         self.began.get_or_insert(now);
                         self.last_frame = now;
@@ -1293,10 +1485,11 @@ impl Placer {
                 self.resize(s, apps, now);
                 continue;
             }
+            let alpha = self.motions.get(&s.id).and_then(|m| m.alpha(now));
             updates.push(WindowUpdate {
                 window: s.id.0,
                 move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
-                show: from.map_or(Show::Keep, show_at),
+                show: from.map_or(Show::Keep, |r| show_with(r, alpha)),
             });
             orders.push(*s);
         }
@@ -1318,6 +1511,94 @@ impl Placer {
                 self.schedule.forget(s.id);
             }
         }
+    }
+
+    /// Starts the slide of a window a workspace switch sends to its corner or brings
+    /// back from it, and returns the update that moves it and shows it where the
+    /// slide begins. `None` when the slide does not apply (it goes the other way, or
+    /// changes nothing the bridge can show) or there is no room for the window and
+    /// its companion: the window is placed at once then.
+    fn start_slide(
+        &mut self,
+        world: &World,
+        s: &Order,
+        slide: Slide,
+        base: &Animation,
+        now: Instant,
+    ) -> Option<WindowUpdate> {
+        let fade = slide.fade && self.fades;
+        if !(fade
+            || Slide {
+                fade: false,
+                ..slide
+            }
+            .shows())
+            || !self.room_for(2)
+        {
+            return None;
+        }
+        let displays = world.displays();
+        let by = |r: Rect| Rect {
+            origin: Point {
+                x: r.origin.x + slide.offset.x,
+                y: r.origin.y + slide.offset.y,
+            },
+            size: r.size,
+        };
+        // Coming in: from off by the offset to its target. Going out: from where it
+        // is shown to off by the offset from where it was heading.
+        let (from, to) = if slide.incoming {
+            if hidden(s.frame, displays) || !showable(s.frame) {
+                return None;
+            }
+            (by(s.frame), s.frame)
+        } else {
+            if !hidden(s.frame, displays) {
+                return None;
+            }
+            match (self.motions.get(&s.id), self.held.get(&s.id)) {
+                (Some(m), _) => (m.at(base, now), by(m.motion.target())),
+                (None, Some(h)) => (h.rect, by(h.rect)),
+                (None, None) => {
+                    let frame = world.window(s.id)?.frame;
+                    if hidden(frame, displays) {
+                        return None;
+                    }
+                    (frame, by(frame))
+                }
+            }
+        };
+        if !showable(from) || !showable(to) {
+            return None;
+        }
+        let faded = self.motions.get(&s.id).is_some_and(|m| m.faded)
+            || self.held.get(&s.id).is_some_and(|h| h.faded)
+            || fade;
+        self.held.remove(&s.id);
+        self.motions.insert(
+            s.id,
+            Moving {
+                motion: Motion::new(from, to, now),
+                slide: Some(Sliding {
+                    animation: slide.animation,
+                    incoming: slide.incoming,
+                    fade,
+                    start: now,
+                }),
+                faded,
+            },
+        );
+        self.resets.retain(|id| *id != s.id);
+        self.reset_failures.remove(&s.id);
+        self.stats.started += 1;
+        self.began.get_or_insert(now);
+        self.last_frame = now;
+        let alpha = self.motions.get(&s.id).and_then(|m| m.alpha(now));
+        Some(WindowUpdate {
+            window: s.id.0,
+            move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
+            show: show_with(from, alpha),
+        })
     }
 
     /// Shows every moving window where its motion has it at `at` (when the display
@@ -1372,16 +1653,17 @@ impl Placer {
             let look = (rect, now_frame.map(|f| f.size), c);
             if h.shown != Some(look) {
                 h.shown = Some(look);
+                let alpha = h.faded.then_some(1.0);
                 updates.push(WindowUpdate {
                     window: id.0,
                     move_to: None,
-                    show: show_at(rect),
+                    show: show_with(rect, alpha),
                 });
                 if let Some(c) = c {
                     updates.push(WindowUpdate {
                         window: c.window,
                         move_to: None,
-                        show: show_at(border::around(h.rect, c.drawn, c.by)),
+                        show: show_with(border::around(h.rect, c.drawn, c.by), alpha),
                     });
                     shown.insert(*id, c.window);
                 }
@@ -1421,16 +1703,22 @@ impl Placer {
                 return false;
             }
             let r = motion.at(&animation, at);
+            let alpha = motion.alpha(at);
             updates.push(WindowUpdate {
                 window: id.0,
                 move_to: None,
-                show: show_at(r),
+                show: show_with(r, alpha),
             });
-            if let Some(c) = companions.companion(*id) {
+            let c = if motion.slide.is_some() {
+                companions.any_companion(*id)
+            } else {
+                companions.companion(*id)
+            };
+            if let Some(c) = c {
                 updates.push(WindowUpdate {
                     window: c.window,
                     move_to: None,
-                    show: show_at(border::around(r, c.drawn, c.by)),
+                    show: show_with(border::around(r, c.drawn, c.by), alpha),
                 });
                 shown.insert(*id, c.window);
             }
@@ -1721,8 +2009,8 @@ impl Placer {
                 // ordered out first.
                 (Show::Away, MoveStatus::Moved) => {}
                 (Show::Away, _) => stayed.get_or_insert_with(Vec::new).push(u.window),
-                (Show::At { .. }, MoveStatus::Moved) => {}
-                (Show::At { .. }, _) => {
+                (Show::At { .. } | Show::Faded { .. }, MoveStatus::Moved) => {}
+                (Show::At { .. } | Show::Faded { .. }, _) => {
                     if self.motions.remove(&id).is_some() | self.held.remove(&id).is_some() {
                         self.resets.push(id);
                     } else if let Some((&covered, _)) = self
@@ -1844,6 +2132,28 @@ fn show_at(r: Rect) -> Show {
         y: r.origin.y,
         width: r.size.width.max(1.0),
         height: r.size.height.max(1.0),
+    }
+}
+
+/// [`show_at`], with the alpha a fading slide has at the time, if any.
+fn show_with(r: Rect, alpha: Option<f32>) -> Show {
+    match (show_at(r), alpha) {
+        (
+            Show::At {
+                x,
+                y,
+                width,
+                height,
+            },
+            Some(alpha),
+        ) => Show::Faded {
+            x,
+            y,
+            width,
+            height,
+            alpha,
+        },
+        (show, _) => show,
     }
 }
 
@@ -2273,7 +2583,7 @@ mod tests {
         assert_eq!(p.frame_deadline(), None);
     }
 
-    /// [`Placer::apply_at`] for app 10 with nothing held down, as `follow` says.
+    /// [`Placer::apply`] for app 10 with nothing held down, as `follow` says.
     fn pass(p: &mut Placer, w: &World, targets: &[Target], follow: Follow, at: Instant) {
         pass_dropping(p, w, targets, follow, None, at);
     }
@@ -2287,23 +2597,52 @@ mod tests {
         dropped: Option<WindowId>,
         at: Instant,
     ) {
-        p.follow = follow;
-        p.dropped = dropped;
-        p.apply_at(
+        p.apply(
             w,
             targets,
             &[10],
             &HashMap::new(),
             at,
+            follow,
+            dropped,
             None,
             &mut Vec::new(),
         );
-        p.follow = Follow::No;
-        p.dropped = None;
     }
 
     fn shows(updates: &[WindowUpdate]) -> Vec<(u32, Show)> {
         updates.iter().map(|u| (u.window, u.show)).collect()
+    }
+
+    #[test]
+    fn without_motions_a_drag_moves_windows_at_once() {
+        // Only workspace switches animate: the moves have no duration.
+        let (mut p, rx) = animated();
+        p.animation = Some(Animation {
+            duration: Duration::ZERO,
+            ..Animation::default()
+        });
+        let w = world(&[(A, LEFT), (B, FULL)]);
+        let t0 = Instant::now();
+        // A resize drag sends at once, without showing anything elsewhere.
+        pass(&mut p, &w, &[target(A, RIGHT)], Follow::Drag, t0);
+        let (_, updates, verify) = update(&rx);
+        assert!(verify);
+        assert_eq!(
+            updates,
+            [WindowUpdate {
+                window: A.0,
+                move_to: Some((RIGHT.origin.x, RIGHT.origin.y)),
+                show: Show::Keep,
+            }]
+        );
+        assert!(!p.shown_elsewhere(A) && !p.animating());
+        // So does a move drag, with the window it carries.
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        pass(&mut p, &w, &[target(B, carried)], Follow::Move(B), t0);
+        let (_, updates, _) = update(&rx);
+        assert_eq!(shows(&updates), [(B.0, Show::Keep)]);
+        assert!(!p.shown_elsewhere(B) && p.held.is_empty());
     }
 
     #[test]
@@ -2443,7 +2782,8 @@ mod tests {
         let (mut p, rx) = animated();
         let w = world(&[(A, FULL), (B, RIGHT)]);
         let t0 = Instant::now();
-        p.motions.insert(A, Motion::new(FULL, LEFT, t0));
+        p.motions
+            .insert(A, Moving::new(Motion::new(FULL, LEFT, t0)));
         pass(
             &mut p,
             &w,
@@ -2778,6 +3118,259 @@ mod tests {
         assert_eq!((a.started, a.cut), (1, false));
     }
 
+    /// The slides of a switch to a higher workspace on the display of [`on_display`]:
+    /// the old one goes left, the new one comes from the right, both fading.
+    fn slides(fade: bool) -> (Slide, Slide) {
+        let slide = |incoming, x| Slide {
+            animation: Animation::default(),
+            offset: Point { x, y: 0.0 },
+            fade,
+            incoming,
+        };
+        (slide(false, -1100.0), slide(true, 1100.0))
+    }
+
+    fn faded(u: &WindowUpdate) -> (Rect, f32) {
+        match u.show {
+            Show::Faded {
+                x,
+                y,
+                width,
+                height,
+                alpha,
+            } => (Rect::new(x, y, width, height), alpha),
+            other => panic!("{other:?} is not a faded show"),
+        }
+    }
+
+    fn by(r: Rect, x: f64) -> Rect {
+        Rect::new(r.origin.x + x, r.origin.y, r.size.width, r.size.height)
+    }
+
+    #[test]
+    fn a_switch_slides_and_fades_the_old_workspace_out_and_the_new_one_in() {
+        let (mut p, rx) = animated();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        let (outgoing, incoming) = slides(true);
+        p.slide(A, outgoing);
+        p.slide(B, incoming);
+        let w = on_display(&[(A, RIGHT), (B, CORNER)]);
+        p.apply_at(
+            &w,
+            &[target(A, CORNER), target(B, LEFT)],
+            &[10],
+            &HashMap::new(),
+            t0,
+            None,
+            &mut out,
+        );
+        // Both move at once: A to its corner, shown where it was; B to its tile,
+        // shown off to the right, transparent.
+        let (batch, updates, verify) = update(&rx);
+        assert!(verify);
+        assert_eq!(updates[0].move_to, Some((CORNER.origin.x, CORNER.origin.y)));
+        assert_eq!(faded(&updates[0]), (RIGHT, 1.0));
+        assert_eq!(updates[1].move_to, Some((LEFT.origin.x, LEFT.origin.y)));
+        assert_eq!(faded(&updates[1]), (by(LEFT, 1100.0), 0.0));
+        answer(&mut p, batch, updates, moved(2), t0);
+        assert!(p.slides.is_empty(), "a slide is for one pass");
+        assert!(
+            !p.keeps_border_out(A, true),
+            "going out, its border goes with it"
+        );
+        assert!(
+            p.keeps_border_out(B, false),
+            "coming in, not until a frame showed it"
+        );
+        // Its app lifts A in its corner: its target follows, its look does not.
+        let lifted = Rect::new(1099.0, 468.0, 500.0, 400.0);
+        let w = on_display(&[(A, lifted), (B, LEFT)]);
+        let mid = t0 + Duration::from_millis(400);
+        p.apply_at(
+            &w,
+            &[target(A, lifted), target(B, LEFT)],
+            &[10],
+            &HashMap::new(),
+            mid,
+            None,
+            &mut out,
+        );
+        assert!(rx.try_recv().is_err(), "nothing to send");
+        let k = Animation::default().curve.at(0.5);
+        p.frame(mid, None, |id| w.window(id).map(|w| w.frame), &mut ());
+        let (batch, updates, _) = update(&rx);
+        let (a, alpha_a) = faded(updates.iter().find(|u| u.window == A.0).unwrap());
+        let (b, alpha_b) = faded(updates.iter().find(|u| u.window == B.0).unwrap());
+        assert!((a.origin.x - (RIGHT.origin.x - 1100.0 * k)).abs() < 1e-6);
+        assert!((b.origin.x - (LEFT.origin.x + 1100.0 * (1.0 - k))).abs() < 1e-6);
+        assert_eq!(a.size, RIGHT.size);
+        assert!((alpha_a - (1.0 - k as f32)).abs() < 1e-6);
+        assert!((alpha_b - k as f32).abs() < 1e-6);
+        answer(&mut p, batch, updates, moved(2), mid);
+        // Done: both are given back their own transforms and alphas.
+        let end = t0 + Duration::from_millis(800);
+        p.frame(end, None, |id| w.window(id).map(|w| w.frame), &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert!(updates.iter().all(|u| u.show == Show::Reset), "{updates:?}");
+        assert_eq!(updates.len(), 2);
+        let done = answer(&mut p, batch, updates, moved(2), end);
+        let [Placed::Animated(a)] = done[..] else {
+            panic!("{done:?}");
+        };
+        assert_eq!((a.started, a.cut), (2, false));
+    }
+
+    #[test]
+    fn a_window_picked_up_while_it_fades_in_is_held_at_full_alpha() {
+        let (mut p, rx) = animated();
+        let t0 = Instant::now();
+        let (_, incoming) = slides(true);
+        p.slide(B, incoming);
+        let w = on_display(&[(B, CORNER)]);
+        pass(&mut p, &w, &[target(B, LEFT)], Follow::No, t0);
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(faded(&updates[0]).1, 0.0);
+        answer(&mut p, batch, updates, moved(1), t0);
+        // Picked up mid-way: shown where the pointer has it, no longer see-through.
+        let w = on_display(&[(B, LEFT)]);
+        let frames = |id| w.window(id).map(|w| w.frame);
+        let mid = t0 + ms(400);
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        pass(&mut p, &w, &[target(B, carried)], Follow::Move(B), mid);
+        p.frame(mid, None, frames, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(faded(&updates[0]), (carried, 1.0));
+        answer(&mut p, batch, updates, moved(1), mid);
+        // Let go of: it goes back from there, still at full alpha until its reset.
+        pass_dropping(&mut p, &w, &[target(B, LEFT)], Follow::No, Some(B), mid);
+        p.frame(mid + ms(7), None, frames, &mut ());
+        let (_, updates, _) = update(&rx);
+        assert_eq!(faded(&updates[0]).1, 1.0);
+    }
+
+    #[test]
+    fn a_window_moved_back_into_its_corner_as_it_slides_out_is_shown_where_its_slide_has_it() {
+        let (mut p, rx) = animated();
+        let t0 = Instant::now();
+        let (outgoing, _) = slides(true);
+        p.slide(A, outgoing);
+        let w = on_display(&[(A, RIGHT)]);
+        pass(&mut p, &w, &[target(A, CORNER)], Follow::No, t0);
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0);
+        // Its app moved it within its corner: it goes back, still shown on its way
+        // out, though the move takes its transform along.
+        let lifted = Rect::new(1099.0, 468.0, 500.0, 400.0);
+        let w = on_display(&[(A, lifted)]);
+        // Sent again once it had time to get there.
+        let later = t0 + SETTLE + ms(100);
+        pass(&mut p, &w, &[target(A, CORNER)], Follow::No, later);
+        let (_, updates, _) = update(&rx);
+        assert_eq!(updates[0].move_to, Some((CORNER.origin.x, CORNER.origin.y)));
+        let k = Animation::default().curve.at(0.75);
+        let (r, alpha) = faded(&updates[0]);
+        assert!((r.origin.x - (RIGHT.origin.x - 1100.0 * k)).abs() < 1e-6);
+        assert!((alpha - (1.0 - k as f32)).abs() < 1e-6);
+    }
+
+    /// A slide starts only with room for its companion too, which its first frame
+    /// brings.
+    #[test]
+    fn slides_start_only_with_room_for_their_companions() {
+        let (mut p, rx) = animated();
+        p.resets
+            .extend((0..MAX_SHOWN as u32 - 3).map(|i| WindowId(5000 + i)));
+        let (outgoing, _) = slides(false);
+        p.slide(A, outgoing);
+        p.slide(B, outgoing);
+        let w = on_display(&[(A, LEFT), (B, RIGHT)]);
+        let targets = [target(A, CORNER), target(B, CORNER)];
+        pass(&mut p, &w, &targets, Follow::No, Instant::now());
+        let (_, updates, _) = update(&rx);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(p.motions.len(), 1, "room for one window and its companion");
+    }
+
+    #[test]
+    fn switching_back_mid_way_slides_in_again_from_the_side() {
+        let (mut p, rx) = animated();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        let (outgoing, _) = slides(false);
+        p.slide(A, outgoing);
+        let w = on_display(&[(A, RIGHT)]);
+        p.apply_at(
+            &w,
+            &[target(A, CORNER)],
+            &[10],
+            &HashMap::new(),
+            t0,
+            None,
+            &mut out,
+        );
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(shown(&updates[0]), RIGHT);
+        answer(&mut p, batch, updates, moved(1), t0);
+        // Back to its workspace: it comes in from the left, the way it went.
+        let w = on_display(&[(A, CORNER)]);
+        let mid = t0 + Duration::from_millis(300);
+        let back = Slide {
+            offset: Point { x: -1100.0, y: 0.0 },
+            incoming: true,
+            ..outgoing
+        };
+        p.slide(A, back);
+        p.apply_at(
+            &w,
+            &[target(A, RIGHT)],
+            &[10],
+            &HashMap::new(),
+            mid,
+            None,
+            &mut out,
+        );
+        let (_, updates, _) = update(&rx);
+        assert_eq!(updates[0].move_to, Some((RIGHT.origin.x, RIGHT.origin.y)));
+        assert_eq!(shown(&updates[0]), by(RIGHT, -1100.0));
+        assert_eq!(p.motions[&A].motion.target(), RIGHT);
+        assert!(!p.motions[&A].outgoing());
+    }
+
+    #[test]
+    fn a_slide_that_changes_nothing_shown_places_at_once() {
+        let (mut p, rx) = animated();
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        // A fade alone, with a bridge that cannot fade.
+        p.fades = false;
+        let (outgoing, incoming) = slides(true);
+        p.slide(
+            A,
+            Slide {
+                offset: Point { x: 0.0, y: 0.0 },
+                ..outgoing
+            },
+        );
+        // A slide that fades too, which goes on without the fade.
+        p.slide(B, incoming);
+        let w = on_display(&[(A, RIGHT), (B, CORNER)]);
+        p.apply_at(
+            &w,
+            &[target(A, CORNER), target(B, LEFT)],
+            &[10],
+            &HashMap::new(),
+            t0,
+            None,
+            &mut out,
+        );
+        let (_, updates, _) = update(&rx);
+        assert_eq!(updates[0].show, Show::Keep);
+        assert_eq!(shown(&updates[1]), by(LEFT, 1100.0));
+        assert!(!p.motions.contains_key(&A));
+        assert_eq!(p.motions[&B].alpha(t0), None);
+    }
+
     /// Companions that record what the placer asked of them.
     #[derive(Default)]
     struct Rings {
@@ -2917,7 +3510,8 @@ mod tests {
         let (mut p, _rx) = animated();
         let t0 = Instant::now();
         p.settling.insert(A, RING);
-        p.motions.insert(A, Motion::new(FULL, RIGHT, t0));
+        p.motions
+            .insert(A, Moving::new(Motion::new(FULL, RIGHT, t0)));
         p.companion_settled(A);
         assert!(p.resets.is_empty());
         assert_eq!(p.companions.get(&A), Some(&RING));
@@ -2964,7 +3558,7 @@ mod tests {
         p.companions.insert(A, RING);
         p.settling.insert(B, RING + 1);
         p.motions
-            .insert(A, Motion::new(FULL, RIGHT, Instant::now()));
+            .insert(A, Moving::new(Motion::new(FULL, RIGHT, Instant::now())));
         p.went_down();
         assert!(p.companions.is_empty() && p.settling.is_empty() && !p.shown_elsewhere(A));
     }
@@ -3001,7 +3595,7 @@ mod tests {
         // The world still has A at FULL, whose origin LEFT shares: no move.
         assert_eq!(updates[0].move_to, None);
         assert_eq!(shown(&updates[0]), here);
-        assert_eq!(p.motions[&A].target(), LEFT);
+        assert_eq!(p.motions[&A].motion.target(), LEFT);
         assert_eq!(p.stats.retargeted, 1);
     }
 
@@ -3227,7 +3821,7 @@ mod tests {
             &mut out,
         );
         assert!(rx.try_recv().is_err(), "held back");
-        assert_eq!(p.motions[&A].target(), RIGHT);
+        assert_eq!(p.motions[&A].motion.target(), RIGHT);
         assert_eq!(p.stats.retargeted, 0);
         // A target the window already has (the app took that frame itself) needs no
         // send: the motion heads there.
@@ -3242,7 +3836,7 @@ mod tests {
             &mut out,
         );
         assert!(rx.try_recv().is_err(), "nothing to send");
-        assert_eq!(p.motions[&A].target(), LEFT);
+        assert_eq!(p.motions[&A].motion.target(), LEFT);
         assert_eq!(p.stats.retargeted, 1);
     }
 

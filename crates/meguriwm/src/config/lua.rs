@@ -141,6 +141,8 @@ pub struct WorkspaceRuleEntry {
     /// Top, right, bottom, left.
     pub gaps_in: Option<[i64; 4]>,
     pub gaps_out: Option<[i64; 4]>,
+    /// The style of the `workspaces` animations switching to its workspaces.
+    pub animation: Option<String>,
 }
 
 struct TimerEntry {
@@ -1743,7 +1745,8 @@ const WORKSPACE_RULE_FIELDS: [(&str, value::Kind); 15] = {
 
 /// `hl.workspace_rule(spec)`, as Hyprland's `hlWorkspaceRule`: a rule for the
 /// workspaces its filter matches. One with the same filter as an enabled rule
-/// merges into it, and its handle is returned. MeguriWM acts on its gaps only.
+/// merges into it, and its handle is returned. MeguriWM acts on its gaps and its
+/// animation style only.
 fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
     let Some(Value::Table(t)) = args.front() else {
         error(lua, "hl.workspace_rule: argument must be a table");
@@ -1767,7 +1770,7 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
             pairs.push((k.to_string_lossy(), v));
         }
     }
-    let (mut gaps_in, mut gaps_out) = (None, None);
+    let (mut gaps_in, mut gaps_out, mut animation) = (None, None, None);
     for (key, v) in pairs {
         match key.as_str() {
             "workspace" | "enabled" => {}
@@ -1814,6 +1817,7 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                     Err(e) => error(lua, format!("hl.workspace_rule: field '{key}': {e}")),
                     Ok(value::Value::Gap(g)) if name == "gaps_in" => gaps_in = Some(g),
                     Ok(value::Value::Gap(g)) if name == "gaps_out" => gaps_out = Some(g),
+                    Ok(value::Value::Str(style)) if name == "animation" => animation = Some(style),
                     Ok(_) => {
                         if name == "on_created_empty" {
                             st(lua)
@@ -1837,9 +1841,10 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
             // The fields set win; the merge does not change whether it is enabled.
             Some(i) => {
                 let r = &mut s.workspace_rules[i];
-                let changed = gaps_in.is_some() || gaps_out.is_some();
+                let changed = gaps_in.is_some() || gaps_out.is_some() || animation.is_some();
                 r.gaps_in = gaps_in.or(r.gaps_in);
                 r.gaps_out = gaps_out.or(r.gaps_out);
+                r.animation = animation.or(r.animation.take());
                 (i, changed && !loading)
             }
             None => {
@@ -1852,6 +1857,7 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                     enabled,
                     gaps_in,
                     gaps_out,
+                    animation,
                 });
                 drop(s);
                 // Hyprland logs a bad filter each time it matches the rule.
@@ -2579,7 +2585,7 @@ mod tests {
             assert(hl.workspace_rule({ gaps_in = 1 }) == nil)
             hl.workspace_rule({ workspace = "w[0-1]", gaps_in = 1, bogus = true, gaps_out = "5 10" })
             hl.workspace_rule({ workspace = "m[DP-1]", gaps_in = 1, layout_opts = { orientation = "top" } })
-            hl.workspace_rule({ workspace = "5", animation = "slide", on_created_empty = "true" })
+            hl.workspace_rule({ workspace = "5", animation = "slidevert", on_created_empty = "true" })
             assert(not pcall(a.set_enabled, a))
             assert(not pcall(a.set_enabled, a, "false"))
             "#,
@@ -2598,6 +2604,7 @@ mod tests {
             assert_eq!(rules.len(), 5);
             assert_eq!(rules[0].gaps_out, Some([300; 4]));
             assert_eq!(rules[0].gaps_in, Some([0; 4]));
+            assert_eq!(rules[4].animation.as_deref(), Some("slidevert"));
             assert!(!rules[0].enabled);
         });
         let notices = config.notices(&super::super::USED);
@@ -2608,7 +2615,7 @@ mod tests {
             "{none:?}"
         );
         assert!(none.contains("m[…] in hl.workspace_rule (the rule never matches)"));
-        assert!(none.contains("animation of hl.workspace_rule"), "{none:?}");
+        assert!(!none.contains("animation of hl.workspace_rule"), "{none:?}");
         assert_eq!(
             config.deprecated(),
             ["on_created_empty of hl.workspace_rule"]

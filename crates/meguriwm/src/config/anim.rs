@@ -1,8 +1,9 @@
 //! `hl.curve` and `hl.animation`: named curves and Hyprland's tree of animations,
 //! where a leaf not set takes its parent's settings
 //! (`docs/research/hyprland-lua-config/options.md` §4). MeguriWM animates the
-//! `windowsMove` leaf (windows moving and resizing) and the `border` leaf (border
-//! colours).
+//! `windowsMove` leaf (windows moving and resizing), the `border` leaf (border
+//! colours), and the `workspacesIn` and `workspacesOut` leaves (workspace switches,
+//! [`meguri_core::switch`]).
 
 use meguri_core::{Animation, Bezier};
 use std::{collections::HashMap, time::Duration};
@@ -46,8 +47,15 @@ const TREE: &[(&str, Option<&str>)] = &[
     ("monitorAdded", Some("global")),
 ];
 
-/// The leaves MeguriWM animates.
-pub const USED: [&str; 2] = ["windowsMove", "border"];
+/// The leaves MeguriWM animates, and their parents only MeguriWM's leaves inherit
+/// from.
+pub const USED: [&str; 5] = [
+    "windowsMove",
+    "border",
+    "workspaces",
+    "workspacesIn",
+    "workspacesOut",
+];
 
 /// What a node of the tree is set to.
 #[derive(Clone, Debug, PartialEq)]
@@ -198,6 +206,11 @@ impl Animations {
         leaves
     }
 
+    /// The style `leaf` takes: its own node's, or the closest parent's.
+    pub fn style(&self, leaf: &str) -> String {
+        self.node(leaf).map(|n| n.style.clone()).unwrap_or_default()
+    }
+
     /// How `leaf` animates in MeguriWM: `None` when it is disabled. A spring is not
     /// supported; the leaf then takes the default bezier, which `Err` reports.
     pub fn animation(&self, leaf: &str) -> Option<Result<Animation, Animation>> {
@@ -235,13 +248,21 @@ fn style_fits(leaf: &str, style: &str) -> bool {
     if leaf.starts_with("window") {
         style.starts_with("slide") || style == "gnome" || style == "gnomed" || popin(style)
     } else if leaf.starts_with("workspaces") || leaf.starts_with("specialWorkspace") {
-        let first = style.split(' ').next().unwrap_or("");
-        let rest_ok = style.split(' ').skip(1).all(|w| {
-            w.strip_suffix('%')
-                .is_some_and(|n| n.parse::<f64>().is_ok())
-                || first.starts_with("slide")
-        });
-        (first == "fade" || first.starts_with("slide")) && rest_ok
+        // Any style starting with `slide`; with a `%`, the word after the last blank
+        // (the whole style without one) less its last character must start with an
+        // integer, as `std::stoi` reads it.
+        if matches!(style, "slide" | "slidevert" | "fade") {
+            true
+        } else if style.starts_with("slide") {
+            !style.contains('%') || {
+                let word = &style[style.rfind(' ').map_or(0, |i| i + 1)..];
+                let mut chars = word.chars();
+                chars.next_back();
+                meguri_core::switch::leading_int(chars.as_str()).is_some()
+            }
+        } else {
+            false
+        }
     } else if leaf.ends_with("angle") {
         style == "loop" || style == "once"
     } else if leaf.starts_with("layers") {
@@ -347,6 +368,23 @@ mod tests {
             })
             .is_ok()
         );
-        assert_eq!(a.unused(), ["borderangle", "windowsIn", "workspaces"]);
+        for (style, fits) in [
+            ("fade 20%", false),
+            ("popin", false),
+            ("slide 20%", true),
+            ("slide x%", false),
+            ("slide20%", false),
+            ("slideanything", true),
+            ("slidevert top", true),
+        ] {
+            let set = a.set(Spec {
+                style: Some(style.into()),
+                ..spec("workspacesIn", 1.0, "default")
+            });
+            assert_eq!(set.is_ok(), fits, "{style}");
+        }
+        assert_eq!(a.style("workspacesIn"), "slidevert top");
+        assert_eq!(a.style("workspacesOut"), "slidefade 20%");
+        assert_eq!(a.unused(), ["borderangle", "windowsIn"]);
     }
 }

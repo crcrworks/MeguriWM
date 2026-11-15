@@ -402,7 +402,12 @@ impl Borders {
 
 impl Companions for Borders {
     fn companion(&self, id: WindowId) -> Option<Companion> {
-        let b = self.borders.get(&id).filter(|b| b.shown)?;
+        self.any_companion(id)
+            .filter(|_| self.borders.get(&id).is_some_and(|b| b.shown))
+    }
+
+    fn any_companion(&self, id: WindowId) -> Option<Companion> {
+        let b = self.borders.get(&id)?;
         let window = b.window?;
         (b.around.size.width > 0.0 && b.around.size.height > 0.0).then_some(Companion {
             window,
@@ -750,11 +755,20 @@ mod tests {
         let mut world = world();
         let made = pass(&mut b, &rx, &world, false);
         assert!(made.iter().any(|op| matches!(op, Op::Raise { .. })));
+        b.answer(Reply::Made {
+            id: ID,
+            window: 100,
+        });
+        assert!(b.companion(ID).is_some());
         let parked = |b: &mut Borders, world: &World, yes: bool| {
             b.update(world, |_| true, |_| false, |_| yes, &[], Instant::now());
             rx.try_iter().flatten().collect::<Vec<_>>()
         };
         assert_eq!(parked(&mut b, &world, true), [Op::Hide { id: ID }]);
+        // Ordered out, it is no companion to raise with the window; a window that
+        // slides in still finds it.
+        assert!(b.companion(ID).is_none());
+        assert_eq!(b.any_companion(ID).map(|c| c.window), Some(100));
         // Parked in the corner: nothing follows it there.
         at(&mut world, Rect::new(999.0, 629.0, 600.0, 400.0));
         assert_eq!(parked(&mut b, &world, true), []);

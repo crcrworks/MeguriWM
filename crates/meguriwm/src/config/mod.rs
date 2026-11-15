@@ -20,7 +20,7 @@ use keymap::{Keymap, Tap};
 use lua::{Config, Host, Notices, Source};
 use meguri_core::{
     Animation, Color, Command, FollowMouse, FollowSettings, GapRule, Gaps, Sides, SpecialSettings,
-    Style,
+    Style, StyleRule, switch,
 };
 use meguri_sys::input::Modifiers;
 use std::{
@@ -37,9 +37,11 @@ use std::{
 pub const DEFAULT: &str = include_str!("default.lua");
 
 /// The keys of `hl.config` MeguriWM acts on.
-pub const USED: [&str; 17] = [
+pub const USED: [&str; 19] = [
     "general.gaps_in",
     "general.gaps_out",
+    "general.gaps_workspaces",
+    "animations.workspace_wraparound",
     "general.border_size",
     "general.col.active_border",
     "general.col.inactive_border",
@@ -66,7 +68,10 @@ pub struct Settings {
     /// `None` for no borders (`border_size = 0`).
     pub border: Option<Style>,
     /// How windows move (the `windowsMove` animation); `None` to place them at once.
+    /// Without a duration when only workspace switches animate.
     pub animation: Option<Animation>,
+    /// How workspace switches animate (`workspacesIn` and `workspacesOut`).
+    pub workspaces: switch::Settings,
     pub autoreload: bool,
     /// What `SUPER` stands for.
     pub sup: Modifiers,
@@ -107,6 +112,18 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             })
             .collect()
     });
+    let styles: Vec<StyleRule> = config.workspace_rules(|rules| {
+        rules
+            .iter()
+            .filter(|r| r.enabled)
+            .filter_map(|r| {
+                Some(StyleRule {
+                    filter: r.filter.clone().ok()?,
+                    style: r.animation.clone()?,
+                })
+            })
+            .collect()
+    });
     config.with(|store, anims| {
         let mut note = |what: String| {
             notices.entry(lua::NO_EFFECT).or_default().insert(what);
@@ -139,6 +156,24 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
         };
         let moves = leaf("windowsMove");
         let fades = leaf("border");
+        let mut switching = |name: &str| {
+            leaf(name).map(|animation| switch::Leaf {
+                animation,
+                style: anims.style(name),
+            })
+        };
+        let workspaces = if animate {
+            switch::Settings {
+                incoming: switching("workspacesIn"),
+                outgoing: switching("workspacesOut"),
+                gap: store.int("general.gaps_workspaces") as f64,
+                wraparound: store.bool("animations.workspace_wraparound"),
+                rules: styles,
+            }
+        } else {
+            switch::Settings::default()
+        };
+        let switches = workspaces.incoming.is_some() || workspaces.outgoing.is_some();
         let width = store.int("general.border_size") as f64;
         let mode = FollowMouse::from_number(store.int("input.follow_mouse"));
         if mode == FollowMouse::Separate {
@@ -159,7 +194,16 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                     ..Animation::default()
                 }),
             }),
-            animation: moves.filter(|_| animate),
+            // The placer animates for the switches alone if windows do not move.
+            animation: moves
+                .or_else(|| {
+                    switches.then_some(Animation {
+                        duration: Duration::ZERO,
+                        ..Animation::default()
+                    })
+                })
+                .filter(|_| animate),
+            workspaces,
             autoreload: !store.bool("misc.disable_autoreload"),
             sup: if store.str("meguriwm.super") == "command" {
                 Modifiers::COMMAND
@@ -483,8 +527,9 @@ fn restart_notes(first: &Settings, new: &Settings) {
     if first.border.map(|b| b.width) != new.border.map(|b| b.width) {
         later.push("general.border_size");
     }
-    if first.animation.is_some() != new.animation.is_some() {
-        later.push("turning animations on or off");
+    // Turning them off goes at once ([`crate::core`]'s `configure`).
+    if first.animation.is_none() && new.animation.is_some() {
+        later.push("turning animations on");
     }
     if !later.is_empty() {
         warn(format_args!(
@@ -738,6 +783,17 @@ mod tests {
                 rules: Vec::new(),
                 border: Some(Style::default()),
                 animation: Some(Animation::default()),
+                workspaces: switch::Settings {
+                    incoming: Some(switch::Leaf {
+                        animation: Animation::default(),
+                        style: String::new(),
+                    }),
+                    outgoing: Some(switch::Leaf {
+                        animation: Animation::default(),
+                        style: String::new(),
+                    }),
+                    ..switch::Settings::default()
+                },
                 autoreload: true,
                 sup: Modifiers::OPTION,
                 follow: FollowSettings::default(),

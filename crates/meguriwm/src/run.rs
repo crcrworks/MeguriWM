@@ -176,6 +176,7 @@ pub fn run(options: Options) -> Result<()> {
         border,
     );
     tiler.set_follow(settings.follow);
+    tiler.set_switching(settings.workspaces.clone());
     if let Some(path) = state {
         match Saver::spawn(path) {
             Ok(saver) => tiler.saver = Some(saver),

@@ -57,7 +57,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | 関数 | MeguriWM での扱い |
 |---|---|
 | `hl.config`、`hl.get_config` | 408 キーすべてを型と範囲付きで受け付ける（[設定値](#設定値)） |
-| `hl.curve`、`hl.animation` | 受け付ける。使うのは窓の動きとボーダーの色の 2 つ（[アニメーション](#アニメーション)） |
+| `hl.curve`、`hl.animation` | 受け付ける。使うのは窓の動き、ボーダーの色、ワークスペースの切り替えの 3 つ（[アニメーション](#アニメーション)） |
 | `hl.bind`、`hl.unbind` | 受け付ける（[キーバインド](#キーバインド)）。返す Keybind の `set_enabled`、`is_enabled`、`remove` なども同じ |
 | `hl.define_submap`、`hl.get_current_submap`、`hl.dsp.submap` | 受け付ける（[submap](#submap)） |
 | `hl.dispatch` | 受け付ける。dispatcher か Lua の関数を、その場で実行する |
@@ -66,7 +66,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `hl.env` | 受け付ける。以後 `exec_cmd` で起動するプロセスの環境変数に足す。`dbus` は効果なし |
 | `hl.exec_cmd`、`hl.dsp.exec_cmd` | `/bin/sh -c` で起動する。標準入出力は閉じ、自分のプロセスグループにする。待たない。ウィンドウのルールの引数は効果なし |
 | `hl.version()` | `"0.57.0"`（対応する Hyprland の版） |
-| `hl.workspace_rule` | 受け付ける。効くのは `gaps_in` と `gaps_out` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
+| `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
 | `hl.window_rule`、`hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
 | `hl.get_*`（ウィンドウ、ワークスペース、モニタなどの問い合わせ）、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
 
@@ -79,9 +79,11 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 |---|---|
 | `general.gaps_in`、`general.gaps_out` | 内側と外側の隙間。1 つの数か、辺ごとのテーブル（`{ top = 5, right = 10 }`。書かない辺は 0）。`"5"` のような数の文字列も数として読む（Hyprland と同じ）。`"5 10"` はエラー |
 | `general.border_size` | ボーダーの幅。0 でボーダーを描かない |
+| `general.gaps_workspaces` | 切り替えのアニメーションで、ワークスペースどうしの間に空ける幅（[workspace.md](workspace.md#切り替えのアニメーション)） |
 | `general.col.active_border`、`general.col.inactive_border` | ボーダーの色。グラデーションは最初の色だけを使う（通知が出る） |
 | `general.layout` | `dwindle` 以外は効果なし（通知が出る） |
 | `animations.enabled` | false でアニメーションなし |
+| `animations.workspace_wraparound` | true で、存在するワークスペースのうち最小と最大の番号の間の切り替えを、逆向きに動かす |
 | `misc.disable_autoreload` | true で自動リロードしない |
 | `input.follow_mouse`、`input.follow_mouse_threshold`、`input.mouse_refocus`、`input.follow_mouse_shrink`、`input.float_switch_override_focus` | ポインタの下のウィンドウへのフォーカス（[tiling.md](tiling.md#マウスに従うフォーカス)）。`follow_mouse = 3` は、クリックでフォーカスが移るのを止められないので、通知が出る |
 | `misc.close_special_on_empty`、`binds.hide_special_on_workspace_change`、`input.special_fallthrough` | スペシャルワークスペース（[workspace.md](workspace.md#スペシャルワークスペース)）。最後のウィンドウがなくなったら閉じる（既定 true）、番号のワークスペースを切り替えたら閉じる（既定 false）、下のウィンドウにフォーカスしても閉じない（既定 false） |
@@ -106,16 +108,19 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 - 同じ条件の文字列で、有効なルールがあれば、そのルールに重ねて、同じハンドルを返す（Hyprland と同じ）。
 - 空白は、Hyprland と同じく ASCII の空白（`\v` を含む）だけを読み飛ばす。全角の空白は空白とみなさない。
 - 条件が読めないとき、Hyprland は照合のたびにログを出し、当たらないものとして扱う。MeguriWM では、登録したときに設定のエラーにする。ルールは残るが、どこにも当たらない。
-- `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。ほかのフィールド（`monitor`、`border_size`、`layout`、`animation`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
+- `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。`animation` は、そのワークスペースへ切り替えるときのアニメーションの style になる（入ってくる方にも出ていく方にも効く。Hyprland と同じく、検証しない）。ほかのフィールド（`monitor`、`border_size`、`layout`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
 - ハンドルの `set_enabled` は、Hyprland と同じく真偽値でなければ Lua のエラーにする。読み込みの後（バインドやタイマーの中）で `set_enabled` を呼ぶか、ルールを作り直すと、すぐに隙間が変わる。
 
 ## アニメーション
 
 - `hl.curve` は bezier と spring を受け付ける。`hl.animation` はアニメーションの木（Hyprland の `animationTree`）をそのまま持ち、親の設定を子が受け継ぐ。`leaf` の名前、`speed`（100ms 単位）、`bezier`、`style` を Hyprland と同じく検証する。曲線はリロードで既定に戻る。
-- MeguriWM が使う葉は 2 つである。
+- MeguriWM が使う葉は 4 つである。
   - `windowsMove`: タイルと浮動のウィンドウの動き（[animation.md](animation.md)）。親の `windows`、`global` の設定も効く。
   - `border`: ボーダーの色のフェード（[border.md](border.md#色)）。
-- そのほかの葉（`fade`、`workspaces`、`layers` など）に既定と違う設定をすると、効果なしの通知になる。
+  - `workspacesIn`、`workspacesOut`: ワークスペースの切り替えで、入ってくるワークスペースと出ていくワークスペースの動き（[workspace.md](workspace.md#切り替えのアニメーション)）。親の `workspaces` の設定も効く。`style` も使う。
+- `workspaces` の葉の `style` は、Hyprland と同じく、`slide`、`slidevert`、`fade` と、`slide` で始まるもの（`%` があれば、最後の空白の後の語から最後の 1 文字を除いたものが整数で始まること）だけを受け付ける。
+- `windowsMove` を無効にしても、ワークスペースの葉が有効なら、切り替えだけが動く（ほかの配置とドラッグは、アニメーションなしと同じく、すぐに行う）。
+- そのほかの葉（`fade`、`layers`、`specialWorkspace` など）に既定と違う設定をすると、効果なしの通知になる。
 - spring の曲線は、まだ使えない。spring を指定した葉は既定の bezier で動かし、通知する。
 
 ## キーバインド
@@ -214,7 +219,7 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 - 自動リロード: 主設定ファイルと、`require` で読み込んだファイルを kqueue で監視する（`EVFILT_VNODE`）。変更が 100ms 続けてなければ、1 回だけ読み直す。エディタの保存（書き込み、置き換え）でリロードが何度も走らないようにするためである。置き換えられたファイルは、読み直すときに開き直す。消えたファイルは、そのディレクトリを監視し、作り直されたら読み直す。`misc.disable_autoreload = true` なら監視しない。設定ファイルがなく、組み込みの設定で動いているときは監視しない。壊れた設定の代わりに組み込みの設定で動いているときは、壊れた設定のファイル（`require` したものを含む）を監視する。
 - 手動: `hl.dsp.reload_config()` のバインドか、`hl.dispatch`。
 - 新しい設定に構文エラーがあるか、読めないときは、前の設定をそのまま残す（Hyprland と同じ）。監視するファイルも、残した設定のまま（`misc.disable_autoreload` も残した設定に従う）。エラーがあってバインドが 1 つもないときは、組み込みの設定にする（[設定ファイル](#設定ファイル)）。
-- リロードで当たり直すのは、隙間（タイルをすぐ配置し直す）、ボーダーの色とフェードの時間、ウィンドウの動きの時間と曲線、`SUPER` の意味、バインドである。ボーダーの幅と、アニメーションの有無は、再起動まで変わらない（警告が出る）。アニメーションなしで始めたら、リロードでアニメーションを入れても動かない。
+- リロードで当たり直すのは、隙間（タイルをすぐ配置し直す）、ボーダーの色とフェードの時間、ウィンドウの動きの時間と曲線と有無（`windowsMove`）、ワークスペースの切り替えのアニメーション（時間、曲線、style、有無、`gaps_workspaces`、`workspace_wraparound`、ルールの `animation`）、`SUPER` の意味、バインドである。アニメーションを切る（`animations.enabled = false` や、使う葉をすべて無効にする）と、すぐにアニメーションなしと同じく置く。ボーダーの幅は、再起動まで変わらない（警告が出る）。アニメーションなしで始めたら、リロードでアニメーションを入れても動かない（警告が出る）。表示のフレームを受け取る仕組みを、起動のときにしか用意しないためである。
 - 新しい設定が入り終わるまで、コアは前の設定のまま動く（値が既定に戻った瞬間の配置は起きない）。起動の途中（Dock への注入を待つ間など）にリロードした設定は、コアが動き始めたときに当てる。
 - 押しているキーの間にバインドが変わったとき: リロードなら、そのキーのリピートと離したことは飲み込むだけで、何も実行しない。設定の実行中の再登録（`hl.bind`、`remove`、`set_enabled`）なら、押したときに当たったバインドのうち、残っているものだけを実行する。
 
@@ -259,7 +264,7 @@ Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通す
 - **キーのバインドは、配置の対象のアプリが前面にあるときだけ働く。** `exec_cmd` のような、ウィンドウに関係ないバインドも同じである。Hyprland ではいつも働く。
 - **Hyprland の機能の多くがない。** ウィンドウのルール、ワークスペースルールの隙間以外のフィールド、モニタ、入力デバイス、ジェスチャー、`hl.get_*` の問い合わせ、カスタムレイアウト、グループ、全画面、閉じる操作など。バインドは外し、設定は効果なしと通知する。
 - **spring の曲線は使えない。** 既定の bezier で動かす。
-- **ボーダーの幅と、アニメーションの有無は、リロードで変わらない。**
+- **ボーダーの幅は、リロードで変わらない。アニメーションなしで始めたら、リロードでアニメーションを入れられない。**
 - **設定ファイルを新しく作っても、読み込まない。** 組み込みの設定で動いている間は何も監視しないので、再起動が要る。
 - **キーのタップは、設定のスレッドとロックを共有する。** タップのコールバックは、どのキーでも `Tap` の Mutex を取る。設定のスレッドがそれを持つのは、表を差し替えるとき、submap を変えるとき、`hl.get_current_submap()` で読むときだけで、短い。当たったキーでは、小さな `Vec` を確保する。
 - **`code:N` は macOS の仮想キーコードで、Hyprland の番号（xkb のキーコード）とは違う。** Hyprland の設定の `code:10`〜`code:19`（数字の列）などは、エラーにならずに別のキー（`code:12` は Q）に当たる。名前でも、Hyprland の `Delete`（前方削除）は、macOS の `Delete`（後退）に当たる（前方削除は `ForwardDelete`）。

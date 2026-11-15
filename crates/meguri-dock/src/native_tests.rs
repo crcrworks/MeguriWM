@@ -567,10 +567,16 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
         Err(Error::Protocol(_))
     ));
     // Above window 0, above with a reset or an out, out without a reset or with a
-    // show, a raise with anything else.
+    // show, a raise with anything else, an alpha without a show or with anything but
+    // a show and a move.
     for (ops, above) in [
         (0u32, 0u32),
+        (128, 0),
         (64, 0),
+        (64 | 1, 0),
+        (64 | 4, 0),
+        (64 | 2 | 8, 1),
+        (64 | 32, 0),
         (4 | 1, 0),
         (4 | 2, 0),
         (2 | 8, 0),
@@ -589,7 +595,7 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
         body.extend_from_slice(&wid.to_be_bytes());
         body.extend_from_slice(&ops.to_be_bytes());
         body.extend_from_slice(&above.to_be_bytes());
-        body.extend_from_slice(&[0; 48]);
+        body.extend_from_slice(&[0; 52]);
         assert_eq!(raw_status(&host, protocol::UPDATE, &body), 1, "ops {ops}");
     }
     // DIRECT is not an UPDATE flag; an empty update is malformed.
@@ -600,12 +606,122 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
     for v in [0.0f64, 0.0, 0.0, 0.0, 2.0, 2.0] {
         direct.extend_from_slice(&v.to_bits().to_be_bytes());
     }
+    direct.extend_from_slice(&[0; 4]);
     assert_eq!(raw_status(&host, protocol::UPDATE, &direct), 1);
     assert_eq!(
         raw_status(&host, protocol::UPDATE, &[0, 0, 0, 0, 0, 0, 0, 0]),
         1
     );
     client.info().unwrap();
+}
+
+/// A window is shown faded with an alpha from 0 to 1, moved or not; another alpha is
+/// refused, and the reset that ends it is taken as for any window shown.
+#[test]
+fn updates_fade_windows_shown_with_an_alpha_from_0_to_1() {
+    let host = Host::start();
+    let mut client = host.client();
+    assert!(client.info().unwrap().can_fade());
+    let own = OwnWindow::new();
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let faded = |alpha: f32| WindowUpdate {
+        window: own.0,
+        move_to: None,
+        show: Show::Faded {
+            x: -150.0,
+            y: -150.0,
+            width: 2.0,
+            height: 2.0,
+            alpha,
+        },
+    };
+    let moved = WindowUpdate {
+        move_to: Some((-130.0, -130.0)),
+        ..faded(0.0)
+    };
+    let mut statuses = Vec::new();
+    client
+        .update(
+            &[faded(0.5), moved, faded(-0.1), faded(1.5), faded(f32::NAN)],
+            false,
+            &mut statuses,
+        )
+        .unwrap();
+    assert_eq!(
+        statuses,
+        [
+            MoveStatus::Moved,
+            MoveStatus::Moved,
+            MoveStatus::Refused,
+            MoveStatus::Refused,
+            MoveStatus::Refused
+        ]
+    );
+    // Reset once its owner is no longer managed: it was shown, so the reset goes.
+    client.manage(&[1]).unwrap();
+    client
+        .update(&[reset(own.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    client
+        .update(&[reset(own.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused], "no longer shown");
+
+    // A window whose alpha was set stays recorded when an update finds it gone (a
+    // window both reads miss may still be there): a reset of it is let through.
+    let gone = OwnWindow::new();
+    client.manage(&[std::process::id() as i32]).unwrap();
+    client
+        .update(&[fade(gone.0, 0.5)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    let gone = gone.release();
+    client
+        .update(&[show(gone, -160.0, 2.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::NotApplied]);
+    client.manage(&[1]).unwrap();
+    client.update(&[reset(gone)], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::NotApplied], "found gone again");
+}
+
+fn fade(window: u32, alpha: f32) -> WindowUpdate {
+    WindowUpdate {
+        window,
+        move_to: None,
+        show: Show::Faded {
+            x: -150.0,
+            y: -150.0,
+            width: 2.0,
+            height: 2.0,
+            alpha,
+        },
+    }
+}
+
+/// A client sets the alpha of at most 256 windows; when that is full, the windows
+/// gone make room.
+#[test]
+fn a_client_fades_at_most_256_windows_and_forgets_the_gone_ones_when_full() {
+    let host = Host::start();
+    let mut client = host.client();
+    let mut windows: Vec<OwnWindow> = (0..257).map(|_| OwnWindow::new()).collect();
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let mut statuses = Vec::new();
+    let first: Vec<_> = windows[..256].iter().map(|w| fade(w.0, 0.5)).collect();
+    client.update(&first, false, &mut statuses).unwrap();
+    assert!(statuses.iter().all(|s| *s == MoveStatus::Moved));
+    // One goes: no longer shown, but its alpha stays recorded.
+    let gone = windows.swap_remove(1).release();
+    client
+        .update(&[fade(gone, 0.5)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::NotApplied]);
+    // A place among those shown is free; among those faded, once the gone one goes.
+    let last = [fade(windows[1].0, 0.5)];
+    client.update(&last, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
 }
 
 /// A client orders only its own windows above others: another process that manages

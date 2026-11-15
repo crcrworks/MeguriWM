@@ -13,6 +13,7 @@ pub mod layout;
 pub mod rule;
 pub mod session;
 pub mod stacking;
+pub mod switch;
 pub mod tiling;
 pub mod workspace;
 pub mod world;
@@ -26,11 +27,12 @@ pub use event::{
 pub use geometry::{Point, Rect, Size};
 pub use hover::{FollowMouse, FollowSettings, Hover, Hovered};
 pub use layout::{Direction, Dwindle, Gaps, Shape, Sides};
-pub use rule::{Filter, GapRule};
+pub use rule::{Facts, Filter, GapRule, StyleRule};
 pub use stacking::{Layer, Stacked, floats_to_raise};
+pub use switch::Slide;
 pub use tiling::{
-    Command, Effect, Grab, PointerSource, Scope, Settings, SpecialSettings, Switch, Target, Tiling,
-    Toggle, Workspace, WorkspaceId, WorkspaceRef,
+    Command, Effect, Grab, PointerSource, Scope, Settings, Shift, SpecialSettings, Switch, Target,
+    Tiling, Toggle, Workspace, WorkspaceId, WorkspaceRef,
 };
 pub use workspace::Special;
 pub use world::{

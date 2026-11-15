@@ -391,6 +391,8 @@ pub struct Tiler {
     pub follows: Arc<AtomicBool>,
     /// Saves the workspaces as they change, and when stopping; `None` saves nothing.
     pub saver: Option<Saver>,
+    /// How workspace switches animate.
+    switching: meguri_core::switch::Settings,
 }
 
 impl Tiler {
@@ -422,6 +424,47 @@ impl Tiler {
             raise_in_app: Vec::new(),
             follows: Arc::new(AtomicBool::new(false)),
             saver: None,
+            switching: meguri_core::switch::Settings::default(),
+        }
+    }
+
+    /// Animates workspace switches as `settings` say.
+    pub fn set_switching(&mut self, settings: meguri_core::switch::Settings) {
+        self.switching = settings;
+    }
+
+    /// Has the placer slide the windows of a switch, as Hyprland's `workspaces`
+    /// animations move the workspaces: the one shown before goes out, the one shown
+    /// now comes in, on the display of their Space.
+    fn slide(&mut self, world: &World, shift: meguri_core::Shift) {
+        let Some(to) = shift.to.number() else {
+            return;
+        };
+        if !self.placer.animates() {
+            return;
+        }
+        let space = shift.to.space;
+        let Some(display) = world
+            .displays()
+            .iter()
+            .find(|d| d.current_space == Some(space))
+        else {
+            return;
+        };
+        let (incoming, outgoing) = self.switching.slides(
+            shift.from,
+            to,
+            display.bounds.size,
+            &self.tiling.facts(shift.to),
+            self.tiling.existing(space),
+        );
+        let from = meguri_core::Workspace::numbered(space, shift.from);
+        for (ws, slide) in [(from, outgoing), (shift.to, incoming)] {
+            if let Some(slide) = slide {
+                for id in self.tiling.windows_of(ws) {
+                    self.placer.slide(id, slide);
+                }
+            }
         }
     }
 
@@ -845,6 +888,8 @@ fn run(
                     }
                 }
             }
+            // The placer makes stand-ins for drags only while windows move with
+            // motions; a reload may turn those on.
             if tiler.placer.animates() {
                 if overlay::capture_allowed() {
                     match Covers::spawn(cid, inbox.clone()) {
@@ -1121,9 +1166,10 @@ impl Core {
         }
     }
 
-    /// Takes the settings of a config loaded again. The border width, and whether
-    /// windows animate at all, stay as they started (they need a restart): gaps,
-    /// border colours and fades, and the animation's timing change at once.
+    /// Takes the settings of a config loaded again. The border width stays as it
+    /// started, and animations cannot start without frames from the start (they
+    /// need a restart): gaps, border colours and fades, and the animations' timing
+    /// change at once, and so does turning them off.
     fn configure(&mut self, settings: config::Settings) {
         let Some(tiler) = &mut self.tiler else {
             return;
@@ -1131,10 +1177,15 @@ impl Core {
         tiler.tiling.set_gaps(settings.gaps, settings.rules);
         tiler.tiling.set_special(settings.special);
         tiler.set_follow(settings.follow);
+        tiler.set_switching(settings.workspaces);
         tiler.reconfigured = true;
-        if let Some(animation) = settings.animation {
-            tiler.placer.set_animation(animation);
-        }
+        // Turned off, windows move as without animations, though frames still come.
+        tiler
+            .placer
+            .set_animation(settings.animation.unwrap_or(meguri_core::Animation {
+                duration: Duration::ZERO,
+                ..meguri_core::Animation::default()
+            }));
         if let (Some(borders), Some(style)) = (&mut self.borders, settings.border) {
             let fade = if self.clock.is_some() {
                 style.fade
@@ -1319,6 +1370,9 @@ impl Core {
             tiler.tiling.update(&self.world);
         }
         let switches = tiler.tiling.take_switches();
+        for shift in tiler.tiling.take_shifts() {
+            tiler.slide(&self.world, shift);
+        }
         // A special workspace opened comes in front of the numbered one under it
         // before its windows come back from their corner, so they show over it at
         // once (and the pinned windows over them).
@@ -1437,12 +1491,14 @@ impl Core {
             world,
             |pid| tiler.tiling.in_scope(world, pid),
             |id| tiler.placer.shown_elsewhere(id),
-            // Parked, or still in (or already in) the corner on the way.
+            // Parked, or still in (or already in) the corner on the way; as its
+            // slide with its workspace has it, if it slides.
             |id| {
-                tiler.tiling.is_parked(id)
+                let parked = tiler.tiling.is_parked(id)
                     || world
                         .window(id)
-                        .is_some_and(|w| hidden(w.frame, world.displays()))
+                        .is_some_and(|w| hidden(w.frame, world.displays()));
+                tiler.placer.keeps_border_out(id, parked)
             },
             restack,
             now,

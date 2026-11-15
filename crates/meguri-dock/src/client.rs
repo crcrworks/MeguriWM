@@ -25,6 +25,11 @@ impl DockInfo {
     pub fn can_update(&self) -> bool {
         self.capabilities & protocol::CAPABILITY_UPDATE != 0
     }
+
+    /// Whether an update can also set a window's system alpha ([`Show::Faded`]).
+    pub fn can_fade(&self) -> bool {
+        self.can_update() && self.capabilities & protocol::CAPABILITY_ALPHA != 0
+    }
 }
 
 /// What a window should look like after an [`DockClient::update`].
@@ -66,6 +71,17 @@ pub enum Show {
     /// level, after the windows before it in the update: a border brought along with
     /// the window it is around. Refused for a window of another process.
     Over { window: u32 },
+    /// As [`Show::At`], and set its system alpha (WindowServer's, apart from the one
+    /// its app sets) to `alpha`, from 0 to 1: a window fading as it moves. A reset
+    /// gives it back 1, and so does the bridge when the connection closes. Only
+    /// with [`DockInfo::can_fade`].
+    Faded {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        alpha: f32,
+    },
 }
 
 /// One window of an [`DockClient::update`].
@@ -300,8 +316,23 @@ impl DockClient {
             .extend_from_slice(&(updates.len() as u32).to_be_bytes());
         for u in updates {
             let (mx, my) = u.move_to.unwrap_or((0.0, 0.0));
+            let mut alpha = 0.0f32;
             let (show, above, [vx, vy, vw, vh]) = match u.show {
                 Show::Keep => (0, 0, [0.0; 4]),
+                Show::Faded {
+                    x,
+                    y,
+                    width,
+                    height,
+                    alpha: a,
+                } => {
+                    alpha = a;
+                    (
+                        protocol::UPDATE_SHOW | protocol::UPDATE_ALPHA,
+                        0,
+                        [x, y, width, height],
+                    )
+                }
                 Show::At {
                     x,
                     y,
@@ -341,6 +372,7 @@ impl DockClient {
             for v in [mx, my, vx, vy, vw, vh] {
                 self.body.extend_from_slice(&v.to_bits().to_be_bytes());
             }
+            self.body.extend_from_slice(&alpha.to_bits().to_be_bytes());
         }
         self.request(protocol::UPDATE, 4 + updates.len() * 4)?;
         self.read_statuses(updates.len(), statuses)

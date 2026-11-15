@@ -366,6 +366,23 @@ pub struct GapRule {
     pub outer: Option<Sides>,
 }
 
+/// A workspace rule that sets how switching to its workspaces animates (its
+/// `animation`, a style of the `workspaces` animations, [`crate::switch`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyleRule {
+    pub filter: Filter,
+    pub style: String,
+}
+
+/// The style the rules matching a workspace set, later rules winning.
+pub fn style<'a>(rules: &'a [StyleRule], ws: &Facts) -> Option<&'a str> {
+    rules
+        .iter()
+        .rev()
+        .find(|r| r.filter.matches(ws))
+        .map(|r| r.style.as_str())
+}
+
 /// The gaps of a workspace: `base` (`general.gaps_in` and `gaps_out`), with what the
 /// rules matching it set, later rules winning, as Hyprland merges matching rules.
 pub fn gaps(rules: &[GapRule], base: Gaps, ws: &Facts) -> Gaps {

@@ -190,6 +190,15 @@ pub struct Target {
     pub frame: Rect,
 }
 
+/// A numbered workspace shown in place of another on its Space
+/// ([`Tiling::take_shifts`]): what the workspace switch animations move.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shift {
+    /// The number of the workspace the Space showed before.
+    pub from: u8,
+    pub to: Workspace,
+}
+
 /// A virtual workspace: its Space and which of its workspaces it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Workspace {
@@ -319,6 +328,9 @@ pub struct Tiling {
     parked: BTreeSet<WindowId>,
     /// What the Spaces came to show since [`Tiling::take_switches`].
     switches: Vec<Switch>,
+    /// The numbered workspaces shown in place of others since
+    /// [`Tiling::take_shifts`].
+    shifts: Vec<Shift>,
     /// Tileable windows the user floated, and floating ones the user tiled.
     floated: BTreeSet<WindowId>,
     tiled: BTreeSet<WindowId>,
@@ -515,6 +527,7 @@ impl Tiling {
             confirmed_focus: None,
             parked: BTreeSet::new(),
             switches: Vec::new(),
+            shifts: Vec::new(),
             floated: BTreeSet::new(),
             tiled: BTreeSet::new(),
             pinned: BTreeSet::new(),
@@ -668,6 +681,46 @@ impl Tiling {
     /// What the Spaces came to show since the last call, in order.
     pub fn take_switches(&mut self) -> Vec<Switch> {
         std::mem::take(&mut self.switches)
+    }
+
+    /// The numbered workspaces shown in place of others since the last call, in
+    /// order.
+    pub fn take_shifts(&mut self) -> Vec<Shift> {
+        std::mem::take(&mut self.shifts)
+    }
+
+    /// The windows in scope of `ws`, tiled and floating.
+    pub fn windows_of(&self, ws: Workspace) -> impl Iterator<Item = WindowId> + '_ {
+        self.placed
+            .iter()
+            .chain(&self.floating)
+            .filter(move |(_, w)| **w == ws)
+            .map(|(id, _)| *id)
+    }
+
+    /// The numbers of the numbered workspaces of `space` that exist, as Hyprland's
+    /// do: the one shown, and those with windows.
+    pub fn existing(&self, space: SpaceId) -> impl Iterator<Item = u8> + '_ {
+        self.placed
+            .values()
+            .chain(self.floating.values())
+            .filter(move |w| w.space == space)
+            .filter_map(|w| w.number())
+            .chain([self.shown(space)])
+    }
+
+    /// What workspace rules are matched against for `ws`.
+    pub fn facts(&self, ws: Workspace) -> Facts {
+        Facts {
+            id: ws.id,
+            tiled: self.placed.values().filter(|&&w| w == ws).count(),
+            floating: self.floating.values().filter(|&&w| w == ws).count(),
+            pinned: self
+                .floating
+                .iter()
+                .filter(|&(id, &w)| w == ws && self.pinned.contains(id))
+                .count(),
+        }
     }
 
     /// The targets computed by the last [`Tiling::update`].
@@ -940,17 +993,7 @@ impl Tiling {
         if self.settings.rules.is_empty() {
             return self.settings.gaps;
         }
-        let facts = Facts {
-            id: ws.id,
-            tiled: self.placed.values().filter(|&&w| w == ws).count(),
-            floating: self.floating.values().filter(|&&w| w == ws).count(),
-            pinned: self
-                .floating
-                .iter()
-                .filter(|&(id, &w)| w == ws && self.pinned.contains(id))
-                .count(),
-        };
-        rule::gaps(&self.settings.rules, self.settings.gaps, &facts)
+        rule::gaps(&self.settings.rules, self.settings.gaps, &self.facts(ws))
     }
 
     /// Brings the trees in line with the world and returns the targets: the frame of
@@ -2161,7 +2204,8 @@ impl Tiling {
         let Some(number) = ws.number() else {
             return;
         };
-        let from = self.numbered(ws.space);
+        let before = self.shown(ws.space);
+        let from = Workspace::numbered(ws.space, before);
         if from != ws {
             for id in &self.pinned {
                 if let Some(w) = self.floating.get_mut(id).or_else(|| self.away.get_mut(id))
@@ -2173,6 +2217,10 @@ impl Tiling {
         }
         self.shown.insert(ws.space, number);
         self.switches.push(Switch::Shown(ws));
+        self.shifts.push(Shift {
+            from: before,
+            to: ws,
+        });
     }
 
     fn preferred(&self, world: &World, ws: Workspace) -> Option<WindowId> {
@@ -3782,6 +3830,13 @@ mod tests {
         assert_eq!(
             t.take_switches(),
             [Switch::Shown(Workspace::numbered(SPACE, 2))]
+        );
+        assert_eq!(
+            t.take_shifts(),
+            [Shift {
+                from: 1,
+                to: Workspace::numbered(SPACE, 2)
+            }]
         );
         assert_eq!(sorted(frames(&mut t, &world)), [(1, PARKED), (2, PARKED)]);
         assert!(t.is_parked(WindowId(1)));

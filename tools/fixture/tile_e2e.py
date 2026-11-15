@@ -22,7 +22,10 @@ is the fixture's window and not its border (which would take the clicks).
 
 Then it switches workspaces: the windows of a hidden workspace must be parked with
 their top-left point in the bottom-right corner of the primary display (one point
-across left on it, at their own size), and stay there; showing it again,
+across left on it, at their own size), and stay there; with animations, a window
+of each switch must be seen shown away from its bounds on the way, as for the steps
+that move tiles (a slide of Hyprland's `workspaces` animations; where it is shown on
+the way is not checked); showing it again,
 and moving a window to another workspace, must put every window where its workspace
 has it. A window moved to a special workspace opens it over the workspace shown,
 which stays (its window in front of theirs); closing it parks its window, and
@@ -990,8 +993,9 @@ def main():
         command("workspace 2")
         hidden.update("ABF")
         away_a, away_b, away_f = parked(right), parked(left), parked(f_frame)
+        # Every switch slides: some window of it is seen away from its bounds.
         layout("showing workspace 2 parks every window of workspace 1",
-               {"A": None, "B": None, "F": None}, moves=False)
+               {"A": None, "B": None, "F": None})
         corner("showing workspace 2 parks every window of workspace 1",
                {"A": away_a, "B": away_b, "F": away_f})
         check("the switch is reported and moves no focus",
@@ -1001,7 +1005,7 @@ def main():
         command("workspace 1")
         hidden.difference_update("ABF")
         layout("showing workspace 1 again brings every window back",
-               {"B": left, "A": right, "F": f_frame}, moves=False)
+               {"B": left, "A": right, "F": f_frame})
         command(f"movetoworkspace 3 {fx.wid['A']}")
         hidden.update("BF")
         layout("a window moved to workspace 3 is shown there alone",
@@ -1010,8 +1014,7 @@ def main():
         command("workspace 1")
         hidden.difference_update("BF")
         hidden.add("A")
-        layout("workspace 1 goes on without it", {"B": inset, "A": None, "F": f_frame},
-               moves=False)
+        layout("workspace 1 goes on without it", {"B": inset, "A": None, "F": f_frame})
         corner("the window moved away is parked", {"A": parked(inset)})
         mark = len(out.lines)
         command(f"movetoworkspace 1 {fx.wid['A']}")
@@ -1020,7 +1023,7 @@ def main():
         command("workspace 3")
         hidden.discard("A")
         hidden.update("BF")
-        layout("workspace 3 again", {"A": inset, "B": None, "F": None}, moves=False)
+        layout("workspace 3 again", {"A": inset, "B": None, "F": None})
         corner("workspace 1 is parked again", {"B": parked(inset), "F": away_f})
         command(f"movetoworkspace 1 {fx.wid['A']}")
         hidden.difference_update("BF")
@@ -1085,7 +1088,7 @@ def main():
         command("workspace 2")
         hidden.update("ABF")
         layout("parking every window before stopping",
-               {"A": None, "B": None, "F": None}, moves=False)
+               {"A": None, "B": None, "F": None})
         corner("every window is parked before stopping",
                {"A": away_a, "B": away_b, "F": away_f})
         mark = len(out.lines)
