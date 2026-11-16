@@ -20,6 +20,12 @@ which must then be in front of the fixture's other windows). --focus also moves 
 pointer over the fixture's windows for a moment, to check that the window under it
 is the fixture's window and not its border (which would take the clicks).
 
+Tiles go behind every window of an app out of scope (their WindowServer sublevel is
+below the default), and only the fixture is in scope here: where another app's
+window overlaps the area, a press or the pointer finds that window, not a tile. The
+steps that press tiles or point at them are then skipped (and say so); move the
+other windows off the bottom-right corner of the primary display to run them.
+
 Then it switches workspaces: the windows of a hidden workspace must be parked with
 their top-left point in the bottom-right corner of the primary display (one point
 across left on it, at their own size), and stay there; with animations, a window
@@ -496,6 +502,8 @@ def main():
     )
     out, err = Lines(wm.stdout), Lines(wm.stderr)
     checks = []
+    # Steps not run, and why.
+    skips = []
     # Whether windows resized at the end of a drag get stand-ins: meguriwm says so
     # when it cannot (no Screen Recording access, or no thread for them), as it
     # starts.
@@ -504,6 +512,29 @@ def main():
     def check(name, ok, detail=""):
         checks.append((name, bool(ok), detail))
         return bool(ok)
+
+    def covering(*names):
+        """Windows of other apps in front of the fixture windows named that overlap
+        the area (ids only): tiles go behind them, so a press there finds them."""
+        order = on_screen()
+        found = []
+        for n in names:
+            wid = fx.wid[n]
+            if wid not in order:
+                continue
+            found += [o for o in order[:order.index(wid)]
+                      if o not in found and owner(o) not in (wm.pid, fx.pid)
+                      and (b := bounds(o)) and overlap(b, area) > 0]
+        return found
+
+    def skipping(steps, names):
+        """Skips `steps` when other apps' windows cover the area in front of the
+        fixture windows named (see `covering`); says whether it did."""
+        over = covering(*names)
+        if over:
+            skips.extend((step, f"{len(over)} window(s) of other apps over the area in "
+                                f"front of {', '.join(names)}") for step in steps)
+        return bool(over)
 
     def command(line):
         wm.stdin.write(line + "\n")
@@ -832,13 +863,17 @@ def main():
                       not any(re.match(r"^\s+place ", l) for l in out.lines[mark:]))
 
         # A is on the right: from its top-left, the divider follows the pointer (the
-        # area's top has no split, so up and down change nothing).
-        drag("dragging a tile moves the divider nearest the press", "A", (-1, -1),
-             (-RESIZE, -30), {"B": narrow_left, "A": wide_right})
-        drag("dragging the other tile moves it back", "B", (1, 1), (RESIZE, 20),
-             {"B": left, "A": right})
-        drag("pressing without moving changes nothing", "A", (-1, -1), (0, 0),
-             {"B": left, "A": right})
+        # area's top has no split, so up and down change nothing). Each drag starts
+        # where the one before left the windows, so they run all or none.
+        drags = [("dragging a tile moves the divider nearest the press", "A", (-1, -1),
+                  (-RESIZE, -30), {"B": narrow_left, "A": wide_right}),
+                 ("dragging the other tile moves it back", "B", (1, 1), (RESIZE, 20),
+                  {"B": left, "A": right}),
+                 ("pressing without moving changes nothing", "A", (-1, -1), (0, 0),
+                  {"B": left, "A": right})]
+        if not skipping([d[0] for d in drags], "AB"):
+            for d in drags:
+                drag(*d)
         check("floating window kept its frame through the commands",
               same(fx.frames().get("F"), f_frame), f"{fx.frames().get('F')} != {f_frame}")
 
@@ -943,10 +978,14 @@ def main():
                 return (frame[0] + frame[2] / 4, frame[1] + frame[3] / 2)
 
             # A from the right onto the left of B: B takes the area while A is carried.
-            carry("a tile let go over the left of the other takes the left", "A",
-                  on_left_of(left), True, {"B": inset}, {"A": left, "B": right})
-            carry("the other tile let go there takes the left back", "B", on_left_of(left),
-                  True, {"A": inset}, {"B": left, "A": right})
+            # The second puts back what the first changed, so they run both or none.
+            carries = ["a tile let go over the left of the other takes the left",
+                       "the other tile let go there takes the left back"]
+            if not skipping(carries, "AB"):
+                carry(carries[0], "A", on_left_of(left), True, {"B": inset},
+                      {"A": left, "B": right})
+                carry(carries[1], "B", on_left_of(left), True, {"A": inset},
+                      {"B": left, "A": right})
 
         # Workspaces. Nothing is focused (the fixture is not frontmost), so focus
         # stays where it is.
@@ -1069,7 +1108,9 @@ def main():
             command(f"focus left {fx.wid['A']}")
             m = out.wait_for(rf"command focus-left {fx.wid['A']} -> focus (\d+)", 2)
             check("focus left picks the left tile", m and int(m[1]) == fx.wid["B"])
-            if not args.no_borders:
+            pointer = ("the pointer over a bordered window is over that window, and never "
+                       "over a border")
+            if not args.no_borders and not skipping([pointer], "AB"):
                 # Clicks go through the borders to the windows under them.
                 points = []
                 for n in "AB":
@@ -1078,8 +1119,7 @@ def main():
                 under = windows_under(points)
                 centres = [under[i] for i in (0, 2)]
                 theirs = [w for w in under if w is None or owner(w) == wm.pid]
-                check("the pointer over a bordered window is over that window, and never "
-                      "over a border",
+                check(pointer,
                       centres == [fx.wid["A"], fx.wid["B"]] and not theirs,
                       f"under {under}, A {fx.wid['A']}, B {fx.wid['B']}, "
                       f"F {fx.wid.get('F')}, meguriwm's {theirs}")
@@ -1194,6 +1234,8 @@ def main():
     for name, ok, detail in checks:
         print(f"{'ok  ' if ok else 'FAIL'} {name}" + (f"  ({detail})" if detail and not ok else ""))
         failed += not ok
+    for name, why in skips:
+        print(f"skip {name}  ({why})")
     for line in warnings:
         print(f"     stderr: {line}")
 
