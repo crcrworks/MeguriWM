@@ -101,9 +101,14 @@ password in the terminal it runs in, and starts the agent if it is not running; 
 waiting agent then starts by itself. A running agent outlives a Dock restart: it moves
 no windows until the bridge is back, and takes it as soon as it is.
 
-macOS asks Accessibility access of the meguriwm binary itself, not of the terminal: add
-it with + in System Settings > Privacy & Security > Accessibility. An ad-hoc signed
-binary loses it whenever a rebuild changes it, and must be added again.";
+macOS asks Accessibility access of the agent itself, not of the terminal. The agent runs
+a copy of meguriwm in ~/Applications/MeguriWM.app (System Settings lists only app
+bundles). `install`, `start` when the agent is not running, and `restart` make the
+bundle again from the meguriwm that runs them, so after a rebuild `meguriwm service
+restart` runs the new build; a running agent's binary is not replaced. Add the app once
+with + in System Settings > Privacy & Security > Accessibility. It is signed with a
+self-signed certificate, \"MeguriWM Local Signing\", made in the login keychain the
+first time, so the access stays across rebuilds.";
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
@@ -165,7 +170,8 @@ pub enum ServiceCommand {
     Start,
     /// Stop the agent. It starts again at the next login.
     Stop,
-    /// Stop the agent and start it again, as it is written now.
+    /// Stop the agent and start it again, as it is written now, with the meguriwm
+    /// that runs this copied into its app bundle.
     Restart,
     /// Print whether the agent is written and running.
     Status,

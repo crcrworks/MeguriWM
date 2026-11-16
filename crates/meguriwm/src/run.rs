@@ -100,13 +100,23 @@ pub fn run(options: Options) -> Result<()> {
              Accessibility"
                 .into()
         } else {
-            // Under launchd, meguriwm is its own responsible process: the grant is the
-            // binary's, and an ad-hoc signed one loses it when rebuilt.
-            format!(
-                "Accessibility access is not granted to {}. Add it with + in System \
-                 Settings > Privacy & Security > Accessibility (again after every rebuild)",
-                exe()
-            )
+            // Under launchd, meguriwm is its own responsible process: the grant is its
+            // app bundle's ([`crate::bundle`]), or the binary's, which an ad-hoc
+            // signature loses when rebuilt.
+            let exe = exe();
+            match crate::bundle::app_of(std::path::Path::new(&exe)) {
+                Some(app) => format!(
+                    "Accessibility access is not granted to {}. Add it with + in System \
+                     Settings > Privacy & Security > Accessibility",
+                    app.display()
+                ),
+                None => format!(
+                    "Accessibility access is not granted to {exe}. Add it with + in System \
+                     Settings > Privacy & Security > Accessibility (again after every \
+                     rebuild), or run it with `meguriwm service install`, which makes an \
+                     app bundle that keeps it"
+                ),
+            }
         }));
     }
     let config = config::start(

@@ -6,8 +6,18 @@
 //! bridge first, from the terminal they run in, with the agent's own binary, so that
 //! the agent finds it there. `start` injects even when the agent runs: it is how the
 //! bridge comes back after a login or a Dock restart.
+//!
+//! The agent runs meguriwm from its app bundle ([`crate::bundle`]), so that it can be
+//! given Accessibility access. `install` (unless the agent runs the bundle's binary),
+//! `start` (unless the agent runs) and `restart` copy the meguriwm that runs them into
+//! the bundle: after a rebuild, `meguriwm service restart` runs the new build. A
+//! running agent's binary is never replaced: `start` injects the bridge of the binary
+//! that runs, which must be its own.
 
-use crate::cli::{self, Cli, ServiceCommand};
+use crate::{
+    bundle::{self, Bundle, Signing, Staged},
+    cli::{self, Cli, ServiceCommand},
+};
 use clap::{Parser as _, error::ErrorKind};
 use meguri_dock::{Error, Result};
 use std::{
@@ -45,23 +55,39 @@ pub fn run(command: ServiceCommand) -> Result<()> {
                 }
                 Err(e) => return Err(io("remove the launchd agent", e)),
             }
+            if agent.bundle.app.exists() {
+                fs::remove_dir_all(&agent.bundle.app)
+                    .map_err(|e| io("remove the app bundle", e))?;
+                println!("Removed {}", agent.bundle.app.display());
+                println!(
+                    "System Settings keeps its Accessibility entry; \
+                     `tccutil reset Accessibility {LABEL}` removes it"
+                );
+            }
         }
         ServiceCommand::Start => {
-            if !agent.plist.exists() {
+            let installed = !agent.plist.exists();
+            if installed {
                 agent.install(&[])?;
             }
-            // A running agent may have lost the bridge to a Dock restart, and waits for
-            // it: inject in any case (nothing happens when it is there).
-            agent.inject()?;
             match agent.state() {
+                // A running agent may have lost the bridge to a Dock restart, and
+                // waits for it: inject in any case (nothing happens when it is there).
                 Some(State { pid: Some(pid), .. }) => {
+                    agent.inject()?;
                     println!("{LABEL} is already running (pid {pid}); the Dock bridge is in place");
                 }
-                Some(_) => {
-                    agent.launchctl(&["kickstart", &agent.target()])?;
-                    println!("Started {LABEL}");
-                }
-                None => {
+                // Loaded but not running: it failed or exited, and launchd may be about
+                // to start it again, with the definition it loaded then. Unload it
+                // first, as `restart` does, so that it does not start halfway through
+                // the copy, and loads the plist as it is now.
+                loaded => {
+                    let staged = if installed { None } else { agent.refresh()? };
+                    if loaded.is_some() {
+                        agent.bootout()?;
+                    }
+                    commit(staged)?;
+                    agent.inject()?;
                     agent.bootstrap()?;
                     println!("Started {LABEL}");
                 }
@@ -81,9 +107,12 @@ pub fn run(command: ServiceCommand) -> Result<()> {
                     "{LABEL} is not installed; use `meguriwm service install` or `start`"
                 )));
             }
+            // Made and signed before the agent stops: if that fails, it keeps running.
+            let staged = agent.refresh()?;
             if agent.loaded() {
                 agent.bootout()?;
             }
+            commit(staged)?;
             agent.inject()?;
             agent.bootstrap()?;
             println!("Restarted {LABEL}");
@@ -97,12 +126,20 @@ struct Agent {
     uid: u32,
     plist: PathBuf,
     log: PathBuf,
+    bundle: Bundle,
+}
+
+fn commit(staged: Option<Staged>) -> Result<()> {
+    staged.map_or(Ok(()), Staged::commit)
 }
 
 /// What `launchctl print` says of a loaded agent.
 #[derive(Debug, Default, PartialEq)]
 struct State {
     state: String,
+    /// The program of the definition launchd loaded, which may not be the plist's
+    /// any more.
+    program: Option<PathBuf>,
     pid: Option<u32>,
     last_exit: Option<String>,
     last_signal: Option<String>,
@@ -119,6 +156,7 @@ impl Agent {
             uid: unsafe { libc::getuid() },
             plist: home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
             log: home.join("Library/Logs/meguriwm/meguriwm.log"),
+            bundle: Bundle::new(&home),
         })
     }
 
@@ -158,9 +196,25 @@ impl Agent {
                 "the agent has no standard input; --commands-stdin cannot go in it".into(),
             ));
         }
-        let exe = std::env::current_exe()
-            .and_then(fs::canonicalize)
-            .map_err(|e| io("find the meguriwm binary", e))?;
+        // A running agent keeps its binary until `restart`, which copies this one in:
+        // the bridge `start` injects must be the running one's. One that runs another
+        // binary (written before the bundle) leaves the bundle free to be made. The
+        // plist is written once the bundle is there, so that it never names a binary
+        // that is not.
+        let exe = self.bundle.exe();
+        let running = self.running_program();
+        let signing = if running.as_ref() == Some(&exe) {
+            None
+        } else {
+            match self.copy_in()? {
+                Some(staged) => {
+                    let signing = staged.signing.clone();
+                    staged.commit()?;
+                    Some(signing)
+                }
+                None => None,
+            }
+        };
         let mut program = vec![path_str(&exe)?.to_owned(), "run".to_owned()];
         // launchd starts the agent in /: paths are made absolute against the directory
         // `install` runs in, as `run` there would take them.
@@ -185,7 +239,73 @@ impl Agent {
         fs::write(&self.plist, plist(&program, &env, path_str(&self.log)?))
             .map_err(|e| io("write the launchd agent", e))?;
         println!("Wrote {}\n  {}", self.plist.display(), program.join(" "));
+        let when = match signing {
+            Some(Signing::Certificate(_)) => "once; it keeps it across rebuilds",
+            Some(Signing::AdHoc(_)) => "again after every rebuild, as it is signed ad-hoc",
+            None => "if it does not have it yet",
+        };
+        println!(
+            "Give {} Accessibility access ({when}): add it with + in System Settings > \
+             Privacy & Security > Accessibility",
+            self.bundle.app.display()
+        );
+        if let Some(other) = running.filter(|p| *p != exe) {
+            println!(
+                "The agent runs {} until `meguriwm service restart`",
+                other.display()
+            );
+        }
         Ok(())
+    }
+
+    /// Makes the app bundle of the meguriwm that runs this, to be committed once the
+    /// agent is stopped, if the plist runs it from there (an agent written before the
+    /// bundle runs the binary it names).
+    fn refresh(&self) -> Result<Option<Staged>> {
+        let program = self.program()?;
+        if program == self.bundle.exe() {
+            self.copy_in()
+        } else {
+            println!(
+                "The agent runs {}; `meguriwm service install` makes it run {}",
+                program.display(),
+                self.bundle.app.display()
+            );
+            Ok(None)
+        }
+    }
+
+    /// Makes and signs the app bundle of the meguriwm that runs this; none if it is
+    /// the bundle's own binary.
+    fn copy_in(&self) -> Result<Option<Staged>> {
+        let exe = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|e| io("find the meguriwm binary", e))?;
+        let app = fs::canonicalize(&self.bundle.app).ok();
+        if app.is_some() && bundle::app_of(&exe) == app.as_deref() {
+            return Ok(None);
+        }
+        let staged = self.bundle.stage(&exe)?;
+        println!(
+            "Copied {} into {}",
+            exe.display(),
+            self.bundle.app.display()
+        );
+        if let Signing::AdHoc(why) = &staged.signing {
+            eprintln!(
+                "meguriwm: warning: signed {} ad-hoc ({why}); it loses Accessibility \
+                 access at every rebuild",
+                self.bundle.app.display()
+            );
+        }
+        Ok(Some(staged))
+    }
+
+    /// The program of the definition launchd loaded, while the agent runs.
+    fn running_program(&self) -> Option<PathBuf> {
+        self.state()
+            .filter(|s| s.pid.is_some())
+            .and_then(|s| s.program)
     }
 
     /// The program the agent runs: the meguriwm binary it was written with.
@@ -209,7 +329,12 @@ impl Agent {
     /// Injects the Dock bridge of the agent's binary, asking sudo on this terminal.
     /// The binary may be another build than this one, so it injects itself.
     fn inject(&self) -> Result<()> {
-        let program = self.program()?;
+        // A running agent needs the bridge of its own binary, which may not be the
+        // plist's any more (written again since it was loaded).
+        let program = match self.running_program() {
+            Some(running) => running,
+            None => self.program()?,
+        };
         let status = Command::new(&program)
             .args(["dock", "inject", "--replace"])
             .stdout(Stdio::null())
@@ -276,28 +401,28 @@ impl Agent {
         Ok(())
     }
 
-    fn launchctl(&self, args: &[&str]) -> Result<()> {
-        let out = launchctl(args)?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(failed(args, &out))
-        }
-    }
-
     fn status(&self) {
         if !self.plist.exists() {
             println!("{LABEL}: not installed");
             return;
         }
         println!("{LABEL}: installed at {}", self.plist.display());
-        match self.program() {
+        let program = self.program();
+        match &program {
             Ok(program) => println!("Program: {}", program.display()),
             Err(e) => println!("Program: {e}"),
         }
         match self.state() {
             None => println!("State: not loaded"),
             Some(s) => {
+                if let Some(loaded) = &s.program
+                    && program.as_ref().ok() != Some(loaded)
+                {
+                    println!(
+                        "Loaded: {} (`meguriwm service restart` loads the plist)",
+                        loaded.display()
+                    );
+                }
                 match s.pid {
                     Some(pid) => println!("State: {} (pid {pid})", s.state),
                     None => println!("State: {}", s.state),
@@ -333,6 +458,7 @@ impl State {
             let value = value.trim();
             match key.trim() {
                 "state" => state.state = value.to_owned(),
+                "program" => state.program = Some(value.into()),
                 "pid" => state.pid = value.parse().ok(),
                 "last exit code" => state.last_exit = Some(value.to_owned()),
                 "last terminating signal" => state.last_signal = Some(value.to_owned()),
@@ -475,6 +601,7 @@ mod tests {
             State::parse(text),
             State {
                 state: "running".into(),
+                program: Some("/usr/local/bin/meguriwm".into()),
                 pid: Some(4242),
                 last_exit: Some("(never exited)".into()),
                 last_signal: None,

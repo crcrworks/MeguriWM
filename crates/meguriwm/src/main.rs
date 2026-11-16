@@ -1,5 +1,6 @@
 mod border;
 mod bridge;
+mod bundle;
 mod cli;
 mod clock;
 mod config;
