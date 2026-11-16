@@ -164,6 +164,7 @@ pub fn run(options: Options) -> Result<()> {
         },
     );
     tiling.set_special(settings.special);
+    tiling.set_window_rules(settings.window_rules.clone());
     let state = session::locate(options.state.clone());
     if state.is_none() {
         eprintln!("meguriwm: no home to keep the session in; it is not saved");

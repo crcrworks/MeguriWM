@@ -20,7 +20,7 @@ use keymap::{Keymap, Tap};
 use lua::{Config, Host, Notices, Source};
 use meguri_core::{
     Animation, Color, Command, FollowMouse, FollowSettings, GapRule, Gaps, Sides, SpecialSettings,
-    Style, StyleRule, switch,
+    Style, StyleRule, WindowRule, switch,
 };
 use meguri_sys::input::Modifiers;
 use std::{
@@ -65,6 +65,9 @@ pub struct Settings {
     pub gaps: Gaps,
     /// The enabled workspace rules that set gaps (`hl.workspace_rule`), in order.
     pub rules: Vec<GapRule>,
+    /// The enabled window rules with effects MeguriWM acts on (`hl.window_rule`), in
+    /// order.
+    pub window_rules: Vec<WindowRule>,
     /// `None` for no borders (`border_size = 0`).
     pub border: Option<Style>,
     /// How windows move (the `windowsMove` animation); `None` to place them at once.
@@ -122,6 +125,13 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                     style: r.animation.clone()?,
                 })
             })
+            .collect()
+    });
+    let window_rules: Vec<WindowRule> = config.window_rules(|rules| {
+        rules
+            .iter()
+            .filter(|r| r.enabled && !r.rule.statics.is_empty())
+            .map(|r| r.rule.clone())
             .collect()
     });
     config.with(|store, anims| {
@@ -185,6 +195,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 outer: sides(store.gap("general.gaps_out")),
             },
             rules,
+            window_rules,
             border: (width > 0.0 && !overrides.no_borders).then(|| Style {
                 width,
                 active,
@@ -781,6 +792,7 @@ mod tests {
             Settings {
                 gaps: Gaps::default(),
                 rules: Vec::new(),
+                window_rules: Vec::new(),
                 border: Some(Style::default()),
                 animation: Some(Animation::default()),
                 workspaces: switch::Settings {

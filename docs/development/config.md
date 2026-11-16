@@ -67,7 +67,8 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `hl.exec_cmd`、`hl.dsp.exec_cmd` | `/bin/sh -c` で起動する。標準入出力は閉じ、自分のプロセスグループにする。待たない。ウィンドウのルールの引数は効果なし |
 | `hl.version()` | `"0.57.0"`（対応する Hyprland の版） |
 | `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
-| `hl.window_rule`、`hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
+| `hl.window_rule` | 受け付ける。効くのはウィンドウを置く静的な効果（`float`、`tile`、`workspace`、`pin`、`size`、`move`、`center`）だけ（[ウィンドウルール](#ウィンドウルール)）。返す WindowRule の `set_enabled`、`is_enabled` も同じ |
+| `hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
 | `hl.get_*`（ウィンドウ、ワークスペース、モニタなどの問い合わせ）、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
 
 ## 設定値
@@ -110,6 +111,49 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 - 条件が読めないとき、Hyprland は照合のたびにログを出し、当たらないものとして扱う。MeguriWM では、登録したときに設定のエラーにする。ルールは残るが、どこにも当たらない。
 - `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。`animation` は、そのワークスペースへ切り替えるときのアニメーションの style になる（入ってくる方にも出ていく方にも効く。Hyprland と同じく、検証しない）。ほかのフィールド（`monitor`、`border_size`、`layout`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
 - ハンドルの `set_enabled` は、Hyprland と同じく真偽値でなければ Lua のエラーにする。読み込みの後（バインドやタイマーの中）で `set_enabled` を呼ぶか、ルールを作り直すと、すぐに隙間が変わる。
+
+## ウィンドウルール
+
+`hl.window_rule` で、条件に合うウィンドウを、MeguriWM が初めて管理するときに浮かせたり、決まったワークスペースへ送ったりできる。仕様とキー名は Hyprland と同じ（[rules.md §1](../research/hyprland-lua-config/rules.md#1-hlwindow_rulespec)）。照合する値は macOS のものにした。
+
+```lua
+-- 設定アプリと計算機は浮かせて、可視領域の中央に置く
+hl.window_rule({ name = "float-utilities",
+                 match = { class = [[^com\.apple\.(systempreferences|calculator)$]] },
+                 float = true, center = true })
+-- Safari は 2 番へ（そこへ切り替わる）。ミュージックは 9 番へ静かに送る
+hl.window_rule({ match = { class = [[^com\.apple\.Safari$]] }, workspace = "2" })
+hl.window_rule({ match = { class = [[^com\.apple\.Music$]] }, workspace = "9 silent" })
+-- ターミナルの "scratch" という題のウィンドウは、スペシャルワークスペースに浮かせる
+hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scratch" },
+                 workspace = "special:term", float = true,
+                 size = { "monitor_w*0.6", "monitor_h*0.6" }, center = true })
+```
+
+照合（`match`）:
+
+- `class` と `initial_class` はアプリのバンドル ID（`com.apple.finder` など）。バンドル ID のないアプリは、アプリの名前。バンドル ID は変わらないので、2 つは同じ値になる。`title` と `initial_title` はウィンドウの題。照合はルールを読むとき（下）の 1 回だけなので、2 つとも、そのときの題である。
+- 正規表現は Hyprland の RE2 と同じく文字列全体に当て、`negative:` で反転する。Rust の `regex` クレートで読む（RE2 と同じ系統の文法。`(?i)` も使える）。読めない正規表現は、Hyprland と同じく当たらない（`negative:` 付きならいつも当たる）。Hyprland は何も言わないが、MeguriWM ではルールを作ったときに設定のエラーにする。
+- `float` は、macOS の上でタイルにできない（大きさの変わらない、パネル、ダイアログなど）ので浮かせるウィンドウなら true。`pin` と `focus` はいつも false（Hyprland でも、照合はフォーカスを与える前）。`workspace` はワークスペースルールと同じ条件の文法で、ウィンドウが入るはずのワークスペース（`workspace` の効果を当てる前）に当てる。
+- MeguriWM のウィンドウが持たない性質は、Hyprland でそれがないウィンドウと同じに当たる。`xwayland`、`group`、`modal`、`fullscreen` はいつも false（ネイティブのフルスクリーンのウィンドウは管理しない）、`fullscreen_state_*` は 0、`content` は none、`tag` にはどのタグも当たらない（`negative:` なら当たる）、`xdg_tag` にはいつも当たらない、`namespace` は素通りする。どれも通知を出す。
+- 照合を 1 つも持たないルールは、Hyprland と同じく何にも当たらない。
+
+効果:
+
+| キー | MeguriWM での扱い |
+|---|---|
+| `float`、`tile` | true で浮かせる（`tile` は逆）。タイルにできないウィンドウも `float = false` でタイルにする。コマンドで切り替えたのと同じ扱いで、セッションにも残る |
+| `workspace` | 番号（1〜10）、`+N`/`-N`（表示中の番号から）、`special`/`special:<名前>`。後ろに ` silent` で、切り替えずに送る。`unset` か空の文字列で、前のルールの指定を取り消す。ほかの書き方（`name:`、`empty`、`previous` など）は効果なしと通知する |
+| `pin` | 浮いたウィンドウをピン留めする。タイルなら何もしない |
+| `size`、`move`、`center` | 浮いたウィンドウの大きさと位置。順に `size`（左上の角を保って大きさを変える。Hyprland で位置を持つウィンドウと同じで、macOS のウィンドウはいつも位置を持つ）、`move` か `center` を当てる。`center = false` と空の `move` は、前の `move`・`center` を取り消す。空の `size` は前の `size` を取り消す。アプリが描く前の小さなウィンドウ（5pt 未満）は、大きさが付いてから置く |
+| ほか（`opacity`、`border_color`、`border_size`、`rounding`、`no_focus` など） | 値を Hyprland の型で確かめた上で、効果なしと通知する。知らないキーはエラー |
+
+- `size` と `move` の式は、Hyprland の muParser と同じ演算子、関数（`log` は自然対数、`rint` は `floor(x + 0.5)`）、定数（`_pi`、`_e`）、変数（`monitor_w`、`monitor_h`、`window_w`、`window_h`、`window_x`、`window_y`、`cursor_x`、`cursor_y`）で読む。`monitor_*` と位置の原点は、ウィンドウのディスプレイの可視領域（メニューバーと Dock を除いた、タイルを並べる領域）にした。`move = "0 0"` はメニューバーのすぐ下の左端になる。式の誤りは、Hyprland はウィンドウに当てるときにログを出すが、MeguriWM では作ったときに設定のエラーにする。
+- ルールを読むのは、MeguriWM がウィンドウを初めて管理するときの 1 回だけである（Hyprland がウィンドウを map したときに静的な効果を読むのと同じ）。起動したときに開いていたウィンドウも、このときに読む。ただし、`workspace` で送っても切り替えない（起動のたびに表示が動かないように）。前回のセッションから引き継いだウィンドウは、前と同じ場所に戻すので読まない。リロードや `set_enabled` でルールが変わっても、管理中のウィンドウはそのままである。
+- 当たったルールを作った順に重ね、後が勝つ。1 つのテーブルの中の効果の順は、Hyprland と同じく Lua の `pairs` の順で、決まらない。同じ `name` で作り直すと、前のルールに足す（照合は同じ性質を置き換え、効果は後ろに足す。`enabled` を書かなければ有効に戻る）。
+- `workspace` で表示していないワークスペースへ送ると、Hyprland と同じくそこへ切り替え、そのウィンドウにフォーカスする（前面のアプリのウィンドウなら macOS がフォーカスするので、後ろのアプリのものだけ MeguriWM がフォーカスを頼む）。
+- ` silent` のときと、スペシャルワークスペースが開いている上で番号のワークスペースへ送るとき（Hyprland と同じ）は切り替えない。前面のアプリのウィンドウには macOS がフォーカスを移すので、前に MeguriWM の管理するウィンドウでフォーカスがあったもの（なければ、表示中のワークスペースで最後にフォーカスしたもの）へ戻す。フォーカスが macOS から届く順序（ウィンドウより先か後か、起動中に一瞬どこにもないか）によらない。後ろのアプリのウィンドウは macOS がフォーカスしないので、何もしない。送った後で、そのウィンドウをユーザーがフォーカスすれば（Cmd-Tab など）、そのワークスペースを表示する。フォーカスを戻すのは、同じ処理の中でユーザーのコマンドがフォーカスを動かしていないときだけである。
+- 実装は、照合と式が `meguri-core/src/window_rule.rs`、ウィンドウへの適用が `meguri-core/src/tiling.rs`（`map_new`、`arriving`、`arrived`）にある。
 
 ## アニメーション
 
@@ -234,7 +278,7 @@ cargo run -- config check [--config <ファイル>]      # 設定を確かめる
 - `run --no-keys` でも設定は読む（隙間、ボーダー、アニメーション、タイマー、イベント）。キーとマウスのタップを作らないので、バインドも、マウスに従うフォーカスも働かない。
 - `--commands-stdin` のコマンドは残す。文法は [tiling.md](tiling.md#使い方) にある。`resize` は `resize <x> <y> [wid]` で、向きは `window.resize({ x, y, relative = true })` と同じである。
 
-Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通すと、16 個のエラーになった。どれも macOS の名前への書き直し（矢印、`mouse:272`/`mouse:273`、音量や明るさのキー）である。ウィンドウのルール、モニタ、ジェスチャー、`decoration` の値などは効果なし、`window.close`・`window.pseudo`・`layout`・スクロールのバインドなどは外した、と通知される。残りの 27 個のバインド（`workspace.toggle_special("magic")` と `special:magic` へ移すものを含む）が動く。
+Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通すと、16 個のエラーになった。どれも macOS の名前への書き直し（矢印、`mouse:272`/`mouse:273`、音量や明るさのキー）である。ウィンドウルールの `suppress_event`・`no_focus` と `xwayland`・`fullscreen` の照合、モニタ、ジェスチャー、`decoration` の値などは効果なし、`window.close`・`window.pseudo`・`layout`・スクロールのバインドなどは外した、と通知される。残りの 27 個のバインド（`workspace.toggle_special("magic")` と `special:magic` へ移すものを含む）が動く。
 
 ## 実装で選んだこと
 
@@ -246,7 +290,8 @@ Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通す
 | Lua の版 | 5.5（mlua 0.12.2、`lua55`、`vendored`） |
 | MeguriWM にない設定 | 408 キーすべてを型と範囲付きで登録して検証する。誤りはエラー、使わないキーは既定と違う値のときだけ効果なしの通知。関数も同じく、何もしないハンドルか `nil` を返す |
 | 修飾キー | `SUPER` を Command にする設定は `meguriwm.super`。`ALT`/`MOD1` は Option。`CMD`/`COMMAND`、`OPT`/`OPTION` も受け付ける。`CAPS`/`MOD2`/`MOD3`/`MOD5` はエラー。左右付きの名前と、修飾キーそのもののトリガーは外す |
-| モニタの名前、バンドル ID のないウィンドウ | まだない（ルールとモニタの設定がないため、決めていない） |
+| ウィンドウルールの `class` | アプリのバンドル ID。バンドル ID のないアプリは、アプリの名前 |
+| モニタの名前 | まだない（モニタの設定がないため、決めていない） |
 | Lua のスレッド | 専用のスレッド。`hl.get_*` とカスタムレイアウトは、まだない |
 | リロード | ステートを作り直す。kqueue で監視し、100ms まとめる |
 | ワークスペース | 1〜10 の番号、`"+N"`/`"-N"`、`"special"`/`"special:<名前>"`。ほかの書き方（`e+1`、`name:`、`previous` など）は外す |
@@ -255,14 +300,16 @@ Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通す
 
 ## 確かめ方
 
-- 単体テスト（`cargo test -p meguriwm config`）: 値の解析（色、整数、真偽値、隙間、グラデーション）、全 408 キーの表、組み込みの設定にエラーも通知もないこと、入れ子とドットのキー、エラーの位置（`ファイル:行`）、実行時のエラーの前に登録したものが残ること、構文エラーで何も登録しないこと、実行時間の制限、バインドの誤りと外すもの、submap、Lua の関数のバインドと `hl.dispatch`、実行中の再登録、ワークスペースルール（重ね方、エラー、読み込み後の切り替え）、タイマーとイベント、`require`、Lua 5.5 であること、キーの照合（修飾キー、リピート、離したとき、`non_consuming`、`catchall`、リロードを挟んだキー）、ファイルの監視によるリロード、壊れた設定で前の設定が残ること。
+- 単体テスト（`cargo test -p meguriwm config`）: 値の解析（色、整数、真偽値、隙間、グラデーション）、全 408 キーの表、組み込みの設定にエラーも通知もないこと、入れ子とドットのキー、エラーの位置（`ファイル:行`）、実行時のエラーの前に登録したものが残ること、構文エラーで何も登録しないこと、実行時間の制限、バインドの誤りと外すもの、submap、Lua の関数のバインドと `hl.dispatch`、実行中の再登録、ワークスペースルール（重ね方、エラー、読み込み後の切り替え）、ウィンドウルール（名前での重ね方、照合と効果の読み方、エラーと通知、読み込み後の切り替え）、タイマーとイベント、`require`、Lua 5.5 であること、キーの照合（修飾キー、リピート、離したとき、`non_consuming`、`catchall`、リロードを挟んだキー）、ファイルの監視によるリロード、壊れた設定で前の設定が残ること。
 - `config check` で、組み込みの設定（0 errors、36 bindings）と、Hyprland の `example/hyprland.lua`（上記）。
 - E2E（`tools/fixture/tile_e2e.py`）は、組み込みの設定を `--config` で指して動かす（自分の設定ファイルで隙間やボーダーが変わらないように）。リサイズの手順は Hyprland の向きに書き直した。起動時に標準エラーへ出す `meguriwm: config: <パス>` の行は、警告として数えない。2026-11-15 に、アニメーションありで 2 回、`--no-animations` で 1 回実行し、全項目合格した（capabilities `0x7`、build `cbd6842bb058b8dd`）。ワークスペースルールは、E2E では確かめていない（組み込みの設定にはルールがない）。
+- ウィンドウルールの照合、式、重ね方は `cargo test -p meguri-core window_rule`、ウィンドウへの適用（浮かせる、タイルにする、ワークスペースへ送る・静かに送ってフォーカスを戻す（フォーカスが届く順序、後ろのアプリ、スペシャルワークスペースが開いているとき）、起動時のウィンドウ、セッションから引き継いだウィンドウ、大きさと位置、描く前の小さなウィンドウ、隠れたワークスペースから戻すときの位置、ピン留め）は `cargo test -p meguri-core tiling` の単体テストで確かめた。実機と E2E では、まだ確かめていない。
 
 ## 既知の課題
 
 - **キーのバインドは、配置の対象のアプリが前面にあるときだけ働く。** `exec_cmd` のような、ウィンドウに関係ないバインドも同じである。Hyprland ではいつも働く。
-- **Hyprland の機能の多くがない。** ウィンドウのルール、ワークスペースルールの隙間以外のフィールド、モニタ、入力デバイス、ジェスチャー、`hl.get_*` の問い合わせ、カスタムレイアウト、グループ、全画面、閉じる操作など。バインドは外し、設定は効果なしと通知する。
+- **ウィンドウルールは、ウィンドウを置く静的な効果だけが効く。** 不透明度、ボーダーの色や太さなどの動的な効果、`hl.exec_cmd` の第 2 引数のルール、`monitor`、`no_initial_focus` などは効果なしである。ルールを読むのは初めて管理するときだけなので、後から題が変わっても当て直さない（Hyprland の静的な効果と同じ）。
+- **Hyprland の機能の多くがない。** ワークスペースルールの隙間以外のフィールド、モニタ、入力デバイス、ジェスチャー、`hl.get_*` の問い合わせ、カスタムレイアウト、グループ、全画面、閉じる操作など。バインドは外し、設定は効果なしと通知する。
 - **spring の曲線は使えない。** 既定の bezier で動かす。
 - **ボーダーの幅は、リロードで変わらない。アニメーションなしで始めたら、リロードでアニメーションを入れられない。**
 - **設定ファイルを新しく作っても、読み込まない。** 組み込みの設定で動いている間は何も監視しないので、再起動が要る。

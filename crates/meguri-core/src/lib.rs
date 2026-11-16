@@ -15,6 +15,7 @@ pub mod session;
 pub mod stacking;
 pub mod switch;
 pub mod tiling;
+pub mod window_rule;
 pub mod workspace;
 pub mod world;
 
@@ -34,6 +35,7 @@ pub use tiling::{
     Command, Effect, Grab, PointerSource, Scope, Settings, Shift, SpecialSettings, Switch, Target,
     Tiling, Toggle, Workspace, WorkspaceId, WorkspaceRef,
 };
+pub use window_rule::WindowRule;
 pub use workspace::Special;
 pub use world::{
     App, Change, FloatReason, IgnoreReason, Manage, Observation, Reads, Window, World,

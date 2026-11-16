@@ -15,6 +15,7 @@ use crate::geometry::{Point, Rect, Size};
 use crate::layout::{Direction, Dwindle, Gaps, Shape, neighbor};
 use crate::rule::{self, Facts, GapRule};
 use crate::session::{Choice, SavedWindow, Session};
+use crate::window_rule::{self, Scene, Statics, Subject, WindowRule};
 use crate::workspace::{self, Special, hidden, park};
 use crate::world::{Manage, Window, World};
 use std::collections::{BTreeMap, BTreeSet};
@@ -355,6 +356,28 @@ pub struct Tiling {
     /// The tile a move picked up, its workspace and the shape of its tree before:
     /// what is saved of them while it is carried, so it comes back where it was.
     lifted: Option<(WindowId, Workspace, Shape)>,
+    /// The window rules (`hl.window_rule`), enabled ones in the order they were made.
+    rules: Vec<WindowRule>,
+    /// Windows whose static rules were read: those MeguriWM has managed since they
+    /// were first seen, as Hyprland reads them when a window maps. Rules made later
+    /// leave them be.
+    mapped: BTreeSet<WindowId>,
+    /// What the rules gave windows just mapped, for when they join a workspace; then,
+    /// for a floating one, where it goes, until it has a size to place it by
+    /// ([`floats_at`]).
+    arrivals: BTreeMap<WindowId, Statics>,
+    /// Windows a rule opened quietly in a workspace without the focus (` silent`),
+    /// and the window to give the focus back to: macOS focusing one as it opens
+    /// shows nothing, and the focus goes back.
+    quiet: BTreeMap<WindowId, Option<WindowId>>,
+    /// The last window managed here that the focus was seen on, other than the
+    /// windows opened quietly: where the focus goes back to from them.
+    last_focus: Option<WindowId>,
+    /// The window the rules want focused since [`Tiling::take_focus`].
+    to_focus: Option<WindowId>,
+    /// An update has run: windows seen at the first were open before MeguriWM
+    /// started, and their rules switch nothing.
+    updated: bool,
     // Reused per update.
     frames: Vec<(WindowId, Rect)>,
     others: Vec<Rect>,
@@ -367,6 +390,8 @@ struct Restore {
     /// Whether it has been seen in its corner since. Until then the move there may
     /// still land, so it is not taken for back where it was.
     seen_parked: bool,
+    /// The frame was given by a window rule, not taken from where the window was.
+    given: bool,
 }
 
 /// The frame a floating window was resized to. It stays the window's target while
@@ -537,6 +562,13 @@ impl Tiling {
             saved: BTreeMap::new(),
             shapes: BTreeMap::new(),
             lifted: None,
+            rules: Vec::new(),
+            mapped: BTreeSet::new(),
+            arrivals: BTreeMap::new(),
+            quiet: BTreeMap::new(),
+            last_focus: None,
+            to_focus: None,
+            updated: false,
             frames: Vec::new(),
             others: Vec::new(),
         }
@@ -889,6 +921,7 @@ impl Tiling {
                     Restore {
                         frame,
                         seen_parked: false,
+                        given: false,
                     },
                 );
             }
@@ -955,12 +988,53 @@ impl Tiling {
     /// The workspace a window that just appeared on `frame` joins: the one it left
     /// without closing, if that is on its Space, else the one with the focus there
     /// (the special workspace open, if any, as Hyprland opens a window there).
+    ///
+    /// A window just mapped goes to the workspace its rules give it, which is shown
+    /// unless the rule has it open quietly (` silent`), as in Hyprland.
     fn arriving(&mut self, world: &World, id: WindowId, frame: Rect) -> Option<Workspace> {
         let space = Self::space_of(world, frame)?;
         match self.away.remove(&id) {
-            Some(ws) if ws.space == space => Some(ws),
-            _ => Some(self.active(space)),
+            Some(ws) if ws.space == space => return Some(ws),
+            _ => {}
         }
+        let ruled = self
+            .arrivals
+            .get(&id)
+            .and_then(|a| a.workspace)
+            .and_then(|(to, silent)| Some((self.resolve(space, to)?, silent)));
+        let Some((ws, silent)) = ruled else {
+            return Some(self.active(space));
+        };
+        let active = self.active(space);
+        if ws == active {
+            return Some(ws);
+        }
+        // A numbered workspace opens quietly under a special one open, as in
+        // Hyprland. Windows open before MeguriWM started switch nothing.
+        let forced = ws.as_special().is_none() && self.open_special(space).is_some();
+        let front = world
+            .window(id)
+            .is_some_and(|w| world.frontmost() == Some(w.pid));
+        if !self.updated {
+            return Some(ws);
+        }
+        if silent || forced {
+            // macOS focuses a window of the app in front as it opens; not one of an
+            // app behind, which the user may switch to later.
+            if front {
+                let back = self
+                    .last_focus
+                    .filter(|&b| self.workspace_of(b).is_some() && world.window(b).is_some())
+                    .or_else(|| self.preferred(world, active));
+                self.quiet.insert(id, back);
+            }
+        } else {
+            self.switch_to(world, ws);
+            if !front {
+                self.to_focus = Some(id);
+            }
+        }
+        Some(ws)
     }
 
     /// The displays laid out on, with their current Space and the rectangle tiles
@@ -997,6 +1071,145 @@ impl Tiling {
         self.settings.rules = rules;
     }
 
+    /// Changes the window rules. Like Hyprland's static effects, they apply to the
+    /// windows MeguriWM comes to manage from now on.
+    pub fn set_window_rules(&mut self, rules: Vec<WindowRule>) {
+        self.rules = rules;
+    }
+
+    /// The window the rules want focused: the one the focus was taken from by a
+    /// window a rule opened quietly, or a window a rule opened in a workspace it
+    /// switched to while its app was not in front (macOS focuses it otherwise).
+    pub fn take_focus(&mut self) -> Option<WindowId> {
+        self.to_focus.take()
+    }
+
+    /// Reads the static rules of the windows managed for the first time
+    /// ([`Tiling::mapped`]): whether they float now, and what they do as they join
+    /// a workspace ([`Tiling::arrivals`]). Not those of the session taken up, which
+    /// go back to where they were.
+    fn map_new(&mut self, world: &World) {
+        self.mapped.retain(|id| world.window(*id).is_some());
+        let placed = &self.placed;
+        self.arrivals
+            .retain(|id, _| world.window(*id).is_some() && !placed.contains_key(id));
+        self.quiet.retain(|id, _| world.window(*id).is_some());
+        let new: Vec<WindowId> = world
+            .windows()
+            .filter(|w| {
+                !self.mapped.contains(&w.id)
+                    && self.in_scope(world, w.pid)
+                    && matches!(world.manage(w.id), Some(Manage::Tile | Manage::Float(_)))
+            })
+            .map(|w| w.id)
+            .collect();
+        for id in new {
+            self.mapped.insert(id);
+            if self.rules.is_empty()
+                || self.placed.contains_key(&id)
+                || self.floating.contains_key(&id)
+                || self.away.contains_key(&id)
+            {
+                continue;
+            }
+            let (Some(w), Some(manage)) = (world.window(id), world.manage(id)) else {
+                continue;
+            };
+            let Some(app) = world.app(w.pid) else {
+                continue;
+            };
+            let floating = matches!(manage, Manage::Float(_));
+            let title = w.title.as_deref().unwrap_or_default();
+            let statics = window_rule::statics(
+                &self.rules,
+                &Subject {
+                    class: class_of(&app.info),
+                    title,
+                    initial_title: title,
+                    floating,
+                    // Not yet, as in Hyprland, where a window is matched before it is
+                    // focused.
+                    pinned: false,
+                    focused: false,
+                    workspace: Self::space_of(world, w.frame).map(|s| self.facts(self.active(s))),
+                },
+            );
+            match statics.float {
+                Some(true) if !floating => {
+                    self.floated.insert(id);
+                }
+                Some(false) if floating => {
+                    self.tiled.insert(id);
+                }
+                _ => {}
+            }
+            if !statics.is_empty() {
+                self.arrivals.insert(id, statics);
+            }
+        }
+    }
+
+    /// A window just mapped joined a workspace: a floating one is pinned and placed
+    /// as its rules have it; a tile has nothing more to do.
+    fn arrived(&mut self, world: &World, id: WindowId) {
+        if !self.floating.contains_key(&id) {
+            self.arrivals.remove(&id);
+            return;
+        }
+        let Some(statics) = self.arrivals.get_mut(&id) else {
+            return;
+        };
+        statics.workspace = None;
+        if statics.pin.take() == Some(true) {
+            self.pinned.insert(id);
+        }
+        self.place_arrived(world, id);
+    }
+
+    /// Places a floating window just mapped where its rules have it, once it has a
+    /// size to place it by: an app may show a window tiny before it draws it.
+    fn place_arrived(&mut self, world: &World, id: WindowId) {
+        let (Some(w), Some(&ws)) = (world.window(id), self.floating.get(&id)) else {
+            return;
+        };
+        if !floats_at(w.frame.size) {
+            return;
+        }
+        let Some(statics) = self.arrivals.remove(&id) else {
+            return;
+        };
+        let Some(monitor) = self.area_of(world, ws.space) else {
+            return;
+        };
+        let scene = Scene {
+            monitor,
+            window: w.frame,
+            cursor: (self.pointer.0)(),
+        };
+        let Some(frame) = window_rule::placed(&statics, scene) else {
+            return;
+        };
+        if self.is_shown(ws) || self.pinned.contains(&id) {
+            self.resized.insert(
+                id,
+                Resized {
+                    frame,
+                    seen_origin: false,
+                    seen_frame: false,
+                },
+            );
+        } else {
+            self.restore.insert(
+                id,
+                Restore {
+                    frame,
+                    seen_parked: false,
+                    given: true,
+                },
+            );
+        }
+    }
+
     /// The gaps of `ws`, as the rules give them for the windows it has. Rules are
     /// matched every time, as Hyprland does, so a rule on the number of windows
     /// follows them.
@@ -1022,6 +1235,7 @@ impl Tiling {
         if !self.saved.is_empty() {
             self.take_up_saved(world);
         }
+        self.map_new(world);
         self.note_float_sizes(world);
         let gone: Vec<WindowId> = self
             .placed
@@ -1092,6 +1306,7 @@ impl Tiling {
                 continue;
             }
             self.insert(world, ws, id, active, None);
+            self.arrived(world, id);
         }
         if !self.shapes.is_empty() {
             self.reshape();
@@ -1099,6 +1314,7 @@ impl Tiling {
         for (ws, id) in strangers {
             self.shapes.remove(&ws);
             self.insert(world, ws, id, active, None);
+            self.arrived(world, id);
         }
         let new: Vec<(WindowId, Rect)> = world
             .windows()
@@ -1112,7 +1328,17 @@ impl Tiling {
         for (id, frame) in new {
             if let Some(ws) = self.arriving(world, id, frame) {
                 self.floating.insert(id, ws);
+                self.arrived(world, id);
             }
+        }
+        let waiting: Vec<WindowId> = self
+            .arrivals
+            .keys()
+            .copied()
+            .filter(|id| self.floating.contains_key(id))
+            .collect();
+        for id in waiting {
+            self.place_arrived(world, id);
         }
         let (floating, away) = (&self.floating, &self.away);
         self.restore
@@ -1161,7 +1387,19 @@ impl Tiling {
             // of the app of a window asked for, whose focus is still to come.
             let pid = |id| world.window(id).map(|w| w.pid);
             let pending = asked.is_some() || self.asked.iter().any(|&a| pid(a) == pid(f));
-            if focused != self.confirmed_focus && self.carrying() != Some(f) && !pending {
+            // A window opened quietly in a workspace without the focus, focused by
+            // macOS as it opens: the focus goes back to the window it was taken from.
+            let quiet = match self.quiet.remove(&f) {
+                Some(back) if self.active(ws.space) != ws && !pinned => {
+                    self.to_focus = back.filter(|&b| b != f && world.window(b).is_some());
+                    true
+                }
+                _ => false,
+            };
+            if !quiet {
+                self.last_focus = Some(f);
+            }
+            if focused != self.confirmed_focus && self.carrying() != Some(f) && !pending && !quiet {
                 // A window of a numbered workspace focused closes the special one
                 // open over it, as in Hyprland; not a pinned one, which shows over
                 // it, nor with `fallthrough`.
@@ -1185,8 +1423,20 @@ impl Tiling {
             }
         }
         if confirmed {
+            // The focus went to another window managed here: windows opened quietly
+            // that it never came to are left be when it comes later (the user chose
+            // them). Not to none, or to a window not managed yet, as while an app
+            // starts.
+            if focused != self.confirmed_focus
+                && let Some(f) = focused
+                && self.workspace_of(f).is_some()
+                && !self.quiet.contains_key(&f)
+            {
+                self.quiet.clear();
+            }
             self.confirmed_focus = focused;
         }
+        self.updated = true;
         self.seen_focus = focused;
         self.close_emptied(world);
         self.trees.retain(|_, t| !t.dwindle.is_empty());
@@ -1376,12 +1626,13 @@ impl Tiling {
                     if let Some(r) = self.restore.get_mut(&id) {
                         r.seen_parked = true;
                     }
-                } else {
+                } else if !self.restore.get(&id).is_some_and(|r| r.given) {
                     self.restore.insert(
                         id,
                         Restore {
                             frame: w.frame,
                             seen_parked: false,
+                            given: false,
                         },
                     );
                 }
@@ -2459,6 +2710,12 @@ fn grown_along(start: f64, length: f64, delta: f64, low: f64, high: f64) -> (f64
         }
     }
     (at, new)
+}
+
+/// What a window rule's `class` matches for an app: its bundle id, or its name
+/// when it has none.
+pub fn class_of(app: &AppInfo) -> &str {
+    app.bundle_id.as_deref().unwrap_or(&app.name)
 }
 
 /// Whether a window can float at `size`: at least 5 points on each axis, as Hyprland
@@ -5586,5 +5843,294 @@ mod tests {
         open(&mut world, 3, 10, STANDARD);
         again.update(&world);
         assert_eq!(again.workspace_of(WindowId(3)), ws(1));
+    }
+
+    fn window_rule(statics: Vec<window_rule::Static>) -> WindowRule {
+        let mut matcher = window_rule::Match::default();
+        matcher.set(window_rule::Prop::Class(window_rule::Pattern::new(
+            r"dev\.meguri\..*",
+        )));
+        WindowRule { matcher, statics }
+    }
+
+    fn to_workspace(n: u8, silent: bool) -> WindowRule {
+        window_rule(vec![window_rule::Static::Workspace(Some((
+            WorkspaceRef::Number(n),
+            silent,
+        )))])
+    }
+
+    fn open_framed(world: &mut World, id: u32, pid: i32, tags: u64, bounds: Rect) {
+        world.apply(Event::ServerWindows {
+            windows: vec![ServerWindow {
+                id: WindowId(id),
+                pid: Pid(pid),
+                bounds,
+                level: 0,
+                alpha: 1.0,
+                parent: None,
+                tags: WindowTags(tags),
+                on_screen: true,
+                title: None,
+            }],
+            titles: true,
+        });
+    }
+
+    fn numbered(n: u8) -> Option<Workspace> {
+        Some(Workspace::numbered(SPACE, n))
+    }
+
+    /// A tiling with window 1 tiled and focused, updated once.
+    fn started(world: &mut World) -> Tiling {
+        let mut t = tiling();
+        open(world, 1, 10, STANDARD);
+        focus(world, 1);
+        t.update(world);
+        t
+    }
+
+    #[test]
+    fn window_rules_float_or_tile_a_window_as_it_is_first_managed() {
+        use window_rule::Static;
+        let mut world = world();
+        let mut t = tiling();
+        t.set_window_rules(vec![window_rule(vec![Static::Float(true)])]);
+        open(&mut world, 1, 10, STANDARD);
+        assert_eq!(frames(&mut t, &world), [], "floats where it is");
+        assert!(!t.is_tiled(WindowId(1)));
+        t.set_window_rules(vec![window_rule(vec![
+            Static::Float(false),
+            Static::Pin(true),
+        ])]);
+        open(&mut world, 2, 10, WindowTags::DOCUMENT); // fixed size: would float
+        assert_eq!(frames(&mut t, &world), [(2, VISIBLE)]);
+        assert!(!t.is_pinned(WindowId(2)), "a tile is not pinned");
+        t.set_window_rules(vec![window_rule(vec![Static::Float(true)])]);
+        assert_eq!(
+            frames(&mut t, &world),
+            [(2, VISIBLE)],
+            "rules made later leave the windows managed be"
+        );
+    }
+
+    #[test]
+    fn a_window_rule_opens_a_window_in_its_workspace_shown_or_quietly() {
+        let mut world = world();
+        let mut t = started(&mut world);
+        t.set_window_rules(vec![to_workspace(3, false)]);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(2)), numbered(3));
+        assert_eq!(t.shown(SPACE), 3, "the workspace is shown");
+        assert_eq!(
+            t.take_focus(),
+            None,
+            "macOS focuses it: its app is in front"
+        );
+        focus(&mut world, 2);
+        t.update(&world);
+        t.set_window_rules(vec![to_workspace(5, true)]);
+        open(&mut world, 4, 10, STANDARD);
+        focus(&mut world, 4);
+        let targets = frames(&mut t, &world);
+        assert_eq!(t.workspace_of(WindowId(4)), numbered(5));
+        assert_eq!(t.shown(SPACE), 3, "silent: macOS focusing it shows nothing");
+        assert!(targets.contains(&(4, PARKED)), "{targets:?}");
+        assert_eq!(t.take_focus(), Some(WindowId(2)));
+        assert_eq!(t.take_focus(), None);
+        focus(&mut world, 2);
+        t.update(&world);
+        focus(&mut world, 4);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 5, "focused later, it shows its workspace");
+    }
+
+    #[test]
+    fn a_quiet_window_gives_the_focus_back_whenever_macos_reports_it() {
+        let launch = |focus_first: bool| {
+            let mut world = world();
+            let mut t = started(&mut world);
+            t.set_window_rules(vec![to_workspace(5, true)]);
+            // The app starting: no window focused for a moment.
+            world.apply(Event::FocusedWindowChanged {
+                pid: Pid(10),
+                id: None,
+            });
+            t.update(&world);
+            if focus_first {
+                // Its focus reported before the window is seen.
+                focus(&mut world, 4);
+                t.update(&world);
+            }
+            open(&mut world, 4, 10, STANDARD);
+            t.update(&world);
+            focus(&mut world, 4);
+            t.update(&world);
+            assert_eq!(t.shown(SPACE), 1, "focus first: {focus_first}");
+            assert_eq!(
+                t.take_focus(),
+                Some(WindowId(1)),
+                "focus first: {focus_first}"
+            );
+        };
+        launch(false);
+        launch(true);
+    }
+
+    #[test]
+    fn a_window_of_an_app_behind_is_not_kept_quiet_and_is_focused_when_switched_to() {
+        let mut world = world();
+        let mut t = Tiling::new(
+            Scope::bundles([
+                "dev.meguri.fixture".to_owned(),
+                "com.example.other".to_owned(),
+            ]),
+            Settings {
+                gaps: GAPS,
+                ..Settings::default()
+            },
+        );
+        open(&mut world, 1, 20, STANDARD);
+        world.apply(Event::AppActivated(Pid(20)));
+        world.apply(Event::FocusedWindowChanged {
+            pid: Pid(20),
+            id: Some(WindowId(1)),
+        });
+        t.update(&world);
+        t.set_window_rules(vec![to_workspace(5, true)]);
+        open(&mut world, 4, 10, STANDARD);
+        t.update(&world);
+        assert_eq!(t.take_focus(), None);
+        // The user switches to it later.
+        focus(&mut world, 4);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 5);
+        assert_eq!(t.take_focus(), None);
+        // Not silent, behind: it is shown, and focused as Hyprland focuses it.
+        world.apply(Event::AppActivated(Pid(20)));
+        world.apply(Event::FocusedWindowChanged {
+            pid: Pid(20),
+            id: Some(WindowId(1)),
+        });
+        t.update(&world);
+        t.set_window_rules(vec![to_workspace(7, false)]);
+        open(&mut world, 6, 10, STANDARD);
+        t.update(&world);
+        assert_eq!(t.shown(SPACE), 7);
+        assert_eq!(t.take_focus(), Some(WindowId(6)));
+    }
+
+    #[test]
+    fn a_rule_under_a_special_workspace_open_is_quiet() {
+        let mut world = world();
+        let mut t = started(&mut world);
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        focus(&mut world, 2);
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(2)), Some(scratch()));
+        t.set_window_rules(vec![to_workspace(1, false)]);
+        open(&mut world, 3, 10, STANDARD);
+        focus(&mut world, 3);
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(3)), numbered(1));
+        assert_eq!(t.open_special(SPACE), Some(magic()), "it stays open");
+        assert_eq!(t.take_focus(), Some(WindowId(2)));
+    }
+
+    #[test]
+    fn windows_open_before_meguriwm_started_switch_nothing() {
+        let mut world = world();
+        let mut t = tiling();
+        t.set_window_rules(vec![to_workspace(3, false)]);
+        open(&mut world, 1, 10, STANDARD);
+        open(&mut world, 2, 10, STANDARD);
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(1)), numbered(3));
+        assert_eq!(t.shown(SPACE), 1);
+        assert_eq!(t.take_switches(), []);
+        assert_eq!(t.take_focus(), None);
+    }
+
+    #[test]
+    fn windows_of_the_session_taken_up_keep_their_workspace() {
+        let mut world = world();
+        let mut t = started(&mut world);
+        let mut again = tiling();
+        again.set_window_rules(vec![to_workspace(3, false)]);
+        again.resume(t.session(&world));
+        again.update(&world);
+        assert_eq!(again.workspace_of(WindowId(1)), numbered(1));
+        t.update(&world);
+    }
+
+    #[test]
+    fn window_rules_size_place_and_pin_a_floating_window() {
+        use window_rule::{Static, Vec2};
+        let mut world = world();
+        let mut t = tiling();
+        t.set_window_rules(vec![window_rule(vec![
+            Static::Float(true),
+            Static::Size(Some(Vec2::parse("500 400").unwrap())),
+            Static::Center(true),
+            Static::Pin(true),
+        ])]);
+        open(&mut world, 1, 10, STANDARD);
+        assert_eq!(
+            frames(&mut t, &world),
+            [(1, Rect::new(250.0, 130.0, 500.0, 400.0))],
+            "centred in the visible frame"
+        );
+        assert!(t.is_pinned(WindowId(1)));
+        t.set_window_rules(vec![window_rule(vec![Static::Move(Some(
+            Vec2::parse("monitor_w-window_w 0").unwrap(),
+        ))])]);
+        open(&mut world, 2, 10, WindowTags::DOCUMENT);
+        assert!(
+            frames(&mut t, &world).contains(&(2, Rect::new(700.0, 30.0, 300.0, 200.0))),
+            "from the top-left of the visible frame"
+        );
+    }
+
+    #[test]
+    fn a_window_shown_tiny_is_placed_once_it_has_a_size() {
+        use window_rule::Static;
+        let mut world = world();
+        let mut t = started(&mut world);
+        t.set_window_rules(vec![window_rule(vec![
+            Static::Float(true),
+            Static::Center(true),
+        ])]);
+        open_framed(&mut world, 2, 10, STANDARD, Rect::new(10.0, 40.0, 1.0, 1.0));
+        let targets = frames(&mut t, &world);
+        assert!(!targets.iter().any(|(id, _)| *id == 2), "{targets:?}");
+        open_framed(
+            &mut world,
+            2,
+            10,
+            STANDARD,
+            Rect::new(10.0, 40.0, 300.0, 200.0),
+        );
+        assert!(frames(&mut t, &world).contains(&(2, Rect::new(350.0, 230.0, 300.0, 200.0))));
+    }
+
+    #[test]
+    fn a_window_placed_quietly_in_a_hidden_workspace_comes_back_where_its_rules_have_it() {
+        use window_rule::{Static, Vec2};
+        let mut world = world();
+        let mut t = started(&mut world);
+        t.set_window_rules(vec![window_rule(vec![
+            Static::Float(true),
+            Static::Workspace(Some((WorkspaceRef::Number(5), true))),
+            Static::Move(Some(Vec2::parse("0 0").unwrap())),
+        ])]);
+        open(&mut world, 2, 10, STANDARD);
+        assert!(frames(&mut t, &world).contains(&(2, PARKED)));
+        open_framed(&mut world, 2, 10, STANDARD, PARKED);
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(5)), None);
+        assert!(frames(&mut t, &world).contains(&(2, Rect::new(0.0, 30.0, 300.0, 200.0))));
     }
 }

@@ -1261,6 +1261,7 @@ impl Core {
         };
         tiler.tiling.set_gaps(settings.gaps, settings.rules);
         tiler.tiling.set_special(settings.special);
+        tiler.tiling.set_window_rules(settings.window_rules);
         tiler.set_follow(settings.follow);
         tiler.set_switching(settings.workspaces);
         tiler.reconfigured = true;
@@ -1358,6 +1359,7 @@ impl Core {
         }
         let mut stale = false;
         let mut released = None;
+        let mut commanded_focus = false;
         for (command, subject) in commands {
             // A command acts on what the ones before it in this batch left: a window a
             // switch just parked takes none.
@@ -1394,6 +1396,7 @@ impl Core {
             };
             if let Some(id) = to_focus {
                 tiler.focus(&self.world, id, actions);
+                commanded_focus = true;
             }
         }
         for &drag in drags {
@@ -1446,6 +1449,14 @@ impl Core {
         let pids = tiler.pids(&self.world, self.borders.is_some() || self.covers.is_some());
         if relayout {
             tiler.tiling.update(&self.world);
+        }
+        // The focus the rules want: back from a window opened quietly, or to one
+        // opened behind in a workspace switched to. Not over a focus a command of
+        // this batch gave.
+        if let Some(id) = tiler.tiling.take_focus()
+            && !commanded_focus
+        {
+            tiler.focus(&self.world, id, actions);
         }
         let switches = tiler.tiling.take_switches();
         for shift in tiler.tiling.take_shifts() {

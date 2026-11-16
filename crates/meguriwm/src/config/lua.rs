@@ -14,7 +14,9 @@ use super::{
     value::{self, Store},
 };
 use meguri_core::{
-    Bezier, Command, Direction, Filter, Grab, Special, Toggle, WorkspaceRef, workspace::COUNT,
+    Bezier, Command, Direction, Filter, Grab, Special, Toggle, WindowRule, WorkspaceRef,
+    window_rule::{Pattern, Prop, Static, Vec2},
+    workspace::COUNT,
 };
 use meguri_sys::input::Modifiers;
 use mlua::{
@@ -145,6 +147,15 @@ pub struct WorkspaceRuleEntry {
     pub animation: Option<String>,
 }
 
+/// A rule made by `hl.window_rule`.
+#[derive(Debug)]
+pub struct WindowRuleEntry {
+    /// Its name: a rule made with the name of one adds to it. Empty for none.
+    pub name: String,
+    pub enabled: bool,
+    pub rule: WindowRule,
+}
+
 struct TimerEntry {
     func: Option<Function>,
     timeout: Duration,
@@ -187,6 +198,7 @@ struct St {
     anims: Animations,
     binds: Vec<BindEntry>,
     workspace_rules: Vec<WorkspaceRuleEntry>,
+    window_rules: Vec<WindowRuleEntry>,
     /// Deprecated things the config used other than keys of `hl.config`.
     deprecated: BTreeSet<&'static str>,
     functions: Vec<Function>,
@@ -500,6 +512,52 @@ impl UserData for WorkspaceRuleUd {
         m.add_meta_function(MetaMethod::Eq, |_, (a, b): (AnyUserData, AnyUserData)| {
             Ok(
                 match (a.borrow::<WorkspaceRuleUd>(), b.borrow::<WorkspaceRuleUd>()) {
+                    (Ok(a), Ok(b)) => a.0 == b.0,
+                    _ => false,
+                },
+            )
+        });
+    }
+}
+
+/// `HL.WindowRule`.
+struct WindowRuleUd(usize);
+
+impl UserData for WindowRuleUd {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_method("set_enabled", |lua, this, enabled: Value| {
+            let Value::Boolean(enabled) = enabled else {
+                return Err(mlua::Error::runtime(format!(
+                    "bad argument #1 to 'set_enabled' (boolean expected, got {})",
+                    type_name(&enabled)
+                )));
+            };
+            let changed = {
+                let mut s = st(lua);
+                let loading = s.loading;
+                match s.window_rules.get_mut(this.0) {
+                    Some(r) if r.enabled != enabled => {
+                        r.enabled = enabled;
+                        !loading
+                    }
+                    _ => false,
+                }
+            };
+            if changed {
+                let host = st(lua).host.clone();
+                host.reconfigure();
+            }
+            Ok(())
+        });
+        m.add_method("is_enabled", |lua, this, ()| {
+            Ok(st(lua).window_rules.get(this.0).map(|r| r.enabled))
+        });
+        m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            Ok(format!("HL.WindowRule({})", this.0))
+        });
+        m.add_meta_function(MetaMethod::Eq, |_, (a, b): (AnyUserData, AnyUserData)| {
+            Ok(
+                match (a.borrow::<WindowRuleUd>(), b.borrow::<WindowRuleUd>()) {
                     (Ok(a), Ok(b)) => a.0 == b.0,
                     _ => false,
                 },
@@ -1888,6 +1946,412 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
     ))
 }
 
+/// The effects of `hl.window_rule` other than those MeguriWM acts on (`float`,
+/// `tile`, `pin`, `center`, `workspace`, `move` and `size`), with their kinds, as
+/// Hyprland's `WINDOW_RULE_EFFECT_DESCS`.
+const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 53] = {
+    use value::Kind;
+    const STR: Kind = Kind::Str { choices: &[] };
+    const INT: Kind = Kind::Int {
+        min: None,
+        max: None,
+        names: &[],
+    };
+    [
+        ("fullscreen", Kind::Bool),
+        ("maximize", Kind::Bool),
+        ("pseudo", Kind::Bool),
+        ("no_initial_focus", Kind::Bool),
+        ("fullscreen_state", STR),
+        ("monitor", STR),
+        ("group", STR),
+        ("suppress_event", STR),
+        ("content", STR),
+        ("no_close_for", INT),
+        (
+            "scrolling_width",
+            Kind::Float {
+                min: None,
+                max: None,
+            },
+        ),
+        (
+            "rounding",
+            Kind::Int {
+                min: Some(0),
+                max: Some(100),
+                names: &[],
+            },
+        ),
+        ("border_size", INT),
+        (
+            "rounding_power",
+            Kind::Float {
+                min: Some(1.0),
+                max: Some(10.0),
+            },
+        ),
+        (
+            "scroll_mouse",
+            Kind::Float {
+                min: Some(0.01),
+                max: Some(10.0),
+            },
+        ),
+        (
+            "scroll_touchpad",
+            Kind::Float {
+                min: Some(0.01),
+                max: Some(10.0),
+            },
+        ),
+        ("animation", STR),
+        ("idle_inhibit", STR),
+        ("opacity", STR),
+        ("tag", STR),
+        // Expression vec2s, read by `expression_vec2`.
+        ("max_size", STR),
+        ("min_size", STR),
+        ("border_color", Kind::Gradient),
+        ("persistent_size", Kind::Bool),
+        ("allows_input", Kind::Bool),
+        ("dim_around", Kind::Bool),
+        ("decorate", Kind::Bool),
+        ("focus_on_activate", Kind::Bool),
+        ("keep_aspect_ratio", Kind::Bool),
+        ("nearest_neighbor", Kind::Bool),
+        ("no_anim", Kind::Bool),
+        ("no_blur", Kind::Bool),
+        ("no_dim", Kind::Bool),
+        ("no_focus", Kind::Bool),
+        ("no_follow_mouse", Kind::Bool),
+        ("no_max_size", Kind::Bool),
+        ("no_shadow", Kind::Bool),
+        ("no_glow", Kind::Bool),
+        ("no_wobble", Kind::Bool),
+        ("no_shortcuts_inhibit", Kind::Bool),
+        ("opaque", Kind::Bool),
+        ("force_rgbx", Kind::Bool),
+        ("sync_fullscreen", Kind::Bool),
+        ("immediate", Kind::Bool),
+        ("xray", Kind::Bool),
+        ("render_unfocused", Kind::Bool),
+        ("no_screen_share", Kind::Bool),
+        ("no_vrr", Kind::Bool),
+        ("no_auto_hdr", Kind::Bool),
+        ("stay_focused", Kind::Bool),
+        ("confine_pointer", Kind::Bool),
+        ("no_xdg_drags", Kind::Bool),
+        ("tonemap", STR),
+    ]
+};
+
+/// A match value as Hyprland turns it into a string: a boolean as `true` or
+/// `false`, a number as an integer (`lua_tointeger`: 0 for one with a fraction).
+fn match_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Boolean(b) => Some(b.to_string()),
+        Value::Integer(i) => Some(i.to_string()),
+        Value::Number(n) if n.fract() == 0.0 && n.is_finite() => Some((*n as i64).to_string()),
+        Value::Number(_) => Some("0".into()),
+        Value::String(s) => Some(s.to_string_lossy()),
+        _ => None,
+    }
+}
+
+/// Hyprland's `truthy`: `1`, or a string starting with `true`, `yes` or `on` in any
+/// case.
+fn truthy_text(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    s == "1" || ["true", "yes", "on"].iter().any(|p| lower.starts_with(p))
+}
+
+/// `std::stoi`: the integer at the start, after spaces; 0 if there is none.
+fn stoi(s: &str) -> i64 {
+    let s = s.trim_start();
+    let end = s
+        .char_indices()
+        .find(|&(i, c)| !(c.is_ascii_digit() || (i == 0 && matches!(c, '+' | '-'))))
+        .map_or(s.len(), |(i, _)| i);
+    s[..end].parse().unwrap_or(0)
+}
+
+/// The match properties of `hl.window_rule` that no window has in MeguriWM.
+const NO_SUCH_MATCH: [&str; 10] = [
+    "xwayland",
+    "content",
+    "xdg_tag",
+    "tag",
+    "group",
+    "modal",
+    "fullscreen",
+    "fullscreen_state_internal",
+    "fullscreen_state_client",
+    "namespace",
+];
+
+/// A property of `match = { … }`, from its key and its value as text.
+fn match_prop(lua: &Lua, key: &str, text: &str) -> Option<Prop> {
+    let pattern = |make: fn(Pattern) -> Prop| {
+        let p = Pattern::new(text);
+        // Hyprland's never matches without a word; this says why.
+        if !p.is_valid() {
+            error(
+                lua,
+                format!(
+                    "hl.window_rule: invalid regex for '{key}': {text} (the rule never matches)"
+                ),
+            );
+        }
+        Some(make(p))
+    };
+    if NO_SUCH_MATCH.contains(&key) {
+        notice(
+            lua,
+            NO_EFFECT,
+            format!("the {key} match of hl.window_rule (no window has it)"),
+        );
+    }
+    match key {
+        "class" => pattern(Prop::Class),
+        "title" => pattern(Prop::Title),
+        "initial_class" => pattern(Prop::InitialClass),
+        "initial_title" => pattern(Prop::InitialTitle),
+        "content" => pattern(Prop::Content),
+        "xdg_tag" => pattern(Prop::XdgTag),
+        "float" => Some(Prop::Float(truthy_text(text))),
+        "pin" => Some(Prop::Pin(truthy_text(text))),
+        "focus" => Some(Prop::Focus(truthy_text(text))),
+        "fullscreen" => Some(Prop::Fullscreen(truthy_text(text))),
+        "group" => Some(Prop::Group(truthy_text(text))),
+        "modal" => Some(Prop::Modal(truthy_text(text))),
+        "xwayland" => Some(Prop::Xwayland(truthy_text(text))),
+        "tag" => Some(Prop::Tag(text.to_owned())),
+        "fullscreen_state_internal" => Some(Prop::FullscreenStateInternal(stoi(text))),
+        "fullscreen_state_client" => Some(Prop::FullscreenStateClient(stoi(text))),
+        "namespace" => Some(Prop::Namespace),
+        "workspace" => {
+            let filter = Filter::parse(text);
+            match &filter {
+                Err(e) => error(
+                    lua,
+                    format!("hl.window_rule: invalid workspace filter '{text}': {e}"),
+                ),
+                Ok(f) if f.names_monitor() => notice(
+                    lua,
+                    NO_EFFECT,
+                    "m[…] in the workspace match of hl.window_rule (it never matches)",
+                ),
+                Ok(_) => {}
+            }
+            Some(Prop::Workspace(filter))
+        }
+        _ => None,
+    }
+}
+
+/// An expression vec2 (`move`, `size`): `"X Y"`, or `{ X, Y }` of numbers and
+/// strings, as Hyprland's `CLuaConfigExpressionVec2`. `Ok(None)` for an empty
+/// string, which takes back that of rules before.
+fn expression_vec2(v: &Value) -> Result<Option<Vec2>, String> {
+    let element = |v: Value| match v {
+        Value::Integer(i) => Ok(i.to_string()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::String(s) => Ok(s.to_string_lossy()),
+        _ => Err("expression vec2 elements must be strings or numbers".to_owned()),
+    };
+    match v {
+        Value::String(_) | Value::Integer(_) | Value::Number(_) => {
+            let text = string_of(v).unwrap_or_default();
+            if text.trim().is_empty() {
+                return Ok(None);
+            }
+            Vec2::parse(&text).map(Some)
+        }
+        Value::Table(t) => {
+            if t.raw_len() != 2 {
+                return Err("expression vec2 type requires exactly 2 elements".into());
+            }
+            let x = element(t.raw_get(1).unwrap_or(Value::Nil))?;
+            let y = element(t.raw_get(2).unwrap_or(Value::Nil))?;
+            if x.is_empty() || y.is_empty() {
+                return Err("expression vec2 elements must not be empty".into());
+            }
+            Vec2::pair(&x, &y).map(Some)
+        }
+        _ => Err("expression vec2 type requires an array or string".into()),
+    }
+}
+
+/// The `workspace` effect: a selector, ` silent` after it to open there quietly,
+/// or `unset` (or an empty one, as in Hyprland), which takes back that of rules
+/// before. `Ok(None)` for a workspace MeguriWM does not have (noted).
+fn rule_workspace(lua: &Lua, text: &str) -> mlua::Result<Result<Option<Static>, String>> {
+    if text.is_empty() || text == "unset" {
+        return Ok(Ok(Some(Static::Workspace(None))));
+    }
+    // As Hyprland's: `silent` anywhere makes it quiet, and the last word is dropped.
+    let words: Vec<&str> = text.split(' ').collect();
+    let silent = words.contains(&"silent");
+    let selector = if silent {
+        words[..words.len() - 1].join(" ")
+    } else {
+        text.to_owned()
+    };
+    Ok(
+        match workspace(&Value::String(lua.create_string(&selector)?)) {
+            Ok(Some(to)) => Ok(Some(Static::Workspace(Some((to, silent))))),
+            Ok(None) => {
+                notice(
+                    lua,
+                    NO_EFFECT,
+                    format!(
+                        "workspace = \"{text}\" of hl.window_rule (MeguriWM has workspaces 1 to {COUNT}, +N, -N and special ones)"
+                    ),
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        },
+    )
+}
+
+/// `hl.window_rule(spec)`, as Hyprland's `hlWindowRule`: a rule for the windows
+/// its `match` matches. One with the name of a rule made before adds to it: its
+/// properties replace those of the same kind, and its effects come after. MeguriWM
+/// acts on the static effects that place a window (`float`, `tile`, `workspace`,
+/// `pin`, `size`, `move`, `center`) as it first manages the window.
+fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    let Some(Value::Table(t)) = args.front() else {
+        error(lua, "hl.window_rule: argument must be a table");
+        return Ok(Value::Nil);
+    };
+    let name = string_of(&field(t, "name")).unwrap_or_default();
+    let enabled = match field(t, "enabled") {
+        Value::Boolean(b) => b,
+        _ => true,
+    };
+    let mut props = Vec::new();
+    if let Value::Table(m) = field(t, "match") {
+        for pair in m.pairs::<Value, Value>() {
+            let (k, v) = pair?;
+            let Value::String(k) = k else {
+                continue;
+            };
+            let key = k.to_string_lossy();
+            let Some(text) = match_text(&v) else {
+                error(
+                    lua,
+                    format!(
+                        "hl.window_rule: match value for '{key}' must be string, bool, or number"
+                    ),
+                );
+                continue;
+            };
+            match match_prop(lua, &key, &text) {
+                Some(p) => props.push(p),
+                None => error(
+                    lua,
+                    format!("hl.window_rule: unknown match property '{key}'"),
+                ),
+            }
+        }
+    }
+    let mut pairs = Vec::new();
+    for pair in t.clone().pairs::<Value, Value>() {
+        let (k, v) = pair?;
+        if let Value::String(k) = k {
+            pairs.push((k.to_string_lossy(), v));
+        }
+    }
+    let mut statics = Vec::new();
+    for (key, v) in pairs {
+        let effect = match key.as_str() {
+            "name" | "enabled" | "match" => continue,
+            "float" | "tile" | "pin" | "center" => {
+                value::parse(value::Kind::Bool, &v).map(|parsed| {
+                    let value::Value::Bool(b) = parsed else {
+                        return None;
+                    };
+                    Some(match key.as_str() {
+                        "float" => Static::Float(b),
+                        "tile" => Static::Float(!b),
+                        "pin" => Static::Pin(b),
+                        _ => Static::Center(b),
+                    })
+                })
+            }
+            "move" => expression_vec2(&v).map(|e| Some(Static::Move(e))),
+            "size" => expression_vec2(&v).map(|e| Some(Static::Size(e))),
+            "workspace" => match value::parse(value::Kind::Str { choices: &[] }, &v) {
+                Ok(value::Value::Str(text)) => rule_workspace(lua, &text)?,
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            },
+            _ => {
+                let Some(&(name, kind)) = WINDOW_RULE_EFFECTS.iter().find(|(n, _)| *n == key)
+                else {
+                    error(lua, format!("hl.window_rule: unknown field '{key}'"));
+                    continue;
+                };
+                // A colour gradient Lua does not read goes to Hyprland's old syntax.
+                let legacy = name == "border_color" && matches!(v, Value::String(_));
+                let parsed = if matches!(name, "max_size" | "min_size") {
+                    expression_vec2(&v).map(drop)
+                } else {
+                    value::parse(kind, &v).map(drop)
+                };
+                match parsed {
+                    Err(_) if legacy => {}
+                    Err(e) => {
+                        error(lua, format!("hl.window_rule: field '{key}': {e}"));
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+                notice(lua, NO_EFFECT, format!("{name} of hl.window_rule"));
+                continue;
+            }
+        };
+        match effect {
+            Ok(Some(e)) => statics.push(e),
+            Ok(None) => {}
+            Err(e) => error(lua, format!("hl.window_rule: field '{key}': {e}")),
+        }
+    }
+    let (index, changed) = {
+        let mut s = st(lua);
+        let loading = s.loading;
+        let same = (!name.is_empty())
+            .then(|| s.window_rules.iter().position(|r| r.name == name))
+            .flatten();
+        let index = match same {
+            Some(i) => i,
+            None => {
+                s.window_rules.push(WindowRuleEntry {
+                    name,
+                    enabled,
+                    rule: WindowRule::default(),
+                });
+                s.window_rules.len() - 1
+            }
+        };
+        let r = &mut s.window_rules[index];
+        let changed = r.enabled != enabled || !props.is_empty() || !statics.is_empty();
+        r.enabled = enabled;
+        for p in props {
+            r.rule.matcher.set(p);
+        }
+        r.rule.statics.extend(statics);
+        (index, changed && !loading)
+    };
+    if changed {
+        let host = st(lua).host.clone();
+        host.reconfigure();
+    }
+    Ok(Value::UserData(lua.create_userdata(WindowRuleUd(index))?))
+}
+
 fn hl_exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
     let cmd = match args.front().and_then(string_of) {
         Some(cmd) => cmd,
@@ -1913,9 +2377,8 @@ fn hl_exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
 
 /// Functions MeguriWM has nothing behind: `(path, returns a handle)`; the others
 /// return nothing (the queries, as if there were nothing to find).
-const NOTHING_BEHIND: [(&str, bool); 36] = [
+const NOTHING_BEHIND: [(&str, bool); 35] = [
     ("gesture", true),
-    ("window_rule", true),
     ("layer_rule", true),
     ("monitor", true),
     ("device", true),
@@ -1975,6 +2438,7 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     hl.set("env", lua.create_function(hl_env)?)?;
     hl.set("exec_cmd", lua.create_function(hl_exec_cmd)?)?;
     hl.set("workspace_rule", lua.create_function(hl_workspace_rule)?)?;
+    hl.set("window_rule", lua.create_function(hl_window_rule)?)?;
     hl.set(
         "version",
         lua.create_function(|_, _: MultiValue| Ok(VERSION))?,
@@ -2333,6 +2797,7 @@ impl Config {
             anims: Animations::default(),
             binds: Vec::new(),
             workspace_rules: Vec::new(),
+            window_rules: Vec::new(),
             deprecated: BTreeSet::new(),
             functions: Vec::new(),
             submap: None,
@@ -2405,6 +2870,11 @@ impl Config {
     /// The workspace rules, in the order they were made, disabled ones too.
     pub fn workspace_rules<R>(&self, f: impl FnOnce(&[WorkspaceRuleEntry]) -> R) -> R {
         f(&st(&self.lua).workspace_rules)
+    }
+
+    /// The window rules, in the order they were made, disabled ones too.
+    pub fn window_rules<R>(&self, f: impl FnOnce(&[WindowRuleEntry]) -> R) -> R {
+        f(&st(&self.lua).window_rules)
     }
 
     /// The enabled bindings, with `SUPER` as `sup`.
@@ -2639,6 +3109,174 @@ mod tests {
         config.fire(0);
         assert_eq!(*host.reconfigures.borrow(), 1);
         config.workspace_rules(|rules| assert!(!rules[0].enabled));
+    }
+
+    #[test]
+    fn window_rules_add_to_one_of_the_same_name_and_report_what_is_wrong() {
+        let (config, host) = load(
+            r#"
+            local a = hl.window_rule({
+                name = "finder",
+                match = { class = [[^com\.apple\.finder$]], float = false },
+                float = true,
+                size = { "monitor_w*0.4", "monitor_h*0.5" },
+            })
+            local b = hl.window_rule({ name = "finder", match = { float = true }, center = true })
+            assert(a == b and tostring(a) == "HL.WindowRule(0)" and a:is_enabled())
+            b:set_enabled(false)
+            assert(not a:is_enabled())
+            -- Made again without `enabled`, it is enabled again, as in Hyprland.
+            hl.window_rule({ name = "finder" })
+            assert(a:is_enabled())
+            local c = hl.window_rule({ match = { title = ".*" }, workspace = "special:term silent" })
+            assert(c ~= a and tostring(c) == "HL.WindowRule(1)")
+            assert(hl.window_rule("x") == nil)
+            hl.window_rule({
+                match = { class = "(", bogus = 1, title = {}, xwayland = false },
+                move = "20", rounding = 200, opacity = 0.9, wobble = true,
+            })
+            hl.window_rule({ match = { class = "x" }, workspace = "name:web", tile = 1, pin = 2 })
+            hl.window_rule({ match = { class = "y" }, workspace = "3", size = "", move = "20 monitor_h-120" })
+            hl.window_rule({ match = { workspace = "w[0-1]" }, border_color = "rgb(ff0000) rgb(880808)" })
+            assert(not pcall(a.set_enabled, a, "false"))
+            "#,
+        );
+        let errors = config.errors();
+        let has = |needle: &str| errors.iter().any(|e| e.contains(needle));
+        assert!(
+            has("hl.window_rule: argument must be a table"),
+            "{errors:?}"
+        );
+        assert!(has("hl.window_rule: invalid regex for 'class': ("));
+        assert!(has("hl.window_rule: unknown match property 'bogus'"));
+        assert!(has(
+            "hl.window_rule: match value for 'title' must be string, bool, or number"
+        ));
+        assert!(has(
+            "hl.window_rule: field 'move': expression vec2 requires two expressions separated by whitespace"
+        ));
+        assert!(has("hl.window_rule: field 'rounding'"));
+        assert!(has("hl.window_rule: unknown field 'wobble'"));
+        assert!(has("hl.window_rule: field 'pin'"));
+        assert!(has("hl.window_rule: invalid workspace filter 'w[0-1]'"));
+        assert_eq!(errors.len(), 9, "{errors:?}");
+        config.window_rules(|rules| {
+            assert_eq!(rules.len(), 6);
+            assert_eq!(rules[0].name, "finder");
+            assert_eq!(rules[0].rule.matcher.props().len(), 2, "float replaced");
+            assert!(rules[0].rule.matcher.props().contains(&Prop::Float(true)));
+            // In the order of `pairs` within a table, as in Hyprland.
+            let statics = &rules[0].rule.statics;
+            assert_eq!(statics.len(), 3);
+            assert!(statics[..2].contains(&Static::Float(true)));
+            assert!(statics[..2].iter().any(|e| matches!(e, Static::Size(_))));
+            assert_eq!(statics[2], Static::Center(true), "added after");
+            assert_eq!(
+                rules[1].rule.statics,
+                [Static::Workspace(Some((
+                    WorkspaceRef::Special(Special::named("term")),
+                    true
+                )))]
+            );
+            assert_eq!(rules[3].rule.statics, [Static::Float(false)]);
+            let statics = &rules[4].rule.statics;
+            assert_eq!(statics.len(), 3);
+            assert!(
+                statics.contains(&Static::Size(None)),
+                "an empty size takes back"
+            );
+            assert!(statics.contains(&Static::Workspace(Some((WorkspaceRef::Number(3), false)))));
+        });
+        let notices = config.notices(&super::super::USED);
+        let none = &notices[NO_EFFECT];
+        assert!(none.contains("opacity of hl.window_rule"), "{none:?}");
+        assert!(none.contains("border_color of hl.window_rule"), "{none:?}");
+        assert!(
+            none.contains("the xwayland match of hl.window_rule (no window has it)"),
+            "{none:?}"
+        );
+        assert!(
+            none.iter()
+                .any(|n| n.starts_with("workspace = \"name:web\"")),
+            "{none:?}"
+        );
+        assert_eq!(
+            *host.reconfigures.borrow(),
+            0,
+            "nothing to tell while loading"
+        );
+    }
+
+    #[test]
+    fn window_rule_effects_read_as_hyprland_s() {
+        let (config, _) = load(
+            r#"
+            local function one(effects)
+                effects.match = { class = "x" }
+                hl.window_rule(effects)
+            end
+            one({ workspace = "unset" })
+            one({ workspace = "" })
+            one({ workspace = 3 })
+            one({ workspace = "special silent" })
+            one({ workspace = "-1 silent" })
+            one({ workspace = 11 })
+            one({ center = false })
+            one({ size = { 900, 600 } })
+            one({ move = "" })
+            one({ tile = true })
+            "#,
+        );
+        assert_eq!(config.errors(), Vec::<String>::new());
+        config.window_rules(|rules| {
+            let statics: Vec<_> = rules.iter().map(|r| r.rule.statics.clone()).collect();
+            assert_eq!(statics[0], [Static::Workspace(None)]);
+            assert_eq!(statics[1], [Static::Workspace(None)], "empty, as unset");
+            assert_eq!(
+                statics[2],
+                [Static::Workspace(Some((WorkspaceRef::Number(3), false)))]
+            );
+            assert_eq!(
+                statics[3],
+                [Static::Workspace(Some((
+                    WorkspaceRef::Special(Special::named(Special::DEFAULT)),
+                    true
+                )))]
+            );
+            assert_eq!(
+                statics[4],
+                [Static::Workspace(Some((WorkspaceRef::Relative(-1), true)))]
+            );
+            assert_eq!(statics[5], [], "a workspace MeguriWM does not have");
+            assert_eq!(statics[6], [Static::Center(false)]);
+            assert_eq!(
+                statics[7],
+                [Static::Size(Some(Vec2::pair("900", "600").unwrap()))]
+            );
+            assert_eq!(statics[8], [Static::Move(None)]);
+            assert_eq!(statics[9], [Static::Float(false)]);
+        });
+        let notices = config.notices(&super::super::USED);
+        assert!(
+            notices[NO_EFFECT]
+                .iter()
+                .any(|n| n.starts_with("workspace = \"11\"")),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn a_window_rule_enabled_after_the_load_reconfigures() {
+        let (config, host) = load(
+            r#"
+            local r = hl.window_rule({ match = { class = "x" }, float = true })
+            hl.bind("SUPER + G", function() r:set_enabled(not r:is_enabled()) end)
+            "#,
+        );
+        assert_eq!(config.errors(), Vec::<String>::new());
+        config.fire(0);
+        assert_eq!(*host.reconfigures.borrow(), 1);
+        config.window_rules(|rules| assert!(!rules[0].enabled));
     }
 
     #[test]
