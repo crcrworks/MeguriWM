@@ -12,6 +12,10 @@ const FRAME_EPSILON: f64 = 0.5;
 /// `NSModalPanelWindowLevel`. Windows above it are menus, status items and overlays;
 /// windows between normal (0) and it float.
 const MAX_FLOATING_LEVEL: i32 = 8;
+/// How many windows [`World::focused_toplevel`] looks at at most, the key window
+/// among them: a popup of a popup is a few. It also ends a cycle that stale parents
+/// could make.
+const MAX_PARENTS: usize = 8;
 
 /// State of an app's AX observer, which reports focus and title changes. Windows are
 /// tracked from WindowServer whatever this is.
@@ -83,6 +87,17 @@ pub enum IgnoreReason {
     ChildWindow,
 }
 
+/// A window not tracked because it has a parent (a popup or a popover, a sheet as
+/// it opens): only what it is attached to is kept, for [`World::focused_toplevel`],
+/// with its level and tags for the log ([`World::child`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Child {
+    pub pid: Pid,
+    pub parent: WindowId,
+    pub level: i32,
+    pub tags: WindowTags,
+}
+
 /// How a window should be handled by layouts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Manage {
@@ -152,6 +167,10 @@ pub struct Reads {
 pub struct World {
     apps: BTreeMap<Pid, App>,
     windows: BTreeMap<WindowId, Window>,
+    /// Child windows of known apps that were read and not tracked. Forgotten when
+    /// they leave their Space (1326 comes for a child window closed), are read
+    /// again as something else or not found, or their parent or app goes.
+    children: BTreeMap<WindowId, Child>,
     frontmost: Option<Pid>,
     displays: Vec<Display>,
     initial_listed: bool,
@@ -205,6 +224,48 @@ impl World {
         let pid = self.frontmost?;
         let id = self.apps.get(&pid)?.focused_window?;
         self.windows.contains_key(&id).then_some(id)
+    }
+
+    /// The window the key window of the frontmost app belongs to: the outermost
+    /// tracked window among it and the windows it is attached to. A popup that is
+    /// not tracked (a Chromium bubble, an `NSPopover`) gives the window it opened
+    /// from, where [`World::focused_window`] gives none: as Hyprland has a popup be
+    /// part of its toplevel, which keeps the focus while it is open. The pointer
+    /// decides from it, since focusing that window would close the popup. A few map
+    /// lookups, without asking WindowServer.
+    pub fn focused_toplevel(&self) -> Option<WindowId> {
+        let pid = self.frontmost?;
+        let mut id = self.apps.get(&pid)?.focused_window?;
+        let mut toplevel = None;
+        for _ in 0..MAX_PARENTS {
+            let parent = match self.windows.get(&id) {
+                Some(w) => {
+                    toplevel = Some(id);
+                    w.parent
+                }
+                None => self.children.get(&id).map(|c| c.parent),
+            };
+            match parent {
+                Some(p) => id = p,
+                None => break,
+            }
+        }
+        toplevel
+    }
+
+    /// A child window that was read and is not tracked, as last read.
+    pub fn child(&self, id: WindowId) -> Option<&Child> {
+        self.children.get(&id)
+    }
+
+    /// Whether the key window of the frontmost app is one not read yet: a window
+    /// whose focus came before WindowServer's notice of it, as a popup's does. Until
+    /// it is read, what it belongs to ([`World::focused_toplevel`]) is not known.
+    pub fn focus_unread(&self) -> bool {
+        self.frontmost
+            .and_then(|pid| self.apps.get(&pid))
+            .and_then(|a| a.focused_window)
+            .is_some_and(|id| self.candidates.contains(&id))
     }
 
     /// Whether [`World::focused_window`] was read or reported since its app was
@@ -317,6 +378,7 @@ impl World {
                 for id in gone {
                     self.remove_window(id, &mut changes);
                 }
+                self.children.retain(|_, c| c.pid != pid);
                 if self.frontmost == Some(pid) {
                     self.frontmost = None;
                 }
@@ -367,12 +429,29 @@ impl World {
                 if let Some(app) = self.apps.get_mut(&pid) {
                     app.focused_window = id;
                     app.focus_confirmed = true;
+                    // A popup's focus comes before WindowServer's notice that it
+                    // joined its Space (by some ms in Helium): read it now, so that
+                    // what it belongs to is known before the pointer next moves.
+                    if let Some(id) = id
+                        && !self.windows.contains_key(&id)
+                        && !self.children.contains_key(&id)
+                    {
+                        self.candidates.insert(id);
+                    }
                 }
             }
             Event::Server { notice, id } => match notice {
-                ServerNotice::Destroyed => self.remove_window(id, &mut changes),
+                ServerNotice::Destroyed => {
+                    self.children.remove(&id);
+                    self.remove_window(id, &mut changes);
+                }
                 ServerNotice::AddedToSpace if !self.windows.contains_key(&id) => {
                     self.candidates.insert(id);
+                }
+                // A child window closed leaves its Space; shown again, it joins it
+                // and is read again (above).
+                ServerNotice::RemovedFromSpace if !self.windows.contains_key(&id) => {
+                    self.children.remove(&id);
                 }
                 ServerNotice::AddedToSpace
                 | ServerNotice::RemovedFromSpace
@@ -400,7 +479,9 @@ impl World {
                             w.absent = true;
                             self.dirty.insert(id);
                         }
-                        None => {}
+                        None => {
+                            self.children.remove(&id);
+                        }
                     }
                 }
             }
@@ -448,6 +529,7 @@ impl World {
                 return;
             }
             if self.trackable(&s) {
+                self.children.remove(&s.id);
                 self.windows.insert(
                     s.id,
                     Window {
@@ -466,14 +548,28 @@ impl World {
                 self.subscription_changed = true;
                 changes.push(Change::WindowAdded(s.id));
             } else {
+                // Read again (it joined a Space again), it may be attached elsewhere
+                // now, or no longer.
+                let reason = match s.parent {
+                    Some(parent) => {
+                        let child = Child {
+                            pid: s.pid,
+                            parent,
+                            level: s.level,
+                            tags: s.tags,
+                        };
+                        self.children.insert(s.id, child);
+                        IgnoreReason::ChildWindow
+                    }
+                    None => {
+                        self.children.remove(&s.id);
+                        IgnoreReason::NotAWindow
+                    }
+                };
                 changes.push(Change::WindowSkipped {
                     id: s.id,
                     pid: s.pid,
-                    reason: if s.parent.is_some() {
-                        IgnoreReason::ChildWindow
-                    } else {
-                        IgnoreReason::NotAWindow
-                    },
+                    reason,
                 });
             }
             return;
@@ -514,6 +610,8 @@ impl World {
         if let Some(w) = self.windows.remove(&id) {
             self.dirty.remove(&id);
             self.subscription_changed = true;
+            // Its child windows went with it.
+            self.children.retain(|_, c| c.parent != id);
             if let Some(app) = self.apps.get_mut(&w.pid)
                 && app.focused_window == Some(id)
             {
@@ -1149,6 +1247,141 @@ mod tests {
             .is_empty(),
             "background app focus does not change global focus"
         );
+    }
+
+    /// A popup key is not tracked, so no window is focused; it belongs to the window
+    /// it opened from, through any popups between them.
+    #[test]
+    fn a_key_child_window_belongs_to_the_tracked_window_it_is_attached_to() {
+        let mut w = World::new();
+        launch(&mut w, 1, false);
+        launch(&mut w, 2, false);
+        w.apply(Event::AppActivated(Pid(1)));
+        let child = |id, parent| ServerWindow {
+            parent: Some(WindowId(parent)),
+            ..server(id, 1)
+        };
+        let focus = |w: &mut World, id| {
+            w.apply(Event::FocusedWindowChanged {
+                pid: Pid(1),
+                id: Some(WindowId(id)),
+            })
+        };
+        discover(&mut w, vec![server(10, 1), server(13, 1), server(20, 2)]);
+        w.apply(Event::AppObserved {
+            pid: Pid(2),
+            focused: Some(WindowId(20)),
+        });
+        focus(&mut w, 10);
+        assert_eq!(w.focused_toplevel(), Some(WindowId(10)));
+        // The popup's focus comes before WindowServer's notice that it joined its
+        // Space: until it is read, it belongs to no window.
+        assert_eq!(focus(&mut w, 11), vec![Change::Focus(None)]);
+        assert_eq!(w.focused_toplevel(), None);
+        w.apply(Event::Server {
+            notice: ServerNotice::AddedToSpace,
+            id: WindowId(11),
+        });
+        let c = w.apply(Event::ServerWindows {
+            windows: vec![child(11, 10), child(12, 11)],
+            titles: true,
+        });
+        assert!(
+            !c.iter().any(|c| matches!(c, Change::Focus(_))),
+            "the focused window is still none: {c:?}"
+        );
+        assert_eq!(w.focused_window(), None);
+        assert_eq!(w.focused_toplevel(), Some(WindowId(10)));
+        focus(&mut w, 12);
+        assert_eq!(w.focused_toplevel(), Some(WindowId(10)), "a popup's popup");
+        // Only the frontmost app's key window counts.
+        w.apply(Event::AppActivated(Pid(2)));
+        assert_eq!(w.focused_toplevel(), Some(WindowId(20)));
+        w.apply(Event::AppActivated(Pid(1)));
+        assert_eq!(w.focused_toplevel(), Some(WindowId(10)));
+        // A tracked window that got a parent belongs to it too.
+        w.apply(reread(vec![ServerWindow {
+            parent: Some(WindowId(10)),
+            ..server(13, 1)
+        }]));
+        focus(&mut w, 13);
+        assert_eq!(w.focused_window(), Some(WindowId(13)));
+        assert_eq!(w.focused_toplevel(), Some(WindowId(10)));
+        // Parents that go round in a circle end the walk.
+        w.apply(Event::ServerWindows {
+            windows: vec![child(31, 32), child(32, 31)],
+            titles: true,
+        });
+        focus(&mut w, 31);
+        assert_eq!(w.focused_toplevel(), None);
+    }
+
+    #[test]
+    fn what_a_child_window_is_attached_to_is_forgotten_as_it_goes() {
+        let mut w = World::new();
+        launch(&mut w, 1, false);
+        launch(&mut w, 2, false);
+        let child = |id, pid| ServerWindow {
+            parent: Some(WindowId(pid as u32 * 10)),
+            ..server(id, pid)
+        };
+        discover(
+            &mut w,
+            vec![
+                server(10, 1),
+                child(11, 1),
+                child(12, 1),
+                child(13, 1),
+                child(14, 1),
+                child(15, 1),
+                server(20, 2),
+                child(21, 2),
+            ],
+        );
+        let known = |w: &World| w.children.keys().map(|id| id.0).collect::<Vec<_>>();
+        assert_eq!(known(&w), [11, 12, 13, 14, 15, 21]);
+        // Closed, it leaves its Space; destroyed, though it is not subscribed to.
+        w.apply(Event::Server {
+            notice: ServerNotice::RemovedFromSpace,
+            id: WindowId(11),
+        });
+        w.apply(Event::Server {
+            notice: ServerNotice::Destroyed,
+            id: WindowId(12),
+        });
+        assert_eq!(known(&w), [13, 14, 15, 21]);
+        // Shown again, it is read again: a child again, gone, no longer a window,
+        // or a top-level window, which is tracked instead.
+        for id in [11, 13, 14, 15] {
+            w.apply(Event::Server {
+                notice: ServerNotice::AddedToSpace,
+                id: WindowId(id),
+            });
+        }
+        let reads = w.take_reads();
+        assert_eq!(reads.ids.len(), 4);
+        let c = w.apply(Event::ServerWindows {
+            windows: vec![
+                child(11, 1),
+                ServerWindow {
+                    tags: WindowTags(0),
+                    ..server(14, 1)
+                },
+                server(15, 1),
+            ],
+            titles: true,
+        });
+        assert!(c.contains(&Change::WindowAdded(WindowId(15))));
+        w.apply(Event::ServerWindowsMissing(vec![WindowId(13)]));
+        assert_eq!(known(&w), [11, 21]);
+        // With its app, or with its parent.
+        w.apply(Event::AppTerminated(Pid(2)));
+        assert_eq!(known(&w), [11]);
+        w.apply(Event::Server {
+            notice: ServerNotice::Destroyed,
+            id: WindowId(10),
+        });
+        assert!(known(&w).is_empty());
     }
 
     #[test]

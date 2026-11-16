@@ -239,12 +239,23 @@ impl Printer {
                 ),
                 None => write!(out, "win+ {id} (gone)"),
             },
-            Change::WindowSkipped { id, pid, reason } => write!(
-                out,
-                "skip {id} ({}) {}",
-                self.app_label(world, *pid),
-                ignore_label(reason)
-            ),
+            Change::WindowSkipped { id, pid, reason } => {
+                let _ = write!(
+                    out,
+                    "skip {id} ({}) {}",
+                    self.app_label(world, *pid),
+                    ignore_label(reason)
+                );
+                // What a popup is told apart by from a child window that stays.
+                match world.child(*id) {
+                    Some(c) => write!(
+                        out,
+                        " parent={} level={} tags={:#x}",
+                        c.parent, c.level, c.tags.0
+                    ),
+                    None => Ok(()),
+                }
+            }
             Change::WindowRemoved { id, pid } => {
                 write!(out, "win- {id} {}", self.app_label(world, *pid))
             }

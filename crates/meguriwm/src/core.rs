@@ -555,9 +555,25 @@ impl Tiler {
             });
             hovered(in_front_at(at, stacked(u.id)?, shown.filter_map(stacked))?)
         });
-        let pick = self.hover.decide(at, under, world.focused_window(), |id| {
-            hovered(id).map(|h| h.floating)
-        });
+        // A popup key (a Chromium bubble, which closes as its window gets the focus
+        // back) counts as the focus of the window it opened from, as Hyprland's do.
+        // Until the key window is read, what it belongs to is not known: deciding
+        // then would take a popup's window for another one.
+        if world.focus_unread() {
+            return;
+        }
+        let focused = world.focused_toplevel();
+        // Without `follow_mouse = 1`, only going between a tile and a floating
+        // window focuses; with a popup key, nothing does, as Hyprland changes no
+        // focus while a popup holds the pointer.
+        if self.hover.settings().mode != meguri_core::FollowMouse::Follow
+            && focused != world.focused_window()
+        {
+            return;
+        }
+        let pick = self
+            .hover
+            .decide(at, under, focused, |id| hovered(id).map(|h| h.floating));
         if let Some(id) = pick {
             actions.push(Action::FollowedMouse(id));
             self.focus(world, id, actions);
@@ -651,16 +667,19 @@ impl Tiler {
         };
         // Within the app in front (or the app of the window key now, as far as it is
         // known: a focus asked for may not have come yet), WindowServer's focus
-        // leaves its key window as it is; the app's own thread raises it (AX).
+        // leaves its key window as it is; the app's own thread raises it (AX). The
+        // focus is the one the pointer decides from (a popup's is its window's), so
+        // that what was asked for is told apart from it the same way.
+        let focused = world.focused_toplevel();
         let key_app = self
             .hover
-            .focused(world.focused_window())
+            .focused(focused)
             .and_then(|f| world.window(f))
             .map(|k| k.pid);
         if world.frontmost() == Some(w.pid) || key_app == Some(w.pid) {
             self.raise_in_app.push((w.pid, id));
         }
-        self.hover.focusing(id, world.focused_window());
+        self.hover.focusing(id, focused);
         self.tiling.focus_asked(id);
         if self
             .focuser
@@ -2268,6 +2287,210 @@ mod tests {
             ..FollowSettings::default()
         });
         assert!(!tiler.follows.load(Ordering::Relaxed));
+    }
+
+    /// A popup key (a child window, not tracked) counts as the focus of the window it
+    /// opened from: the pointer moving over that window does not focus it, which
+    /// would close the popup (a Chromium bubble does). Over another window it does,
+    /// once until that focus comes, as without a popup.
+    #[test]
+    fn a_popup_keeps_the_pointer_from_focusing_the_window_it_opened_from() {
+        use meguri_core::{Event, ServerNotice, ServerWindow};
+        let Rig {
+            mut tiler,
+            mut world,
+            focuses,
+            ..
+        } = carrying_tiler();
+        let (tile, other, popup) = (WindowId(1), WindowId(2), WindowId(50));
+        let window = |id: WindowId, parent, bounds| ServerWindow {
+            id,
+            pid: Pid(10),
+            bounds,
+            level: 0,
+            alpha: 1.0,
+            parent,
+            tags: WindowTags(STANDARD),
+            on_screen: true,
+            title: None,
+        };
+        world.apply(Event::ServerWindows {
+            windows: vec![
+                window(other, None, Rect::new(500.0, 30.0, 500.0, 600.0)),
+                window(popup, Some(tile), Rect::new(100.0, 60.0, 300.0, 200.0)),
+            ],
+            titles: true,
+        });
+        tiler.tiling.update(&world);
+        let focus = |world: &mut World, id| {
+            world.apply(Event::FocusedWindowChanged {
+                pid: Pid(10),
+                id: Some(id),
+            });
+        };
+        world.apply(Event::AppActivated(Pid(10)));
+        focus(&mut world, tile);
+        focus(&mut world, popup);
+        assert_eq!(world.focused_window(), None);
+        tiler.set_follow(FollowSettings::default());
+        let t = Instant::now();
+        let to = |x: f64, under| (t, Point { x, y: 300.0 }, under);
+        let mut actions = Vec::new();
+        tiler.follow_mouse(
+            &world,
+            &[to(100.0, Some(tile)), to(101.0, Some(tile))],
+            &mut actions,
+        );
+        tiler.follow_mouse(&world, &[to(102.0, Some(popup))], &mut actions);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(focuses.try_recv().is_err());
+        tiler.follow_mouse(&world, &[to(600.0, Some(other))], &mut actions);
+        assert_eq!(focuses.try_recv(), Ok((Pid(10), other, false)));
+        // Asked for, it counts as focused until its focus comes.
+        tiler.follow_mouse(&world, &[to(601.0, Some(other))], &mut actions);
+        assert!(focuses.try_recv().is_err());
+        // It came. The popup is key again, and closes while the app still reports
+        // it: then it belongs to no window, and the pointer focuses its window.
+        focus(&mut world, other);
+        tiler.follow_mouse(&world, &[to(602.0, Some(other))], &mut actions);
+        focus(&mut world, popup);
+        tiler.follow_mouse(&world, &[to(103.0, Some(tile))], &mut actions);
+        assert!(focuses.try_recv().is_err());
+        world.apply(Event::Server {
+            notice: ServerNotice::RemovedFromSpace,
+            id: popup,
+        });
+        tiler.follow_mouse(&world, &[to(104.0, Some(tile))], &mut actions);
+        assert_eq!(focuses.try_recv(), Ok((Pid(10), tile, false)));
+        assert_eq!(
+            actions,
+            [Action::FollowedMouse(other), Action::FollowedMouse(tile)]
+        );
+    }
+
+    /// A popup's focus comes before WindowServer's notice of it. The key window is
+    /// read then, and until it is, the pointer decides nothing: the window under it
+    /// may be the one the popup opened from.
+    #[test]
+    fn the_pointer_waits_for_a_key_window_not_read_yet() {
+        use meguri_core::{Event, ServerWindow};
+        let Rig {
+            mut tiler,
+            mut world,
+            focuses,
+            ..
+        } = carrying_tiler();
+        let (tile, popup) = (WindowId(1), WindowId(50));
+        let focus = |world: &mut World, id| {
+            world.apply(Event::FocusedWindowChanged {
+                pid: Pid(10),
+                id: Some(id),
+            });
+        };
+        world.apply(Event::AppActivated(Pid(10)));
+        focus(&mut world, tile);
+        focus(&mut world, popup);
+        assert!(world.focus_unread());
+        tiler.set_follow(FollowSettings::default());
+        let t = Instant::now();
+        let to = |x: f64| (t, Point { x, y: 300.0 }, Some(tile));
+        let mut actions = Vec::new();
+        tiler.follow_mouse(&world, &[to(100.0), to(101.0)], &mut actions);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(world.take_reads().ids, [popup]);
+        world.apply(Event::ServerWindows {
+            windows: vec![ServerWindow {
+                id: popup,
+                pid: Pid(10),
+                bounds: Rect::new(100.0, 60.0, 300.0, 200.0),
+                level: 0,
+                alpha: 1.0,
+                parent: Some(tile),
+                tags: WindowTags(STANDARD),
+                on_screen: true,
+                title: None,
+            }],
+            titles: true,
+        });
+        assert!(!world.focus_unread());
+        tiler.follow_mouse(&world, &[to(102.0)], &mut actions);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(focuses.try_recv().is_err());
+        // Read once: focused again, it is not read again.
+        focus(&mut world, tile);
+        focus(&mut world, popup);
+        assert!(!world.focus_unread());
+        assert!(world.take_reads().ids.is_empty());
+    }
+
+    /// Without `follow_mouse = 1`, going from a tile to a floating window focuses it,
+    /// but not with a popup key: that would close the popup, and Hyprland changes no
+    /// focus while a popup is open.
+    #[test]
+    fn with_a_popup_key_going_to_a_floating_window_does_not_focus_it() {
+        use meguri_core::{Event, ServerNotice, ServerWindow};
+        let Rig {
+            mut tiler,
+            mut world,
+            focuses,
+            ..
+        } = carrying_tiler();
+        let (tile, float, popup) = (WindowId(1), WindowId(3), WindowId(50));
+        let window = |id: WindowId, level, parent, bounds| ServerWindow {
+            id,
+            pid: Pid(10),
+            bounds,
+            level,
+            alpha: 1.0,
+            parent,
+            tags: WindowTags(STANDARD),
+            on_screen: true,
+            title: None,
+        };
+        world.apply(Event::ServerWindows {
+            windows: vec![
+                window(float, 3, None, Rect::new(600.0, 100.0, 200.0, 200.0)),
+                window(popup, 0, Some(tile), Rect::new(100.0, 60.0, 300.0, 200.0)),
+            ],
+            titles: true,
+        });
+        tiler.tiling.update(&world);
+        assert!(!tiler.tiling.is_tiled(float));
+        let focus = |world: &mut World, id| {
+            world.apply(Event::FocusedWindowChanged {
+                pid: Pid(10),
+                id: Some(id),
+            });
+        };
+        world.apply(Event::AppActivated(Pid(10)));
+        focus(&mut world, tile);
+        focus(&mut world, popup);
+        tiler.set_follow(FollowSettings {
+            mode: meguri_core::FollowMouse::Disabled,
+            ..FollowSettings::default()
+        });
+        let t = Instant::now();
+        let to = |x: f64, under| (t, Point { x, y: 150.0 }, under);
+        let mut actions = Vec::new();
+        tiler.follow_mouse(
+            &world,
+            &[to(100.0, Some(tile)), to(650.0, Some(float))],
+            &mut actions,
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+        // Closed, the focus back on the tile: going to the floating window focuses it.
+        focus(&mut world, tile);
+        world.apply(Event::Server {
+            notice: ServerNotice::RemovedFromSpace,
+            id: popup,
+        });
+        tiler.follow_mouse(
+            &world,
+            &[to(101.0, Some(tile)), to(651.0, Some(float))],
+            &mut actions,
+        );
+        assert_eq!(focuses.try_recv(), Ok((Pid(10), float, false)));
+        assert_eq!(actions, [Action::FollowedMouse(float)]);
     }
 
     /// Over a floating window, a tile raised in front of it is not focused: the

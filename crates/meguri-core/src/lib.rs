@@ -38,5 +38,5 @@ pub use tiling::{
 pub use window_rule::WindowRule;
 pub use workspace::Special;
 pub use world::{
-    App, Change, FloatReason, IgnoreReason, Manage, Observation, Reads, Window, World,
+    App, Change, Child, FloatReason, IgnoreReason, Manage, Observation, Reads, Window, World,
 };

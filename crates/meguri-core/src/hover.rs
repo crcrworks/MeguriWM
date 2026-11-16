@@ -166,8 +166,10 @@ impl Hover {
 
     /// The window to focus with the pointer at `at` (after [`Hover::moved`] said it
     /// moved): `under` is the window in scope under it, if that is what is under it.
-    /// `focused` is the focused window, and `floating` tells whether a window in
-    /// scope floats (`None` for one out of scope).
+    /// `focused` is the focused window, the one a popup key belongs to
+    /// ([`World::focused_toplevel`](crate::World::focused_toplevel)): focusing that
+    /// one under the pointer would close the popup. `floating` tells whether a window
+    /// in scope floats (`None` for one out of scope).
     pub fn decide(
         &mut self,
         at: Point,
