@@ -9,7 +9,7 @@
 | 注入ヘルパー | Objective-C + assembly / arm64e | `task_for_pid`、Mach スレッド生成、pthread 上の `dlopen` と起動関数呼び出し |
 | Dock ペイロード | Objective-C / arm64e dylib | SkyLight 接続 ID の取得、Unix socket サーバー、診断・停止、管理対象プロセスのウィンドウの移動（M2） |
 
-実装は `crates/meguri-dock`（Rust と `native/`）、CLI は `crates/meguriwm`。本体を root で起動する必要はない。`PreparedInjection::command()` が生成する sudo コマンドでヘルパーだけを昇格する。ScriptingAddition のインストール、yabai.osax のロード、launchd の設定、`defaults` / NVRAM の変更は行わない。
+実装は `crates/meguri-dock`（Rust と `native/`）、CLI は `crates/meguriwm`。本体を root で起動する必要はない。`PreparedInjection::command()` が生成する sudo コマンドでヘルパーだけを昇格する。ScriptingAddition のインストール、yabai.osax のロード、launchd の設定、`defaults` / NVRAM の変更は行わない（ログインユーザーの LaunchAgent を置くのは、明示的に `meguriwm service` を使ったときだけ。[service.md](service.md)）。
 
 ## 注入の流れ
 

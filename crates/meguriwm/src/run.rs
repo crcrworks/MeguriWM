@@ -94,12 +94,20 @@ pub fn run(options: Options) -> Result<()> {
         .ok_or_else(|| Error::Precondition("run must start on the main thread".into()))?;
     Preflight::inspect()?.validate()?;
     if !ax::is_trusted() {
-        return Err(Error::Precondition(
+        return Err(Error::Precondition(if terminal() {
             "Accessibility access is not granted. Allow the app that runs meguriwm \
              (for example the terminal) in System Settings > Privacy & Security > \
              Accessibility"
-                .into(),
-        ));
+                .into()
+        } else {
+            // Under launchd, meguriwm is its own responsible process: the grant is the
+            // binary's, and an ad-hoc signed one loses it when rebuilt.
+            format!(
+                "Accessibility access is not granted to {}. Add it with + in System \
+                 Settings > Privacy & Security > Accessibility (again after every rebuild)",
+                exe()
+            )
+        }));
     }
     let config = config::start(
         options.config.clone(),
@@ -110,7 +118,7 @@ pub fn run(options: Options) -> Result<()> {
     )
     .map_err(|e| Error::Precondition(format!("config: {e}")))?;
     let settings = config.settings.clone();
-    let dock = bridge::check(connect_dock()?)?;
+    let dock = bridge::check(connect_dock(sudo_mode())?)?;
     let mut screen = None;
     let animation = if settings.animation.is_none() {
         None
@@ -238,9 +246,19 @@ pub fn run(options: Options) -> Result<()> {
 
 /// Connects to the Dock bridge of this build, injecting it first if Dock has none,
 /// and replacing it if Dock has another build's (the `run` using that one loses it).
-fn connect_dock() -> Result<DockClient> {
+pub fn connect_dock(sudo: SudoMode) -> Result<DockClient> {
     match DockClient::connect() {
         Ok(client) if client.hello().build_id == BUILD_ID => return Ok(client),
+        // Without a terminal, sudo can inject only if it needs no password: do not
+        // stop a bridge that may then not be replaced.
+        Ok(client) if matches!(sudo, SudoMode::NonInteractive) => {
+            return Err(Error::Precondition(format!(
+                "Dock runs the bridge of build {}, not {BUILD_ID}, and with no terminal \
+                 sudo cannot ask for the password to replace it. {}",
+                client.hello().build_id,
+                inject_hint()
+            )));
+        }
         Ok(client) => {
             eprintln!(
                 "meguriwm: Dock runs the bridge of build {}; replacing it with {BUILD_ID}",
@@ -249,9 +267,48 @@ fn connect_dock() -> Result<DockClient> {
             drop(client);
             DockBridge::stop()?;
         }
-        Err(_) => eprintln!("meguriwm: injecting the Dock bridge (sudo asks for the password)"),
+        Err(_) if matches!(sudo, SudoMode::Interactive) => {
+            eprintln!("meguriwm: injecting the Dock bridge (sudo asks for the password)")
+        }
+        Err(_) => eprintln!("meguriwm: injecting the Dock bridge"),
     }
-    DockBridge::ensure_injected(SudoMode::Interactive)
+    DockBridge::ensure_injected(sudo).map_err(|e| match e {
+        Error::PasswordRequired => Error::Precondition(format!("{e}. {}", inject_hint())),
+        e => e,
+    })
+}
+
+/// How to inject the bridge of this very binary from a terminal. It names the binary
+/// by its path: a `meguriwm` found on PATH may be another build, whose bridge this one
+/// would not take.
+fn inject_hint() -> String {
+    format!(
+        "Run `{} dock inject --replace` in a terminal (for the launchd agent, `meguriwm \
+         service start` does it); a waiting agent starts again by itself once it is there",
+        exe()
+    )
+}
+
+fn exe() -> String {
+    std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "meguriwm".into())
+}
+
+/// Whether the process has a controlling terminal, which launchd never gives.
+fn terminal() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
+}
+
+/// How sudo asks for the password: on the terminal when there is one, else not at
+/// all.
+pub fn sudo_mode() -> SudoMode {
+    if terminal() {
+        SudoMode::Interactive
+    } else {
+        SudoMode::NonInteractive
+    }
 }
 
 /// Parses `x,y,w,h` (global top-left points).

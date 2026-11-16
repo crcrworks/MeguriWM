@@ -14,6 +14,9 @@ pub enum Error {
         expected: &'static str,
     },
     HelperFailed(std::process::ExitStatus),
+    /// sudo, asked not to prompt ([`crate::SudoMode::NonInteractive`]), needed a
+    /// password to run the helper.
+    PasswordRequired,
     Timeout(&'static str),
 }
 impl Error {
@@ -35,11 +38,14 @@ impl fmt::Display for Error {
             }
             Self::BuildMismatch { running, expected } => write!(
                 f,
-                "Dock payload build {running} differs from {expected}; run `meguriwm dock stop`, then inject again"
+                "Dock payload build {running} differs from {expected}; `meguriwm dock inject --replace` replaces it"
             ),
             Self::HelperFailed(status) => write!(
                 f,
                 "injector failed ({status}); check the helper's diagnostic and `meguriwm dock status` before retrying"
+            ),
+            Self::PasswordRequired => f.write_str(
+                "sudo needs a password to run the injector helper, and there is no terminal to ask for it on",
             ),
             Self::Timeout(s) => write!(f, "timed out waiting for {s}"),
         }

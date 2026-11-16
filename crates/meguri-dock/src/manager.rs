@@ -6,7 +6,7 @@ use crate::{
 use std::{
     os::fd::OwnedFd,
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -93,9 +93,14 @@ impl Preflight {
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub enum SudoMode {
+    /// sudo asks for the password on the terminal.
     #[default]
     Interactive,
+    /// sudo reads the password from standard input.
     Stdin,
+    /// sudo never asks (`-n`): it runs the helper only when no password is needed,
+    /// as under launchd, which gives no terminal to ask on.
+    NonInteractive,
 }
 /// A concrete, reviewable helper invocation. Preparation does not inject.
 #[derive(Debug)]
@@ -107,8 +112,14 @@ pub struct PreparedInjection {
 impl PreparedInjection {
     pub fn command(&self, sudo: SudoMode) -> Command {
         let mut command = Command::new("/usr/bin/sudo");
-        if matches!(sudo, SudoMode::Stdin) {
-            command.args(["-S", "-p", ""]);
+        match sudo {
+            SudoMode::Interactive => (),
+            SudoMode::Stdin => {
+                command.args(["-S", "-p", ""]);
+            }
+            SudoMode::NonInteractive => {
+                command.arg("-n");
+            }
         }
         command
             .arg("--")
@@ -161,12 +172,30 @@ impl DockBridge {
             Err(e) if e.absent_socket() => artifacts::remove_stale_socket(&path)?,
             Err(e) => return Err(e),
         }
-        let status = prepared
-            .command(sudo)
-            .status()
-            .map_err(|e| Error::io("run privileged injector helper", e))?;
-        if !status.success() {
-            return Err(Error::HelperFailed(status));
+        let mut command = prepared.command(sudo);
+        if matches!(sudo, SudoMode::NonInteractive) {
+            // Tell a password sudo wanted from a failure of the helper, which also
+            // exits with 1: only sudo says this.
+            let out = command
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| Error::io("run privileged injector helper", e))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if stderr.contains("a password is required") {
+                    return Err(Error::PasswordRequired);
+                }
+                eprint!("{stderr}");
+                return Err(Error::HelperFailed(out.status));
+            }
+        } else {
+            let status = command
+                .status()
+                .map_err(|e| Error::io("run privileged injector helper", e))?;
+            if !status.success() {
+                return Err(Error::HelperFailed(status));
+            }
         }
         let until = Instant::now() + Duration::from_secs(3);
         loop {

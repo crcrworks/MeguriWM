@@ -29,7 +29,9 @@ cargo run -- dock stop
 
 注入には SIP 完全無効と、再起動後のカーネルに `-arm64e_preview_abi` が必要。`doctor` は前提を確認する。MeguriWM はシステム設定を書き換えない。yabai / skhd など他の WM が稼働している場合は注入を拒否する。
 
-`dock stop` は IPC とワーカースレッドを停止する。dylib 自体は Dock が終了するまで残る。Dock の再起動後は、`dock inject` を再実行すると新しい PID を取得して注入する。常駐サービスによる自動再注入は未実装。
+`dock stop` は IPC とワーカースレッドを停止する。dylib 自体は Dock が終了するまで残る。Dock の再起動後は、`dock inject` を再実行すると新しい PID を取得して注入する。
+
+`service install` / `start` / `stop` / `restart` / `uninstall` / `status` は、`run` をログインユーザーの launchd エージェントとして動かす。ログは `~/Library/Logs/meguriwm/meguriwm.log` に書く。launchd 下では sudo がパスワードを聞けないので、ログイン後と Dock の再起動後は、端末で `service start` を実行してブリッジを注入する（[サービス](docs/development/service.md)）。
 
 `debug windows` / `debug watch` はアプリ・ウィンドウ・ディスプレイを観測して表示するだけで、ウィンドウを操作しない。実行するターミナルにアクセシビリティの許可が必要。タイトルの取得には画面収録の許可も要る（ない場合はタイトルなしで動く）。`--redact` はタイトルを文字数に置き換える。詳細は [観測パイプライン](docs/development/observation.md) を参照。
 
@@ -56,6 +58,7 @@ cargo fmt --check
 - [ボーダーの構成・使い方・検証結果](docs/development/border.md)
 - [仮想ワークスペースの構成・使い方・検証結果](docs/development/workspace.md)
 - [注入の構成・API・復旧手順](docs/development/dock-injection.md)
+- [サービス（launchd エージェント）](docs/development/service.md)
 - [SkyLight による観測の検証（M1.5）](docs/research/skylight-observation.md)
 - [PoC 検証結果](docs/research/poc-results.md)
 - [実現可能性調査](docs/research/hyprland-feasibility.md)
