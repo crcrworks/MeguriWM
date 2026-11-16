@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn SLSTransactionCreate(cid: ConnectionId) -> Option<NonNull<CFType>>;
     fn SLSTransactionOrderWindow(tx: &CFType, wid: u32, order: i32, relative: u32) -> i32;
     fn SLSTransactionSetWindowLevel(tx: &CFType, wid: u32, level: i32) -> i32;
+    fn SLSTransactionSetWindowSubLevel(tx: &CFType, wid: u32, sublevel: i32);
     fn SLSTransactionMoveWindowWithGroup(tx: &CFType, wid: u32, point: CGPoint) -> i32;
     fn SLSTransactionSetWindowTransform(
         tx: &CFType,
@@ -414,6 +415,14 @@ impl Transaction {
     pub fn set_level(&self, wid: u32, level: i32) {
         // SAFETY: a live transaction.
         unsafe { SLSTransactionSetWindowLevel(&self.0, wid, level) };
+    }
+
+    /// Orders `wid` among the windows of its level by `sublevel`: above those of a
+    /// lower one and below those of a higher one, whatever raises them. It goes to
+    /// the front of its new sublevel.
+    pub fn set_sublevel(&self, wid: u32, sublevel: i32) {
+        // SAFETY: a live transaction.
+        unsafe { SLSTransactionSetWindowSubLevel(&self.0, wid, sublevel) };
     }
 
     pub fn move_to(&self, wid: u32, origin: CGPoint) {

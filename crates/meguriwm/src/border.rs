@@ -1,7 +1,8 @@
 //! Borders around the windows of the apps in scope, as Hyprland draws them
 //! ([`meguri_core::border`]). Each window gets an overlay of this process
 //! ([`meguri_sys::overlay`]): a transparent window its frame grown by the width,
-//! holding the ring, on the window's Space, ordered right above it at its level.
+//! holding the ring, on the window's Space, ordered right above it at its level and
+//! sublevel.
 //! Clicks pass through it. Tiled and floating windows have one; windows that are
 //! minimized, hidden, in native fullscreen, off screen or parked by a workspace
 //! switch ([`meguri_core::workspace`]) have theirs ordered out.
@@ -84,11 +85,12 @@ enum Op {
         scale: f64,
         color: Color,
     },
-    /// Orders it right above the window at `level`, first moving it to the window's
-    /// Space if `space`.
+    /// Orders it right above the window at `level` and `sublevel`, first moving it to
+    /// the window's Space if `space`.
     Raise {
         id: WindowId,
         level: i32,
+        sublevel: i32,
         space: bool,
     },
     Hide {
@@ -159,6 +161,7 @@ struct Border {
     curved: Size,
     scale: f64,
     level: i32,
+    sublevel: i32,
     shown: bool,
     fade: Fade,
     /// The colour last sent.
@@ -224,13 +227,16 @@ impl Borders {
     /// border must not follow their frame; `parked` the windows of hidden
     /// workspaces, whose border is ordered out; `restack` the windows that were
     /// reordered, shown again or moved to another Space, whose border is put back
-    /// above them.
+    /// above them; `sublevel` the sublevel each window was given, which its border
+    /// takes too.
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         world: &World,
         in_scope: impl Fn(Pid) -> bool,
         away: impl Fn(WindowId) -> bool,
         parked: impl Fn(WindowId) -> bool,
+        sublevel: impl Fn(WindowId) -> i32,
         restack: &[WindowId],
         now: Instant,
     ) {
@@ -292,6 +298,7 @@ impl Borders {
                         curved: w.frame.size,
                         scale,
                         level: 0,
+                        sublevel: 0,
                         shown: false,
                         fade,
                         sent: color.quantized(),
@@ -322,16 +329,19 @@ impl Borders {
                 });
             }
             let restacked = restack.contains(&id);
-            if !b.shown || b.level != w.level || restacked {
+            let sublevel = sublevel(id);
+            if !b.shown || b.level != w.level || b.sublevel != sublevel || restacked {
                 // A new overlay is on the current Space, which need not be the
                 // window's; a window can also change Spaces.
                 self.ops.push(Op::Raise {
                     id,
                     level: w.level,
+                    sublevel,
                     space: !b.shown || restacked,
                 });
                 b.shown = true;
                 b.level = w.level;
+                b.sublevel = sublevel;
             }
         }
         self.tick(now);
@@ -527,7 +537,12 @@ impl Painter {
                 };
                 self.inbox.border(reply);
             }
-            Op::Raise { id, level, space } => {
+            Op::Raise {
+                id,
+                level,
+                sublevel,
+                space,
+            } => {
                 let Some(p) = self.painted.get(&id) else {
                     return;
                 };
@@ -536,6 +551,7 @@ impl Painter {
                 }
                 if let Some(tx) = self.overlays.transaction() {
                     tx.set_level(p.overlay.id(), level);
+                    tx.set_sublevel(p.overlay.id(), sublevel);
                     tx.order(p.overlay.id(), Order::Above, id.0);
                     tx.commit();
                 }
@@ -727,7 +743,15 @@ mod tests {
 
     /// What one pass sends, with the window shown elsewhere or not.
     fn pass(b: &mut Borders, rx: &mpsc::Receiver<Vec<Op>>, world: &World, away: bool) -> Vec<Op> {
-        b.update(world, |_| true, |_| away, |_| false, &[], Instant::now());
+        b.update(
+            world,
+            |_| true,
+            |_| away,
+            |_| false,
+            |_| 0,
+            &[],
+            Instant::now(),
+        );
         rx.try_iter().flatten().collect()
     }
 
@@ -761,7 +785,15 @@ mod tests {
         });
         assert!(b.companion(ID).is_some());
         let parked = |b: &mut Borders, world: &World, yes: bool| {
-            b.update(world, |_| true, |_| false, |_| yes, &[], Instant::now());
+            b.update(
+                world,
+                |_| true,
+                |_| false,
+                |_| yes,
+                |_| 0,
+                &[],
+                Instant::now(),
+            );
             rx.try_iter().flatten().collect::<Vec<_>>()
         };
         assert_eq!(parked(&mut b, &world, true), [Op::Hide { id: ID }]);
@@ -786,6 +818,35 @@ mod tests {
             ),
             "{back:?}"
         );
+    }
+
+    /// A border takes the sublevel its window was given, and is ordered above it again
+    /// when that changes.
+    #[test]
+    fn a_border_goes_to_the_sublevel_of_its_window() {
+        let (mut b, rx) = borders();
+        let world = world();
+        let layered = |b: &mut Borders, sublevel: i32| {
+            b.update(
+                &world,
+                |_| true,
+                |_| false,
+                |_| false,
+                |_| sublevel,
+                &[],
+                Instant::now(),
+            );
+            rx.try_iter()
+                .flatten()
+                .filter_map(|op| match op {
+                    Op::Raise { sublevel, .. } => Some(sublevel),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(layered(&mut b, -20), [-20]);
+        assert_eq!(layered(&mut b, -20), []);
+        assert_eq!(layered(&mut b, 0), [0]);
     }
 
     #[test]

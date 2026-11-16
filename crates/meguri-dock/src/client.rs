@@ -30,6 +30,11 @@ impl DockInfo {
     pub fn can_fade(&self) -> bool {
         self.can_update() && self.capabilities & protocol::CAPABILITY_ALPHA != 0
     }
+
+    /// Whether an update can also set sublevels ([`WindowUpdate::sublevel`]).
+    pub fn can_layer(&self) -> bool {
+        self.can_update() && self.capabilities & protocol::CAPABILITY_SUBLEVEL != 0
+    }
 }
 
 /// What a window should look like after an [`DockClient::update`].
@@ -91,6 +96,13 @@ pub struct WindowUpdate {
     /// The new top-left of its bounds, if it moves.
     pub move_to: Option<(f64, f64)>,
     pub show: Show,
+    /// The sublevel to give it, before it is ordered: it then stays above every
+    /// window of its level with a lower sublevel and below every one with a higher,
+    /// whatever raises it. One taken to another sublevel goes to the front of it.
+    /// Needs [`DockInfo::can_layer`]. The bridge gives the windows it gave one other
+    /// than 0 back 0 when the connection closes; a connection may give a window 0
+    /// also after its owner left the managed set.
+    pub sublevel: Option<i32>,
 }
 
 /// A window to place at `x, y` (top-left of its frame, in global top-left-origin
@@ -274,8 +286,9 @@ impl DockClient {
         self.request(protocol::MOVE, 4 + moves.len() * 4)?;
         self.read_statuses(moves.len(), statuses)
     }
-    /// Moves windows, sets their transforms and orders them in one transaction: every
-    /// move first, then every transform, then every order, so they appear together. The payload reads the windows'
+    /// Moves windows, sets their transforms and sublevels and orders them in one
+    /// transaction: every move first, then every transform, every sublevel, and every
+    /// order, so they appear together. The payload reads the windows'
     /// sizes itself, right before. `verify` reads the moved windows back as for
     /// [`MoveOptions::verify`]. A window to show or reset that is gone reports
     /// [`MoveStatus::NotApplied`].
@@ -308,6 +321,11 @@ impl DockClient {
             )
         }) {
             return Err(Error::Protocol("a window is ordered above window 0".into()));
+        }
+        if !self.hello.can_layer() && updates.iter().any(|u| u.sublevel.is_some()) {
+            return Err(Error::Protocol(
+                "the bridge cannot set sublevels (capability bit 4)".into(),
+            ));
         }
         let flags = if verify { protocol::MOVE_VERIFY } else { 0 };
         self.body.clear();
@@ -355,15 +373,19 @@ impl DockClient {
                 Show::Raise => (protocol::UPDATE_RAISE, 0, [0.0; 4]),
                 Show::Over { window } => (protocol::UPDATE_ABOVE, window, [0.0; 4]),
             };
-            let ops = show
-                | if u.move_to.is_some() {
+            let ops =
+                show | if u.move_to.is_some() {
                     protocol::UPDATE_MOVE
+                } else {
+                    0
+                } | if u.sublevel.is_some() {
+                    protocol::UPDATE_SUBLEVEL
                 } else {
                     0
                 };
             if ops == 0 {
                 return Err(Error::Protocol(
-                    "an update must move, show, reset or order the window".into(),
+                    "an update must move, show, reset, order or layer the window".into(),
                 ));
             }
             self.body.extend_from_slice(&u.window.to_be_bytes());
@@ -373,6 +395,8 @@ impl DockClient {
                 self.body.extend_from_slice(&v.to_bits().to_be_bytes());
             }
             self.body.extend_from_slice(&alpha.to_bits().to_be_bytes());
+            self.body
+                .extend_from_slice(&u.sublevel.unwrap_or(0).to_be_bytes());
         }
         self.request(protocol::UPDATE, 4 + updates.len() * 4)?;
         self.read_statuses(updates.len(), statuses)

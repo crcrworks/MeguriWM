@@ -435,11 +435,13 @@ fn main() {
             window: wid,
             move_to: Some((to.x, to.y)),
             show: Show::Keep,
+            sublevel: None,
         },
         WindowUpdate {
             window: ov.id(),
             move_to: Some((to.x - BORDER, to.y - BORDER)),
             show: Show::Keep,
+            sublevel: None,
         },
     ];
     dock.update(&updates, true, &mut statuses).expect("UPDATE");
@@ -469,11 +471,13 @@ fn main() {
             window: wid,
             move_to: None,
             show: show(visual),
+            sublevel: None,
         },
         WindowUpdate {
             window: ov.id(),
             move_to: None,
             show: show(ov_visual),
+            sublevel: None,
         },
     ];
     dock.update(&updates, false, &mut statuses).expect("UPDATE");
@@ -511,11 +515,13 @@ fn main() {
             window: wid,
             move_to: None,
             show: Show::Reset,
+            sublevel: None,
         },
         WindowUpdate {
             window: ov.id(),
             move_to: None,
             show: Show::Reset,
+            sublevel: None,
         },
     ];
     dock.update(&resets, false, &mut statuses).expect("UPDATE");
@@ -539,11 +545,13 @@ fn main() {
             window: wid,
             move_to: Some((b0.origin.x, b0.origin.y)),
             show: Show::Keep,
+            sublevel: None,
         },
         WindowUpdate {
             window: ov.id(),
             move_to: Some((b0.origin.x - BORDER, b0.origin.y - BORDER)),
             show: Show::Keep,
+            sublevel: None,
         },
     ];
     dock.update(&back_home, true, &mut statuses)
@@ -692,6 +700,7 @@ fn main() {
             window: wid,
             move_to: Some((b0.origin.x - 30.0, b0.origin.y)),
             show: Show::Keep,
+            sublevel: None,
         }],
         true,
         &mut statuses,

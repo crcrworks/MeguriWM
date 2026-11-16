@@ -16,13 +16,13 @@ use crate::{
         app::AppHandle,
         runloop::{Mailbox, Timer, Waker},
     },
-    place::{Companions, Follow, Placed, Placer},
+    place::{Companions, Follow, Placed, Placer, Want},
     session::Saver,
 };
 use meguri_core::{
     Change, Command, Effect, Event, FollowSettings, Grab, Hover, Hovered, Layer, Manage,
     Observation, Pid, Point, Reads, Rect, ServerNotice, ServerWindow, Stacked, Style, Switch,
-    Tiling, WindowId, WindowTags, World, floats_to_raise, workspace::hidden,
+    Tiling, WindowId, WindowTags, World, floats_to_raise, in_front_at, workspace::hidden,
 };
 use meguri_sys::{
     display, input, overlay, process,
@@ -479,7 +479,8 @@ impl Tiler {
     /// one focuses the window in scope under it, if the config says so. Not while a
     /// drag goes on (Hyprland keeps the focus while a button is held), not while an
     /// app that is not a regular one is in front, and not a window of a hidden
-    /// workspace (in its corner, or on its way there).
+    /// workspace (in its corner, or on its way there). The window under the pointer
+    /// is the one in front as Hyprland has them ([`in_front_at`]).
     fn follow_mouse(
         &mut self,
         world: &World,
@@ -521,11 +522,42 @@ impl Tiler {
                 frame: w.frame,
             })
         };
-        let pick = self
-            .hover
-            .decide(at, under.and_then(hovered), world.focused_window(), |id| {
-                hovered(id).map(|h| h.floating)
+        // Without sublevels, a tile raised in front of a floating window (clicked,
+        // or focused within the app in front, which raises it) stays there until the
+        // floating window is raised again (`Core::keep_floats_in_front`); meanwhile
+        // WindowServer finds the tile under the pointer over the floating window.
+        // Focusing it there would bring it in front again once the floating window
+        // was raised, and the focus would go back and forth between them while the
+        // pointer moves. So it is with a floating window in front of a pinned one.
+        // With sublevels, no tile comes in front, and WindowServer's window is the
+        // one shown there (frames hold points a window does not show: its rounded
+        // corners, its part on a display whose Space it is not on).
+        let raises = self.placer.raises() && !self.placer.layers();
+        let stacked = |id: WindowId| {
+            let w = world.window(id)?;
+            Some(Stacked {
+                id,
+                frame: w.frame,
+                layer: layer(tiling, id),
+                level: w.level,
+            })
+        };
+        let under = under.and_then(hovered).and_then(|u| {
+            if !raises {
+                return Some(u);
+            }
+            let shown = tiling.floating().filter(|&id| {
+                id != u.id
+                    && hovered(id).is_some()
+                    && world
+                        .window(id)
+                        .is_some_and(|w| w.on_screen && !w.minimized())
             });
+            hovered(in_front_at(at, stacked(u.id)?, shown.filter_map(stacked))?)
+        });
+        let pick = self.hover.decide(at, under, world.focused_window(), |id| {
+            hovered(id).map(|h| h.floating)
+        });
         if let Some(id) = pick {
             actions.push(Action::FollowedMouse(id));
             self.focus(world, id, actions);
@@ -645,6 +677,47 @@ impl Tiler {
         false
     }
 
+    /// Gives every window in scope the sublevel of its layer ([`Layer::sublevel`]),
+    /// as the bridge can: tiles go below the floating windows, which so stay in front
+    /// of them whatever raises them, and pinned windows above. A tile a move drag
+    /// carries goes with the floating windows, as Hyprland floats the tile it drags.
+    /// Only the windows whose sublevel changes are sent, each with its companion. A
+    /// window away from its workspace (minimized, its app hidden, on another Space)
+    /// keeps its sublevel, so that it comes back behind the floating windows; one
+    /// gone or out of scope is given 0 back. Not when stopping: closing the bridge's
+    /// connection gives every window 0 back.
+    fn layer_windows(&mut self, world: &World, companions: &impl Companions) {
+        if self.stopping.is_some() || !self.placer.layers() {
+            return;
+        }
+        let Tiler { tiling, placer, .. } = self;
+        let carried = tiling.carrying();
+        let want = |id: WindowId| {
+            let Some(w) = world.window(id) else {
+                return Want::Release;
+            };
+            if tiling.workspace_of(id).is_none() {
+                return if tiling.is_away(id) && tiling.in_scope(world, w.pid) {
+                    Want::Keep
+                } else {
+                    Want::Release
+                };
+            }
+            let layer = layer(tiling, id);
+            let layer = if carried == Some(id) {
+                layer.max(Layer::Floating)
+            } else {
+                layer
+            };
+            Want::Layer(layer.sublevel())
+        };
+        let ids = world
+            .windows()
+            .map(|w| w.id)
+            .filter(|&id| tiling.workspace_of(id).is_some());
+        placer.layer(ids, want, companions);
+    }
+
     /// Ends the drag in progress, if any.
     fn end_drag(&mut self, world: &World, actions: &mut Vec<Action>) -> Option<(WindowId, Grab)> {
         self.drag_to = None;
@@ -701,6 +774,17 @@ fn follow(
     };
     let dropped = released.and_then(|(id, grab)| (grab == Grab::Move).then_some(id));
     (follow, dropped)
+}
+
+/// Where `id`, a window in scope, belongs in front to back order.
+fn layer(tiling: &Tiling, id: WindowId) -> Layer {
+    match (tiling.is_tiled(id), tiling.in_special(id)) {
+        (true, false) => Layer::Tile,
+        (true, true) => Layer::SpecialTile,
+        _ if tiling.is_pinned(id) => Layer::Pinned,
+        (false, false) => Layer::Floating,
+        (false, true) => Layer::SpecialFloating,
+    }
 }
 
 /// Focuses windows off the core thread: activating an app that is not frontmost
@@ -1136,6 +1220,7 @@ impl Core {
             self.show_frame(now);
         }
         self.flush_covers(now);
+        self.layer_windows();
         self.update_borders(&restack, now);
         self.keep_floats_in_front(&restack, &changes, &actions);
         self.sync_clock();
@@ -1500,9 +1585,20 @@ impl Core {
                         .is_some_and(|w| hidden(w.frame, world.displays()));
                 tiler.placer.keeps_border_out(id, parked)
             },
+            |id| tiler.placer.sublevel(id),
             restack,
             now,
         );
+    }
+
+    /// Gives the windows in scope the sublevels of their layers, once the world is
+    /// synced ([`Tiler::layer_windows`]).
+    fn layer_windows(&mut self) {
+        if let Some(tiler) = self.tiler.as_mut()
+            && self.world.is_synced()
+        {
+            tiler.layer_windows(&self.world, &self.borders);
+        }
     }
 
     /// Brings the floating windows a tile came in front of to the front again, the
@@ -1515,7 +1611,8 @@ impl Core {
     /// workspace is open, also when a floating window was raised or its frame changed
     /// (one coming back with its workspace may be in front of it). That reads the
     /// windows' order from WindowServer once. Not while a drag goes on, or when
-    /// stopping.
+    /// stopping, and not while the windows have the sublevels of their layers
+    /// (`Core::layer_windows`), which keep them in that order.
     fn keep_floats_in_front(
         &mut self,
         restack: &[WindowId],
@@ -1525,6 +1622,9 @@ impl Core {
         let Some(tiler) = &self.tiler else {
             return;
         };
+        if tiler.placer.layers() {
+            return;
+        }
         let tiling = &tiler.tiling;
         let world = &self.world;
         // A tile that moved or grew (a swap, a close, a drop, a resize) may now
@@ -1598,17 +1698,10 @@ impl Core {
             {
                 return None;
             }
-            let layer = match (tiling.is_tiled(id), tiling.in_special(id)) {
-                (true, false) => Layer::Tile,
-                (true, true) => Layer::SpecialTile,
-                _ if tiling.is_pinned(id) => Layer::Pinned,
-                (false, false) => Layer::Floating,
-                (false, true) => Layer::SpecialFloating,
-            };
             Some(Stacked {
                 id,
                 frame: w.frame,
-                layer,
+                layer: layer(tiling, id),
                 level: w.level,
             })
         };
@@ -2171,6 +2264,189 @@ mod tests {
             ..FollowSettings::default()
         });
         assert!(!tiler.follows.load(Ordering::Relaxed));
+    }
+
+    /// Over a floating window, a tile raised in front of it is not focused: the
+    /// floating window is, being in front once it is raised again. Elsewhere over the
+    /// tile, the tile is.
+    #[test]
+    fn a_tile_in_front_of_a_floating_window_is_not_focused_over_it() {
+        use meguri_core::{Event, ServerWindow, Toggle};
+        let Rig {
+            mut tiler,
+            mut world,
+            focuses,
+            requests,
+        } = carrying_tiler();
+        world.apply(Event::ServerWindows {
+            windows: vec![ServerWindow {
+                id: WindowId(2),
+                pid: Pid(10),
+                bounds: Rect::new(200.0, 100.0, 300.0, 300.0),
+                level: 0,
+                alpha: 1.0,
+                parent: None,
+                tags: WindowTags(STANDARD),
+                on_screen: true,
+                title: None,
+            }],
+            titles: true,
+        });
+        tiler.tiling.update(&world);
+        let (tile, float) = (WindowId(1), WindowId(2));
+        assert!(tiler.tiling.is_tiled(float));
+        assert_eq!(
+            tiler
+                .tiling
+                .command(&world, Command::Float(Toggle::On), Some(float)),
+            Effect::Relayout
+        );
+        tiler.tiling.update(&world);
+        assert!(!tiler.tiling.is_tiled(float));
+        tiler.set_follow(FollowSettings::default());
+        let t = Instant::now();
+        let to = |x: f64, under| (t, Point { x, y: 300.0 }, under);
+        let mut actions = Vec::new();
+        tiler.follow_mouse(
+            &world,
+            &[to(100.0, Some(tile)), to(101.0, Some(tile))],
+            &mut actions,
+        );
+        assert_eq!(focuses.try_recv(), Ok((Pid(10), tile, false)));
+        // With sublevels, no tile comes in front of a floating window: where
+        // WindowServer finds the tile, the floating window does not show (a
+        // rounded corner, a display whose Space it is not on).
+        tiler.follow_mouse(&world, &[to(299.0, Some(tile))], &mut actions);
+        assert!(focuses.try_recv().is_err());
+        // Without them, the tile was focused and is in front of the floating window.
+        tiler.placer.set_layers(false);
+        tiler.follow_mouse(&world, &[to(300.0, Some(tile))], &mut actions);
+        assert_eq!(focuses.try_recv(), Ok((Pid(10), float, false)));
+        assert_eq!(
+            actions,
+            [Action::FollowedMouse(tile), Action::FollowedMouse(float)]
+        );
+        // Raised again: nothing more to do over it.
+        tiler.follow_mouse(&world, &[to(301.0, Some(float))], &mut actions);
+        assert!(focuses.try_recv().is_err());
+        // With the bridge gone nothing is raised, and WindowServer's order stands.
+        drop(requests);
+        tiler.placer.raise(float, None);
+        assert!(!tiler.placer.raises());
+        tiler.follow_mouse(&world, &[to(302.0, Some(tile))], &mut actions);
+        assert_eq!(focuses.try_recv(), Ok((Pid(10), tile, false)));
+    }
+
+    /// The sublevel each window gets, and its changes: tiles below, floating windows
+    /// at 0, pinned ones above, and a tile a move carries with the floating ones.
+    #[test]
+    fn windows_get_the_sublevels_of_their_layers() {
+        use meguri_core::{Event, ServerWindow, Toggle};
+        let Rig {
+            mut tiler,
+            mut world,
+            requests,
+            ..
+        } = carrying_tiler();
+        let sublevels = || -> Vec<(u32, i32)> {
+            requests
+                .try_iter()
+                .filter_map(|r| match r {
+                    bridge::Request::Update { updates, .. } => Some(updates),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|u| Some((u.window, u.sublevel?)))
+                .collect()
+        };
+        world.apply(Event::ServerWindows {
+            windows: vec![ServerWindow {
+                id: WindowId(2),
+                pid: Pid(10),
+                bounds: Rect::new(200.0, 100.0, 300.0, 300.0),
+                level: 0,
+                alpha: 1.0,
+                parent: None,
+                tags: WindowTags(STANDARD),
+                on_screen: true,
+                title: None,
+            }],
+            titles: true,
+        });
+        tiler.tiling.update(&world);
+        tiler.layer_windows(&world, &());
+        assert_eq!(sublevels(), [(1, -20), (2, -20)]);
+        tiler.layer_windows(&world, &());
+        assert_eq!(sublevels(), []);
+        for command in [Command::Float(Toggle::On), Command::Pin(Toggle::On)] {
+            tiler.tiling.command(&world, command, Some(WindowId(2)));
+            tiler.tiling.update(&world);
+        }
+        tiler.layer_windows(&world, &());
+        assert_eq!(sublevels(), [(2, 3)]);
+        assert!(tiler.tiling.begin_drag(
+            &world,
+            Grab::Move,
+            WindowId(1),
+            Point { x: 50.0, y: 300.0 }
+        ));
+        tiler.drag_to = Some(Point { x: 40.0, y: 300.0 });
+        tiler.follow_drag(&world, Instant::now(), true, &(), &mut Vec::new());
+        assert_eq!(tiler.tiling.carrying(), Some(WindowId(1)));
+        sublevels();
+        tiler.layer_windows(&world, &());
+        assert_eq!(sublevels(), [(1, 0)]);
+        tiler.end_drag(&world, &mut Vec::new());
+        tiler.layer_windows(&world, &());
+        assert_eq!(sublevels(), [(1, -20)]);
+        // A pinned window carried stays in front of the other pinned ones.
+        assert!(tiler.tiling.begin_drag(
+            &world,
+            Grab::Move,
+            WindowId(2),
+            Point { x: 300.0, y: 200.0 }
+        ));
+        tiler.drag_to = Some(Point { x: 290.0, y: 200.0 });
+        tiler.follow_drag(&world, Instant::now(), true, &(), &mut Vec::new());
+        assert_eq!(tiler.tiling.carrying(), Some(WindowId(2)));
+        tiler.layer_windows(&world, &());
+        assert_eq!(sublevels(), []);
+        tiler.end_drag(&world, &mut Vec::new());
+        // Minimized, the tile keeps its sublevel, and comes back behind the
+        // floating windows.
+        let tile = |tags, on_screen| Event::ServerWindows {
+            windows: vec![ServerWindow {
+                id: WindowId(1),
+                pid: Pid(10),
+                bounds: Rect::new(0.0, 30.0, 1000.0, 600.0),
+                level: 0,
+                alpha: 1.0,
+                parent: None,
+                tags: WindowTags(tags),
+                on_screen,
+                title: None,
+            }],
+            titles: true,
+        };
+        world.apply(tile(STANDARD | WindowTags::MINIATURIZED, false));
+        tiler.tiling.update(&world);
+        assert!(tiler.tiling.is_away(WindowId(1)));
+        tiler.layer_windows(&world, &());
+        assert_eq!(sublevels(), []);
+        world.apply(tile(STANDARD, true));
+        tiler.tiling.update(&world);
+        assert!(tiler.tiling.is_tiled(WindowId(1)));
+        tiler.layer_windows(&world, &());
+        assert_eq!(sublevels(), []);
+        // Gone: 0 back.
+        world.apply(Event::Server {
+            notice: meguri_core::ServerNotice::Destroyed,
+            id: WindowId(1),
+        });
+        assert!(world.window(WindowId(1)).is_none());
+        tiler.tiling.update(&world);
+        tiler.layer_windows(&world, &());
+        assert_eq!(sublevels(), [(1, 0)]);
     }
 
     /// The window a move picks up is focused and raised at once, and raised again

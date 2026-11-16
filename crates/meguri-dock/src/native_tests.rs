@@ -438,6 +438,7 @@ fn show(window: u32, x: f64, width: f64) -> WindowUpdate {
             width,
             height: width,
         },
+        sublevel: None,
     }
 }
 
@@ -446,6 +447,7 @@ fn reset(window: u32) -> WindowUpdate {
         window,
         move_to: None,
         show: Show::Reset,
+        sublevel: None,
     }
 }
 
@@ -478,6 +480,7 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
         move_to: Some((f64::NAN, 0.0)),
         show: Show::Keep,
         window: own.0,
+        sublevel: None,
     };
     client
         .update(
@@ -571,12 +574,13 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
     // a show and a move.
     for (ops, above) in [
         (0u32, 0u32),
-        (128, 0),
+        (256, 0),
         (64, 0),
         (64 | 1, 0),
         (64 | 4, 0),
         (64 | 2 | 8, 1),
         (64 | 32, 0),
+        (128 | 64, 0),
         (4 | 1, 0),
         (4 | 2, 0),
         (2 | 8, 0),
@@ -595,9 +599,16 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
         body.extend_from_slice(&wid.to_be_bytes());
         body.extend_from_slice(&ops.to_be_bytes());
         body.extend_from_slice(&above.to_be_bytes());
-        body.extend_from_slice(&[0; 52]);
+        body.resize(8 + protocol::UPDATE_ENTRY, 0);
         assert_eq!(raw_status(&host, protocol::UPDATE, &body), 1, "ops {ops}");
     }
+    // The same entry with a valid operation is taken: what is refused above is the
+    // operation, not the length.
+    let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    body.extend_from_slice(&wid.to_be_bytes());
+    body.extend_from_slice(&protocol::UPDATE_SUBLEVEL.to_be_bytes());
+    body.resize(8 + protocol::UPDATE_ENTRY, 0);
+    assert_eq!(raw_status(&host, protocol::UPDATE, &body), 0);
     // DIRECT is not an UPDATE flag; an empty update is malformed.
     let mut direct = vec![0, 0, 0, 1, 0, 0, 0, 1];
     direct.extend_from_slice(&wid.to_be_bytes());
@@ -607,6 +618,7 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
         direct.extend_from_slice(&v.to_bits().to_be_bytes());
     }
     direct.extend_from_slice(&[0; 4]);
+    direct.extend_from_slice(&0i32.to_be_bytes());
     assert_eq!(raw_status(&host, protocol::UPDATE, &direct), 1);
     assert_eq!(
         raw_status(&host, protocol::UPDATE, &[0, 0, 0, 0, 0, 0, 0, 0]),
@@ -634,6 +646,7 @@ fn updates_fade_windows_shown_with_an_alpha_from_0_to_1() {
             height: 2.0,
             alpha,
         },
+        sublevel: None,
     };
     let moved = WindowUpdate {
         move_to: Some((-130.0, -130.0)),
@@ -697,6 +710,7 @@ fn fade(window: u32, alpha: f32) -> WindowUpdate {
             height: 2.0,
             alpha,
         },
+        sublevel: None,
     }
 }
 
@@ -720,6 +734,165 @@ fn a_client_fades_at_most_256_windows_and_forgets_the_gone_ones_when_full() {
     assert_eq!(statuses, [MoveStatus::NotApplied]);
     // A place among those shown is free; among those faded, once the gone one goes.
     let last = [fade(windows[1].0, 0.5)];
+    client.update(&last, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+}
+
+/// SUBLEVEL is checked as the other operations are, alone or with them; a client may
+/// give a window it layered 0 back once its owner is no longer managed, and nothing
+/// else. The host is not Dock, so WindowServer does not apply it: the statuses are
+/// what is checked.
+#[test]
+fn sublevels_are_set_only_for_managed_windows_or_given_back() {
+    let host = Host::start();
+    let mut client = host.client();
+    assert!(client.info().unwrap().can_layer());
+    let own = OwnWindow::new();
+    own.order_in();
+    let layer = |sublevel| WindowUpdate {
+        window: own.0,
+        move_to: None,
+        show: Show::Keep,
+        sublevel: Some(sublevel),
+    };
+    let mut statuses = Vec::new();
+    // Not managed: refused.
+    client.update(&[layer(-20)], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    client.manage(&[std::process::id() as i32]).unwrap();
+    client.update(&[layer(-20)], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    // With a raise, and a border brought over another window.
+    let raise = WindowUpdate {
+        show: Show::Raise,
+        ..layer(-20)
+    };
+    let over = WindowUpdate {
+        show: Show::Over { window: 1 },
+        ..layer(-20)
+    };
+    client.update(&[raise, over], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved, MoveStatus::Moved]);
+    // No longer managed: only 0 back, which forgets it.
+    client.manage(&[]).unwrap();
+    client.update(&[layer(3)], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    client.update(&[layer(0)], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    client.update(&[layer(0)], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused], "no longer layered");
+    // A sublevel does not make an invalid combination valid: a raise with a move, an
+    // out without a reset.
+    for ops in [
+        protocol::UPDATE_SUBLEVEL | protocol::UPDATE_RAISE | protocol::UPDATE_MOVE,
+        protocol::UPDATE_SUBLEVEL | protocol::UPDATE_OUT,
+    ] {
+        let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        body.extend_from_slice(&own.0.to_be_bytes());
+        body.extend_from_slice(&ops.to_be_bytes());
+        body.resize(8 + protocol::UPDATE_ENTRY, 0);
+        assert_eq!(raw_status(&host, protocol::UPDATE, &body), 1, "ops {ops}");
+    }
+    // The same entry with a sublevel alone is taken: what is refused above is the
+    // combination, not the length.
+    let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    body.extend_from_slice(&own.0.to_be_bytes());
+    body.extend_from_slice(&protocol::UPDATE_SUBLEVEL.to_be_bytes());
+    body.resize(8 + protocol::UPDATE_ENTRY, 0);
+    assert_eq!(raw_status(&host, protocol::UPDATE, &body), 0);
+    client.info().unwrap();
+}
+
+/// A sublevel goes only with a managed window, whatever goes with it: the reset a
+/// client may make of a window it showed, once its owner left the managed set, takes
+/// none along. Entries for one window in one request are taken in order: the last
+/// one decides whether the window is remembered, to be given 0 back.
+#[test]
+fn a_sublevel_goes_only_with_a_managed_window_and_the_last_entry_decides() {
+    let host = Host::start();
+    let mut client = host.client();
+    let own = OwnWindow::new();
+    own.order_in();
+    let me = std::process::id() as i32;
+    let mut statuses = Vec::new();
+    client.manage(&[me]).unwrap();
+    client
+        .update(&[show(own.0, 10.0, 50.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    client.manage(&[]).unwrap();
+    let reset_to = |sublevel| WindowUpdate {
+        sublevel: Some(sublevel),
+        ..reset(own.0)
+    };
+    client
+        .update(&[reset_to(-20)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    // Nor 0: this client never gave it another.
+    client.update(&[reset_to(0)], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    client
+        .update(&[reset(own.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    let layer = |sublevel| WindowUpdate {
+        window: own.0,
+        move_to: None,
+        show: Show::Keep,
+        sublevel: Some(sublevel),
+    };
+    // 0, then -20: remembered, so it can be given 0 back once its owner left.
+    client.manage(&[me]).unwrap();
+    client
+        .update(&[layer(0), layer(-20)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved, MoveStatus::Moved]);
+    client.manage(&[]).unwrap();
+    client.update(&[layer(0)], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved], "remembered");
+    // -20, then 0: forgotten.
+    client.manage(&[me]).unwrap();
+    client
+        .update(&[layer(-20), layer(0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved, MoveStatus::Moved]);
+    client.manage(&[]).unwrap();
+    client.update(&[layer(0)], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused], "forgotten");
+}
+
+/// A client layers at most 512 windows that are still there at once; one that is
+/// gone frees its place when room is needed.
+#[test]
+fn a_client_layers_at_most_512_windows_that_are_there() {
+    let host = Host::start();
+    let mut client = host.client();
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let mut windows: Vec<OwnWindow> = (0..protocol::MAX_LAYERED + 1)
+        .map(|_| OwnWindow::new())
+        .collect();
+    let layer = |w: &OwnWindow| WindowUpdate {
+        window: w.0,
+        move_to: None,
+        show: Show::Keep,
+        sublevel: Some(-20),
+    };
+    let mut statuses = Vec::new();
+    for chunk in windows[..protocol::MAX_LAYERED].chunks(protocol::MAX_MOVES) {
+        let updates: Vec<_> = chunk.iter().map(layer).collect();
+        client.update(&updates, false, &mut statuses).unwrap();
+        assert!(statuses.iter().all(|s| *s == MoveStatus::Moved));
+    }
+    let last = [layer(&windows[protocol::MAX_LAYERED])];
+    client.update(&last, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    // Again: no new place.
+    client
+        .update(&[layer(&windows[0])], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    windows.swap_remove(1).release();
     client.update(&last, false, &mut statuses).unwrap();
     assert_eq!(statuses, [MoveStatus::Moved]);
 }

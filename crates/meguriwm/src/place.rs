@@ -87,9 +87,9 @@ use meguri_core::{
     Animation, Motion, Pid, Point, Rect, Size, Slide, Target, WindowId, World, border,
     workspace::hidden,
 };
-use meguri_dock::{DockClient, MAX_SHOWN, Move, MoveStatus, Show, WindowUpdate};
+use meguri_dock::{DockClient, MAX_MOVES, MAX_SHOWN, Move, MoveStatus, Show, WindowUpdate};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -590,6 +590,18 @@ impl Schedule {
     }
 }
 
+/// The sublevel a window wants ([`Placer::layer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    /// That of its layer.
+    Layer(i32),
+    /// The one it has: it is away from its workspace for now (minimized, its app
+    /// hidden, on another Space), and comes back in its layer.
+    Keep,
+    /// None: it is gone or out of scope, and is given 0 back.
+    Release,
+}
+
 pub struct Placer {
     link: Link,
     /// The bridge is reachable; while not, nothing is planned and passes wait for
@@ -601,6 +613,15 @@ pub struct Placer {
     fades: bool,
     /// How the windows of this pass's workspace switches slide ([`Placer::slide`]).
     slides: HashMap<WindowId, Slide>,
+    /// The bridge can give windows sublevels ([`Placer::layer`]).
+    layers: bool,
+    /// The sublevels other than 0 the bridge was asked to give windows, on this
+    /// connection: it gives them 0 back when the connection closes.
+    sublevels: HashMap<WindowId, i32>,
+    /// Windows the bridge refused a sublevel (not managed, or too many layered):
+    /// not asked again until they no longer want one, the processes in scope change,
+    /// or the bridge comes back.
+    unlayered: HashSet<WindowId>,
     /// A pass is due at once (the bridge came back).
     kick: bool,
     /// Pids last sent to the bridge thread.
@@ -672,9 +693,11 @@ impl Placer {
     pub fn new(dock: DockClient, animation: Option<Animation>) -> Self {
         let raises = dock.hello().can_update();
         let fades = dock.hello().can_fade();
+        let layers = dock.hello().can_layer();
         Self {
             raises,
             fades,
+            layers,
             ..Self::with_link(Link::Ready(dock), animation)
         }
     }
@@ -686,6 +709,9 @@ impl Placer {
             raises: true,
             fades: true,
             slides: HashMap::new(),
+            layers: true,
+            sublevels: HashMap::new(),
+            unlayered: HashSet::new(),
             kick: false,
             managed: None,
             schedule: Schedule::default(),
@@ -839,6 +865,114 @@ impl Placer {
         self.raise_all(&[(id, companion)]);
     }
 
+    /// Whether windows can be raised now ([`Placer::raise_all`]).
+    pub fn raises(&self) -> bool {
+        self.up && self.raises
+    }
+
+    /// Whether windows can be given sublevels now ([`Placer::layer`]).
+    pub fn layers(&self) -> bool {
+        self.up && self.layers
+    }
+
+    /// As with a bridge that cannot set sublevels, or that can again.
+    #[cfg(test)]
+    pub fn set_layers(&mut self, layers: bool) {
+        self.layers = layers;
+    }
+
+    /// The sublevel `id` was given, as far as known (0 if none).
+    pub fn sublevel(&self, id: WindowId) -> i32 {
+        self.sublevels.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Gives windows the sublevels they want, each with its companion right above it
+    /// at the same sublevel, in one transaction per [`MAX_MOVES`] entries. `ids` are
+    /// the windows that may want one, and `want` says which ([`Want`]). Only windows
+    /// whose sublevel changes are sent; one released is given 0 back, which also lets
+    /// the bridge forget a window that is gone, without its companion (which goes
+    /// with it).
+    pub fn layer(
+        &mut self,
+        ids: impl IntoIterator<Item = WindowId>,
+        want: impl Fn(WindowId) -> Want,
+        companions: &impl Companions,
+    ) {
+        if !self.layers() {
+            return;
+        }
+        // The window, its sublevel, and whether its companion goes along.
+        let mut changes: Vec<(WindowId, i32, bool)> = ids
+            .into_iter()
+            .filter_map(|id| match want(id) {
+                Want::Layer(s) => Some((id, s, true)),
+                Want::Keep | Want::Release => None,
+            })
+            .filter(|&(id, s, _)| self.sublevel(id) != s && !self.unlayered.contains(&id))
+            .collect();
+        changes.extend(
+            self.sublevels
+                .keys()
+                .filter(|&&id| want(id) == Want::Release)
+                .map(|&id| (id, 0, false)),
+        );
+        self.unlayered.retain(|&id| want(id) != Want::Release);
+        if changes.is_empty() {
+            return;
+        }
+        changes.sort_unstable_by_key(|&(id, ..)| id);
+        changes.dedup_by_key(|&mut (id, ..)| id);
+        // Each window takes up to two entries.
+        for chunk in changes.chunks(MAX_MOVES / 2) {
+            let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
+            updates.clear();
+            for &(id, sublevel, along) in chunk {
+                updates.push(WindowUpdate {
+                    window: id.0,
+                    move_to: None,
+                    show: Show::Keep,
+                    sublevel: Some(sublevel),
+                });
+                if along && let Some(c) = companions.companion(id) {
+                    updates.push(WindowUpdate {
+                        window: c.window,
+                        move_to: None,
+                        show: Show::Over { window: id.0 },
+                        sublevel: Some(sublevel),
+                    });
+                }
+                if sublevel == 0 {
+                    self.sublevels.remove(&id);
+                } else {
+                    self.sublevels.insert(id, sublevel);
+                }
+            }
+            let batch = self.batch();
+            if !self.send(Request::Update {
+                batch,
+                updates,
+                verify: false,
+                statuses,
+            }) {
+                return;
+            }
+        }
+    }
+
+    /// The bridge answered sublevels: one it refused is taken for 0, and not asked
+    /// again while it wants one (`unlayered`).
+    fn layered(&mut self, updates: &[WindowUpdate], statuses: &[MoveStatus]) {
+        for (u, status) in updates.iter().zip(statuses) {
+            let id = WindowId(u.window);
+            if u.sublevel.is_some_and(|s| s != 0)
+                && *status == MoveStatus::Refused
+                && self.sublevels.remove(&id).is_some()
+            {
+                self.unlayered.insert(id);
+            }
+        }
+    }
+
     /// Brings `windows` to the front in that order (the last ends up in front), each
     /// with its companion right above it, in one transaction ([`Placer::raise`]).
     pub fn raise_all(&mut self, windows: &[(WindowId, Option<Companion>)]) {
@@ -852,12 +986,14 @@ impl Placer {
                 window: id.0,
                 move_to: None,
                 show: Show::Raise,
+                sublevel: None,
             });
             if let Some(c) = companion {
                 updates.push(WindowUpdate {
                     window: c.window,
                     move_to: None,
                     show: Show::Over { window: id.0 },
+                    sublevel: None,
                 });
             }
         }
@@ -926,6 +1062,8 @@ impl Placer {
         }
         if self.managed.as_deref() != Some(pids) && self.send(Request::Manage(pids.to_vec())) {
             self.managed = Some(pids.to_vec());
+            // A sublevel refused for a window not managed may now be given.
+            self.unlayered.clear();
         }
         let mut sends = std::mem::take(&mut self.sends);
         sends.clear();
@@ -1145,6 +1283,7 @@ impl Placer {
                     origin: (frame.origin.x, frame.origin.y),
                     scale: crate::border::scale_at(world, frame),
                     level: w.level,
+                    sublevel: self.sublevels.get(&t.id).copied().unwrap_or(0),
                 });
             }
         }
@@ -1386,6 +1525,7 @@ impl Placer {
                         window: s.id.0,
                         move_to: Some((s.frame.origin.x, s.frame.origin.y)),
                         show: show_with(motion.at(animation, now), motion.alpha(now)),
+                        sublevel: None,
                     });
                     orders.push(*s);
                 } else {
@@ -1407,6 +1547,7 @@ impl Placer {
                         window: s.id.0,
                         move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
                         show: show_with(s.frame, faded.then_some(1.0)),
+                        sublevel: None,
                     });
                     orders.push(*s);
                     continue;
@@ -1436,6 +1577,7 @@ impl Placer {
                     window: s.id.0,
                     move_to: Some((s.frame.origin.x, s.frame.origin.y)),
                     show: show_with(if hidden { point_in(s.frame) } else { s.frame }, alpha),
+                    sublevel: None,
                 });
                 orders.push(*s);
                 continue;
@@ -1490,6 +1632,7 @@ impl Placer {
                 window: s.id.0,
                 move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
                 show: from.map_or(Show::Keep, |r| show_with(r, alpha)),
+                sublevel: None,
             });
             orders.push(*s);
         }
@@ -1598,6 +1741,7 @@ impl Placer {
             window: s.id.0,
             move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
             show: show_with(from, alpha),
+            sublevel: None,
         })
     }
 
@@ -1658,12 +1802,14 @@ impl Placer {
                     window: id.0,
                     move_to: None,
                     show: show_with(rect, alpha),
+                    sublevel: None,
                 });
                 if let Some(c) = c {
                     updates.push(WindowUpdate {
                         window: c.window,
                         move_to: None,
                         show: show_with(border::around(h.rect, c.drawn, c.by), alpha),
+                        sublevel: None,
                     });
                     shown.insert(*id, c.window);
                 }
@@ -1687,6 +1833,7 @@ impl Placer {
                     window: w,
                     move_to: None,
                     show,
+                    sublevel: None,
                 });
                 c.shown = Some(h.rect);
             }
@@ -1708,6 +1855,7 @@ impl Placer {
                 window: id.0,
                 move_to: None,
                 show: show_with(r, alpha),
+                sublevel: None,
             });
             let c = if motion.slide.is_some() {
                 companions.any_companion(*id)
@@ -1719,6 +1867,7 @@ impl Placer {
                     window: c.window,
                     move_to: None,
                     show: show_with(border::around(r, c.drawn, c.by), alpha),
+                    sublevel: None,
                 });
                 shown.insert(*id, c.window);
             }
@@ -1734,6 +1883,7 @@ impl Placer {
                     window: *w,
                     move_to: None,
                     show: Show::Away,
+                    sublevel: None,
                 });
             }
         }
@@ -1743,6 +1893,7 @@ impl Placer {
                 window: id.0,
                 move_to: None,
                 show: Show::Reset,
+                sublevel: None,
             });
             if let Some(c) = self.companions.remove(&id) {
                 if later {
@@ -1752,6 +1903,7 @@ impl Placer {
                         window: c,
                         move_to: None,
                         show: Show::Reset,
+                        sublevel: None,
                     });
                 }
             }
@@ -1870,6 +2022,9 @@ impl Placer {
     /// resets every window a connection showed elsewhere when it closes.
     fn went_down(&mut self) {
         self.up = false;
+        // Closing the connection gives every window its sublevel 0 back.
+        self.sublevels.clear();
+        self.unlayered.clear();
         if self.animating() {
             self.stats.cut = true;
         }
@@ -1913,6 +2068,10 @@ impl Placer {
             Reply::Up => {
                 self.up = true;
                 self.kick = true;
+                // A new connection: the old one gave every window 0 back when it
+                // closed, and a Dock started again knows none.
+                self.sublevels.clear();
+                self.unlayered.clear();
             }
             Reply::Moved {
                 batch,
@@ -1930,11 +2089,18 @@ impl Placer {
                 updates,
                 statuses,
             } => {
+                self.layered(&updates, &statuses);
+                // Unanswered entries: the connection went down. Said here too for
+                // updates neither placing nor showing a frame (raises, sublevels).
+                let down = statuses.len() < updates.len();
                 if self.frame.is_some_and(|(b, _)| b == batch) {
                     self.framed(batch, &updates, &statuses, now);
                 } else if let Some(orders) = self.answered(batch) {
                     self.placed(&orders, &statuses, apps, now, out);
                     self.spare_orders.push(orders);
+                }
+                if down && self.up {
+                    self.went_down();
                 }
                 self.spare_updates.push((updates, statuses));
             }
@@ -2634,6 +2800,7 @@ mod tests {
                 window: A.0,
                 move_to: Some((RIGHT.origin.x, RIGHT.origin.y)),
                 show: Show::Keep,
+                sublevel: None,
             }]
         );
         assert!(!p.shown_elsewhere(A) && !p.animating());
@@ -2690,6 +2857,7 @@ mod tests {
                 window: A.0,
                 move_to: Some((RIGHT.origin.x, RIGHT.origin.y)),
                 show: show_at(RIGHT),
+                sublevel: None,
             }]
         );
         let placed = answer(&mut p, batch, updates, moved(1), t2);
@@ -2895,6 +3063,7 @@ mod tests {
                 window: A.0,
                 move_to: Some((carried.origin.x, carried.origin.y)),
                 show: show_at(carried),
+                sublevel: None,
             }]
         );
         answer(&mut p, batch, updates, moved(1), t0);
@@ -3050,11 +3219,13 @@ mod tests {
                     window: A.0,
                     move_to: Some((CORNER.origin.x, CORNER.origin.y)),
                     show: Show::Keep,
+                    sublevel: None,
                 },
                 WindowUpdate {
                     window: B.0,
                     move_to: Some((LEFT.origin.x, LEFT.origin.y)),
                     show: Show::Keep,
+                    sublevel: None,
                 },
             ]
         );
@@ -3098,6 +3269,7 @@ mod tests {
                 window: A.0,
                 move_to: Some((CORNER.origin.x, CORNER.origin.y)),
                 show: show_at(CORNER),
+                sublevel: None,
             }]
         );
         answer(&mut p, batch, updates, moved(1), mid);
@@ -3425,6 +3597,132 @@ mod tests {
         assert_eq!(shows(&update(&rx).1), [(B.0, Show::Raise)]);
         p.raises = false;
         p.raise(A, None);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Windows get the sublevels they want, each with its companion right above it at
+    /// the same sublevel; only changes go out, one that no longer wants one gets 0
+    /// back, and one the bridge refused is not asked again until it comes back.
+    #[test]
+    fn windows_get_the_sublevels_they_want_with_their_companions() {
+        let (mut p, rx) = animated();
+        let rings = Rings::default();
+        let layered = |u: &[WindowUpdate]| -> Vec<(u32, Show, Option<i32>)> {
+            u.iter().map(|u| (u.window, u.show, u.sublevel)).collect()
+        };
+        let both = |a: Want, b: Want| {
+            move |id: WindowId| {
+                [(A, a), (B, b)]
+                    .iter()
+                    .find(|w| w.0 == id)
+                    .map_or(Want::Release, |w| w.1)
+            }
+        };
+        let only = |w: WindowId, want: Want| {
+            move |id: WindowId| if id == w { want } else { Want::Release }
+        };
+        let answer = |p: &mut Placer, rx: &mpsc::Receiver<Request>, status: Option<MoveStatus>| {
+            let (batch, updates, _) = update(rx);
+            let statuses = status.map(|s| vec![s; updates.len()]).unwrap_or_default();
+            p.reply(
+                Reply::Updated {
+                    batch,
+                    updates,
+                    statuses,
+                },
+                &HashMap::new(),
+                Instant::now(),
+                &mut Vec::new(),
+            );
+        };
+        p.layer([A, B], both(Want::Layer(-20), Want::Layer(0)), &rings);
+        let (_, updates, verify) = update(&rx);
+        assert!(!verify);
+        assert_eq!(
+            layered(&updates),
+            [
+                (A.0, Show::Keep, Some(-20)),
+                (RING, Show::Over { window: A.0 }, Some(-20))
+            ]
+        );
+        assert_eq!((p.sublevel(A), p.sublevel(B)), (-20, 0));
+        // Nothing changed: nothing goes.
+        p.layer([A, B], both(Want::Layer(-20), Want::Layer(0)), &rings);
+        assert!(rx.try_recv().is_err());
+        // A is away (minimized): it keeps its sublevel, and is not given 0 back.
+        p.layer([B], both(Want::Keep, Want::Layer(0)), &rings);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(p.sublevel(A), -20);
+        // A floats, B is pinned.
+        p.layer([A, B], both(Want::Layer(0), Want::Layer(3)), &rings);
+        assert_eq!(
+            layered(&update(&rx).1),
+            [
+                (A.0, Show::Keep, Some(0)),
+                (RING, Show::Over { window: A.0 }, Some(0)),
+                (B.0, Show::Keep, Some(3))
+            ]
+        );
+        // B left the scope (or is gone): 0 back.
+        p.layer([A], only(A, Want::Layer(0)), &rings);
+        assert_eq!(layered(&update(&rx).1), [(B.0, Show::Keep, Some(0))]);
+        // A, released, goes without its companion, which goes with it.
+        p.layer([A], only(A, Want::Layer(-20)), &rings);
+        update(&rx);
+        p.layer([], only(B, Want::Release), &rings);
+        assert_eq!(layered(&update(&rx).1), [(A.0, Show::Keep, Some(0))]);
+        // Refused: not asked again while it wants one, until the processes in scope
+        // change.
+        p.layer([B], only(B, Want::Layer(3)), &rings);
+        answer(&mut p, &rx, Some(MoveStatus::Refused));
+        assert_eq!(p.sublevel(B), 0);
+        p.layer([B], only(B, Want::Layer(3)), &rings);
+        assert!(rx.try_recv().is_err());
+        p.apply_at(
+            &world(&[]),
+            &[],
+            &[10, 11],
+            &HashMap::new(),
+            Instant::now(),
+            None,
+            &mut Vec::new(),
+        );
+        assert!(matches!(rx.try_recv(), Ok(Request::Manage(_))));
+        p.layer([B], only(B, Want::Layer(3)), &rings);
+        answer(&mut p, &rx, Some(MoveStatus::Moved));
+        assert_eq!(p.sublevel(B), 3);
+        // The bridge going down gives every window 0 back: all go out again.
+        p.layer([A, B], both(Want::Layer(-20), Want::Layer(3)), &rings);
+        update(&rx);
+        p.went_down();
+        assert_eq!(p.sublevel(A), 0);
+        p.up = true;
+        p.layer([A, B], both(Want::Layer(-20), Want::Layer(3)), &rings);
+        assert_eq!(
+            layered(&update(&rx).1),
+            [
+                (A.0, Show::Keep, Some(-20)),
+                (RING, Show::Over { window: A.0 }, Some(-20)),
+                (B.0, Show::Keep, Some(3))
+            ]
+        );
+        // So does a new connection, even if the old one was not seen going down
+        // (a manage that failed has no answer).
+        p.reply(Reply::Up, &HashMap::new(), Instant::now(), &mut Vec::new());
+        assert_eq!((p.sublevel(A), p.sublevel(B)), (0, 0));
+        p.layer([A, B], both(Want::Layer(-20), Want::Layer(3)), &rings);
+        assert_eq!(update(&rx).1.len(), 3);
+        // A sublevel the bridge could not send (the connection went down) is a
+        // connection gone: nothing more goes until it is back.
+        p.layer([A], only(A, Want::Layer(0)), &rings);
+        answer(&mut p, &rx, None);
+        assert!(!p.layers());
+        p.layer([A], only(A, Want::Layer(-20)), &rings);
+        assert!(rx.try_recv().is_err());
+        p.reply(Reply::Up, &HashMap::new(), Instant::now(), &mut Vec::new());
+        // Without a bridge that sets sublevels, nothing goes.
+        p.layers = false;
+        p.layer([A], only(A, Want::Layer(0)), &rings);
         assert!(rx.try_recv().is_err());
     }
 

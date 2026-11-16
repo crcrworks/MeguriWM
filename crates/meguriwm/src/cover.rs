@@ -14,7 +14,8 @@
 //!
 //! Only the bridge brings a stand-in over its window, shows it, and takes it away,
 //! in the transactions that show the window ([`crate::place`]). This thread makes
-//! stand-ins, ordered out at the window's level and on its Space, and destroys them
+//! stand-ins, ordered out at the window's level and sublevel and on its Space, and
+//! destroys them
 //! [`LINGER`] after they were taken away: one destroyed before WindowServer took it
 //! off screen stayed there until something else drew over its place
 //! (`docs/development/animation.md`).
@@ -46,7 +47,8 @@ const LINGER: Duration = Duration::from_millis(100);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
     /// Takes a picture of window `id` and makes a stand-in of it, off screen, at
-    /// `origin`, the display scale `scale`, the window's `level` and on its Space.
+    /// `origin`, the display scale `scale`, the window's `level` and `sublevel` (so
+    /// that it can be ordered right above it) and on its Space.
     /// Answered with [`Reply::Made`] or [`Reply::Failed`], with the same `ask`.
     Make {
         id: WindowId,
@@ -54,6 +56,7 @@ pub enum Op {
         origin: (f64, f64),
         scale: f64,
         level: i32,
+        sublevel: i32,
     },
     /// Destroys the stand-in, after [`LINGER`]. With `order_out`, it is first
     /// ordered out from here: the bridge did not take it away.
@@ -189,8 +192,9 @@ impl Worker {
                 origin,
                 scale,
                 level,
+                sublevel,
             } => {
-                let reply = match self.make(id, origin, scale, level) {
+                let reply = match self.make(id, origin, scale, level, sublevel) {
                     Some(stand_in) => Reply::Made { id, ask, stand_in },
                     None => Reply::Failed { id, ask },
                 };
@@ -213,8 +217,15 @@ impl Worker {
     }
 
     /// Captures `id` and draws the picture into a new stand-in its size, at its
-    /// level and on its Space.
-    fn make(&mut self, id: WindowId, origin: (f64, f64), scale: f64, level: i32) -> Option<u32> {
+    /// level and sublevel and on its Space.
+    fn make(
+        &mut self,
+        id: WindowId,
+        origin: (f64, f64),
+        scale: f64,
+        level: i32,
+        sublevel: i32,
+    ) -> Option<u32> {
         let image = overlay::capture(self.cid, id.0)?;
         let size = overlay::picture_size(&image, scale)?;
         let o = self
@@ -227,6 +238,7 @@ impl Worker {
         }
         if let Some(tx) = self.overlays.transaction() {
             tx.set_level(stand_in, level);
+            tx.set_sublevel(stand_in, sublevel);
             tx.commit();
         }
         self.made.insert(stand_in, o);

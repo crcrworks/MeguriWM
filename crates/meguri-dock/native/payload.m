@@ -56,6 +56,9 @@ typedef struct {
     // though it may still be there with its alpha.
     uint32_t faded[MG_MAX_SHOWN];
     uint32_t faded_count;
+    // Windows this client gave a sublevel other than 0 (UPDATE SUBLEVEL).
+    uint32_t layered[MG_MAX_LAYERED];
+    uint32_t layered_count;
 } Client;
 typedef struct {
     int fd, cid;
@@ -66,9 +69,10 @@ typedef struct {
     bool running;
 } Server;
 // SkyLight entry points, resolved at start. Window moves are offered only when all
-// but `iterator_attributes`, `transaction_transform`, `transaction_order` and
-// `transaction_system_alpha` resolve (MG_CAP_MOVE); UPDATE needs those too but the
-// last (MG_CAP_UPDATE), and its ALPHA the last as well (MG_CAP_ALPHA).
+// but `iterator_attributes`, `transaction_transform`, `transaction_order`,
+// `transaction_system_alpha` and `transaction_sublevel` resolve (MG_CAP_MOVE); UPDATE
+// needs all but the last two too (MG_CAP_UPDATE), its ALPHA the first of them as well
+// (MG_CAP_ALPHA), and its SUBLEVEL the last (MG_CAP_SUBLEVEL).
 typedef struct {
     int (*window_owner)(int cid, uint32_t wid, int *owner);
     int (*connection_pid)(int cid, pid_t *pid);
@@ -95,10 +99,11 @@ typedef struct {
     // WindowServer's own alpha of the window, apart from the one its app sets
     // (`docs/research/poc-results.md`, 1-2).
     void (*transaction_system_alpha)(CFTypeRef tx, uint32_t wid, float alpha);
+    void (*transaction_sublevel)(CFTypeRef tx, uint32_t wid, int sublevel);
 } Sky;
 static Server server = {.fd = -1};
 static Sky sky;
-static bool can_move, can_update, can_fade;
+static bool can_move, can_update, can_fade, can_layer;
 static Client clients[MG_CLIENTS];
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static double now(void) {
@@ -112,8 +117,10 @@ static void reset_client(Client *c) {
     c->needed = MG_HEADER_SIZE;
 }
 static void restore_shown(Client *c);
+static void restore_layered(Client *c);
 static void close_client(Client *c) {
     restore_shown(c);
+    restore_layered(c);
     if (c->fd >= 0)
         close(c->fd);
     reset_client(c);
@@ -426,6 +433,86 @@ static void restore_shown(Client *c) {
     }
     c->shown_count = c->faded_count = 0;
 }
+static bool is_layered(const Client *c, uint32_t wid) {
+    for (uint32_t i = 0; i < c->layered_count; i++)
+        if (c->layered[i] == wid)
+            return true;
+    return false;
+}
+// Forgets the windows that are gone. A window one query misses is read once more
+// before it counts as gone, as in handle_update: a reply can miss a window that is
+// still there (forgotten, it would keep its sublevel once the client went away).
+static void prune_layered(Client *c) {
+    NSMutableArray *wids = [NSMutableArray arrayWithCapacity:c->layered_count];
+    for (uint32_t i = 0; i < c->layered_count; i++)
+        [wids addObject:@(c->layered[i])];
+    bool alive[MG_MAX_LAYERED] = {false}, *a = alive;
+    uint32_t n = c->layered_count, *layered = c->layered;
+    void (^seen)(uint32_t, CGRect, uint64_t) = ^(uint32_t wid, CGRect bounds, uint64_t attributes) {
+        (void)bounds;
+        (void)attributes;
+        for (uint32_t i = 0; i < n; i++)
+            if (layered[i] == wid)
+                a[i] = true;
+    };
+    if (!read_windows(wids, seen))
+        return;
+    NSMutableArray *missed = [NSMutableArray array];
+    for (uint32_t i = 0; i < n; i++)
+        if (!alive[i])
+            [missed addObject:@(layered[i])];
+    if (missed.count && !read_windows(missed, seen))
+        return;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (alive[i])
+            c->layered[kept++] = c->layered[i];
+    c->layered_count = kept;
+}
+// Records that `wid` has a sublevel other than 0; false when the client has too many
+// windows that are still there. The windows are pruned at most once per request
+// (`pruned`): when none is gone, reading them all for each entry would only repeat.
+static bool add_layered(Client *c, uint32_t wid, bool *pruned) {
+    if (is_layered(c, wid))
+        return true;
+    if (c->layered_count == MG_MAX_LAYERED && !*pruned) {
+        *pruned = true;
+        prune_layered(c);
+    }
+    if (c->layered_count == MG_MAX_LAYERED)
+        return false;
+    c->layered[c->layered_count++] = wid;
+    return true;
+}
+static void forget_layered(Client *c, uint32_t wid) {
+    for (uint32_t i = 0; i < c->layered_count; i++)
+        if (c->layered[i] == wid) {
+            c->layered[i] = c->layered[--c->layered_count];
+            return;
+        }
+}
+// Gives every window the client gave a sublevel 0 back, in one transaction: the
+// client went away. A window that is gone takes nothing.
+static void restore_layered(Client *c) {
+    if (!c->layered_count || !can_layer) {
+        c->layered_count = 0;
+        return;
+    }
+    @autoreleasepool {
+        @try {
+            CFTypeRef tx = sky.transaction(server.cid);
+            if (tx) {
+                for (uint32_t i = 0; i < c->layered_count; i++)
+                    sky.transaction_sublevel(tx, c->layered[i], 0);
+                sky.commit(tx, 0);
+                CFRelease(tx);
+            }
+        } @catch (NSException *e) {
+            NSLog(@"Meguri Dock bridge restoring sublevels: %@", e);
+        }
+    }
+    c->layered_count = 0;
+}
 // Moves windows and sets what they look like, in one transaction (see protocol.h).
 // SHOW scales the window's current size to the visual rectangle; RESET restores the
 // transform of its current origin. Both read the windows first, in one query, and
@@ -437,7 +524,8 @@ static void restore_shown(Client *c) {
 // windows of the client's own process are ordered so. RAISE brings a managed window
 // to the front, read as for SHOW, and only if that read finds it on screen. ALPHA
 // sets the system alpha of a window shown (in the transform's pass); a reset puts
-// it back to 1.
+// it back to 1. SUBLEVEL sets the sublevel of a managed window (or gives one this
+// client layered 0 back), after every transform and before every order.
 static uint32_t handle_update(Client *c, uint32_t length) {
     const uint8_t *b = c->in + MG_HEADER_SIZE;
     if (length < 8)
@@ -448,16 +536,18 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         return MG_BAD_REQUEST;
     const uint8_t *entries = b + 8;
     uint32_t all = MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_ABOVE |
-                   MG_UPDATE_OUT | MG_UPDATE_RAISE | (can_fade ? MG_UPDATE_ALPHA : 0);
+                   MG_UPDATE_OUT | MG_UPDATE_RAISE | (can_fade ? MG_UPDATE_ALPHA : 0) |
+                   (can_layer ? MG_UPDATE_SUBLEVEL : 0);
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
-        uint32_t op = mg_u32(e + 4);
+        uint32_t op = mg_u32(e + 4), base = op & ~MG_UPDATE_SUBLEVEL;
         if (!op || (op & ~all) ||
-            ((op & MG_UPDATE_RESET) && (op & (MG_UPDATE_MOVE | MG_UPDATE_SHOW))) ||
-            ((op & MG_UPDATE_ABOVE) && ((op & MG_UPDATE_RESET) || !mg_u32(e + 8))) ||
-            ((op & MG_UPDATE_OUT) && op != (MG_UPDATE_RESET | MG_UPDATE_OUT)) ||
-            ((op & MG_UPDATE_RAISE) && op != MG_UPDATE_RAISE) ||
-            ((op & MG_UPDATE_ALPHA) && (op & ~MG_UPDATE_MOVE) != (MG_UPDATE_SHOW | MG_UPDATE_ALPHA)))
+            ((base & MG_UPDATE_RESET) && (base & (MG_UPDATE_MOVE | MG_UPDATE_SHOW))) ||
+            ((base & MG_UPDATE_ABOVE) && ((base & MG_UPDATE_RESET) || !mg_u32(e + 8))) ||
+            ((base & MG_UPDATE_OUT) && base != (MG_UPDATE_RESET | MG_UPDATE_OUT)) ||
+            ((base & MG_UPDATE_RAISE) && base != MG_UPDATE_RAISE) ||
+            ((base & MG_UPDATE_ALPHA) &&
+             (base & ~MG_UPDATE_MOVE) != (MG_UPDATE_SHOW | MG_UPDATE_ALPHA)))
             return MG_BAD_REQUEST;
     }
     uint32_t status[MG_MAX_MOVES], ops[MG_MAX_MOVES];
@@ -466,6 +556,7 @@ static uint32_t handle_update(Client *c, uint32_t length) {
     uint64_t attributes[MG_MAX_MOVES] = {0}, *as = attributes;
     const uint32_t reads = MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_RAISE;
     NSMutableArray *read = [NSMutableArray array];
+    bool pruned = false;
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
         uint32_t wid = mg_u32(e), op = ops[i] = mg_u32(e + 4);
@@ -482,12 +573,23 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             float a = mg_f32(e + 60);
             valid = valid && isfinite(a) && a >= 0 && a <= 1;
         }
-        bool allowed = (op & ~MG_UPDATE_OUT) == MG_UPDATE_RESET
-                           ? is_shown(c, wid) || is_faded(c, wid) || may_move(c, wid)
-                           : may_move(c, wid);
-        if (op & (MG_UPDATE_ABOVE | MG_UPDATE_OUT))
+        uint32_t base = op & ~MG_UPDATE_SUBLEVEL;
+        int32_t sublevel = (int32_t)mg_u32(e + 64);
+        bool allowed = true;
+        if ((base & ~MG_UPDATE_OUT) == MG_UPDATE_RESET)
+            allowed = is_shown(c, wid) || is_faded(c, wid) || may_move(c, wid);
+        else if (base)
+            allowed = may_move(c, wid);
+        // Whatever else goes with it: a reset is allowed for a window shown that left
+        // the managed set, a sublevel other than 0 is not.
+        if (op & MG_UPDATE_SUBLEVEL)
+            allowed = allowed && (may_move(c, wid) || (sublevel == 0 && is_layered(c, wid)));
+        if (base & (MG_UPDATE_ABOVE | MG_UPDATE_OUT))
             allowed = allowed && owned_by_peer(c, wid);
         status[i] = valid && allowed ? MG_OK : MG_MOVE_REFUSED;
+        if (status[i] == MG_OK && (op & MG_UPDATE_SUBLEVEL) && sublevel != 0 &&
+            !add_layered(c, wid, &pruned))
+            status[i] = MG_MOVE_REFUSED;
         if (status[i] == MG_OK && (op & MG_UPDATE_SHOW) && !add_shown(c, wid))
             status[i] = MG_MOVE_REFUSED;
         // Recorded before it is set, so that nothing set goes unrecorded.
@@ -526,7 +628,7 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             continue;
         }
         // A raise needs the window on screen; a show or reset needs its size.
-        bool applies = ops[i] == MG_UPDATE_RAISE
+        bool applies = (ops[i] & ~MG_UPDATE_SUBLEVEL) == MG_UPDATE_RAISE
                            ? (attributes[i] & MG_ATTRIBUTE_ON_SCREEN) != 0
                            : bounds[i].size.width > 0 && bounds[i].size.height > 0;
         if (!applies)
@@ -564,6 +666,20 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             reset[resets] = wid;
             reset_bounds[resets++] = bounds[i];
         }
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
+        if (status[i] != MG_OK || !(ops[i] & MG_UPDATE_SUBLEVEL))
+            continue;
+        int32_t sublevel = (int32_t)mg_u32(e + 64);
+        sky.transaction_sublevel(tx, mg_u32(e), sublevel);
+        // In the order of the entries, so that the last one for a window decides.
+        // There is room: each window an entry other than 0 is for was taken in
+        // above, and one forgotten since left its own place free.
+        if (sublevel)
+            add_layered(c, mg_u32(e), &pruned);
+        else
+            forget_layered(c, mg_u32(e));
     }
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
@@ -652,7 +768,8 @@ static void handle(Client *c) {
                 mg_put32(b + 8, (uint32_t)server.cid);
                 mg_put32(b + 12, MG_CAP_SKYLIGHT | (can_move ? MG_CAP_MOVE : 0) |
                                      (can_update ? MG_CAP_UPDATE : 0) |
-                                     (can_fade ? MG_CAP_ALPHA : 0));
+                                     (can_fade ? MG_CAP_ALPHA : 0) |
+                                     (can_layer ? MG_CAP_SUBLEVEL : 0));
                 mg_put64(b + 16, server.identity.start_us);
                 memcpy(b + 24, MG_BUILD_ID, strlen(MG_BUILD_ID));
                 respond(c, MG_OK, MG_HELLO_SIZE);
@@ -839,6 +956,7 @@ static void resolve_skylight(void) {
         .transaction_transform = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowTransform"),
         .transaction_order = dlsym(RTLD_DEFAULT, "SLSTransactionOrderWindow"),
         .transaction_system_alpha = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowSystemAlpha"),
+        .transaction_sublevel = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowSubLevel"),
     };
     can_move = sky.window_owner && sky.connection_pid && sky.move && sky.transaction &&
                sky.transaction_move && sky.commit && sky.reassociate && sky.query &&
@@ -847,6 +965,7 @@ static void resolve_skylight(void) {
     can_update = can_move && sky.iterator_attributes && sky.transaction_transform &&
                  sky.transaction_order;
     can_fade = can_update && sky.transaction_system_alpha;
+    can_layer = can_update && sky.transaction_sublevel;
 }
 static int start_locked(void) {
     if (server.running)

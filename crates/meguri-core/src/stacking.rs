@@ -1,16 +1,22 @@
 //! Floating windows stay in front of tiles, the windows of a special workspace open
 //! in front of those of the numbered one under it, and pinned windows in front of
 //! all of them, as in Hyprland, where they always are (it draws a special workspace
-//! over the numbered one, and pinned windows last). macOS brings a window forward
-//! when it is clicked or its app is activated, so a tile can come in front of a
-//! floating window (or a floating window in front of a pinned one);
-//! [`floats_to_raise`] finds the windows to bring forward again.
+//! over the numbered one, and pinned windows last). Each layer has a sublevel of its
+//! own in WindowServer ([`Layer::sublevel`]), which keeps a window in front of those
+//! of the layers below whatever raises them. Without the sublevels (a bridge that
+//! cannot set them), macOS brings a window forward when it is clicked or its app is
+//! activated, so a tile can come in front of a floating window (or a floating window
+//! in front of a pinned one); [`floats_to_raise`] finds the windows to bring forward
+//! again.
 //!
 //! Only windows of the same window level are compared: one of a higher level (an
 //! app's "always on top") stays in front of every window of a lower one, and raising
 //! cannot bring one in front of it.
 
-use crate::{event::WindowId, geometry::Rect};
+use crate::{
+    event::WindowId,
+    geometry::{Point, Rect},
+};
 
 /// Where a window belongs in front to back order, back first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,6 +28,25 @@ pub enum Layer {
     /// A floating window of a special workspace.
     SpecialFloating,
     Pinned,
+}
+
+impl Layer {
+    /// The WindowServer sublevel of the windows of this layer. Windows of a level are
+    /// ordered by sublevel first, so a raise (a click, a focus) brings a tile only to
+    /// the front of the tiles. Tiles go below the default 0, as yabai puts its tiles
+    /// (at `kCGBackstopMenuLevelKey`'s level, -20): floating windows keep 0, as the
+    /// windows of apps out of scope do, which so stay in front of the tiles. A
+    /// special workspace's windows open above those (as Hyprland draws it over
+    /// everything), and pinned windows go above them all.
+    pub const fn sublevel(self) -> i32 {
+        match self {
+            Layer::Tile => -20,
+            Layer::Floating => 0,
+            Layer::SpecialTile => 1,
+            Layer::SpecialFloating => 2,
+            Layer::Pinned => 3,
+        }
+    }
 }
 
 /// A window in scope on screen, as stacking sees it.
@@ -80,6 +105,35 @@ pub fn floats_to_raise(order: &[Stacked]) -> Vec<WindowId> {
     // Stable: back to front within a layer.
     out.sort_by_key(|&(layer, _)| layer);
     out.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The window in front at `at` as Hyprland has them, where WindowServer found
+/// `under` in front. `windows` are other windows in scope on screen. One of a higher
+/// layer and the same level whose frame holds the point is in front of `under` once
+/// [`floats_to_raise`]'s windows are raised: until then a tile raised by a click or
+/// a focus (or a floating window, before a pinned one) is in front. `None` when
+/// several of the
+/// highest such layer hold it: their order among themselves is not known here, and
+/// WindowServer finds the right one once they are raised.
+pub fn in_front_at(
+    at: Point,
+    under: Stacked,
+    windows: impl IntoIterator<Item = Stacked>,
+) -> Option<WindowId> {
+    let mut front = under;
+    let mut tied = false;
+    for w in windows {
+        if w.level != under.level || w.layer <= under.layer || !w.frame.contains(at) {
+            continue;
+        }
+        if w.layer > front.layer {
+            front = w;
+            tied = false;
+        } else if w.layer == front.layer && w.id != front.id {
+            tied = true;
+        }
+    }
+    (!tied).then_some(front.id)
 }
 
 #[cfg(test)]
@@ -193,6 +247,34 @@ mod tests {
             at(2, 60.0, Layer::Floating),
         ];
         assert_eq!(floats_to_raise(&order), ids(&[2, 1]));
+    }
+
+    /// A tile macOS brought in front of a floating window is not what the pointer is
+    /// over there, nor a floating window in front of a pinned one: the window raised
+    /// back in front is.
+    #[test]
+    fn the_window_in_front_at_a_point_is_the_one_of_the_highest_layer() {
+        let p = Point { x: 60.0, y: 50.0 };
+        let tile = at(1, 0.0, Layer::Tile);
+        let float = at(2, 50.0, Layer::Floating);
+        let pinned = at(3, 40.0, Layer::Pinned);
+        assert_eq!(in_front_at(p, tile, [float]), Some(WindowId(2)));
+        assert_eq!(in_front_at(p, tile, [float, pinned]), Some(WindowId(3)));
+        assert_eq!(in_front_at(p, float, [tile, pinned]), Some(WindowId(3)));
+        // Under is itself among them; nothing above it holds the point.
+        assert_eq!(in_front_at(p, float, [tile, float]), Some(WindowId(2)));
+        let elsewhere = at(4, 500.0, Layer::Floating);
+        assert_eq!(in_front_at(p, tile, [elsewhere]), Some(WindowId(1)));
+        // One always on top, if it held the point, would be under it already.
+        let above = Stacked { level: 3, ..float };
+        assert_eq!(in_front_at(p, tile, [above]), Some(WindowId(1)));
+        // Two floating windows hold it: which is in front is not known.
+        let other = at(5, 55.0, Layer::Floating);
+        assert_eq!(in_front_at(p, tile, [float, other]), None);
+        assert_eq!(
+            in_front_at(p, tile, [float, other, pinned]),
+            Some(WindowId(3))
+        );
     }
 
     #[test]

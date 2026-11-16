@@ -158,6 +158,7 @@ fn main() {
             window: wid,
             move_to: None,
             show: at(v),
+            sublevel: None,
         },
         false,
     );
@@ -182,6 +183,7 @@ fn main() {
             window: wid,
             move_to: Some((mx, my)),
             show: at(v),
+            sublevel: None,
         },
         true,
     );
@@ -203,6 +205,7 @@ fn main() {
         window: wid,
         move_to: None,
         show: Show::Reset,
+        sublevel: None,
     };
     let status = update(&mut dock, reset, false);
     c.check(
@@ -223,6 +226,7 @@ fn main() {
             window: wid,
             move_to: Some((b0.origin.x, b0.origin.y)),
             show: at(from),
+            sublevel: None,
         },
         true,
     );
@@ -244,6 +248,7 @@ fn main() {
                 window: wid,
                 move_to: None,
                 show: at(visual),
+                sublevel: None,
             },
             false,
         );
@@ -283,6 +288,7 @@ fn main() {
             window: wid,
             move_to: None,
             show: at(v),
+            sublevel: None,
         },
         false,
     );

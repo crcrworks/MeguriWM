@@ -47,6 +47,7 @@ constructor による暗黙の起動は行わない。`meguri_dock_start()` は�
     - 読み戻し: `SLSWindowQueryWindows`、`SLSWindowQueryResultCopyWindows`、`SLSWindowIteratorGetCount`、`SLSWindowIteratorAdvance`、`SLSWindowIteratorGetWindowID`、`SLSWindowIteratorGetBounds`
   - capabilities bit 2: bit 1 に加えて `SLSTransactionSetWindowTransform` と `SLSTransactionOrderWindow` を解決できた。`UPDATE` はこれが立つときだけ使える。
   - capabilities bit 3: bit 2 に加えて `SLSTransactionSetWindowSystemAlpha` を解決できた。`UPDATE` の ALPHA はこれが立つときだけ使える。
+  - capabilities bit 4: bit 2 に加えて `SLSTransactionSetWindowSubLevel` を解決できた。`UPDATE` の SUBLEVEL はこれが立つときだけ使える。
 - `STOP (2)`: body なし。応答後に全クライアントと listener を閉じ、自身が作ったソケットを inode の照合後に削除する。
 - `MANAGE (3)`: body は、件数（4）と pid（各4、最大 64）。この接続が動かしてよいプロセスを置き換える。接続した直後は空で、何も動かせない。Dock 自身の pid と 0 以下の pid があれば、全体を拒否する。応答の body はない。
 - `MOVE (4)`: body は、flags（4）、件数（4、1〜256）、各ウィンドウの wid（4）・x（8）・y（8）。座標はグローバルの左上原点。
@@ -57,15 +58,19 @@ constructor による暗黙の起動は行わない。`meguri_dock_start()` は�
   - 応答の body は、件数（4）と、各ウィンドウの状態（各4）。0 は移動、1 は拒否（管理外、所有者が取れない、座標が有限でない）、2 は未適用（VERIFY のときだけ）、それ以外は DIRECT のときの CGError（1000 以上）。
   - transaction の経路は失敗を返さない。`SLSTransactionMoveWindowWithGroup` は戻り値がなく、`SLSTransactionCommit` の戻り値は CGError ではなかった（ポインタのような値。2026-11-15、macOS 26.2）。そのため、VERIFY がなければ、WindowServer が動かせなかったウィンドウも 0（移動）になる。`run` は常に VERIFY を付ける。
   - 読み戻しに `SLSGetWindowBounds` は使えない。移動を要求した接続で読むと、WindowServer が動かさなかったときでも、要求した位置を返す。`SLSWindowQueryWindows` と `CGWindowListCreateDescriptionFromArray` は、実際の位置を返す（[probes/m2/readback.m](../research/probes/m2/readback.m)）。
-- `UPDATE (5)`: ウィンドウを動かし、見た目（transform）を変える。アニメーションに使う（[animation.md](animation.md)）。body は、flags（4、VERIFY だけ）、件数（4、1〜256）、各ウィンドウ 64 bytes。各ウィンドウは、wid（4）、操作（4）、上に置くウィンドウ（4）、新しい左上の x・y、見せる矩形の x・y・幅・高さ（各 8）、alpha（4、IEEE 754 の単精度のビット列。ALPHA のときだけ読む）。応答は `MOVE` と同じ。
-  - 操作は bit の組み合わせ。MOVE（1）は新しい左上へ動かす。SHOW（2）は、bounds を変えずに、見せる矩形に表示する。RESET（4）は、今の位置の transform（`[1 0 0 1 | -x -y]`）に戻す。ABOVE（8）は、上に置くウィンドウ（0 は不可）のすぐ上に、そのウィンドウ自身の level で出す。OUT（16）は画面から外す。RAISE（32）は、ウィンドウをその level の最前面へ出す（`SLSTransactionOrderWindow(tx, wid, 1, 0)`）。ABOVE と OUT は、クライアントの代役（[animation.md](animation.md#代役)）を、それが覆うウィンドウの変更と同じ transaction で出し入れするためにある。ABOVE は単独でも使え、そのときは transform を変えずに並べ替えるだけになる（前面へ出したウィンドウのすぐ上へボーダーを付けていく）。RAISE は、移動のドラッグで持ち上げたウィンドウを前面へ出すためにある（[tiling.md](tiling.md#マウスでの移動)）。ALPHA（64）は、ウィンドウの system alpha（WindowServer が持つ alpha。アプリが設定する alpha とは別の値）を、alpha の値（0〜1）にする。ワークスペースの切り替えで、ウィンドウをフェードさせながら動かすためにある（[workspace.md](workspace.md#切り替えのアニメーション)）。ALPHA は SHOW と組み合わせてだけ（MOVE は付けてもよい）使える。RESET は MOVE・SHOW と組み合わせない。ABOVE は RESET と組み合わせない（SHOW と MOVE は付けてもよい）。OUT は RESET | OUT としてだけ、RAISE は単独でだけ使える。操作が 0、未知の bit、これら以外の組み合わせ、上に置くウィンドウが 0 の ABOVE は、要求全体をエラーにして切断する。
+- `UPDATE (5)`: ウィンドウを動かし、見た目（transform）を変える。アニメーションに使う（[animation.md](animation.md)）。body は、flags（4、VERIFY だけ）、件数（4、1〜256）、各ウィンドウ 68 bytes。各ウィンドウは、wid（4）、操作（4）、上に置くウィンドウ（4）、新しい左上の x・y、見せる矩形の x・y・幅・高さ（各 8）、alpha（4、IEEE 754 の単精度のビット列。ALPHA のときだけ読む）、sublevel（4、符号付き。SUBLEVEL のときだけ読む）。応答は `MOVE` と同じ。
+  - 操作は bit の組み合わせ。MOVE（1）は新しい左上へ動かす。SHOW（2）は、bounds を変えずに、見せる矩形に表示する。RESET（4）は、今の位置の transform（`[1 0 0 1 | -x -y]`）に戻す。ABOVE（8）は、上に置くウィンドウ（0 は不可）のすぐ上に、そのウィンドウ自身の level で出す。OUT（16）は画面から外す。RAISE（32）は、ウィンドウをその level の最前面へ出す（`SLSTransactionOrderWindow(tx, wid, 1, 0)`）。ABOVE と OUT は、クライアントの代役（[animation.md](animation.md#代役)）を、それが覆うウィンドウの変更と同じ transaction で出し入れするためにある。ABOVE は単独でも使え、そのときは transform を変えずに並べ替えるだけになる（前面へ出したウィンドウのすぐ上へボーダーを付けていく）。RAISE は、移動のドラッグで持ち上げたウィンドウを前面へ出すためにある（[tiling.md](tiling.md#マウスでの移動)）。ALPHA（64）は、ウィンドウの system alpha（WindowServer が持つ alpha。アプリが設定する alpha とは別の値）を、alpha の値（0〜1）にする。ワークスペースの切り替えで、ウィンドウをフェードさせながら動かすためにある（[workspace.md](workspace.md#切り替えのアニメーション)）。ALPHA は SHOW と組み合わせてだけ（MOVE は付けてもよい）使える。RESET は MOVE・SHOW と組み合わせない。ABOVE は RESET と組み合わせない（SHOW と MOVE は付けてもよい）。OUT は RESET | OUT としてだけ、RAISE は単独でだけ使える。SUBLEVEL（128）は、ウィンドウの sublevel を、エントリの sublevel にする（`SLSTransactionSetWindowSubLevel`）。どの操作とも組み合わせられ、単独でも使える（上の制限は、SUBLEVEL を除いた残りに対して見る）。操作が 0、未知の bit、これら以外の組み合わせ、上に置くウィンドウが 0 の ABOVE は、要求全体をエラーにして切断する。
+  - sublevel は、同じ level のウィンドウどうしの前後を決める。sublevel の低いウィンドウは、前面へ出されても（クリック、フォーカス、RAISE）、同じ level で sublevel の高いウィンドウより前には出ない。level は sublevel より強い（level 3 のウィンドウは、sublevel 30 の level 0 のウィンドウより前にある）。sublevel を変えたウィンドウは、新しい sublevel の最前面へ行く。画面にないウィンドウは、sublevel を変えても画面に出ない。sublevel の違うウィンドウの直上へ ABOVE しても、sublevel は移らない（ボーダーや代役は、ウィンドウと同じ sublevel にしてから重ねる）。以上は、このプロセスのウィンドウで確かめた（2026-11-15、macOS 26.2）。ほかのアプリのウィンドウでも、Dock から付けた sublevel は同じように効き、前面へ出されても保たれる（下の「sublevel の実機確認」）。
+  - SUBLEVEL は、`MOVE` と同じく管理対象のプロセスのウィンドウだけに効く。組み合わせた操作によらない（別の場所に見せたウィンドウの RESET は、所有者が管理対象から外れた後も受け付けるが、RESET | SUBLEVEL は受け付けない）。ただし、この接続が 0 以外の sublevel にしたウィンドウを 0 に戻すことは、所有者が管理対象から外れた後も受け付ける。SUBLEVEL だけのエントリは、ウィンドウを読まない。組み合わせた操作が 2（未適用）になったエントリ（画面にないウィンドウの RAISE、大きさを読めないウィンドウの SHOW や RESET）は、sublevel も変えない。
+  - 1 つの要求に同じウィンドウのエントリが複数あるときは、エントリの順に入れ、最後のものが残る（覚えるかどうかも、最後のもので決まる）。
+  - 接続ごとに、0 以外の sublevel にしたウィンドウを 512 件まで覚える（0 に戻すと忘れる）。いっぱいのときは、覚えているウィンドウを `SLSWindowQueryWindows` で読み（読めなかったものは、もう一度だけ読む）、なくなったものを忘れてから、まだいっぱいなら 1（拒否）にする。読み直すのは 1 つの要求で 1 回までにする。**接続が閉じたら、覚えているウィンドウをすべて sublevel 0 に戻す**（1 つの transaction）。
   - MOVE・SHOW・RAISE は、`MOVE` と同じく管理対象のプロセスのウィンドウだけに効く。RESET（RESET | OUT も）は、この接続が SHOW したウィンドウなら、所有者が管理対象から外れた後も受け付ける。
   - ABOVE と OUT は、さらに、接続してきたプロセス自身のウィンドウにだけ効く。ほかのウィンドウは 1（拒否）にする。接続してきたプロセスの pid は、接続を受け付けたときに `LOCAL_PEERPID` で読む。管理対象のアプリのウィンドウを、画面から外したり並べ替えたりはできない。
   - SHOW・RESET・RAISE のウィンドウは、`SLSWindowQueryWindows` 1 回でまとめて読む。そこに現れなかったウィンドウだけを、もう 1 回読む（応答が、まだあるウィンドウを落とすことがあるため）。2 回とも現れなかったウィンドウと、大きさが 0 のウィンドウは 2（未適用）にする。RAISE は大きさを見ない代わりに、読んだ属性（`SLSWindowIteratorGetAttributes`）で画面上にある（bit 1）ときだけ適用し、ないときは 2（未適用）にする。最小化した、アプリごと隠した、画面から外したウィンドウを、前面へ出すつもりで画面に戻さないためである（並べ替えは、画面にないウィンドウを画面に出す）。SHOW の矩形の幅・高さが正の有限値でなければ 1（拒否）にする。
   - 「消えたか」の判定に `SLSGetWindowOwner` は使えない。別の接続が transform を設定したウィンドウは、所有者が解放した後も、200ms たっても所有者を返し続けた（テスト用のホストで確認。2026-11-15、macOS 26.2）。どの接続も触っていないウィンドウなら、解放の直後からエラー 1000 を返す。
   - ALPHA の値が 0〜1 の有限値でなければ 1（拒否）にする。ALPHA は transform と同じ段で transaction に入れる（`SLSTransactionSetWindowSystemAlpha`）。ALPHA を受けたウィンドウは、見せたウィンドウとは別に覚えておき、RESET が適用されたときと、接続が閉じたときに、system alpha を 1 に戻す。system alpha を変えたのでなければ、RESET は alpha に触らない。読み取りが 2 回とも見落として、見せたウィンドウの記録から外れたウィンドウも、alpha の記録には残る（まだあるかもしれない）。そのウィンドウの RESET は受け付ける。alpha の記録は 256 まで持ち、埋まったら、2 回続けて読めないウィンドウを消えたものとして外す。外しても空かなければ 1（拒否）にする。
   - SHOW の transform は `[sx 0 0 sy | -vx·sx -vy·sy]`。sx・sy は、読んだ実際の幅・高さを矩形の幅・高さで割った値である。transform は画面の点をウィンドウ内の点に写すので、ウィンドウの実際の左上には依らない。
-  - 全件を 1 つの transaction に入れる。移動をすべて先に、transform を次に、ABOVE・OUT・RAISE を最後に入れる。移動は transform もずらすため、逆にすると、見せる位置がずれる。並べ替えは要求の順に入れるので、RAISE したウィンドウの後に、その上へ ABOVE するボーダーを置けば、ボーダーはウィンドウのすぐ上に残る。commit の後、VERIFY なら移動を `MOVE` と同じく読み戻す。
+  - 全件を 1 つの transaction に入れる。移動をすべて先に、transform を次に、sublevel をその次に、ABOVE・OUT・RAISE を最後に入れる。移動は transform もずらすため、逆にすると、見せる位置がずれる。sublevel を重ね順より先にするのは、ABOVE が同じ sublevel の中でだけ効くためである。並べ替えは要求の順に入れるので、RAISE したウィンドウの後に、その上へ ABOVE するボーダーを置けば、ボーダーはウィンドウのすぐ上に残る。commit の後、VERIFY なら移動を `MOVE` と同じく読み戻す。
   - RESET の transform は、transaction の前に読んだ位置から作る。読んでから commit までにウィンドウが動くと（アプリが動かしたなど）、その移動が transform もずらすので、古い位置の transform が残ってしまう。そのため、commit の後に RESET したウィンドウをもう 1 回読み、位置が変わっていたものだけ、新しい位置の transform を設定し直す（もう 1 つの transaction）。
   - 接続ごとに、SHOW して RESET していないウィンドウを 256 件まで覚える。それを超える SHOW は 1（拒否）にする。RESET が適用されるか、上の 2 回の読み取りでウィンドウが消えたとわかると、枠が空く。**接続が閉じたら、覚えているウィンドウをすべて、その時点の位置の transform に戻す**（1 つの transaction。上と同じく、commit の後にもう 1 回読んで直す）。クライアントが異常終了しても、ウィンドウが別の場所に見えたまま残らない。
 
@@ -111,7 +116,7 @@ cargo run -- doctor
 
 再起動しない場合は `open -a Dock` で起動し、PID を再確認する。`killall` は使用しない。
 
-ペイロードが変えるのは、管理対象のウィンドウの位置、transform、system alpha だけである。位置は、動かしたまま残る。transform と system alpha は、接続が閉じたときに、その接続が別の場所に見せたウィンドウを元に戻す（`UPDATE` を参照。system alpha は 1 に戻す）。`dock stop` は全クライアントを閉じるので、そのときも戻す。アプリが設定する alpha と、明度は変えない。Dock 自体が落ちたときに transform と system alpha が戻るかは、確かめていない。
+ペイロードが変えるのは、管理対象のウィンドウの位置、transform、system alpha、重ね順、sublevel だけである。位置は、動かしたまま残る。transform、system alpha、sublevel は、接続が閉じたときに、その接続が別の場所に見せたウィンドウと、0 以外の sublevel にしたウィンドウを元に戻す（`UPDATE` を参照。system alpha は 1 に、sublevel は 0 に戻す）。`dock stop` は全クライアントを閉じるので、そのときも戻す。アプリが設定する alpha と、明度は変えない。Dock 自体が落ちたときに transform、system alpha、sublevel が戻るかは、確かめていない。
 
 ## 自動テスト
 
@@ -224,3 +229,20 @@ ABOVE と OUT を、接続してきたプロセスのウィンドウだけに限
 
 - Dock の接続の transaction で、別のアプリ（fixture）のウィンドウを前面に出せた。yabai の `window --raise` も、Dock の中で `SLSOrderWindow(SLSMainConnectionID(), wid, 1, 0)` を呼ぶ。
 - その後、2 回とも読めなかったウィンドウの大きさと属性を読まないように直し（読んでいない値を比べていた。結果は使っていなかった）、`dock stop` の後に入れ直した（build `cbd6842bb058b8dd`）。`cargo test` は全件合格、`tile_e2e.py` は上の 4 通りとも全項目合格。
+
+### sublevel の実機確認（2026-11-16）
+
+`UPDATE` に SUBLEVEL を加えたペイロードを、`dock stop` の後に入れ直した（build `a8fa83d1ab10eb31`、capabilities `0xf`）。`examples/transform.rs` と `examples/border.rs` は全項目合格した。
+
+`examples/sublevel.rs` は、fixture を 2 つ（別々のアプリとして）起動し、1 枚ずつのウィンドウを重ねる。T をタイルの sublevel（-20）に、F を 0 のままにして、T をいろいろな方法で前面へ出す。それぞれの後、400ms の間、数 ms ごとに重ね順を読む。3 回とも全項目合格した。
+
+| 確認 | 結果 |
+|---|---|
+| 管理対象でないアプリのウィンドウの SUBLEVEL | 1（拒否）。sublevel は 0 のまま |
+| T を -20 に | 0。`SLSGetWindowSubLevel` で -20 と読め、F が T の前に来た |
+| Dock の RAISE、`process::focus_window`（アプリが前面に出る）、AX の `AXMain` と `AXRaise`、T の F に覆われていない所のクリック（T のアプリが前面に出た） | どれの後も、すべての標本で F が T の前にあった。T は -20 のまま |
+| T のアプリを管理対象から外した後 | -5 は 1（拒否）、0 に戻すのは 0。もう一度 0 にするのは 1（覚えていないため） |
+| 接続を閉じた後 | T は 0 に戻り、AX の raise で F の前に出た |
+
+- Dock の接続の transaction で、ほかのアプリのウィンドウの sublevel を変えられた。アプリが前面に出ても、アプリ自身がウィンドウを前に出しても（クリック）、sublevel は保たれた。
+- -20 のウィンドウは、ほかのアプリの sublevel 0 のウィンドウすべての後ろになる。クリックの確認では、デスクトップしかない点を探して、そこへ T を動かしてから押す。

@@ -580,6 +580,12 @@ impl Tiling {
         self.placed.contains_key(&id)
     }
 
+    /// Whether `id` left its workspace without closing (minimized, its app hidden, on
+    /// another Space): it joins it again when it comes back.
+    pub fn is_away(&self, id: WindowId) -> bool {
+        self.away.contains_key(&id)
+    }
+
     /// Whether `id` is pinned ([`Command::Pin`]).
     pub fn is_pinned(&self, id: WindowId) -> bool {
         self.pinned.contains(&id)
@@ -588,6 +594,11 @@ impl Tiling {
     /// The pinned windows.
     pub fn pinned(&self) -> impl Iterator<Item = WindowId> + '_ {
         self.pinned.iter().copied()
+    }
+
+    /// The floating windows in scope, pinned ones included.
+    pub fn floating(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.floating.keys().copied()
     }
 
     /// Whether the last update parked `id`: its workspace is hidden.

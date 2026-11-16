@@ -53,8 +53,8 @@ WindowServer の呼び出しは、WindowServer が忙しい間（ウィンドウ
    - tags は、bit 1 と bit 9（イベントを通す）で、JankyBorders と同じである。クリックは下のウィンドウに届く。影は、JankyBorders と同じく `com.apple.WindowShadowDensity` を 0 にして消す（`SLSWindowSetShadowProperties`）。輪以外の画素は透明である。
    - bit 3 は付けない。最初の版は「影なし」として bit 3 も付けていたが、そうすると bit 9 があってもボーダーがクリックを受け取り、ボーダーのあるウィンドウをマウスで操作できなくなった（2026-11-15、全アプリを対象にして見つかった）。
    - 作れなければ、警告を 1 回だけ出す。そのウィンドウには、いったん対象から外れる（閉じる、最小化するなど）まで、作り直さない。
-3. オーバーレイを、ウィンドウの Space へ移し（`SLSCopySpacesForWindows` の selector 7 で読み、`SLSMoveWindowsToManagedSpace`）、ウィンドウと同じ level にして、ウィンドウの直上に重ねる（`SLSTransactionOrderWindow`）。新しいウィンドウは今の Space に入るが、それがボーダーを付けるウィンドウの Space とは限らないためである。
-4. 重ね直すのは、ウィンドウの level が変わったときと、WindowServer がそのウィンドウの重ね順の変更（808）、表示、Space への追加を知らせたときである。知らせを受けたときは、Space の移動もやり直す。
+3. オーバーレイを、ウィンドウの Space へ移し（`SLSCopySpacesForWindows` の selector 7 で読み、`SLSMoveWindowsToManagedSpace`）、ウィンドウと同じ level と sublevel にして、ウィンドウの直上に重ねる（`SLSTransactionOrderWindow`）。新しいウィンドウは今の Space に入るが、それがボーダーを付けるウィンドウの Space とは限らないためである。sublevel は、MeguriWM がウィンドウに付けたもの（タイルは -20、[tiling.md](tiling.md#浮動のウィンドウの重ね順)）である。sublevel の違うウィンドウの直上へ重ねても、sublevel は移らない。
+4. 重ね直すのは、ウィンドウの level か sublevel が変わったときと、WindowServer がそのウィンドウの重ね順の変更（808）、表示、Space への追加を知らせたときである。知らせを受けたときは、Space の移動もやり直す。ウィンドウの sublevel を変えるときは、Dock がボーダーも同じ transaction で同じ sublevel にして直上へ付ける。
 5. ウィンドウが閉じたら、オーバーレイを捨てる。ウィンドウが scale の違うディスプレイへ移ったら、作り直す。
 
 ### 止まっているとき
@@ -189,7 +189,7 @@ tools/fixture/tile_e2e.py [--no-borders] [--no-animations] [--focus] [--log PATH
 - **止まっているときは、ウィンドウに 1〜2 フレーム遅れる。** 浮動のウィンドウをドラッグすると、ボーダーが遅れて付いてくる。`SLSTransactionSetWindowMovementGroup` などで、WindowServer に一緒に動かさせる方法があるかもしれない（プローブの ordering group では付いてこなかった）。
 - **アニメーション後の置き直しでサイズが変わると、オーバーレイの画面更新を 8〜9ms 保留する。** その間、ほかのボーダーの色の変化も止まる。保留しない `SLSTransactionSetWindowShape`（引数は 3 つで原点がないことを逆アセンブルで確かめた）で、変形を transaction に入れられれば、保留は要らなくなる見込み。
 - **角丸の半径が取れないウィンドウは 9pt にする。** 実際の半径と違うと、角が合わない。半径は作ったときに 1 回だけ読む。
-- **常に全 Space に出るウィンドウ（sticky）と、sublevel は扱っていない。** この Mac は Space が 1 つで、別の Space のウィンドウのボーダーは確かめていない。
+- **常に全 Space に出るウィンドウ（sticky）は扱っていない。** この Mac は Space が 1 つで、別の Space のウィンドウのボーダーは確かめていない。
 - **オーバーレイは、ウィンドウと同じ大きさのバッファを持つ（はず）。** 3440×1440、scale 1 なら約 20MB。輪の部分だけに shape を絞れば減らせるかもしれない（未計測）。
 - **ウィンドウが開いた直後、コアの問い合わせが遅くなる。** 上の「コスト」を参照。
 - **画素は読み戻せない。** 輪の色や形は、描いた値と WindowServer の frame・重ね順で確かめ、画面の画素は見ていない。

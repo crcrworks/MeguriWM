@@ -25,6 +25,8 @@
 #define MG_CAP_UPDATE 4u
 // UPDATE takes MG_UPDATE_ALPHA.
 #define MG_CAP_ALPHA 8u
+// UPDATE takes MG_UPDATE_SUBLEVEL.
+#define MG_CAP_SUBLEVEL 16u
 // MANAGE: count (4) + count pids (4 each). Replaces the client's managed set.
 #define MG_MAX_MANAGED 64u
 // MOVE: flags (4) + count (4) + count entries of wid (4), x (8), y (8) as IEEE 754
@@ -44,12 +46,14 @@
 // UPDATE: flags (4, only MG_MOVE_VERIFY) + count (4, as MOVE) + count entries of wid (4),
 // ops (4), the window to order it above (4), then the new origin x, y and the visual
 // rectangle x, y, width, height (8 each, IEEE 754 bits), then the alpha (4, IEEE 754
-// single-precision bits; read only with MG_UPDATE_ALPHA). All of it goes into one
-// transaction, every move before every transform, and every transform before every
-// order: a move shifts the window's transform along with it. Orders go in the order
-// of the entries, so a window raised comes before one ordered above it. The reply is
-// as for MOVE.
-#define MG_UPDATE_ENTRY 64u
+// single-precision bits; read only with MG_UPDATE_ALPHA), then the sublevel (4,
+// signed; read only with MG_UPDATE_SUBLEVEL). All of it goes into one transaction,
+// every move before every transform, every transform before every sublevel, and every
+// sublevel before every order: a move shifts the window's transform along with it,
+// and a window ordered above another stays among the windows of its own sublevel.
+// Orders go in the order of the entries, so a window raised comes before one ordered
+// above it. The reply is as for MOVE.
+#define MG_UPDATE_ENTRY 68u
 // Moves the window to the new origin.
 #define MG_UPDATE_MOVE 1u
 // Shows the window at the visual rectangle (its transform), without changing its
@@ -62,19 +66,31 @@
 // a border brought along with the window it is around (alone). Not with RESET, and
 // only for a window of the client's own process.
 #define MG_UPDATE_ABOVE 8u
-// Orders the window out: a stand-in taken away. Only as RESET | OUT, and only for a
-// window of the client's own process.
+// Orders the window out: a stand-in taken away. Only as RESET | OUT (besides
+// SUBLEVEL), and only for a window of the client's own process.
 #define MG_UPDATE_OUT 16u
-// Orders the window to the front of its level: a window a drag picks up. Only on its
-// own, and only while the window is on screen: one that is not (minimized, hidden
+// Orders the window to the front of its level (and sublevel): a window a drag picks
+// up. Only on its own (besides SUBLEVEL), and only while the window is on screen:
+// one that is not (minimized, hidden
 // with its app, ordered out) is not ordered in, and reports MG_MOVE_NOT_APPLIED. The
 // window is read in the same request, as for SHOW.
 #define MG_UPDATE_RAISE 32u
 // Sets the window's system alpha (0 to 1; WindowServer's, apart from the alpha its
 // app sets) in the same transaction: a window fading as it is shown elsewhere. Only
-// with SHOW (and MOVE), and only with MG_CAP_ALPHA. The window's system alpha goes
-// back to 1 when it is reset, and when the client goes away.
+// with SHOW (and MOVE, besides SUBLEVEL), and only with MG_CAP_ALPHA. The window's
+// system alpha goes back to 1 when it is reset, and when the client goes away.
 #define MG_UPDATE_ALPHA 64u
+// Sets the window's sublevel, which orders it among the windows of its level: above
+// every window of a lower sublevel and below every one of a higher, whatever raises
+// it (SLSTransactionSetWindowSubLevel; a window taken to another sublevel goes to the
+// front of it). With any of the other operations, or alone; an entry whose other
+// operations do not apply (MG_MOVE_NOT_APPLIED) sets none. Only for a window of a
+// managed process, whatever goes with it. A window given a sublevel other than 0 is
+// remembered (at most MG_MAX_LAYERED per client) and given 0 back when the client
+// goes away; the client may give it 0 also after its owner left the managed set.
+// Needs MG_CAP_SUBLEVEL.
+#define MG_UPDATE_SUBLEVEL 128u
+#define MG_MAX_LAYERED 512u
 // SLSWindowIteratorGetAttributes: set while the window is on screen.
 #define MG_ATTRIBUTE_ON_SCREEN 2u
 // Windows one client has shown elsewhere and not reset (a window stays until a
