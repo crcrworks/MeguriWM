@@ -117,10 +117,25 @@ pub enum Change {
     /// Level, parent, visibility or a tag that classification reads changed.
     WindowState(WindowId),
     Focus(Option<WindowId>),
+    /// The frontmost app confirmed that its focused window is still the one it had
+    /// when last in front ([`World::focus_confirmed`]): focus did not change, but
+    /// what waited on the confirmation (closing a special workspace) can go on.
+    FocusConfirmed(WindowId),
     Displays,
     ActiveSpace,
     /// The apps running at startup are known and their listed windows have been read.
     Synced,
+}
+
+impl Change {
+    /// Whether the layout is worked out again for this change: all but a title, an
+    /// app that could not be observed, and a window skipped, which leave it as it is.
+    pub fn lays_out(&self) -> bool {
+        !matches!(
+            self,
+            Change::WindowTitle(_) | Change::AppObservationFailed(_) | Change::WindowSkipped { .. }
+        )
+    }
 }
 
 /// Windows the platform layer should read from WindowServer, answering with
@@ -260,6 +275,7 @@ impl World {
 
     pub fn apply(&mut self, event: Event) -> Vec<Change> {
         let focus_before = self.focused_window();
+        let confirmed_before = self.focus_confirmed();
         let mut changes = Vec::new();
         match event {
             Event::AppLaunched { app, .. } => {
@@ -405,6 +421,11 @@ impl World {
         let focus_after = self.focused_window();
         if focus_after != focus_before {
             changes.push(Change::Focus(focus_after));
+        } else if !confirmed_before
+            && self.focus_confirmed()
+            && let Some(id) = focus_after
+        {
+            changes.push(Change::FocusConfirmed(id));
         }
         if !self.synced && self.initial_listed && !self.listing && self.candidates.is_empty() {
             self.synced = true;
@@ -1049,6 +1070,35 @@ mod tests {
         }));
         assert!(c.contains(&Change::Focus(None)));
         assert_eq!(w.windows().count(), 0);
+    }
+
+    #[test]
+    fn the_same_focused_window_confirmed_after_activation_is_a_change() {
+        let mut w = World::new();
+        for pid in [1, 2] {
+            launch(&mut w, pid, false);
+            let id = pid as u32 * 10;
+            discover(&mut w, vec![server(id, pid)]);
+            w.apply(Event::AppObserved {
+                pid: Pid(pid),
+                focused: Some(WindowId(id)),
+            });
+        }
+        w.apply(Event::AppActivated(Pid(2)));
+        w.apply(Event::AppActivated(Pid(1)));
+        assert!(!w.focus_confirmed());
+        // The app reads back the window it had: focus stays, but is now confirmed.
+        let c = w.apply(Event::FocusedWindowChanged {
+            pid: Pid(1),
+            id: Some(WindowId(10)),
+        });
+        assert_eq!(c, vec![Change::FocusConfirmed(WindowId(10))]);
+        assert!(w.focus_confirmed());
+        let c = w.apply(Event::FocusedWindowChanged {
+            pid: Pid(1),
+            id: Some(WindowId(10)),
+        });
+        assert!(c.is_empty(), "confirmed already");
     }
 
     #[test]

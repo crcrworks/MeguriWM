@@ -5246,6 +5246,52 @@ mod tests {
     }
 
     #[test]
+    fn a_click_under_a_special_workspace_on_an_app_s_last_window_closes_it() {
+        let mut world = world();
+        let mut t = Tiling::new(
+            Scope::bundles([
+                "dev.meguri.fixture".to_owned(),
+                "com.example.other".to_owned(),
+            ]),
+            Settings {
+                gaps: GAPS,
+                rules: Vec::new(),
+                area: None,
+                border: 0.0,
+            },
+        );
+        // As the core does: the layout is worked out only for a change that asks it.
+        let apply = |world: &mut World, t: &mut Tiling, event: Event| {
+            if world
+                .apply(event)
+                .iter()
+                .any(crate::world::Change::lays_out)
+            {
+                t.update(world);
+            }
+        };
+        open(&mut world, 1, 20, STANDARD); // under it, in the other app
+        apply(&mut world, &mut t, Event::AppActivated(Pid(20)));
+        let focused = |id| Event::FocusedWindowChanged {
+            pid: Pid(if id == 1 { 20 } else { 10 }),
+            id: Some(WindowId(id)),
+        };
+        apply(&mut world, &mut t, focused(1));
+        t.command(&world, toggle(), None);
+        open(&mut world, 2, 10, STANDARD);
+        apply(&mut world, &mut t, Event::AppActivated(Pid(10)));
+        apply(&mut world, &mut t, focused(2));
+        assert_eq!(t.workspace_of(WindowId(2)), Some(scratch()));
+        // A click on 1 activates its app, which first gives the window it had in
+        // front, not confirmed yet; then reads back that same window.
+        apply(&mut world, &mut t, Event::AppActivated(Pid(20)));
+        assert_eq!(t.open_special(SPACE), Some(magic()), "not confirmed yet");
+        apply(&mut world, &mut t, focused(1));
+        assert_eq!(t.open_special(SPACE), None);
+        assert!(t.is_parked(WindowId(2)));
+    }
+
+    #[test]
     fn a_special_workspace_closes_once_its_last_window_is_gone() {
         let mut world = world();
         let mut t = tiling();

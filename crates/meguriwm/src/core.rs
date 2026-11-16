@@ -1339,15 +1339,8 @@ impl Core {
         }
         let begin = Instant::now();
         let due = tiler.placer.due(begin);
-        let mut relayout = std::mem::take(&mut tiler.reconfigured)
-            || changes.iter().any(|c| {
-                !matches!(
-                    c,
-                    Change::WindowTitle(_)
-                        | Change::AppObservationFailed(_)
-                        | Change::WindowSkipped { .. }
-                )
-            });
+        let mut relayout =
+            std::mem::take(&mut tiler.reconfigured) || changes.iter().any(Change::lays_out);
         // Pointer moves alone wait for the drag's pace: a mouse reports up to 1000
         // times a second, and the layout follows at most once a display frame.
         let moves = commands.is_empty() && drags.iter().all(|d| matches!(d, Drag::Move(_)));
