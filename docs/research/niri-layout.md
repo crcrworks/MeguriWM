@@ -601,7 +601,7 @@ niri の操作（`niri-config/src/binds.rs:239` の `Action`。説明は `niri-i
 
 **Q11. 設定と操作の名前を、niri に合わせるか、Hyprland の scrolling レイアウトに合わせるか。**
 
-- Hyprland にも niri 型の `scrolling` レイアウトがある。`general.layout = "scrolling"` で選び、`scrolling.*` の 9 個のキーと `layoutmsg` の操作を持つ（[options.md](hyprland-lua-config/options.md)、[binds.md](hyprland-lua-config/binds.md)）。既定と動きは niri と違う。たとえば、列の既定の幅（`scrolling.column_width`）はモニタの幅に対する割合 0.5 で、端での回り込み（`wrap_focus`、`wrap_swapcol`）が既定で有効である。
+- Hyprland にも niri 型の `scrolling` レイアウトがある。`general.layout = "scrolling"` で選び、`scrolling.*` の 9 個のキーと `layoutmsg` の操作を持つ（[options.md](hyprland-lua-config/options.md)、[binds.md](hyprland-lua-config/binds.md)）。既定と動きは niri と違う。たとえば、列の既定の幅（`scrolling.column_width`）は作業領域（モニタから予約された領域と `gaps_out` を除いたもの）の主軸の長さに対する割合 0.5 で、端での回り込み（`wrap_focus`、`wrap_swapcol`）が既定で有効である。
 - MeguriWM の設定は、Hyprland の設定をそのまま使えることを目指している（[config.md](../development/config.md)）。
 - niri には、出力ごと、名前のワークスペースごとの `layout` の上書きがある（[§9](#9-複数の出力)）。MeguriWM のワークスペースルールで変えられるのは、隙間と、切り替えのアニメーションの style である（[config.md](../development/config.md#ワークスペースルール)、[workspace.md](../development/workspace.md#切り替えのアニメーション)）。
 - 問い: niri モードを Hyprland の scrolling レイアウトとして作るか（キーと操作も動きも Hyprland）。niri の動きを Hyprland のキーに対応させるか。niri のキーを新しい名前で受けるか。上書きをどこまで持つか。

@@ -561,7 +561,7 @@ Lua の型スタブは `HL.Vec2Like` に `{ x, y }` の名前付きフィール�
 | `master.always_keep_position` | Bool | `false` |  | スレーブがないときも、マスターを設定した位置に保つ。 | :811 |
 | `master.focus_master_on_close` | Bool | `false` |  | ウィンドウを閉じたらマスターにフォーカスする。 | :813 |
 | `scrolling.fullscreen_on_one_column` | Bool | `true` |  | 列が 1 つだけなら画面全体に広げる。 | :819 |
-| `scrolling.column_width` | Float | `0.5` | [0.1, 1.0] | 列の既定の幅（モニタ幅に対する割合）。 | :821 |
+| `scrolling.column_width` | Float | `0.5` | [0.1, 1.0] | 列の既定の幅（作業領域の主軸の長さに対する割合。作業領域は、モニタから予約された領域と `gaps_out` を除いたもの）。 | :821 |
 | `scrolling.focus_fit_method` | Int | `1` | [0, 2]; 文字列: `"center"`=0, `"fit"`=1, `"clamped_center"`=2 | フォーカスした列の見せ方。0: 中央に置く。1: 収まるだけ動かす。2: 中央に置くが端で止める。 | :822 |
 | `scrolling.follow_focus` | Int | `1` |  | フォーカス時のテープの動き。0: 動かさない。1: 動くことがあり、クリックでは常に動く。2: 動くことがある。範囲チェックはない（`src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.cpp:647-658`）。 | :824 |
 | `scrolling.follow_min_visible` | Float | `0.4` | [0.0, 1.0] | フォーカスに追従させるために、ウィンドウが見えていなければならない割合。 | :828 |
