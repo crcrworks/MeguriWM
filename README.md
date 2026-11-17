@@ -47,7 +47,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-`cargo test` は専用の arm64e テストプロセスを使う。Dock への注入や sudo、ユーザーのウィンドウ操作は行わない。テストプロセスの実行には `-arm64e_preview_abi` が有効なカーネルが必要。
+`cargo test` は専用の arm64e テストプロセスを使う。Dock への注入や sudo、ユーザーのウィンドウ操作は行わない。テストプロセスの実行には `-arm64e_preview_abi` が有効なカーネルが必要。WindowServer に接続するテスト（自前のウィンドウを作って捨てるものなど）があるので、ログインした GUI セッションで流す。
 
 観測の E2E は `tools/fixture/build.sh` で作る fixture アプリを使い、`tools/fixture/e2e.py`（`--scenario basic|kinds`）で結果を照合する。fixture は自分のウィンドウだけを変化させる。手順は [observation.md](docs/development/observation.md#e2e-fixture) にある。タイル配置の E2E は `tools/fixture/tile_e2e.py` で、fixture のウィンドウだけを画面右下の矩形に配置して照合する（Dock ブリッジが必要。手順は [tiling.md](docs/development/tiling.md#e2e)）。native コードは `xcrun clang-format --dry-run --Werror` で確認する。
 

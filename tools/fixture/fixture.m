@@ -3,12 +3,15 @@
 // It never activates itself or takes focus.
 //
 // Usage: MeguriFixture.app/Contents/MacOS/MeguriFixture
-//            [--scenario basic|kinds|tile|probe] [--step-ms N] [--hold]
+//            [--scenario basic|kinds|tile|probe|commands] [--step-ms N] [--hold]
 //   --scenario  basic (default) or kinds (window kinds and visibility changes) are
 //               checked by tools/fixture/e2e.py against `meguriwm debug watch`; kinds
 //               also drives the SkyLight observation probe. tile opens and closes
 //               windows for `meguriwm run` to lay out; probe opens one window for
-//               the move-and-resize probe
+//               the move-and-resize probe. commands runs no script and stays: it
+//               takes one command per line on stdin, `open <name>` (a resizable
+//               window), `destroy <name>` (as the tile script destroys one) and
+//               `quit` (the app quits as Command-Q has it, its windows still open)
 //   --hold      stay running after the script (for SIGSTOP / termination tests)
 //
 // Signals: SIGUSR1 prints every window's frame as AppKit knows it
@@ -350,6 +353,56 @@ static NSArray<void (^)(void)> *probe_script(CGFloat x, CGFloat y) {
     ];
 }
 
+// Runs one line of the commands scenario.
+static void run_command(NSString *line, CGFloat x, CGFloat y) {
+    NSArray<NSString *> *words = [line componentsSeparatedByString:@" "];
+    NSString *name = words.count == 2 ? words[1] : nil;
+    if ([words[0] isEqualToString:@"open"] && name && !windows[name]) {
+        CGFloat shift = 20 * (CGFloat)windows.count;
+        make_window(name, NSMakeRect(x + shift, y + shift, 300, 200));
+    } else if ([words[0] isEqualToString:@"destroy"] && name && windows[name]) {
+        destroy_window(name);
+    } else if ([line isEqualToString:@"quit"]) {
+        say(@"quit");
+        [NSApp terminate:nil];
+    } else {
+        say(@"unknown command %@", line);
+    }
+}
+
+// Calls `handler` on the main queue with each line read from stdin, until it ends.
+static dispatch_source_t on_lines(void (^handler)(NSString *line)) {
+    NSMutableData *pending = [NSMutableData data];
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0,
+                                                      dispatch_get_main_queue());
+    dispatch_source_set_event_handler(source, ^{
+        char buffer[4096];
+        ssize_t n = read(STDIN_FILENO, buffer, sizeof buffer);
+        if (n <= 0) {
+            dispatch_source_cancel(source);
+            return;
+        }
+        [pending appendBytes:buffer length:(NSUInteger)n];
+        for (;;) {
+            const char *bytes = pending.bytes;
+            const char *end = memchr(bytes, '\n', pending.length);
+            if (!end) {
+                break;
+            }
+            NSUInteger length = (NSUInteger)(end - bytes);
+            NSString *line = [[NSString alloc] initWithBytes:bytes
+                                                      length:length
+                                                    encoding:NSUTF8StringEncoding];
+            [pending replaceBytesInRange:NSMakeRange(0, length + 1) withBytes:NULL length:0];
+            if (line.length) {
+                handler(line);
+            }
+        }
+    });
+    dispatch_resume(source);
+    return source;
+}
+
 static void print_frames(void) {
     CGFloat top = NSScreen.screens.firstObject.frame.size.height;
     for (NSString *name in [windows.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
@@ -384,7 +437,8 @@ int main(int argc, char **argv) {
                 scenario = @(argv[++i]);
             } else {
                 fprintf(stderr,
-                        "usage: %s [--scenario basic|kinds|tile|probe] [--step-ms N] [--hold]\n",
+                        "usage: %s [--scenario basic|kinds|tile|probe|commands] [--step-ms N] "
+                        "[--hold]\n",
                         argv[0]);
                 return 2;
             }
@@ -402,6 +456,7 @@ int main(int argc, char **argv) {
             @"kinds" : kinds_script(x, y),
             @"tile" : tile_script(x, y),
             @"probe" : probe_script(x, y),
+            @"commands" : @[],
         };
         NSArray<void (^)(void)> *script = scripts[scenario];
         if (!script) {
@@ -416,8 +471,16 @@ int main(int argc, char **argv) {
             usleep(200000);
             say(@"stall end");
         });
+        dispatch_source_t commands = nil;
+        if ([scenario isEqualToString:@"commands"]) {
+            hold = YES;
+            commands = on_lines(^(NSString *line) {
+                run_command(line, x, y);
+            });
+        }
         (void)frames;
         (void)stall;
+        (void)commands;
 
         __block NSUInteger next = 0;
         [NSTimer scheduledTimerWithTimeInterval:step

@@ -6,7 +6,8 @@
 //! back its screen updates while a window is reshaped and redrawn
 //! ([`Overlays::hold_updates`]) holds back nothing else. They take no events: a click
 //! on one goes to the window below it. Their pixels are transparent except what is
-//! drawn. When the process exits, WindowServer destroys them with the connection.
+//! drawn. Dropping an [`Overlay`] destroys its window. When the process exits,
+//! WindowServer destroys them with the connection.
 
 use crate::skylight::ConnectionId;
 use objc2_core_foundation::{
@@ -14,7 +15,7 @@ use objc2_core_foundation::{
     CGRect, CGSize,
 };
 use objc2_core_graphics::{CGContext, CGImage, CGPath, CGPreflightScreenCaptureAccess};
-use std::{ffi::c_void, ptr::NonNull};
+use std::{ffi::c_void, mem::ManuallyDrop, ptr::NonNull};
 
 /// Window tags (`SLSSetWindowTags`), as JankyBorders sets them: bit 1 floats it above
 /// normal windows' handling, bit 9 lets events through. Bit 3 must stay clear: with
@@ -200,7 +201,7 @@ impl Overlays {
             cid: self.cid,
             wid,
             // SAFETY: owned (+1) by the create call.
-            context: unsafe { CFRetained::from_raw(context) },
+            context: ManuallyDrop::new(unsafe { CFRetained::from_raw(context) }),
             frame,
         })
     }
@@ -251,7 +252,9 @@ impl Drop for UpdateHold {
 pub struct Overlay {
     cid: ConnectionId,
     wid: u32,
-    context: CFRetained<CGContext>,
+    /// Its drawing context (`SLWindowContextCreate`), released before the window
+    /// ([`Overlay`]'s `Drop`).
+    context: ManuallyDrop<CFRetained<CGContext>>,
     frame: CGRect,
 }
 
@@ -303,7 +306,7 @@ impl Overlay {
     /// Clears the overlay and draws `image` over all of it.
     pub fn draw_image(&self, image: &CGImage) {
         let all = CGRect::new(CGPoint::ZERO, self.frame.size);
-        let c = Some(&*self.context);
+        let c = Some(&**self.context);
         CGContext::clear_rect(c, all);
         CGContext::draw_image(c, all, Some(image));
         CGContext::flush(c);
@@ -331,7 +334,7 @@ impl Overlay {
     }
 
     fn paint(&self, ring: Ring, clear: &[CGRect], dirty: Option<&Region>) {
-        let c = Some(&*self.context);
+        let c = Some(&**self.context);
         CGContext::save_g_state(c);
         for r in clear {
             CGContext::clear_rect(c, *r);
@@ -387,7 +390,14 @@ fn band(ring: Ring, radius: f64) -> [CGRect; 4] {
 }
 
 impl Drop for Overlay {
+    /// Releases the drawing context, then the window, as JankyBorders and yabai do.
+    /// The other way round, of two released one after the other on the same
+    /// connection, the second now and then stayed in WindowServer, on screen if it
+    /// was, until the process exited: 19 of 100 pairs in `examples/overlay_release.rs`
+    /// (macOS 26.2), none this way.
     fn drop(&mut self) {
+        // SAFETY: dropped only here, and not used after.
+        unsafe { ManuallyDrop::drop(&mut self.context) };
         // SAFETY: our own window (an error if the connection is already gone).
         unsafe { SLSReleaseWindow(self.cid, self.wid) };
     }
@@ -456,4 +466,57 @@ pub fn outset(r: CGRect, by: f64) -> CGRect {
         CGPoint::new(r.origin.x - by, r.origin.y - by),
         CGSize::new(r.size.width + 2.0 * by, r.size.height + 2.0 * by),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skylight::{main_connection, query_windows};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    /// Released overlays leave WindowServer, also each released right after another
+    /// on the same connection. With the window released before its drawing context,
+    /// this failed every time, with 3 to 9 of these 40 left (10 runs, macOS 26.2).
+    #[test]
+    fn released_overlays_leave_window_server() {
+        let overlays = Overlays::new().expect("a connection");
+        let frame = CGRect::new(CGPoint::new(-2000.0, -2000.0), CGSize::new(100.0, 80.0));
+        let ring = Ring {
+            rect: CGRect::new(CGPoint::new(1.0, 1.0), CGSize::new(98.0, 78.0)),
+            radius: CGSize::new(9.0, 9.0),
+            width: 1.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+        };
+        let mut released = Vec::new();
+        for _ in 0..20 {
+            let pair = [(); 2].map(|_| overlays.create(frame, 1.0).expect("an overlay"));
+            for o in &pair {
+                o.draw(ring);
+            }
+            released.extend(pair.iter().map(Overlay::id));
+            drop(pair);
+        }
+        // A release reaches the other connections as a message, a little later.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let left = loop {
+            let left: Vec<u32> = query_windows(main_connection(), &released, 0)
+                .expect("a query")
+                .records
+                .iter()
+                .map(|r| r.id)
+                .collect();
+            if left.is_empty() || Instant::now() >= deadline {
+                break left;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            left.is_empty(),
+            "still in WindowServer: {left:?} of {}",
+            released.len()
+        );
+    }
 }

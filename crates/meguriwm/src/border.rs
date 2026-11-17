@@ -78,9 +78,11 @@ const TICK_SLACK: Duration = Duration::from_millis(50);
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Op {
     /// Makes the overlay around `frame` in `color`, ordered out, with the window's
-    /// corner radius. Answered with [`Reply::Made`] or [`Reply::Failed`].
+    /// corner radius. Answered with [`Reply::Made`] or [`Reply::Failed`], with the
+    /// same `make`.
     Make {
         id: WindowId,
+        make: u64,
         frame: Rect,
         scale: f64,
         color: Color,
@@ -124,12 +126,15 @@ enum Op {
 /// What the painter tells the core.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
+    /// `make` is that of the [`Op::Make`] answered.
     Made {
         id: WindowId,
+        make: u64,
         window: u32,
     },
     Failed {
         id: WindowId,
+        make: u64,
     },
     /// The overlay is back around its window ([`Op::Place`] with `settle`).
     Settled {
@@ -149,9 +154,14 @@ pub struct Borders {
     warned: bool,
     /// When fades were last drawn.
     last_tick: Instant,
+    /// The [`Op::Make`]s sent so far: an answer to one but the last of a window's
+    /// is not about the border it has now.
+    makes: u64,
 }
 
 struct Border {
+    /// The [`Op::Make`] of its overlay.
+    make: u64,
     /// The overlay, once the painter made it.
     window: Option<u32>,
     /// The window frame it was last put around.
@@ -206,6 +216,7 @@ impl Borders {
             failed: HashSet::new(),
             warned: false,
             last_tick: Instant::now(),
+            makes: 0,
         })
     }
 
@@ -284,8 +295,11 @@ impl Borders {
                 // Like a new Hyprland border, it fades in from transparent.
                 let fade = Fade::new(Color::TRANSPARENT, goal, now);
                 let color = fade.at(&self.style.fade, now);
+                let make = self.makes;
+                self.makes += 1;
                 self.ops.push(Op::Make {
                     id,
+                    make,
                     frame: w.frame,
                     scale,
                     color,
@@ -293,6 +307,7 @@ impl Borders {
                 self.borders.insert(
                     id,
                     Border {
+                        make,
                         window: None,
                         around: w.frame,
                         curved: w.frame.size,
@@ -377,16 +392,23 @@ impl Borders {
     }
 
     /// Takes an answer of the painter (other than [`Reply::Settled`], which is
-    /// the placer's).
+    /// the placer's). One about an overlay released meanwhile is dropped: that
+    /// overlay is already gone on the painter too. The window may have another
+    /// border already, made again for a display of another scale: the answer to its
+    /// first [`Op::Make`] is not about it.
     pub fn answer(&mut self, reply: Reply) {
         match reply {
-            Reply::Made { id, window } => {
-                // A border released meanwhile is already gone on the painter too.
-                if let Some(b) = self.borders.get_mut(&id) {
+            Reply::Made { id, make, window } => {
+                if let Some(b) = self.borders.get_mut(&id)
+                    && b.make == make
+                {
                     b.window = Some(window);
                 }
             }
-            Reply::Failed { id } => {
+            Reply::Failed { id, make } => {
+                if self.borders.get(&id).is_none_or(|b| b.make != make) {
+                    return;
+                }
                 self.borders.remove(&id);
                 self.failed.insert(id);
                 if !std::mem::replace(&mut self.warned, true) {
@@ -511,6 +533,7 @@ impl Painter {
         match op {
             Op::Make {
                 id,
+                make,
                 frame,
                 scale,
                 color,
@@ -531,9 +554,9 @@ impl Painter {
                         p.overlay.draw(p.ring(self.width));
                         let window = p.overlay.id();
                         self.painted.insert(id, p);
-                        Reply::Made { id, window }
+                        Reply::Made { id, make, window }
                     }
-                    None => Reply::Failed { id },
+                    None => Reply::Failed { id, make },
                 };
                 self.inbox.border(reply);
             }
@@ -674,7 +697,8 @@ fn cg(r: Rect) -> CGRect {
 mod tests {
     use super::*;
     use meguri_core::{
-        ActivationPolicy, AppInfo, Display, DisplayId, Event, ServerWindow, SpaceId, WindowTags,
+        ActivationPolicy, AppInfo, Display, DisplayId, Event, ServerNotice, ServerWindow, SpaceId,
+        WindowTags,
     };
 
     const ID: WindowId = WindowId(7);
@@ -736,6 +760,7 @@ mod tests {
             failed: HashSet::new(),
             warned: false,
             last_tick: Instant::now(),
+            makes: 0,
         };
         borders.stop_fading();
         (borders, rx)
@@ -781,6 +806,7 @@ mod tests {
         assert!(made.iter().any(|op| matches!(op, Op::Raise { .. })));
         b.answer(Reply::Made {
             id: ID,
+            make: 0,
             window: 100,
         });
         assert!(b.companion(ID).is_some());
@@ -857,6 +883,7 @@ mod tests {
         assert!(matches!(made[0], Op::Make { frame: OLD, .. }));
         b.answer(Reply::Made {
             id: ID,
+            make: 0,
             window: 100,
         });
 
@@ -902,6 +929,160 @@ mod tests {
         // Sent on its way back before it got there: the app takes the old size again.
         at(&mut world, OLD);
         assert_eq!(curves(&pass(&mut b, &rx, &world, true)), [OLD.size]);
+    }
+
+    fn releases(ops: &[Op]) -> usize {
+        ops.iter()
+            .filter(|op| matches!(op, Op::Release { id: ID }))
+            .count()
+    }
+
+    /// A window that closes has its border released once, whether it was shown, in a
+    /// hidden workspace (ordered out), or shown elsewhere by the placer.
+    #[test]
+    fn a_closed_window_has_its_border_released_once() {
+        for (away, parked) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut world = world();
+            let (mut b, rx) = borders();
+            let pass = |b: &mut Borders, world: &World| {
+                b.update(
+                    world,
+                    |_| true,
+                    |_| away,
+                    |_| parked,
+                    |_| 0,
+                    &[],
+                    Instant::now(),
+                );
+                rx.try_iter().flatten().collect::<Vec<_>>()
+            };
+            // Made while shown, then hidden or shown elsewhere.
+            b.update(
+                &world,
+                |_| true,
+                |_| false,
+                |_| false,
+                |_| 0,
+                &[],
+                Instant::now(),
+            );
+            b.answer(Reply::Made {
+                id: ID,
+                make: 0,
+                window: 100,
+            });
+            rx.try_iter().for_each(drop);
+            pass(&mut b, &world);
+            world.apply(Event::Server {
+                notice: ServerNotice::Destroyed,
+                id: ID,
+            });
+            let ops = pass(&mut b, &world);
+            assert_eq!(releases(&ops), 1, "away {away} parked {parked}: {ops:?}");
+            assert!(b.any_companion(ID).is_none());
+            assert!(pass(&mut b, &world).is_empty());
+        }
+    }
+
+    /// A window that moves to a display of another scale gets a new overlay, the old
+    /// one released first; not while the placer shows it elsewhere.
+    #[test]
+    fn a_window_on_a_display_of_another_scale_gets_a_new_overlay() {
+        let mut world = world();
+        let (mut b, rx) = borders();
+        pass(&mut b, &rx, &world, false);
+        b.answer(Reply::Made {
+            id: ID,
+            make: 0,
+            window: 100,
+        });
+        world.apply(Event::DisplaysChanged(vec![Display {
+            id: DisplayId(1),
+            bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
+            visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
+            current_space: Some(SpaceId(3)),
+            scale: 1.0,
+        }]));
+        assert_eq!(releases(&pass(&mut b, &rx, &world, true)), 0);
+        let ops = pass(&mut b, &rx, &world, false);
+        let release = ops
+            .iter()
+            .position(|op| matches!(op, Op::Release { id: ID }));
+        let make = ops
+            .iter()
+            .position(|op| matches!(op, Op::Make { id: ID, scale, .. } if *scale == 1.0));
+        assert!(
+            matches!((release, make), (Some(r), Some(m)) if r < m),
+            "{ops:?}"
+        );
+        assert_eq!(releases(&ops), 1);
+    }
+
+    /// A window moved to a display of another scale before the painter answered its
+    /// first make: the answer to that make, failed or made, is not about the border
+    /// made again, which still gets its overlay and is released once the window
+    /// goes.
+    #[test]
+    fn an_answer_to_a_make_before_the_window_changed_scales_is_dropped() {
+        let mut world = world();
+        let (mut b, rx) = borders();
+        pass(&mut b, &rx, &world, false);
+        world.apply(Event::DisplaysChanged(vec![Display {
+            id: DisplayId(1),
+            bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
+            visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
+            current_space: Some(SpaceId(3)),
+            scale: 1.0,
+        }]));
+        let ops = pass(&mut b, &rx, &world, false);
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Op::Make {
+                    id: ID,
+                    make: 1,
+                    ..
+                }
+            )),
+            "{ops:?}"
+        );
+        for failed in [true, false] {
+            b.answer(if failed {
+                Reply::Failed { id: ID, make: 0 }
+            } else {
+                Reply::Made {
+                    id: ID,
+                    make: 0,
+                    window: 100,
+                }
+            });
+            assert!(b.borders.contains_key(&ID) && !b.failed.contains(&ID));
+            assert_eq!(b.borders[&ID].window, None);
+        }
+        b.answer(Reply::Made {
+            id: ID,
+            make: 1,
+            window: 101,
+        });
+        assert_eq!(b.borders[&ID].window, Some(101));
+        world.apply(Event::Server {
+            notice: ServerNotice::Destroyed,
+            id: ID,
+        });
+        assert_eq!(releases(&pass(&mut b, &rx, &world, false)), 1);
+        // The make it answers failed: the window is not tried again until it goes.
+        let mut world = self::world();
+        let (mut b, rx) = borders();
+        pass(&mut b, &rx, &world, false);
+        b.answer(Reply::Failed { id: ID, make: 0 });
+        assert!(!b.borders.contains_key(&ID) && b.failed.contains(&ID));
+        assert!(pass(&mut b, &rx, &world, false).is_empty());
+        world.apply(Event::Server {
+            notice: ServerNotice::Destroyed,
+            id: ID,
+        });
+        pass(&mut b, &rx, &world, false);
+        assert!(b.failed.is_empty());
     }
 
     #[test]

@@ -308,12 +308,8 @@ static bool is_shown(const Client *c, uint32_t wid) {
     return listed(c->shown, c->shown_count, wid);
 }
 // Records that `wid` is shown elsewhere; false when the client has too many.
-static bool add_shown(Client *c, uint32_t wid) {
-    return list_add(c->shown, &c->shown_count, wid);
-}
-static void forget_shown(Client *c, uint32_t wid) {
-    list_remove(c->shown, &c->shown_count, wid);
-}
+static bool add_shown(Client *c, uint32_t wid) { return list_add(c->shown, &c->shown_count, wid); }
+static void forget_shown(Client *c, uint32_t wid) { list_remove(c->shown, &c->shown_count, wid); }
 static bool is_faded(const Client *c, uint32_t wid) {
     return listed(c->faded, c->faded_count, wid);
 }
@@ -962,8 +958,8 @@ static void resolve_skylight(void) {
                sky.transaction_move && sky.commit && sky.reassociate && sky.query &&
                sky.query_windows && sky.iterator_count && sky.iterator_advance &&
                sky.iterator_wid && sky.iterator_bounds;
-    can_update = can_move && sky.iterator_attributes && sky.transaction_transform &&
-                 sky.transaction_order;
+    can_update =
+        can_move && sky.iterator_attributes && sky.transaction_transform && sky.transaction_order;
     can_fade = can_update && sky.transaction_system_alpha;
     can_layer = can_update && sky.transaction_sublevel;
 }

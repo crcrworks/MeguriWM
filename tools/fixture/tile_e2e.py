@@ -231,6 +231,16 @@ def on_screen():
     return ids
 
 
+def listed():
+    """Ids of every window WindowServer lists, on screen or not (ids only)."""
+    array = CG.CGWindowListCreate(0, 0)  # kCGWindowListOptionAll
+    if not array:
+        return []
+    ids = [CF.CFArrayGetValueAtIndex(array, i) or 0 for i in range(CF.CFArrayGetCount(array))]
+    CF.CFRelease(array)
+    return ids
+
+
 def owner(wid):
     """The pid of the process whose connection owns `wid`, or None."""
     cid, pid = ctypes.c_int(), ctypes.c_int()
@@ -1131,6 +1141,17 @@ def main():
                {"A": None, "B": None, "F": None})
         corner("every window is parked before stopping",
                {"A": away_a, "B": away_b, "F": away_f})
+        # Every window meguriwm has in WindowServer, on screen or not, is the border
+        # of an open fixture window: no stand-in of a drag, and no border of the
+        # window closed, stays.
+        open_windows = 0 if args.no_borders else len(fx.wid_alive())
+        deadline = time.monotonic() + 1
+        while (len(have := [w for w in listed() if owner(w) == wm.pid]) != open_windows
+               and time.monotonic() < deadline):
+            time.sleep(0.02)
+        check("before stopping, meguriwm has one window per border and no other",
+              len(have) == open_windows,
+              f"{len(have)} windows for {open_windows} open fixture windows")
         mark = len(out.lines)
         teardown = mark
         wm.terminate()
