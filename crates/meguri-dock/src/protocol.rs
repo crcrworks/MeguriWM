@@ -33,6 +33,9 @@ pub const CAPABILITY_UPDATE: u32 = 4;
 pub const CAPABILITY_ALPHA: u32 = 8;
 /// HELLO capability: UPDATE can also set sublevels ([`crate::WindowUpdate::sublevel`]).
 pub const CAPABILITY_SUBLEVEL: u32 = 16;
+/// HELLO capability: UPDATE can also put a window into another's ordering group
+/// ([`crate::Show::Group`]).
+pub const CAPABILITY_GROUP: u32 = 32;
 pub(crate) const UPDATE_ENTRY: usize = 68;
 pub(crate) const UPDATE_MOVE: u32 = 1;
 pub(crate) const UPDATE_SHOW: u32 = 2;
@@ -42,6 +45,7 @@ pub(crate) const UPDATE_OUT: u32 = 16;
 pub(crate) const UPDATE_RAISE: u32 = 32;
 pub(crate) const UPDATE_ALPHA: u32 = 64;
 pub(crate) const UPDATE_SUBLEVEL: u32 = 128;
+pub(crate) const UPDATE_GROUP: u32 = 256;
 /// Most windows one connection may give a sublevel other than 0 at a time (the
 /// bridge forgets the ones that are gone when it needs room); it gives them all 0
 /// back when the connection closes.

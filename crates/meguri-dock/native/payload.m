@@ -70,9 +70,10 @@ typedef struct {
 } Server;
 // SkyLight entry points, resolved at start. Window moves are offered only when all
 // but `iterator_attributes`, `transaction_transform`, `transaction_order`,
-// `transaction_system_alpha` and `transaction_sublevel` resolve (MG_CAP_MOVE); UPDATE
-// needs all but the last two too (MG_CAP_UPDATE), its ALPHA the first of them as well
-// (MG_CAP_ALPHA), and its SUBLEVEL the last (MG_CAP_SUBLEVEL).
+// `transaction_system_alpha`, `transaction_sublevel` and `group` resolve (MG_CAP_MOVE);
+// UPDATE needs all but the last three too (MG_CAP_UPDATE), its ALPHA the first of them
+// as well (MG_CAP_ALPHA), its SUBLEVEL the second (MG_CAP_SUBLEVEL), and its GROUP the
+// last (MG_CAP_GROUP).
 typedef struct {
     int (*window_owner)(int cid, uint32_t wid, int *owner);
     int (*connection_pid)(int cid, pid_t *pid);
@@ -100,10 +101,13 @@ typedef struct {
     // (`docs/research/poc-results.md`, 1-2).
     void (*transaction_system_alpha)(CFTypeRef tx, uint32_t wid, float alpha);
     void (*transaction_sublevel)(CFTypeRef tx, uint32_t wid, int sublevel);
+    // Puts `child` into the ordering group of `parent`, above it (order 1). Not a
+    // transaction's: SLSTransactionAddWindowToWindowOrderingGroup is untried.
+    int (*group)(int cid, uint32_t parent, uint32_t child, int order);
 } Sky;
 static Server server = {.fd = -1};
 static Sky sky;
-static bool can_move, can_update, can_fade, can_layer;
+static bool can_move, can_update, can_fade, can_layer, can_group;
 static Client clients[MG_CLIENTS];
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static double now(void) {
@@ -521,7 +525,9 @@ static void restore_layered(Client *c) {
 // to the front, read as for SHOW, and only if that read finds it on screen. ALPHA
 // sets the system alpha of a window shown (in the transform's pass); a reset puts
 // it back to 1. SUBLEVEL sets the sublevel of a managed window (or gives one this
-// client layered 0 back), after every transform and before every order.
+// client layered 0 back), after every transform and before every order. GROUP puts a
+// window of the client into the ordering group of a managed window of another
+// process, after the transaction.
 static uint32_t handle_update(Client *c, uint32_t length) {
     const uint8_t *b = c->in + MG_HEADER_SIZE;
     if (length < 8)
@@ -533,7 +539,7 @@ static uint32_t handle_update(Client *c, uint32_t length) {
     const uint8_t *entries = b + 8;
     uint32_t all = MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_ABOVE |
                    MG_UPDATE_OUT | MG_UPDATE_RAISE | (can_fade ? MG_UPDATE_ALPHA : 0) |
-                   (can_layer ? MG_UPDATE_SUBLEVEL : 0);
+                   (can_layer ? MG_UPDATE_SUBLEVEL : 0) | (can_group ? MG_UPDATE_GROUP : 0);
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
         uint32_t op = mg_u32(e + 4), base = op & ~MG_UPDATE_SUBLEVEL;
@@ -543,7 +549,8 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             ((base & MG_UPDATE_OUT) && base != (MG_UPDATE_RESET | MG_UPDATE_OUT)) ||
             ((base & MG_UPDATE_RAISE) && base != MG_UPDATE_RAISE) ||
             ((base & MG_UPDATE_ALPHA) &&
-             (base & ~MG_UPDATE_MOVE) != (MG_UPDATE_SHOW | MG_UPDATE_ALPHA)))
+             (base & ~MG_UPDATE_MOVE) != (MG_UPDATE_SHOW | MG_UPDATE_ALPHA)) ||
+            ((op & MG_UPDATE_GROUP) && (op != MG_UPDATE_GROUP || !mg_u32(e + 8))))
             return MG_BAD_REQUEST;
     }
     uint32_t status[MG_MAX_MOVES], ops[MG_MAX_MOVES];
@@ -580,8 +587,14 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         // the managed set, a sublevel other than 0 is not.
         if (op & MG_UPDATE_SUBLEVEL)
             allowed = allowed && (may_move(c, wid) || (sublevel == 0 && is_layered(c, wid)));
-        if (base & (MG_UPDATE_ABOVE | MG_UPDATE_OUT))
+        if (base & (MG_UPDATE_ABOVE | MG_UPDATE_OUT | MG_UPDATE_GROUP))
             allowed = allowed && owned_by_peer(c, wid);
+        // With a window of another process: what WindowServer makes of a group of
+        // one process's windows, or of a loop, was not seen.
+        if (base & MG_UPDATE_GROUP) {
+            uint32_t parent = mg_u32(e + 8);
+            allowed = allowed && parent != wid && !owned_by_peer(c, parent) && may_move(c, parent);
+        }
         status[i] = valid && allowed ? MG_OK : MG_MOVE_REFUSED;
         if (status[i] == MG_OK && (op & MG_UPDATE_SUBLEVEL) && sublevel != 0 &&
             !add_layered(c, wid, &pruned))
@@ -690,6 +703,11 @@ static uint32_t handle_update(Client *c, uint32_t length) {
     }
     sky.commit(tx, 0);
     CFRelease(tx);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
+        if (status[i] == MG_OK && (ops[i] & MG_UPDATE_GROUP))
+            status[i] = (uint32_t)sky.group(server.cid, mg_u32(e + 8), mg_u32(e), 1);
+    }
     redo_moved_resets(reset, reset_bounds, resets);
     if (flags & MG_MOVE_VERIFY)
         verify_moves(entries, count, MG_UPDATE_ENTRY, 12, moving, status);
@@ -762,10 +780,10 @@ static void handle(Client *c) {
                 mg_put32(b, (uint32_t)server.identity.pid);
                 mg_put32(b + 4, server.identity.uid);
                 mg_put32(b + 8, (uint32_t)server.cid);
-                mg_put32(b + 12, MG_CAP_SKYLIGHT | (can_move ? MG_CAP_MOVE : 0) |
-                                     (can_update ? MG_CAP_UPDATE : 0) |
-                                     (can_fade ? MG_CAP_ALPHA : 0) |
-                                     (can_layer ? MG_CAP_SUBLEVEL : 0));
+                mg_put32(b + 12,
+                         MG_CAP_SKYLIGHT | (can_move ? MG_CAP_MOVE : 0) |
+                             (can_update ? MG_CAP_UPDATE : 0) | (can_fade ? MG_CAP_ALPHA : 0) |
+                             (can_layer ? MG_CAP_SUBLEVEL : 0) | (can_group ? MG_CAP_GROUP : 0));
                 mg_put64(b + 16, server.identity.start_us);
                 memcpy(b + 24, MG_BUILD_ID, strlen(MG_BUILD_ID));
                 respond(c, MG_OK, MG_HELLO_SIZE);
@@ -953,6 +971,7 @@ static void resolve_skylight(void) {
         .transaction_order = dlsym(RTLD_DEFAULT, "SLSTransactionOrderWindow"),
         .transaction_system_alpha = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowSystemAlpha"),
         .transaction_sublevel = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowSubLevel"),
+        .group = dlsym(RTLD_DEFAULT, "SLSAddWindowToWindowOrderingGroup"),
     };
     can_move = sky.window_owner && sky.connection_pid && sky.move && sky.transaction &&
                sky.transaction_move && sky.commit && sky.reassociate && sky.query &&
@@ -962,6 +981,7 @@ static void resolve_skylight(void) {
         can_move && sky.iterator_attributes && sky.transaction_transform && sky.transaction_order;
     can_fade = can_update && sky.transaction_system_alpha;
     can_layer = can_update && sky.transaction_sublevel;
+    can_group = can_update && sky.group;
 }
 static int start_locked(void) {
     if (server.running)

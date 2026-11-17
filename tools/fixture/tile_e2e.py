@@ -18,7 +18,12 @@ No window is focused unless --focus is given (focusing activates the fixture, wh
 takes focus from the app you are using; a move drag focuses the window it picks up,
 which must then be in front of the fixture's other windows). --focus also moves the
 pointer over the fixture's windows for a moment, to check that the window under it
-is the fixture's window and not its border (which would take the clicks).
+is the fixture's window and not its border (which would take the clicks), and clicks
+the floating window twice where only it is under the pointer, without moving it:
+WindowServer brings a clicked window to the front itself, and its border must stay
+right above it from the press until 300 ms after the release. A click after which
+the window sits where it did, between the same windows (it was in front already), is
+skipped (and says so): it checks nothing.
 
 Tiles go behind every window of an app out of scope (their WindowServer sublevel is
 below the default), and only the fixture is in scope here: where another app's
@@ -40,7 +45,8 @@ window parked, and the parked windows must be back where their workspace has the
 
 Tiles keep their border inside their share of the layout. After each step, every
 fixture window on screen must have exactly one border window of meguriwm's around
-it (its frame grown by the border width), stacked right above it; while a window
+it (its frame grown by the border width), stacked right above it at alpha 1 (a
+border hidden with its window is at alpha 0, and must be back at 1); while a window
 moves, a border window must be shown around its look; once meguriwm exits, its border
 windows must be gone. Other windows are read for their ids and owners only.
 --no-borders runs without borders (and checks there are none).
@@ -108,6 +114,8 @@ SKY.SLSGetWindowOwner.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(
 SKY.SLSGetWindowOwner.restype = ctypes.c_int
 SKY.SLSConnectionGetPID.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
 SKY.SLSConnectionGetPID.restype = ctypes.c_int
+SKY.SLSGetWindowAlpha.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float)]
+SKY.SLSGetWindowAlpha.restype = ctypes.c_int
 CF = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 CF.CFArrayGetCount.argtypes = [ctypes.c_void_p]
 CF.CFArrayGetCount.restype = ctypes.c_long
@@ -145,7 +153,7 @@ CF.CFRunLoopAddSource.argtypes = [ctypes.c_void_p] * 3
 CF.CFRunLoopRemoveSource.argtypes = [ctypes.c_void_p] * 3
 CF.CFMachPortInvalidate.argtypes = [ctypes.c_void_p]
 CF.CFRunLoopRunInMode.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_bool]
-MOUSE_MOVED = 5
+LEFT_MOUSE_DOWN, LEFT_MOUSE_UP, MOUSE_MOVED = 1, 2, 5
 # kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent is 92; this is the
 # window under the pointer, which is what a click lands on.
 WINDOW_UNDER_POINTER = 91
@@ -239,6 +247,14 @@ def listed():
     ids = [CF.CFArrayGetValueAtIndex(array, i) or 0 for i in range(CF.CFArrayGetCount(array))]
     CF.CFRelease(array)
     return ids
+
+
+def alpha(wid):
+    """The alpha WindowServer composites `wid` with (read-only), or None."""
+    a = ctypes.c_float()
+    if SKY.SLSGetWindowAlpha(SKY.SLSMainConnectionID(), wid, ctypes.byref(a)):
+        return None
+    return a.value
 
 
 def owner(wid):
@@ -425,6 +441,7 @@ class Fixture:
     def __init__(self, step_ms):
         self.proc = subprocess.Popen(
             [FIXTURE, "--scenario", "tile", "--hold", "--step-ms", str(step_ms)],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
         )
@@ -438,6 +455,11 @@ class Fixture:
             sys.exit(f"fixture step {text!r} did not come")
         for name, wid in re.findall(r"create (\w) wid=(\d+)", "\n".join(self.out.lines)):
             self.wid[name] = int(wid)
+
+    def send(self, line):
+        """A command for the fixture (`open-fixed`, `destroy`)."""
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
 
     def frames(self):
         """name -> (x, y, w, h) as AppKit has it now."""
@@ -609,7 +631,8 @@ def main():
 
     def borders(name, shown):
         """Within 0.5 s: each fixture window named in `shown` has one border window of
-        meguriwm around it, right above it on screen, and meguriwm shows no other.
+        meguriwm around it, right above it on screen at alpha 1, and meguriwm shows no
+        other.
         Windows at the same frame (a special workspace's over the one under it) have
         as many borders around it as there are of them, one right above each."""
         deadline = time.monotonic() + 0.5
@@ -629,6 +652,8 @@ def main():
                     problems.append(f"{n}: {len(around)} borders around {frame}")
                 elif not at or order[at - 1] not in around:
                     problems.append(f"{n}: border not right above it")
+                elif (a := alpha(order[at - 1])) is None or abs(a - 1) > 0.001:
+                    problems.append(f"{n}: border at alpha {a}")
             if len(mine) != len(shown):
                 problems.append(f"{len(mine)} border windows on screen for {len(shown)} windows")
             if not problems or time.monotonic() > deadline:
@@ -971,6 +996,143 @@ def main():
                   began and ended and began[1] == ended[1] == str(wid),
                   f"began {began and began[1]}, ended {ended and ended[1]}, pressed at "
                   f"{px:.0f},{py:.0f}; if a window covered {n} there, run again")
+
+        def click(name, n, forward=False):
+            """Clicks fixture window `n` with the left button, where no other window
+            covers it and WindowServer finds `n` under the pointer (else nothing is
+            clicked), and reads the windows on screen from the press until 300 ms
+            after the release: the border right above `n` must stay right above it.
+            WindowServer brings a clicked window to the front itself as the button goes
+            up; its border goes along, in the window's ordering group. Where `n` and the
+            windows next to it, but for its border, are the same throughout (`n` was in
+            front already, so WindowServer did not reorder it), the click checked
+            nothing: it is skipped, not passed. With `forward`, `n` is behind another
+            window, which the click must bring it in front of: it fails instead."""
+            wid = fx.wid[n]
+            at = exposed(n)
+            if not check(f"{name}: a point of {n} is uncovered", at,
+                         "other windows cover it; if you moved one, run again"):
+                return
+            under = windows_under([at])[0]
+            if not check(f"{name}: {n} is the window under the point", under == wid,
+                         f"{under} at {at[0]:.0f},{at[1]:.0f}; if you moved a window, "
+                         f"run again"):
+                return
+            order = on_screen()
+            i = order.index(wid) if wid in order else 0
+            ring = order[i - 1] if i and owner(order[i - 1]) == wm.pid else None
+            if not check(f"{name}: a border is right above {n}", ring):
+                return
+            astray = []
+
+            def place(order):
+                """Where `n` is on screen, but for its border: its index and the windows
+                right in front of it and right behind it."""
+                order = [o for o in order if o != ring]
+                i = order.index(wid)
+                return (i, order[i - 1] if i else None,
+                        order[i + 1] if i + 1 < len(order) else None)
+
+            placed = place(order)
+            reordered = []
+
+            def watch(until, up):
+                while time.monotonic() < until:
+                    order = on_screen()
+                    if wid not in order:
+                        continue
+                    i = order.index(wid)
+                    if not i or order[i - 1] != ring:
+                        astray.append("while pressed" if up is None else
+                                      f"{(time.monotonic() - up) * 1000:.1f} ms after the release")
+                    if not reordered and place(order) != placed:
+                        reordered.append(order)
+
+            def post(kind):
+                event = CG.CGEventCreateMouseEvent(None, kind, CGPoint(*at), 0)
+                CG.CGEventPost(0, event)
+                CF.CFRelease(event)
+
+            here = CG.CGEventCreate(None)
+            origin = CG.CGEventGetLocation(here)
+            CF.CFRelease(here)
+            try:
+                post(LEFT_MOUSE_DOWN)
+                watch(time.monotonic() + 0.062, None)
+                post(LEFT_MOUSE_UP)
+                up = time.monotonic()
+                watch(up + 0.3, up)
+            finally:
+                CG.CGWarpMouseCursorPosition(origin)
+            if forward:
+                check(f"{name}: WindowServer brings {n} forward on the click", reordered,
+                      f"{n} stayed at {placed[0]} on screen, between the same windows")
+            if astray or reordered or forward:
+                check(f"{name}: its border stays right above it", not astray,
+                      f"not right above in {len(astray)} samples: {'; '.join(astray[:3])}")
+            else:
+                skips.append((f"{name}: its border stays right above it",
+                              f"WindowServer did not reorder {n} on the click (it stayed "
+                              f"at {placed[0]} on screen, between the same windows): "
+                              f"nothing to check"))
+
+        def behind_another():
+            """Opens fixture window G, fixed-size (so floating, as F is), over the
+            top-left corner of F (a third of its width and of its height), which it
+            leaves behind it; clicks F where G does not
+            cover it, which must bring F in front of G with its border right above it
+            all the while ([`click`] with `forward`); then destroys G."""
+            name = "clicking the floating window behind another brings it forward"
+            x, y, w, h = bounds(fx.wid["F"])
+            g = (rounded(x - w * 2 / 3), rounded(y - h * 2 / 3), w, h)
+            mark = len(fx.out.lines)
+            fx.send(f"open-fixed G {g[0]} {g[1]} {g[2]} {g[3]}")
+            m = fx.out.wait_for(r" create G wid=(\d+) ", 3, mark)
+            if not check(f"{name}: G opens", m):
+                return
+            fx.wid["G"] = gw = int(m[1])
+            f = fx.wid["F"]
+            try:
+                # G and its border land in front of F.
+                deadline = time.monotonic() + SETTLE_S + LOOK_S
+                while True:
+                    order = on_screen()
+                    ahead = (gw in order and f in order and order.index(gw) < order.index(f)
+                             and order.index(gw) > 0 and owner(order[order.index(gw) - 1]) == wm.pid)
+                    if ahead or time.monotonic() > deadline:
+                        break
+                    time.sleep(0.02)
+                gb = bounds(gw)
+                if not check(f"{name}: G with its border is in front of F, over part of it",
+                             ahead and gb and overlap(gb, bounds(f)) > 0,
+                             f"G at {gb}, F at {bounds(f)}, front to back "
+                             f"{[o for o in order if o in (gw, f)]}"):
+                    return
+                click(name, "F", forward=True)
+                order = on_screen()
+                check(f"{name}: F is in front of G after the click",
+                      f in order and gw in order and order.index(f) < order.index(gw),
+                      f"F at {order.index(f) if f in order else None}, "
+                      f"G at {order.index(gw) if gw in order else None}")
+            finally:
+                mark = len(fx.out.lines)
+                fx.send("destroy G")
+                fx.out.wait_for(r" destroy G$", 3, mark)
+                deadline = time.monotonic() + 1
+                while gw in on_screen() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                time.sleep(0.3)
+
+        if args.focus and not args.no_borders:
+            # The first click focuses F (unless the pointer did), the second clicks it
+            # focused; neither moves it.
+            for name in ("clicking the floating window keeps its border right above it",
+                         "clicking it again keeps its border right above it"):
+                click(name, "F")
+                time.sleep(0.5)
+            check("the clicks do not move the floating window",
+                  same(fx.frames().get("F"), f_frame), f"{fx.frames().get('F')} != {f_frame}")
+            behind_another()
 
         if args.focus:
             # F first: picking the tiles up raises them over it. It keeps the point

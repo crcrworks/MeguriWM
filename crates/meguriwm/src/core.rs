@@ -1585,33 +1585,11 @@ impl Core {
         }
     }
 
-    /// Borders the windows in scope once the world is synced, and draws their fades.
+    /// See [`update_borders`].
     fn update_borders(&mut self, restack: &[WindowId], now: Instant) {
-        let (Some(borders), Some(tiler)) = (&mut self.borders, &self.tiler) else {
-            return;
-        };
-        if !self.world.is_synced() {
-            borders.tick(now);
-            return;
+        if let (Some(borders), Some(tiler)) = (&mut self.borders, &mut self.tiler) {
+            update_borders(borders, tiler, &self.world, restack, now);
         }
-        let world = &self.world;
-        borders.update(
-            world,
-            |pid| tiler.tiling.in_scope(world, pid),
-            |id| tiler.placer.shown_elsewhere(id),
-            // Parked, or still in (or already in) the corner on the way; as its
-            // slide with its workspace has it, if it slides.
-            |id| {
-                let parked = tiler.tiling.is_parked(id)
-                    || world
-                        .window(id)
-                        .is_some_and(|w| hidden(w.frame, world.displays()));
-                tiler.placer.keeps_border_out(id, parked)
-            },
-            |id| tiler.placer.sublevel(id),
-            restack,
-            now,
-        );
     }
 
     /// Gives the windows in scope the sublevels of their layers, once the world is
@@ -2121,6 +2099,50 @@ unsafe fn tick(info: *mut c_void, at: Instant) {
     }
 }
 
+/// Borders the windows in scope once the world is synced, and draws their fades.
+/// Then puts the borders made since into their windows' ordering groups, and every
+/// border again once the bridge is back ([`Placer::take_regroup`]): while it is
+/// down, nothing is sent, and none waits.
+fn update_borders(
+    borders: &mut Borders,
+    tiler: &mut Tiler,
+    world: &World,
+    restack: &[WindowId],
+    now: Instant,
+) {
+    tiler
+        .placer
+        .warn_group_failures(|id| world.window(id).is_some());
+    if world.is_synced() {
+        let tiler = &*tiler;
+        borders.update(
+            world,
+            |pid| tiler.tiling.in_scope(world, pid),
+            |id| tiler.placer.shown_elsewhere(id),
+            // Parked, or still in (or already in) the corner on the way; as its
+            // slide with its workspace has it, if it slides.
+            |id| {
+                let parked = tiler.tiling.is_parked(id)
+                    || world
+                        .window(id)
+                        .is_some_and(|w| hidden(w.frame, world.displays()));
+                tiler.placer.keeps_border_out(id, parked)
+            },
+            |id| tiler.placer.sublevel(id),
+            restack,
+            now,
+        );
+    } else {
+        borders.tick(now);
+    }
+    if tiler.placer.take_regroup() {
+        borders.regroup();
+    }
+    if borders.has_ungrouped() {
+        tiler.placer.group(&borders.take_ungrouped());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2208,6 +2230,95 @@ mod tests {
             .filter(|u| u.show == meguri_dock::Show::Raise)
             .map(|u| u.window)
             .collect()
+    }
+
+    /// The windows each border was sent to be grouped with, as (border, window).
+    fn grouped(requests: &mpsc::Receiver<bridge::Request>) -> Vec<(u32, u32)> {
+        requests
+            .try_iter()
+            .filter_map(|r| match r {
+                bridge::Request::Update { updates, .. } => Some(updates),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|u| match u.show {
+                meguri_dock::Show::Group { window } => Some((u.window, window)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A border goes into its window's ordering group in the pass after the painter
+    /// made it, once; every border goes again once the bridge is back, as the core
+    /// takes its replies.
+    #[test]
+    fn borders_are_grouped_once_made_and_again_once_the_bridge_is_back() {
+        let Rig {
+            mut tiler,
+            mut world,
+            requests,
+            ..
+        } = carrying_tiler();
+        // Listed and read: synced.
+        world.take_listing();
+        world.take_reads();
+        world.apply(meguri_core::Event::ActiveSpaceChanged);
+        assert!(world.is_synced());
+        let (mut borders, _painter) = Borders::detached();
+        let pass = |borders: &mut Borders, tiler: &mut Tiler| {
+            update_borders(borders, tiler, &world, &[], Instant::now());
+            grouped(&requests)
+        };
+        assert_eq!(pass(&mut borders, &mut tiler), [], "not made yet");
+        borders.answer(border::Reply::Made {
+            id: WindowId(1),
+            make: 0,
+            window: 100,
+        });
+        assert_eq!(pass(&mut borders, &mut tiler), [(100, 1)]);
+        assert_eq!(pass(&mut borders, &mut tiler), []);
+        tiler.placer.reply(
+            bridge::Reply::Up,
+            &HashMap::new(),
+            Instant::now(),
+            &mut Vec::new(),
+        );
+        assert_eq!(pass(&mut borders, &mut tiler), [(100, 1)], "back");
+        assert_eq!(pass(&mut borders, &mut tiler), []);
+    }
+
+    /// A group the bridge refused is warned of in the next pass only if its window
+    /// is still in the world: one that closed before the group got there is not.
+    #[test]
+    fn a_refused_group_is_warned_of_only_for_a_window_still_there() {
+        let Rig {
+            mut tiler, world, ..
+        } = carrying_tiler();
+        assert!(world.window(WindowId(1)).is_some() && world.window(WindowId(9)).is_none());
+        let (mut borders, _painter) = Borders::detached();
+        let refused = |tiler: &mut Tiler, window: u32| {
+            tiler.placer.reply(
+                bridge::Reply::Updated {
+                    batch: 0,
+                    updates: vec![meguri_dock::WindowUpdate {
+                        window: 100,
+                        move_to: None,
+                        show: meguri_dock::Show::Group { window },
+                        sublevel: None,
+                    }],
+                    statuses: vec![meguri_dock::MoveStatus::Refused],
+                },
+                &HashMap::new(),
+                Instant::now(),
+                &mut Vec::new(),
+            );
+        };
+        refused(&mut tiler, 9);
+        update_borders(&mut borders, &mut tiler, &world, &[], Instant::now());
+        assert!(!tiler.placer.group_warned(), "window 9 is gone");
+        refused(&mut tiler, 1);
+        update_borders(&mut borders, &mut tiler, &world, &[], Instant::now());
+        assert!(tiler.placer.group_warned(), "window 1 is there");
     }
 
     /// Focusing another window of the app in front, or of the app of the window

@@ -70,6 +70,7 @@ unsafe extern "C" {
     fn SLSTransactionOrderWindow(tx: &CFType, wid: u32, order: i32, relative: u32) -> i32;
     fn SLSTransactionSetWindowLevel(tx: &CFType, wid: u32, level: i32) -> i32;
     fn SLSTransactionSetWindowSubLevel(tx: &CFType, wid: u32, sublevel: i32);
+    fn SLSTransactionSetWindowAlpha(tx: &CFType, wid: u32, alpha: f32) -> i32;
     fn SLSTransactionMoveWindowWithGroup(tx: &CFType, wid: u32, point: CGPoint) -> i32;
     fn SLSTransactionSetWindowTransform(
         tx: &CFType,
@@ -433,6 +434,12 @@ impl Transaction {
     pub fn set_sublevel(&self, wid: u32, sublevel: i32) {
         // SAFETY: a live transaction.
         unsafe { SLSTransactionSetWindowSubLevel(&self.0, wid, sublevel) };
+    }
+
+    /// Sets the alpha `wid` is composited with, 0 to 1 (1 when made).
+    pub fn set_alpha(&self, wid: u32, alpha: f32) {
+        // SAFETY: a live transaction.
+        unsafe { SLSTransactionSetWindowAlpha(&self.0, wid, alpha) };
     }
 
     pub fn move_to(&self, wid: u32, origin: CGPoint) {

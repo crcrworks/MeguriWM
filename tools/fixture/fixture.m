@@ -11,7 +11,11 @@
 //               the move-and-resize probe. commands runs no script and stays: it
 //               takes one command per line on stdin, `open <name>` (a resizable
 //               window), `destroy <name>` (as the tile script destroys one) and
-//               `quit` (the app quits as Command-Q has it, its windows still open)
+//               `quit` (the app quits as Command-Q has it, its windows still open).
+//               tile takes the same commands on stdin while its script runs and
+//               after, and also `open-fixed <name> <x> <y> <w> <h>` (a fixed-size
+//               window, which meguriwm floats, at that frame, top-left origin like
+//               `frame` lines)
 //   --hold      stay running after the script (for SIGSTOP / termination tests)
 //
 // Signals: SIGUSR1 prints every window's frame as AppKit knows it
@@ -360,6 +364,16 @@ static void run_command(NSString *line, CGFloat x, CGFloat y) {
     if ([words[0] isEqualToString:@"open"] && name && !windows[name]) {
         CGFloat shift = 20 * (CGFloat)windows.count;
         make_window(name, NSMakeRect(x + shift, y + shift, 300, 200));
+    } else if ([words[0] isEqualToString:@"open-fixed"] && words.count == 6 && !windows[words[1]]) {
+        CGFloat top = NSScreen.screens.firstObject.frame.size.height;
+        CGFloat fx = words[2].doubleValue, fy = words[3].doubleValue;
+        CGFloat fw = words[4].doubleValue, fh = words[5].doubleValue;
+        NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(fx, top - fy - fh, fw, fh)
+                                                  styleMask:STANDARD & ~NSWindowStyleMaskResizable
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO];
+        [w setFrame:NSMakeRect(fx, top - fy - fh, fw, fh) display:NO];
+        show(words[1], w);
     } else if ([words[0] isEqualToString:@"destroy"] && name && windows[name]) {
         destroy_window(name);
     } else if ([line isEqualToString:@"quit"]) {
@@ -472,8 +486,8 @@ int main(int argc, char **argv) {
             say(@"stall end");
         });
         dispatch_source_t commands = nil;
-        if ([scenario isEqualToString:@"commands"]) {
-            hold = YES;
+        if ([scenario isEqualToString:@"commands"] || [scenario isEqualToString:@"tile"]) {
+            hold = hold || [scenario isEqualToString:@"commands"];
             commands = on_lines(^(NSString *line) {
                 run_command(line, x, y);
             });

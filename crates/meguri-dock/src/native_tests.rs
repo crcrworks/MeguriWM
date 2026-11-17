@@ -898,12 +898,15 @@ fn a_client_layers_at_most_512_windows_that_are_there() {
 }
 
 /// A client orders only its own windows above others: another process that manages
-/// this one may show, raise and reset its window, but not bring it over a window or
-/// order it out.
+/// this one may show, raise and reset its window, but not bring it over a window,
+/// order it out or put it into a window's ordering group. It may put a window of its
+/// own into the group of a window of this process, only while it manages this
+/// process, and never into the group of another window of its own, or of the window
+/// itself.
 #[test]
 fn a_client_orders_only_windows_of_its_own_process() {
     let host = Host::start();
-    let own = OwnWindow::new();
+    let (own, parent) = (OwnWindow::new(), OwnWindow::new());
     // On screen, so that the raise applies.
     own.order_in();
     let out = Command::new(std::env::current_exe().unwrap())
@@ -916,19 +919,33 @@ fn a_client_orders_only_windows_of_its_own_process() {
         ])
         .env(OTHER_SOCKET, &host.path)
         .env(OTHER_WINDOW, own.0.to_string())
+        .env(OTHER_PARENT, parent.0.to_string())
         .env(OTHER_OWNER, std::process::id().to_string())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let statuses = stdout
-        .lines()
-        .find_map(|l| l.split_once("other client: ").map(|(_, s)| s))
-        .unwrap_or_else(|| panic!("no statuses from the other client: {stdout}"));
-    assert_eq!(statuses, "[Moved, Refused, Refused, Moved, Refused, Moved]");
+    let line = |tag: &str| {
+        stdout
+            .lines()
+            .find_map(|l| l.split_once(tag).map(|(_, s)| s.to_owned()))
+            .unwrap_or_else(|| panic!("no {tag:?} from the other client: {stdout}"))
+    };
+    assert_eq!(
+        line("other client: "),
+        "[Moved, Refused, Refused, Moved, Refused, Refused, Moved]"
+    );
+    // Its own window with this process's: asked of WindowServer (the host is not
+    // Dock, so what it makes of it is not checked). With one of its own, with
+    // itself, or once this process is no longer managed: refused.
+    assert_eq!(
+        line("other client groups: "),
+        "[Asked, Refused, Refused, Refused]"
+    );
 }
 
 const OTHER_SOCKET: &str = "MEGURI_TEST_OTHER_SOCKET";
 const OTHER_WINDOW: &str = "MEGURI_TEST_OTHER_WINDOW";
+const OTHER_PARENT: &str = "MEGURI_TEST_OTHER_PARENT";
 const OTHER_OWNER: &str = "MEGURI_TEST_OTHER_OWNER";
 
 /// The other client of `a_client_orders_only_windows_of_its_own_process`, in a
@@ -936,20 +953,26 @@ const OTHER_OWNER: &str = "MEGURI_TEST_OTHER_OWNER";
 #[test]
 #[ignore]
 fn other_client() {
-    let (Ok(path), Ok(window), Ok(owner)) = (
+    let (Ok(path), Ok(window), Ok(parent), Ok(owner)) = (
         std::env::var(OTHER_SOCKET),
         std::env::var(OTHER_WINDOW),
+        std::env::var(OTHER_PARENT),
         std::env::var(OTHER_OWNER),
     ) else {
         return;
     };
     let path = PathBuf::from(path);
     let window: u32 = window.parse().unwrap();
+    let parent: u32 = parent.parse().unwrap();
+    let owner: i32 = owner.parse().unwrap();
     let probe = UnixStream::connect(&path).unwrap();
     let identity = native::peer(probe.as_raw_fd()).unwrap();
     drop(probe);
     let mut client = DockClient::connect_to(&path, identity).unwrap();
-    client.manage(&[owner.parse().unwrap()]).unwrap();
+    // This process too, so that a window of its own passes as managed: only being
+    // its own or the other's tells the groups apart.
+    let me = std::process::id() as i32;
+    client.manage(&[owner, me]).unwrap();
     let shown = show(window, -150.0, 2.0);
     let above = WindowUpdate {
         show: Show::Above {
@@ -973,13 +996,119 @@ fn other_client() {
         show: Show::Over { window: 1 },
         ..shown
     };
+    // The other's window with another of the other's, both managed: refused, as the
+    // window is not its own.
+    let group = WindowUpdate {
+        window,
+        move_to: None,
+        show: Show::Group { window: parent },
+        sublevel: None,
+    };
     let mut all = Vec::new();
     let mut statuses = Vec::new();
-    for update in [shown, above, away, raise, over, reset(window)] {
+    for update in [shown, above, away, raise, over, group, reset(window)] {
         client.update(&[update], false, &mut statuses).unwrap();
         all.extend_from_slice(&statuses);
     }
     println!("other client: {all:?}");
+    let (mine, also_mine) = (OwnWindow::new(), OwnWindow::new());
+    let grouped = |client: &mut DockClient, with: u32| {
+        let mut statuses = Vec::new();
+        let update = WindowUpdate {
+            window: mine.0,
+            move_to: None,
+            show: Show::Group { window: with },
+            sublevel: None,
+        };
+        client.update(&[update], false, &mut statuses).unwrap();
+        match statuses[..] {
+            [MoveStatus::Moved | MoveStatus::Failed(_)] => "Asked",
+            [MoveStatus::Refused] => "Refused",
+            _ => "Other",
+        }
+    };
+    let mut groups = vec![
+        grouped(&mut client, parent),
+        grouped(&mut client, also_mine.0),
+        grouped(&mut client, mine.0),
+    ];
+    client.manage(&[me]).unwrap();
+    groups.push(grouped(&mut client, parent));
+    println!("other client groups: [{}]", groups.join(", "));
+}
+
+/// GROUP puts a window of the client's own process into the ordering group of a
+/// window of another managed process (`a_client_orders_only_windows_of_its_own_process`
+/// has one), alone and never with window 0; whatever else goes with it makes the
+/// request malformed. A window of the client's own process, the window itself among
+/// them, is refused as the window it goes with, also while that process is managed.
+#[test]
+fn a_window_is_grouped_alone_and_never_with_one_of_its_own_process() {
+    let host = Host::start();
+    let mut client = host.client();
+    assert!(client.info().unwrap().can_group());
+    let (own, parent) = (OwnWindow::new(), OwnWindow::new());
+    own.order_in();
+    parent.order_in();
+    let group = WindowUpdate {
+        window: own.0,
+        move_to: None,
+        show: Show::Group { window: parent.0 },
+        sublevel: None,
+    };
+    let itself = WindowUpdate {
+        show: Show::Group { window: own.0 },
+        ..group
+    };
+    let mut statuses = Vec::new();
+    // Its window not managed: refused.
+    client.update(&[group], false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    client.manage(&[std::process::id() as i32]).unwrap();
+    for update in [group, itself] {
+        client.update(&[update], false, &mut statuses).unwrap();
+        assert_eq!(statuses, [MoveStatus::Refused], "{update:?}");
+    }
+    // The client sends none of these.
+    for wrong in [
+        WindowUpdate {
+            show: Show::Group { window: 0 },
+            ..group
+        },
+        WindowUpdate {
+            move_to: Some((0.0, 0.0)),
+            ..group
+        },
+        WindowUpdate {
+            sublevel: Some(0),
+            ..group
+        },
+    ] {
+        assert!(
+            matches!(
+                client.update(&[wrong], false, &mut statuses),
+                Err(Error::Protocol(_))
+            ),
+            "{wrong:?}"
+        );
+    }
+    // Nor does the bridge take them: with window 0, or with any other operation.
+    let g = protocol::UPDATE_GROUP;
+    for (ops, above) in [
+        (g, 0),
+        (g | protocol::UPDATE_SUBLEVEL, parent.0),
+        (g | protocol::UPDATE_ABOVE, parent.0),
+        (g | protocol::UPDATE_MOVE, parent.0),
+        (g | protocol::UPDATE_RAISE, parent.0),
+    ] {
+        let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        body.extend_from_slice(&own.0.to_be_bytes());
+        body.extend_from_slice(&ops.to_be_bytes());
+        body.extend_from_slice(&above.to_be_bytes());
+        body.resize(8 + protocol::UPDATE_ENTRY, 0);
+        assert_eq!(raw_status(&host, protocol::UPDATE, &body), 1, "ops {ops}");
+    }
+    client.info().unwrap();
 }
 
 /// A client shows at most 256 windows elsewhere at once; a reset frees a place, and

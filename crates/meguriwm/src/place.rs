@@ -615,6 +615,17 @@ pub struct Placer {
     slides: HashMap<WindowId, Slide>,
     /// The bridge can give windows sublevels ([`Placer::layer`]).
     layers: bool,
+    /// The bridge can put companions into their windows' ordering groups
+    /// ([`Placer::group`]).
+    groups: bool,
+    /// The bridge came back: every companion is to go into its window's ordering
+    /// group again ([`Placer::take_regroup`]).
+    regroup: bool,
+    /// Groups the bridge did not apply, per window, with their statuses: warned of
+    /// by [`Placer::warn_group_failures`] unless the window is gone.
+    group_failures: Vec<(WindowId, MoveStatus)>,
+    /// A group the bridge did not apply was warned of.
+    group_warned: bool,
     /// The sublevels other than 0 the bridge was asked to give windows, on this
     /// connection: it gives them 0 back when the connection closes.
     sublevels: HashMap<WindowId, i32>,
@@ -694,10 +705,12 @@ impl Placer {
         let raises = dock.hello().can_update();
         let fades = dock.hello().can_fade();
         let layers = dock.hello().can_layer();
+        let groups = dock.hello().can_group();
         Self {
             raises,
             fades,
             layers,
+            groups,
             ..Self::with_link(Link::Ready(dock), animation)
         }
     }
@@ -710,6 +723,10 @@ impl Placer {
             fades: true,
             slides: HashMap::new(),
             layers: true,
+            groups: true,
+            regroup: false,
+            group_failures: Vec::new(),
+            group_warned: false,
             sublevels: HashMap::new(),
             unlayered: HashSet::new(),
             kick: false,
@@ -881,6 +898,48 @@ impl Placer {
         self.layers = layers;
     }
 
+    /// Puts each companion (a window, then its companion's) into the ordering group
+    /// of its window, right above it ([`Show::Group`]), in one request per
+    /// [`MAX_MOVES`]. WindowServer then orders it with the window from then on, also
+    /// when it brings the window to the front itself on a click, which would
+    /// otherwise take the window past a companion of this process (one that runs an
+    /// app) and leave the companion under the window's shadow until it was ordered
+    /// over the window again. Nothing waits for the answer: a companion left out (its
+    /// window's app not managed, or WindowServer's error; warned of once) is ordered
+    /// over its window again when the window is reordered, as without a group.
+    pub fn group(&mut self, companions: &[(WindowId, u32)]) {
+        if !self.up || !self.groups {
+            return;
+        }
+        for chunk in companions.chunks(MAX_MOVES) {
+            let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
+            updates.clear();
+            updates.extend(chunk.iter().map(|&(id, companion)| WindowUpdate {
+                window: companion,
+                move_to: None,
+                show: Show::Group { window: id.0 },
+                sublevel: None,
+            }));
+            let batch = self.batch();
+            if !self.send(Request::Update {
+                batch,
+                updates,
+                verify: false,
+                statuses,
+            }) {
+                return;
+            }
+        }
+    }
+
+    /// Whether the bridge came back since this was last asked: on a new
+    /// connection, and maybe to a Dock started again, it may have missed companions
+    /// made meanwhile (or forgotten every group), and all are to be grouped again.
+    /// Grouping one again changes nothing.
+    pub fn take_regroup(&mut self) -> bool {
+        std::mem::take(&mut self.regroup)
+    }
+
     /// The sublevel `id` was given, as far as known (0 if none).
     pub fn sublevel(&self, id: WindowId) -> i32 {
         self.sublevels.get(&id).copied().unwrap_or(0)
@@ -959,16 +1018,47 @@ impl Placer {
         }
     }
 
-    /// The bridge answered sublevels: one it refused is taken for 0, and not asked
-    /// again while it wants one (`unlayered`).
-    fn layered(&mut self, updates: &[WindowUpdate], statuses: &[MoveStatus]) {
-        for (u, status) in updates.iter().zip(statuses) {
+    /// The bridge answered updates. A sublevel it refused is taken for 0, and not
+    /// asked again while it wants one (`unlayered`). A group it did not apply
+    /// ([`Placer::group`]: the window's app no longer managed, the window gone, or
+    /// WindowServer's error) is kept for [`Placer::warn_group_failures`]: the
+    /// companion is then ordered over its window again only once the window is
+    /// reordered.
+    fn updates_answered(&mut self, updates: &[WindowUpdate], statuses: &[MoveStatus]) {
+        for (u, &status) in updates.iter().zip(statuses) {
             let id = WindowId(u.window);
             if u.sublevel.is_some_and(|s| s != 0)
-                && *status == MoveStatus::Refused
+                && status == MoveStatus::Refused
                 && self.sublevels.remove(&id).is_some()
             {
                 self.unlayered.insert(id);
+            }
+            if let Show::Group { window } = u.show
+                && status != MoveStatus::Moved
+                && !self.group_warned
+            {
+                self.group_failures.push((WindowId(window), status));
+            }
+        }
+    }
+
+    /// Whether a group the bridge did not apply was warned of, for the tests.
+    #[cfg(test)]
+    pub fn group_warned(&self) -> bool {
+        self.group_warned
+    }
+
+    /// Warns once, with its status, of a group the bridge did not apply to a window
+    /// still `open`. A window that closed between its companion being made and the
+    /// group reaching the bridge is refused as one no longer there: nothing went
+    /// wrong, and it neither warns nor uses up the one warning.
+    pub fn warn_group_failures(&mut self, open: impl Fn(WindowId) -> bool) {
+        for (window, status) in self.group_failures.drain(..) {
+            if open(window) && !std::mem::replace(&mut self.group_warned, true) {
+                eprintln!(
+                    "meguriwm: the Dock bridge did not put a border into the ordering group of window {} ({status:?}); a click on such a window can take it over its border for a moment",
+                    window.0
+                );
             }
         }
     }
@@ -2068,6 +2158,7 @@ impl Placer {
             Reply::Up => {
                 self.up = true;
                 self.kick = true;
+                self.regroup = true;
                 // A new connection: the old one gave every window 0 back when it
                 // closed, and a Dock started again knows none.
                 self.sublevels.clear();
@@ -2089,7 +2180,7 @@ impl Placer {
                 updates,
                 statuses,
             } => {
-                self.layered(&updates, &statuses);
+                self.updates_answered(&updates, &statuses);
                 // Unanswered entries: the connection went down. Said here too for
                 // updates neither placing nor showing a frame (raises, sublevels).
                 let down = statuses.len() < updates.len();
@@ -3598,6 +3689,98 @@ mod tests {
         p.raises = false;
         p.raise(A, None);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// Each companion goes into its window's ordering group, in one update per
+    /// [`MAX_MOVES`] whose answer nothing waits for (one not applied is warned of,
+    /// once); none goes while the bridge is down or cannot group windows. Once the
+    /// bridge is back, all are to go again.
+    #[test]
+    fn companions_go_into_their_windows_ordering_groups() {
+        let (mut p, rx) = animated();
+        p.group(&[(A, RING), (B, RING + 1)]);
+        let (batch, updates, verify) = update(&rx);
+        assert!(!verify);
+        assert_eq!(
+            shows(&updates),
+            [
+                (RING, Show::Group { window: A.0 }),
+                (RING + 1, Show::Group { window: B.0 })
+            ]
+        );
+        assert!(
+            updates
+                .iter()
+                .all(|u| u.move_to.is_none() && u.sublevel.is_none())
+        );
+        let out = answer(
+            &mut p,
+            batch,
+            updates,
+            vec![MoveStatus::Moved; 2],
+            Instant::now(),
+        );
+        assert!(out.is_empty() && p.in_flight.is_empty());
+        assert!(!p.group_warned);
+        p.group(&[(A, RING), (B, RING + 1)]);
+        let (batch, updates, _) = update(&rx);
+        let out = answer(
+            &mut p,
+            batch,
+            updates,
+            vec![MoveStatus::Moved, MoveStatus::Refused],
+            Instant::now(),
+        );
+        assert!(out.is_empty() && p.in_flight.is_empty());
+        assert_eq!(p.group_failures, [(B, MoveStatus::Refused)]);
+        p.warn_group_failures(|id| id == B);
+        assert!(p.group_warned, "a group not applied is warned of");
+        assert!(p.group_failures.is_empty());
+        let many: Vec<_> = (0..MAX_MOVES as u32 + 1)
+            .map(|i| (WindowId(i + 1), RING + i))
+            .collect();
+        p.group(&many);
+        assert_eq!(update(&rx).1.len(), MAX_MOVES);
+        assert_eq!(update(&rx).1.len(), 1);
+        p.groups = false;
+        p.group(&[(A, RING)]);
+        assert!(rx.try_recv().is_err());
+        p.groups = true;
+        p.went_down();
+        p.group(&[(A, RING)]);
+        assert!(rx.try_recv().is_err());
+        assert!(!p.take_regroup());
+        p.reply(Reply::Up, &HashMap::new(), Instant::now(), &mut Vec::new());
+        assert!(p.take_regroup(), "back: all go again");
+        assert!(!p.take_regroup());
+    }
+
+    /// A group refused because its window closed before it reached the bridge is
+    /// not warned of and leaves the one warning for a group that went wrong.
+    #[test]
+    fn a_group_refused_for_a_closed_window_is_not_warned_of() {
+        let (mut p, rx) = animated();
+        let refuse = |p: &mut Placer, groups: &[(WindowId, u32)]| {
+            p.group(groups);
+            let (batch, updates, _) = update(&rx);
+            let n = updates.len();
+            answer(
+                p,
+                batch,
+                updates,
+                vec![MoveStatus::Refused; n],
+                Instant::now(),
+            );
+        };
+        refuse(&mut p, &[(A, RING)]);
+        p.warn_group_failures(|id| id != A);
+        assert!(!p.group_warned, "A closed: nothing went wrong");
+        assert!(p.group_failures.is_empty());
+        refuse(&mut p, &[(B, RING + 1)]);
+        p.warn_group_failures(|id| id != A);
+        assert!(p.group_warned, "B is open: warned of");
+        refuse(&mut p, &[(B, RING + 1)]);
+        assert!(p.group_failures.is_empty(), "warned once: no more kept");
     }
 
     /// Windows get the sublevels they want, each with its companion right above it at

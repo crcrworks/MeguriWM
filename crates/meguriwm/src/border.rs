@@ -5,7 +5,20 @@
 //! sublevel.
 //! Clicks pass through it. Tiled and floating windows have one; windows that are
 //! minimized, hidden, in native fullscreen, off screen or parked by a workspace
-//! switch ([`meguri_core::workspace`]) have theirs ordered out.
+//! switch ([`meguri_core::workspace`]) have theirs ordered out, at alpha 0.
+//!
+//! Once made, the bridge puts the overlay into its window's ordering group
+//! ([`crate::place::Placer::group`]), and WindowServer orders it along with the
+//! window from then on. When a window is clicked, WindowServer brings it to the front
+//! of its level and sublevel itself, past every window there of a process that runs
+//! an app, as meguriwm does (an NSApplication): without the group, the window went
+//! over its overlay until the core ordered the overlay back (1 to 6 ms later), and a
+//! frame composited in between showed the ring under the window's shadow, darker.
+//! WindowServer also orders an overlay in with its window when it raises the window,
+//! hidden or not; one hidden stays unseen at alpha 0. An app that orders its window
+//! itself (as when it opens a popup menu, brings the window to the front or adds a
+//! child window) still takes it over its overlay until the core orders the overlay
+//! back (the window was reordered: `restack`).
 //!
 //! The core keeps what each border should be ([`Borders`]) and a thread of its own
 //! draws and places them (the painter). Its WindowServer calls block for several
@@ -76,7 +89,7 @@ const TICK_SLACK: Duration = Duration::from_millis(50);
 
 /// What the painter does to the border of a window, in the order sent.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Op {
+pub(crate) enum Op {
     /// Makes the overlay around `frame` in `color`, ordered out, with the window's
     /// corner radius. Answered with [`Reply::Made`] or [`Reply::Failed`], with the
     /// same `make`.
@@ -87,14 +100,18 @@ enum Op {
         scale: f64,
         color: Color,
     },
-    /// Orders it right above the window at `level` and `sublevel`, first moving it to
-    /// the window's Space if `space`.
+    /// Orders it right above the window at `level` and `sublevel`, first moving it
+    /// to the window's Space if `space`. With `show`, it was not shown (made, or
+    /// hidden by [`Op::Hide`]): it is set to alpha 1 too.
     Raise {
         id: WindowId,
         level: i32,
         sublevel: i32,
         space: bool,
+        show: bool,
     },
+    /// Orders it out at alpha 0: it stays in its window's ordering group, and
+    /// WindowServer may order it in again along with the window, unseen.
     Hide {
         id: WindowId,
     },
@@ -154,6 +171,8 @@ pub struct Borders {
     warned: bool,
     /// When fades were last drawn.
     last_tick: Instant,
+    /// Borders whose overlay is made and not yet in its window's ordering group.
+    ungrouped: Vec<WindowId>,
     /// The [`Op::Make`]s sent so far: an answer to one but the last of a window's
     /// is not about the border it has now.
     makes: u64,
@@ -216,8 +235,29 @@ impl Borders {
             failed: HashSet::new(),
             warned: false,
             last_tick: Instant::now(),
+            ungrouped: Vec::new(),
             makes: 0,
         })
+    }
+
+    /// Borders whose painter is the receiver, without fades, for tests here and
+    /// elsewhere in the crate.
+    #[cfg(test)]
+    pub(crate) fn detached() -> (Self, mpsc::Receiver<Vec<Op>>) {
+        let (tx, rx) = mpsc::channel();
+        let mut borders = Self {
+            painter: Some(tx),
+            ops: Vec::new(),
+            style: Style::default(),
+            borders: HashMap::new(),
+            failed: HashSet::new(),
+            warned: false,
+            last_tick: Instant::now(),
+            ungrouped: Vec::new(),
+            makes: 0,
+        };
+        borders.stop_fading();
+        (borders, rx)
     }
 
     /// Colours the borders, and fades between colours, as these say from now on:
@@ -353,6 +393,7 @@ impl Borders {
                     level: w.level,
                     sublevel,
                     space: !b.shown || restacked,
+                    show: !b.shown,
                 });
                 b.shown = true;
                 b.level = w.level;
@@ -403,6 +444,7 @@ impl Borders {
                     && b.make == make
                 {
                     b.window = Some(window);
+                    self.ungrouped.push(id);
                 }
             }
             Reply::Failed { id, make } => {
@@ -417,6 +459,34 @@ impl Borders {
             }
             Reply::Settled { .. } => {}
         }
+    }
+
+    /// Takes the borders to put into their windows' ordering groups
+    /// ([`crate::place::Placer::group`]): each window with its overlay.
+    pub fn take_ungrouped(&mut self) -> Vec<(WindowId, u32)> {
+        let borders = &self.borders;
+        self.ungrouped
+            .drain(..)
+            .filter_map(|id| Some((id, borders.get(&id)?.window?)))
+            .collect()
+    }
+
+    /// Whether there are borders to put into groups ([`Borders::take_ungrouped`]).
+    pub fn has_ungrouped(&self) -> bool {
+        !self.ungrouped.is_empty()
+    }
+
+    /// Puts every border into its window's ordering group again: the bridge is back,
+    /// on a new connection, and may have missed the ones made meanwhile. Grouping one
+    /// again changes nothing.
+    pub fn regroup(&mut self) {
+        self.ungrouped.clear();
+        self.ungrouped.extend(
+            self.borders
+                .iter()
+                .filter(|(_, b)| b.window.is_some())
+                .map(|(&id, _)| id),
+        );
     }
 
     /// Whether a colour is still on its way: frames are owed.
@@ -565,8 +635,9 @@ impl Painter {
                 level,
                 sublevel,
                 space,
+                show,
             } => {
-                let Some(p) = self.painted.get(&id) else {
+                let Some(p) = self.painted.get_mut(&id) else {
                     return;
                 };
                 if space && let Some(&s) = skylight::window_spaces(self.cid, id.0).first() {
@@ -576,6 +647,9 @@ impl Painter {
                     tx.set_level(p.overlay.id(), level);
                     tx.set_sublevel(p.overlay.id(), sublevel);
                     tx.order(p.overlay.id(), Order::Above, id.0);
+                    if show {
+                        tx.set_alpha(p.overlay.id(), 1.0);
+                    }
                     tx.commit();
                 }
             }
@@ -583,6 +657,7 @@ impl Painter {
                 if let Some(p) = self.painted.get(&id)
                     && let Some(tx) = self.overlays.transaction()
                 {
+                    tx.set_alpha(p.overlay.id(), 0.0);
                     tx.order(p.overlay.id(), Order::Out, 0);
                     tx.commit();
                 }
@@ -749,21 +824,8 @@ mod tests {
         });
     }
 
-    /// Borders whose painter is the receiver, without fades.
     fn borders() -> (Borders, mpsc::Receiver<Vec<Op>>) {
-        let (tx, rx) = mpsc::channel();
-        let mut borders = Borders {
-            painter: Some(tx),
-            ops: Vec::new(),
-            style: Style::default(),
-            borders: HashMap::new(),
-            failed: HashSet::new(),
-            warned: false,
-            last_tick: Instant::now(),
-            makes: 0,
-        };
-        borders.stop_fading();
-        (borders, rx)
+        Borders::detached()
     }
 
     /// What one pass sends, with the window shown elsewhere or not.
@@ -798,12 +860,18 @@ mod tests {
             .collect()
     }
 
+    /// A parked window has its border ordered out at alpha 0 ([`Op::Hide`]); once
+    /// the window is back, the border is ordered over it again at alpha 1 (`show`).
     #[test]
     fn a_parked_window_has_its_border_ordered_out_until_it_is_back() {
         let (mut b, rx) = borders();
         let mut world = world();
         let made = pass(&mut b, &rx, &world, false);
-        assert!(made.iter().any(|op| matches!(op, Op::Raise { .. })));
+        assert!(
+            made.iter()
+                .any(|op| matches!(op, Op::Raise { show: true, .. })),
+            "{made:?}"
+        );
         b.answer(Reply::Made {
             id: ID,
             make: 0,
@@ -830,7 +898,7 @@ mod tests {
         // Parked in the corner: nothing follows it there.
         at(&mut world, Rect::new(999.0, 629.0, 600.0, 400.0));
         assert_eq!(parked(&mut b, &world, true), []);
-        // Back at its frame: shown again where it was, without a redraw.
+        // Back at its frame: shown again where it was, at alpha 1, without a redraw.
         at(&mut world, OLD);
         let back = parked(&mut b, &world, false);
         assert!(
@@ -839,10 +907,105 @@ mod tests {
                 [Op::Raise {
                     id: ID,
                     space: true,
+                    show: true,
                     ..
                 }]
             ),
             "{back:?}"
+        );
+        // Shown: nothing more until it is hidden again.
+        assert_eq!(parked(&mut b, &world, false), []);
+        assert_eq!(parked(&mut b, &world, true), [Op::Hide { id: ID }]);
+        assert!(
+            matches!(
+                parked(&mut b, &world, false)[..],
+                [Op::Raise { show: true, .. }]
+            ),
+            "shown again after a second hide"
+        );
+    }
+
+    /// A border goes into its window's ordering group once its overlay is made, and
+    /// stays there while it is hidden and shown again; all go again once the bridge
+    /// is back. One released before is not grouped.
+    #[test]
+    fn a_border_is_grouped_with_its_window_once_made() {
+        let (mut b, rx) = borders();
+        let world = world();
+        pass(&mut b, &rx, &world, false);
+        assert!(!b.has_ungrouped(), "not made yet");
+        b.answer(Reply::Made {
+            id: ID,
+            make: 0,
+            window: 100,
+        });
+        assert_eq!(b.take_ungrouped(), [(ID, 100)]);
+        assert!(!b.has_ungrouped());
+        let parked = |b: &mut Borders, yes: bool| {
+            b.update(
+                &world,
+                |_| true,
+                |_| false,
+                |_| yes,
+                |_| 0,
+                &[],
+                Instant::now(),
+            );
+            rx.try_iter().flatten().collect::<Vec<_>>()
+        };
+        assert_eq!(parked(&mut b, true), [Op::Hide { id: ID }]);
+        assert!(matches!(parked(&mut b, false)[..], [Op::Raise { .. }]));
+        assert!(!b.has_ungrouped(), "still in the group");
+        b.regroup();
+        assert_eq!(b.take_ungrouped(), [(ID, 100)]);
+        // Made, then gone before it was grouped.
+        b.answer(Reply::Made {
+            id: ID,
+            make: 0,
+            window: 100,
+        });
+        b.borders.clear();
+        assert!(b.take_ungrouped().is_empty());
+        b.answer(Reply::Made {
+            id: ID,
+            make: 0,
+            window: 101,
+        });
+        assert!(!b.has_ungrouped(), "released before it was made");
+    }
+
+    /// A window reordered (a click on it, which WindowServer raises) only has its
+    /// border ordered over it again, on its Space: no redraw, no fade.
+    #[test]
+    fn a_window_reordered_only_has_its_border_ordered_over_it_again() {
+        let (mut b, rx) = borders();
+        let world = world();
+        pass(&mut b, &rx, &world, false);
+        b.answer(Reply::Made {
+            id: ID,
+            make: 0,
+            window: 100,
+        });
+        assert!(pass(&mut b, &rx, &world, false).is_empty());
+        b.update(
+            &world,
+            |_| true,
+            |_| false,
+            |_| false,
+            |_| 0,
+            &[ID],
+            Instant::now(),
+        );
+        let ops: Vec<_> = rx.try_iter().flatten().collect();
+        assert_eq!(
+            ops,
+            [Op::Raise {
+                id: ID,
+                level: 0,
+                sublevel: 0,
+                space: true,
+                show: false,
+            }]
         );
     }
 
@@ -865,14 +1028,15 @@ mod tests {
             rx.try_iter()
                 .flatten()
                 .filter_map(|op| match op {
-                    Op::Raise { sublevel, .. } => Some(sublevel),
+                    Op::Raise { sublevel, show, .. } => Some((sublevel, show)),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(layered(&mut b, -20), [-20]);
+        assert_eq!(layered(&mut b, -20), [(-20, true)]);
         assert_eq!(layered(&mut b, -20), []);
-        assert_eq!(layered(&mut b, 0), [0]);
+        // Shown already: only ordered.
+        assert_eq!(layered(&mut b, 0), [(0, false)]);
     }
 
     #[test]
@@ -1020,8 +1184,8 @@ mod tests {
 
     /// A window moved to a display of another scale before the painter answered its
     /// first make: the answer to that make, failed or made, is not about the border
-    /// made again, which still gets its overlay and is released once the window
-    /// goes.
+    /// made again, which still gets its overlay, is grouped and released once the
+    /// window goes.
     #[test]
     fn an_answer_to_a_make_before_the_window_changed_scales_is_dropped() {
         let mut world = world();
@@ -1057,14 +1221,14 @@ mod tests {
                 }
             });
             assert!(b.borders.contains_key(&ID) && !b.failed.contains(&ID));
-            assert_eq!(b.borders[&ID].window, None);
+            assert!(!b.has_ungrouped());
         }
         b.answer(Reply::Made {
             id: ID,
             make: 1,
             window: 101,
         });
-        assert_eq!(b.borders[&ID].window, Some(101));
+        assert_eq!(b.take_ungrouped(), [(ID, 101)]);
         world.apply(Event::Server {
             notice: ServerNotice::Destroyed,
             id: ID,

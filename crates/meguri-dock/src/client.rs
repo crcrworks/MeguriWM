@@ -35,6 +35,12 @@ impl DockInfo {
     pub fn can_layer(&self) -> bool {
         self.can_update() && self.capabilities & protocol::CAPABILITY_SUBLEVEL != 0
     }
+
+    /// Whether an update can also put a window into another's ordering group
+    /// ([`Show::Group`]).
+    pub fn can_group(&self) -> bool {
+        self.can_update() && self.capabilities & protocol::CAPABILITY_GROUP != 0
+    }
 }
 
 /// What a window should look like after an [`DockClient::update`].
@@ -76,6 +82,17 @@ pub enum Show {
     /// level, after the windows before it in the update: a border brought along with
     /// the window it is around. Refused for a window of another process.
     Over { window: u32 },
+    /// Put it into the ordering group of `window` (not 0), right above it, once the
+    /// transaction is committed: WindowServer orders it along with `window` from then
+    /// on, also when it brings `window` to the front itself on a click, which would
+    /// otherwise take `window` past a border of a process that runs an app (as
+    /// meguriwm does). It stays in the group while ordered out, and is ordered in
+    /// again along with `window`. Refused for a window of another process, or for a
+    /// `window` outside the managed set or of this process (the window itself among
+    /// them); a status other than [`MoveStatus::Moved`] or [`MoveStatus::Refused`] is
+    /// WindowServer's error. May not be combined with a move or a sublevel. Only with
+    /// [`DockInfo::can_group`].
+    Group { window: u32 },
     /// As [`Show::At`], and set its system alpha (WindowServer's, apart from the one
     /// its app sets) to `alpha`, from 0 to 1: a window fading as it moves. A reset
     /// gives it back 1, and so does the bridge when the connection closes. Only
@@ -288,7 +305,8 @@ impl DockClient {
     }
     /// Moves windows, sets their transforms and sublevels and orders them in one
     /// transaction: every move first, then every transform, every sublevel, and every
-    /// order, so they appear together. The payload reads the windows'
+    /// order, so they appear together; windows are put into groups
+    /// ([`Show::Group`]) after it. The payload reads the windows'
     /// sizes itself, right before. `verify` reads the moved windows back as for
     /// [`MoveOptions::verify`]. A window to show or reset that is gone reports
     /// [`MoveStatus::NotApplied`].
@@ -317,14 +335,28 @@ impl DockClient {
         if updates.iter().any(|u| {
             matches!(
                 u.show,
-                Show::Above { window: 0, .. } | Show::Over { window: 0 }
+                Show::Above { window: 0, .. }
+                    | Show::Over { window: 0 }
+                    | Show::Group { window: 0 }
             )
         }) {
             return Err(Error::Protocol("a window is ordered above window 0".into()));
         }
+        if updates.iter().any(|u| {
+            matches!(u.show, Show::Group { .. }) && (u.move_to.is_some() || u.sublevel.is_some())
+        }) {
+            return Err(Error::Protocol(
+                "a window put into a group is neither moved nor layered".into(),
+            ));
+        }
         if !self.hello.can_layer() && updates.iter().any(|u| u.sublevel.is_some()) {
             return Err(Error::Protocol(
                 "the bridge cannot set sublevels (capability bit 4)".into(),
+            ));
+        }
+        if !self.hello.can_group() && updates.iter().any(|u| matches!(u.show, Show::Group { .. })) {
+            return Err(Error::Protocol(
+                "the bridge cannot group windows (capability bit 5)".into(),
             ));
         }
         let flags = if verify { protocol::MOVE_VERIFY } else { 0 };
@@ -372,6 +404,7 @@ impl DockClient {
                 Show::Away => (protocol::UPDATE_RESET | protocol::UPDATE_OUT, 0, [0.0; 4]),
                 Show::Raise => (protocol::UPDATE_RAISE, 0, [0.0; 4]),
                 Show::Over { window } => (protocol::UPDATE_ABOVE, window, [0.0; 4]),
+                Show::Group { window } => (protocol::UPDATE_GROUP, window, [0.0; 4]),
             };
             let ops =
                 show | if u.move_to.is_some() {

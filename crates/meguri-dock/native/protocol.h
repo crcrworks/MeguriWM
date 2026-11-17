@@ -27,6 +27,8 @@
 #define MG_CAP_ALPHA 8u
 // UPDATE takes MG_UPDATE_SUBLEVEL.
 #define MG_CAP_SUBLEVEL 16u
+// UPDATE takes MG_UPDATE_GROUP.
+#define MG_CAP_GROUP 32u
 // MANAGE: count (4) + count pids (4 each). Replaces the client's managed set.
 #define MG_MAX_MANAGED 64u
 // MOVE: flags (4) + count (4) + count entries of wid (4), x (8), y (8) as IEEE 754
@@ -91,6 +93,17 @@
 // Needs MG_CAP_SUBLEVEL.
 #define MG_UPDATE_SUBLEVEL 128u
 #define MG_MAX_LAYERED 512u
+// Puts the window into the ordering group of the window given in the entry (not 0),
+// right above it, once the transaction is committed (SLSAddWindowToWindowOrderingGroup,
+// which takes effect only on Dock's connection). WindowServer then orders it along with
+// that window, also when it brings a window clicked to the front of its level and
+// sublevel itself, which otherwise goes past every window there of a process with an
+// app's connection (a border of meguriwm, which runs an NSApplication). It stays in the
+// group while ordered out, and is ordered in again along with that window. Only on its
+// own, for a window of the client's own process and one of another managed process
+// (never one of the client's own, nor the window itself); its status is then
+// WindowServer's error, if any. Needs MG_CAP_GROUP.
+#define MG_UPDATE_GROUP 256u
 // SLSWindowIteratorGetAttributes: set while the window is on screen.
 #define MG_ATTRIBUTE_ON_SCREEN 2u
 // Windows one client has shown elsewhere and not reset (a window stays until a
