@@ -86,6 +86,9 @@ pub struct Settings {
     pub animation: Option<Animation>,
     /// How workspace switches animate (`workspacesIn` and `workspacesOut`).
     pub workspaces: switch::Settings,
+    /// How a window's opacity goes to another when the focus moves (`fadeSwitch`);
+    /// `None` to set it at once.
+    pub switch_fade: Option<Animation>,
     pub autoreload: bool,
     /// What `SUPER` stands for.
     pub sup: Modifiers,
@@ -260,19 +263,10 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             ));
         }
         let animate = store.bool("animations.enabled") && !overrides.no_animations;
-        let mut leaf = |name: &str| match anims.animation(name) {
-            Some(Ok(a)) => Some(a),
-            Some(Err(fallback)) => {
-                note(format!(
-                    "the spring curve of the {name} animation (the default bezier is used)"
-                ));
-                Some(fallback)
-            }
-            None => None,
-        };
+        let leaf = |name: &str| anims.animation(name);
         let moves = leaf("windowsMove");
         let fades = leaf("border");
-        let mut switching = |name: &str| {
+        let switching = |name: &str| {
             leaf(name).map(|animation| switch::Leaf {
                 animation,
                 style: anims.style(name),
@@ -282,6 +276,8 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             switch::Settings {
                 incoming: switching("workspacesIn"),
                 outgoing: switching("workspacesOut"),
+                special_in: switching("specialWorkspaceIn"),
+                special_out: switching("specialWorkspaceOut"),
                 gap: store.int("general.gaps_workspaces") as f64,
                 wraparound: store.bool("animations.workspace_wraparound"),
                 rules: styles,
@@ -289,7 +285,12 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
         } else {
             switch::Settings::default()
         };
-        let switches = workspaces.incoming.is_some() || workspaces.outgoing.is_some();
+        let switch_fade = leaf("fadeSwitch").filter(|a| animate && !a.duration.is_zero());
+        let switches = workspaces.incoming.is_some()
+            || workspaces.outgoing.is_some()
+            || workspaces.special_in.is_some()
+            || workspaces.special_out.is_some()
+            || switch_fade.is_some();
         let width = store.int("general.border_size") as f64;
         // A number that is not one (0/0 passes Hyprland's range check) is 1.
         let mut opacity = |key: &str| {
@@ -325,7 +326,8 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                     ..Animation::default()
                 }),
             }),
-            // The placer animates for the switches alone if windows do not move.
+            // The placer animates for the switches and fades alone if windows do not
+            // move.
             animation: moves
                 .or_else(|| {
                     switches.then_some(Animation {
@@ -335,6 +337,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 })
                 .filter(|_| animate),
             workspaces,
+            switch_fade,
             autoreload: !store.bool("misc.disable_autoreload"),
             sup: if store.str("meguriwm.super") == "command" {
                 Modifiers::COMMAND
@@ -1004,8 +1007,17 @@ mod tests {
                         animation: Animation::default(),
                         style: String::new(),
                     }),
+                    special_in: Some(switch::Leaf {
+                        animation: Animation::default(),
+                        style: String::new(),
+                    }),
+                    special_out: Some(switch::Leaf {
+                        animation: Animation::default(),
+                        style: String::new(),
+                    }),
                     ..switch::Settings::default()
                 },
+                switch_fade: Some(Animation::default()),
                 autoreload: true,
                 sup: Modifiers::OPTION,
                 follow: FollowSettings::default(),

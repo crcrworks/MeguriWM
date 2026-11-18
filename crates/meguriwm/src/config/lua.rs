@@ -1473,8 +1473,14 @@ fn hl_curve(lua: &Lua, (name, spec): (Value, Value)) -> mlua::Result<()> {
                 error(lua, "hl.curve: a spring needs stiffness, damping and mass");
                 return Ok(());
             };
-            if stiffness <= 0.5 || damping <= 0.5 || mass <= 0.5 {
-                error(lua, "hl.curve: stiffness, damping and mass must be >= 0.5");
+            if [stiffness, damping, mass]
+                .iter()
+                .any(|&value| !value.is_finite() || value <= 0.5)
+            {
+                error(
+                    lua,
+                    "hl.curve: stiffness, damping and mass must be finite and > 0.5",
+                );
                 return Ok(());
             }
             st(lua).anims.add_spring(name, stiffness, damping, mass);
@@ -3792,7 +3798,25 @@ mod tests {
         let (moves, border) =
             config.with(|_, anims| (anims.animation("windowsMove"), anims.animation("border")));
         assert!(moves.is_none(), "disabled by 0");
-        assert!(matches!(border, Some(Ok(_))), "enabled by 1");
+        assert!(border.is_some(), "enabled by 1");
+    }
+
+    #[test]
+    fn spring_parameters_must_be_finite() {
+        let (config, _) = load(
+            r#"
+            hl.curve("bad_stiffness", { type = "spring", stiffness = 0/0, damping = 25, mass = 1 })
+            hl.curve("bad_damping", { type = "spring", stiffness = 250, damping = math.huge, mass = 1 })
+            hl.curve("bad_mass", { type = "spring", stiffness = 250, damping = 25, mass = math.huge })
+            hl.curve("extreme", { type = "spring", stiffness = 250, damping = 1e200, mass = 1 })
+            hl.animation({ leaf = "windowsMove", enabled = true, speed = 4, spring = "extreme" })
+            "#,
+        );
+        let errors = config.errors();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors.iter().all(|e| e.contains("must be finite")));
+        let animation = config.with(|_, anims| anims.animation("windowsMove").unwrap());
+        assert_eq!(animation.spring.unwrap().damping, 1e200);
     }
 
     #[test]

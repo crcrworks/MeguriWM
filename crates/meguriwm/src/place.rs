@@ -192,6 +192,22 @@ impl Moving {
     }
 }
 
+/// A window's alpha to rest at on its way to another ([`Placer::rest`]), as
+/// Hyprland's `fadeSwitch` eases a window's alpha when the focus moves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fading {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+impl Fading {
+    fn at(&self, animation: &Animation, now: Instant) -> f32 {
+        let k = animation.progress(self.start, now) as f32;
+        (self.from + (self.to - self.from) * k).clamp(0.0, 1.0)
+    }
+}
+
 /// How a pass stands to a drag ([`Placer::apply`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Follow {
@@ -770,6 +786,12 @@ pub struct Placer {
     /// The bridge came back, maybe to a Dock started again, which may have left the
     /// alphas the old one set: every window is sent its alpha once, 1 too.
     resend: bool,
+    /// How a window's alpha to rest at goes to another (`fadeSwitch`); `None` sets
+    /// it at once.
+    switch_fade: Option<Animation>,
+    /// Windows whose alpha to rest at fades to another: every frame sends it where
+    /// the fade has it, and `opacities` follows.
+    fadings: HashMap<WindowId, Fading>,
     /// The bridge can take windows' shadows away ([`Placer::shade`]).
     shades: bool,
     /// Windows the bridge was asked to take the shadow of, on this connection: it
@@ -886,6 +908,8 @@ impl Placer {
             unrested: HashSet::new(),
             unknown: HashSet::new(),
             resend: false,
+            switch_fade: None,
+            fadings: HashMap::new(),
             shades: true,
             shaded: HashSet::new(),
             unshaded: HashSet::new(),
@@ -956,12 +980,21 @@ impl Placer {
         self.animation.is_some_and(|a| !a.duration.is_zero())
     }
 
-    /// Animates with `animation` from now on, if it animates at all. Motions under
-    /// way take its timing as they go.
+    /// Animates with `animation` from now on, if it animates at all. When a spring
+    /// changes, active window motions continue from their current frame with the
+    /// new timing. Workspace slides keep their own timing.
     pub fn set_animation(&mut self, animation: Animation) {
-        if self.animation.is_some() {
-            self.animation = Some(animation);
+        self.set_animation_at(animation, Instant::now());
+    }
+
+    fn set_animation_at(&mut self, animation: Animation, now: Instant) {
+        let Some(old) = self.animation else { return };
+        if old.spring != animation.spring && !animation.duration.is_zero() {
+            for moving in self.motions.values_mut().filter(|m| m.slide.is_none()) {
+                moving.motion.retime(&old, &animation, now);
+            }
         }
+        self.animation = Some(animation);
     }
 
     /// Slides `id` as part of a workspace switch, if this pass sends it its corner
@@ -990,6 +1023,15 @@ impl Placer {
         self.animation = None;
         self.cut();
         self.drop_covers();
+        // No frame ends their fades: the next pass sends what they want.
+        self.unknown.extend(self.fadings.drain().map(|(id, _)| id));
+    }
+
+    /// Fades a window's alpha to rest at to another as `fade` says (`fadeSwitch`)
+    /// from now on, if windows animate at all; `None` sets it at once. Fades under
+    /// way take the new timing as they go, and end at the next frame without one.
+    pub fn set_switch_fade(&mut self, fade: Option<Animation>) {
+        self.switch_fade = fade.filter(|a| !a.duration.is_zero());
     }
 
     /// Covers held windows with stand-ins from now on: the core has a stand-in
@@ -1227,9 +1269,17 @@ impl Placer {
         self.up && self.fades
     }
 
-    /// The alpha `id` was asked to rest at, as far as known (1 if none).
+    /// The alpha `id` was asked to rest at, as far as known (1 if none): mid-fade,
+    /// the one the last frame sent.
     pub fn opacity(&self, id: WindowId) -> f32 {
         self.opacities.get(&id).copied().unwrap_or(1.0)
+    }
+
+    /// The alpha `id` is to rest at: where its fade goes, else [`Placer::opacity`].
+    fn goal(&self, id: WindowId) -> f32 {
+        self.fadings
+            .get(&id)
+            .map_or_else(|| self.opacity(id), |f| f.to)
     }
 
     /// Has windows rest at the alphas they want ([`Show::Opacity`]): set now, and
@@ -1240,27 +1290,61 @@ impl Placer {
     /// refusal); one released is given 1 back, which also lets the bridge forget a
     /// window that is gone. An alpha that is not finite counts as 1. Companions keep
     /// theirs.
+    ///
+    /// With a fade (`fadeSwitch`, [`Placer::set_switch_fade`]), a change of a window
+    /// whose alpha is known is not sent now: it fades there from where it is, and
+    /// the frames send it on the way ([`Placer::frame`]). Windows that go away keep
+    /// their last alpha. One released, and every window after the bridge came back,
+    /// are set at once.
     pub fn rest(
         &mut self,
         ids: impl IntoIterator<Item = WindowId>,
         want: impl Fn(WindowId) -> Rest,
     ) {
+        self.rest_at(ids, want, Instant::now());
+    }
+
+    fn rest_at(
+        &mut self,
+        ids: impl IntoIterator<Item = WindowId>,
+        want: impl Fn(WindowId) -> Rest,
+        now: Instant,
+    ) {
         if !self.rests() {
             return;
         }
         let resend = std::mem::take(&mut self.resend);
-        let mut changes: Vec<(WindowId, f32)> = ids
-            .into_iter()
-            .filter_map(|id| match want(id) {
-                Rest::At(a) if a.is_finite() => Some((id, a.clamp(0.0, 1.0))),
-                Rest::At(_) => Some((id, 1.0)),
-                Rest::Keep | Rest::Release => None,
-            })
-            .filter(|&(id, a)| {
-                (resend || self.opacity(id) != a || self.unknown.contains(&id))
-                    && (a == 1.0 || !self.unrested.contains(&id))
-            })
-            .collect();
+        let fades = self.switch_fade.is_some() && self.animation.is_some() && !resend;
+        let mut changes: Vec<(WindowId, f32)> = Vec::new();
+        for id in ids {
+            let a = match want(id) {
+                Rest::At(a) if a.is_finite() => a.clamp(0.0, 1.0),
+                Rest::At(_) => 1.0,
+                Rest::Keep | Rest::Release => continue,
+            };
+            let unknown = self.unknown.contains(&id);
+            if !(resend || self.goal(id) != a || unknown)
+                || (a != 1.0 && self.unrested.contains(&id))
+            {
+                continue;
+            }
+            let from = self.opacity(id);
+            if fades && !unknown && from != a {
+                self.fadings.insert(
+                    id,
+                    Fading {
+                        from,
+                        to: a,
+                        start: now,
+                    },
+                );
+            } else {
+                self.fadings.remove(&id);
+                changes.push((id, a));
+            }
+        }
+        self.fadings
+            .retain(|&id, _| matches!(want(id), Rest::At(_)));
         changes.extend(
             self.opacities
                 .keys()
@@ -1395,6 +1479,7 @@ impl Placer {
                 && status == MoveStatus::Refused
             {
                 self.opacities.remove(&id);
+                self.fadings.remove(&id);
                 self.unrested.insert(id);
                 self.unknown.insert(id);
             }
@@ -2398,6 +2483,36 @@ impl Placer {
                 }
             }
         }
+        // Alphas to rest at on their way, in the room the update has left; a fade
+        // whose timing is gone ends now.
+        if !self.fadings.is_empty() {
+            let fade = self.switch_fade.unwrap_or(Animation {
+                duration: Duration::ZERO,
+                ..animation
+            });
+            let mut room = MAX_MOVES.saturating_sub(updates.len());
+            let opacities = &mut self.opacities;
+            self.fadings.retain(|id, f| {
+                if room == 0 {
+                    return true;
+                }
+                room -= 1;
+                let done = at >= f.start + fade.duration;
+                let alpha = if done { f.to } else { f.at(&fade, at) };
+                updates.push(WindowUpdate {
+                    window: id.0,
+                    move_to: None,
+                    show: Show::Opacity { alpha },
+                    sublevel: None,
+                });
+                if alpha == 1.0 {
+                    opacities.remove(id);
+                } else {
+                    opacities.insert(*id, alpha);
+                }
+                !done
+            });
+        }
         if updates.is_empty() {
             // Only held windows, shown as they were: the clock runs, so the core
             // owes no frame.
@@ -2464,6 +2579,7 @@ impl Placer {
             || !self.resets.is_empty()
             || !self.covers.is_empty()
             || !self.leaving.is_empty()
+            || !self.fadings.is_empty()
     }
 
     /// Whether a held window changed size since it was last shown (`frame` gives
@@ -2524,6 +2640,7 @@ impl Placer {
         self.opacities.clear();
         self.unrested.clear();
         self.unknown.clear();
+        self.fadings.clear();
         self.shaded.clear();
         self.unshaded.clear();
         if self.animating() {
@@ -2577,6 +2694,7 @@ impl Placer {
                 self.opacities.clear();
                 self.unrested.clear();
                 self.unknown.clear();
+                self.fadings.clear();
                 self.resend = true;
                 self.shaded.clear();
                 self.unshaded.clear();
@@ -3158,6 +3276,45 @@ mod tests {
         let mut p = Placer::with_link(Link::Running(tx), Some(Animation::default()));
         p.managed = Some(vec![10]);
         (p, rx)
+    }
+
+    #[test]
+    fn reloading_a_spring_retimes_a_window_that_changed_targets() {
+        use meguri_core::Spring;
+
+        let (mut p, _) = animated();
+        let old = Animation::spring(Spring {
+            stiffness: 238.1191,
+            damping: 24.21279333,
+            mass: 1.0,
+        });
+        let new = Animation::spring(Spring {
+            stiffness: 100.0,
+            damping: 100.0,
+            mass: 1.0,
+        });
+        let start = Instant::now();
+        let goal = Rect::new(200.0, 0.0, 100.0, 100.0);
+        let mut motion = Motion::new(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            Rect::new(100.0, 0.0, 100.0, 100.0),
+            start,
+        );
+        assert!(motion.retarget(&old, goal, start + ms(100)));
+        let reload = start + ms(200);
+        let shown = motion.at(&old, reload);
+        let old_end = motion.ends_at(&old);
+        p.set_animation_at(old, start);
+        p.motions.insert(B, Moving::new(motion));
+        p.set_animation_at(new, reload);
+
+        let animation = p.animation.unwrap();
+        let moving = &p.motions[&B];
+        assert_eq!(moving.at(&animation, reload), shown);
+        assert!(!moving.at(&animation, old_end).approx_eq(&goal, EPSILON));
+        let end = moving.motion.ends_at(&animation);
+        assert!(end > old_end);
+        assert_eq!(moving.at(&animation, end), goal);
     }
 
     /// A world of app 10 with windows at `frames`.
@@ -4104,6 +4261,86 @@ mod tests {
         p.frame(mid + ms(7), None, frames, &mut ());
         let (_, updates, _) = update(&rx);
         assert_eq!(faded(&updates[0]).1, 0.5);
+    }
+
+    /// With `fadeSwitch`, a new alpha to rest at is not sent at once: the frames fade
+    /// the window there from where it is, a change mid-way starts over from there,
+    /// and one released is given 1 back at once.
+    #[test]
+    fn a_window_fades_to_a_new_alpha_to_rest_at() {
+        let (mut p, rx) = animated();
+        p.set_switch_fade(Some(Animation::default()));
+        let only = |rest: Rest| move |id: WindowId| if id == B { rest } else { Rest::Release };
+        let none = |_: WindowId| None;
+        let t0 = Instant::now();
+        let k = |t: f64| Animation::default().curve.at(t) as f32;
+        let alpha = |updates: &[WindowUpdate]| match shows(updates)[..] {
+            [(w, Show::Opacity { alpha })] if w == B.0 => alpha,
+            ref other => panic!("{other:?} is not one alpha of B"),
+        };
+        p.rest_at([B], only(Rest::At(0.5)), t0);
+        assert!(rx.try_recv().is_err(), "the frames send it");
+        assert!(p.animating());
+        p.frame(t0 + ms(400), None, none, &mut ());
+        let (batch, updates, _) = update(&rx);
+        let mid = 1.0 - 0.5 * k(0.5);
+        assert!((alpha(&updates) - mid).abs() < 1e-6);
+        assert!((p.opacity(B) - mid).abs() < 1e-6);
+        answer(&mut p, batch, updates, moved(1), t0 + ms(400));
+        // The same alpha again changes nothing; back to 1 starts over from here.
+        p.rest_at([B], only(Rest::At(0.5)), t0 + ms(400));
+        p.rest_at([B], only(Rest::At(1.0)), t0 + ms(400));
+        assert!(rx.try_recv().is_err());
+        p.frame(t0 + ms(800), None, none, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert!((alpha(&updates) - (mid + (1.0 - mid) * k(0.5))).abs() < 1e-6);
+        answer(&mut p, batch, updates, moved(1), t0 + ms(800));
+        p.frame(t0 + ms(1200), None, none, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(alpha(&updates), 1.0);
+        answer(&mut p, batch, updates, moved(1), t0 + ms(1200));
+        assert!(!p.animating() && p.opacity(B) == 1.0);
+        // Released mid-fade: 1 at once, and nothing left to fade.
+        p.rest_at([B], only(Rest::At(0.5)), t0 + ms(1200));
+        p.frame(t0 + ms(1600), None, none, &mut ());
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0 + ms(1600));
+        p.rest_at([B], |_| Rest::Release, t0 + ms(1600));
+        assert_eq!(alpha(&update(&rx).1), 1.0);
+        assert!(!p.animating());
+        // Without animations, at once.
+        p.stop_animating();
+        p.rest_at([B], only(Rest::At(0.5)), t0 + ms(1600));
+        assert_eq!(alpha(&update(&rx).1), 0.5);
+    }
+
+    #[test]
+    fn a_window_that_goes_away_keeps_its_last_alpha_until_it_returns() {
+        let (mut p, rx) = animated();
+        p.set_switch_fade(Some(Animation::default()));
+        let t0 = Instant::now();
+        let mid = t0 + ms(400);
+        p.rest_at([B], |_| Rest::At(0.5), t0);
+        p.frame(mid, None, |_| None, &mut ());
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), mid);
+        let alpha = p.opacity(B);
+        assert!(alpha > 0.5 && alpha < 1.0);
+
+        p.rest_at([], |_| Rest::Keep, mid);
+        let back = t0 + ms(1200);
+        p.frame(back, None, |_| None, &mut ());
+        assert!(rx.try_recv().is_err());
+        assert!(!p.animating());
+        assert_eq!(p.opacity(B), alpha);
+
+        p.rest_at([B], |_| Rest::At(0.5), back);
+        p.frame(back, None, |_| None, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(shows(&updates), [(B.0, Show::Opacity { alpha })]);
+        answer(&mut p, batch, updates, moved(1), back);
+        p.frame(back + ms(800), None, |_| None, &mut ());
+        assert_eq!(shows(&update(&rx).1), [(B.0, Show::Opacity { alpha: 0.5 })]);
     }
 
     /// Windows rest at the alphas they want; only changes go out, one that no longer

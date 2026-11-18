@@ -59,7 +59,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | 関数 | MeguriWM での扱い |
 |---|---|
 | `hl.config`、`hl.get_config` | 408 キーすべてを型と範囲付きで受け付ける（[設定値](#設定値)） |
-| `hl.curve`、`hl.animation` | 受け付ける。使うのは窓の動き、ボーダーの色、ワークスペースの切り替えの 3 つ（[アニメーション](#アニメーション)） |
+| `hl.curve`、`hl.animation` | 受け付ける。使うのは窓の動き、ボーダーの色、ワークスペースとスペシャルワークスペースの切り替え、フォーカスによる不透明度の変化（[アニメーション](#アニメーション)） |
 | `hl.bind`、`hl.unbind` | 受け付ける（[キーバインド](#キーバインド)）。返す Keybind の `set_enabled`、`is_enabled`、`remove` なども同じ |
 | `hl.define_submap`、`hl.get_current_submap`、`hl.dsp.submap` | 受け付ける（[submap](#submap)） |
 | `hl.dispatch` | 受け付ける。dispatcher か Lua の関数を、その場で実行する |
@@ -85,7 +85,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `general.border_size` | ボーダーの幅。0 でボーダーを描かない |
 | `general.gaps_workspaces` | 切り替えのアニメーションで、ワークスペースどうしの間に空ける幅（[workspace.md](workspace.md#切り替えのアニメーション)） |
 | `general.col.active_border`、`general.col.inactive_border` | ボーダーの色。グラデーションは最初の色だけを使う（通知が出る） |
-| `decoration.active_opacity`、`decoration.inactive_opacity` | フォーカスしているウィンドウと、それ以外のウィンドウの不透明度（0〜1、既定 1）。対象は、範囲内のアプリのタイルと浮動のウィンドウ。フォーカスは、ポインタと同じくトップレベルのもので見るので、ポップアップを開いても元のウィンドウは変わらない。Dock のブリッジが、ウィンドウの system alpha として設定する（[dock-injection.md](dock-injection.md)。アプリ自身が設定する alpha とは別の値で、掛け合わされる）。値が変わったウィンドウだけを送る。ワークスペースの切り替えのフェードは、この値まで変える。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは 1 に戻す。ボーダーは変えない。フォーカスが移ったときは、すぐに変わる（Hyprland の `fadeSwitch` のようには、フェードしない）。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは値を保ち、戻ったときもその値で現れる。リサイズのドラッグの後の代役（[animation.md](animation.md#代役)）は、alpha 1 のまま出す。代役の画像（`SLSHWCaptureWindowList`）に、ウィンドウの system alpha がもう入っている（`tools/fixture/opacity_e2e.py` で確かめた）。値が数でない（`0/0`）ときは 1 を使い、通知する。ブリッジにつなぎ直したときは、Dock が再起動して前の値が残っている場合に備えて、すべてのウィンドウへ一度ずつ送り直す。ブリッジが system alpha を変えられない（capabilities bit 3 がない）ときは効果なし。`decoration.fullscreen_opacity` とウィンドウルールの `opacity` は、まだ効果なし |
+| `decoration.active_opacity`、`decoration.inactive_opacity` | フォーカスしているウィンドウと、それ以外のウィンドウの不透明度（0〜1、既定 1）。対象は、範囲内のアプリのタイルと浮動のウィンドウ。フォーカスは、ポインタと同じくトップレベルのもので見るので、ポップアップを開いても元のウィンドウは変わらない。Dock のブリッジが、ウィンドウの system alpha として設定する（[dock-injection.md](dock-injection.md)。アプリ自身が設定する alpha とは別の値で、掛け合わされる）。値が変わったウィンドウだけを送る。フォーカスが移って値が変わるときは、`fadeSwitch` のアニメーションでフェードする（[animation.md](animation.md#不透明度のフェード)）。ワークスペースの切り替えのフェードは、この値まで変える。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは 1 に戻す。ボーダーは変えない。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは値を保ち、戻ったときもその値で現れる。リサイズのドラッグの後の代役（[animation.md](animation.md#代役)）は、alpha 1 のまま出す。代役の画像（`SLSHWCaptureWindowList`）に、ウィンドウの system alpha がもう入っている（`tools/fixture/opacity_e2e.py` で確かめた）。値が数でない（`0/0`）ときは 1 を使い、通知する。ブリッジにつなぎ直したときは、Dock が再起動して前の値が残っている場合に備えて、すべてのウィンドウへ一度ずつ送り直す。ブリッジが system alpha を変えられない（capabilities bit 3 がない）ときは効果なし。`decoration.fullscreen_opacity` とウィンドウルールの `opacity` は、まだ効果なし |
 | `decoration.shadow.enabled` | false で、すべてのウィンドウの影を消す。対象は、範囲内のアプリのタイルと浮動のウィンドウ（`decoration.active_opacity` と同じ）。true でも、ウィンドウルールとワークスペースルールの `no_shadow` で、ウィンドウごとに消せる（[ウィンドウルール](#ウィンドウルール)、[ワークスペースルール](#ワークスペースルール)）。Dock のブリッジが、ウィンドウの tags の bit 3 を立てて消す（[dock-injection.md](dock-injection.md)。PoC 1 の 1-6 で、影と縁の白い線が消えることを目で確かめた）。macOS は影の形や色を、ほかのアプリのウィンドウに対しては変えさせないので、`decoration.shadow` のほかのキー（`range`、`color` など）は効果なし。影が変わるウィンドウだけを送る。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは影を戻す。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは、そのままにする。アプリがもともと影なしで描いているウィンドウ（bit 3 が立っているもの）には触らない。ブリッジが影を変えられない（capabilities bit 6 がない）ときは効果なし |
 | `general.layout` | `dwindle` 以外は効果なし（通知が出る） |
 | `animations.enabled` | false でアニメーションなし |
@@ -168,14 +168,16 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 ## アニメーション
 
 - `hl.curve` は bezier と spring を受け付ける。`hl.animation` はアニメーションの木（Hyprland の `animationTree`）をそのまま持ち、親の設定を子が受け継ぐ。`leaf` の名前、`speed`（100ms 単位）、`bezier`、`style` を Hyprland と同じく検証する。曲線はリロードで既定に戻る。
-- MeguriWM が使う葉は 4 つである。
+- MeguriWM が使う葉は次のとおりである。
   - `windowsMove`: タイルと浮動のウィンドウの動き（[animation.md](animation.md)）。親の `windows`、`global` の設定も効く。
   - `border`: ボーダーの色のフェード（[border.md](border.md#色)）。
   - `workspacesIn`、`workspacesOut`: ワークスペースの切り替えで、入ってくるワークスペースと出ていくワークスペースの動き（[workspace.md](workspace.md#切り替えのアニメーション)）。親の `workspaces` の設定も効く。`style` も使う。
+  - `specialWorkspaceIn`、`specialWorkspaceOut`: スペシャルワークスペースを開く・閉じるときの動き（[workspace.md](workspace.md#スペシャルワークスペースのアニメーション)）。親の `specialWorkspace`、`workspaces` の設定も効く。`style` も使う。
+  - `fadeSwitch`: フォーカスが移ったときの不透明度（`decoration.active_opacity` / `inactive_opacity`）の変化（[animation.md](animation.md#不透明度のフェード)）。親の `fade` の設定も効く。
 - `workspaces` の葉の `style` は、Hyprland と同じく、`slide`、`slidevert`、`fade` と、`slide` で始まるもの（`%` があれば、最後の空白の後の語から最後の 1 文字を除いたものが整数で始まること）だけを受け付ける。
 - `windowsMove` を無効にしても、ワークスペースの葉が有効なら、切り替えだけが動く（ほかの配置とドラッグは、アニメーションなしと同じく、すぐに行う）。
-- そのほかの葉（`fade`、`layers`、`specialWorkspace` など）に既定と違う設定をすると、効果なしの通知になる。
-- spring の曲線は、まだ使えない。spring を指定した葉は既定の bezier で動かし、通知する。
+- そのほかの葉（`fadeIn`、`windowsIn`、`layers` など）に既定と違う設定をすると、効果なしの通知になる。`fade` は `fadeSwitch` が受け継ぐので通知しない（ほかの `fade*` の葉には効かない）。
+- spring の曲線は、hyprutils と同じく、`speed` を使わず、ばねが落ち着くまで動く（[animation.md](animation.md#spring)）。
 
 ## キーバインド
 
@@ -333,7 +335,7 @@ end)
 - 自動リロード: 主設定ファイルと、`require` で読み込んだファイルを kqueue で監視する（`EVFILT_VNODE`）。変更が 100ms 続けてなければ、1 回だけ読み直す。エディタの保存（書き込み、置き換え）でリロードが何度も走らないようにするためである。置き換えられたファイルは、読み直すときに開き直す。消えたファイルは、そのディレクトリを監視し、作り直されたら読み直す。`misc.disable_autoreload = true` なら監視しない。設定ファイルがなく、組み込みの設定で動いているときは監視しない。壊れた設定の代わりに組み込みの設定で動いているときは、壊れた設定のファイル（`require` したものを含む）を監視する。
 - 手動: `hl.dsp.reload_config()` のバインドか、`hl.dispatch`。
 - 新しい設定に構文エラーがあるか、読めないときは、前の設定をそのまま残す（Hyprland と同じ）。監視するファイルも、残した設定のまま（`misc.disable_autoreload` も残した設定に従う）。エラーがあってバインドが 1 つもないときは、組み込みの設定にする（[設定ファイル](#設定ファイル)）。
-- リロードで当たり直すのは、隙間（タイルをすぐ配置し直す）、ボーダーの色とフェードの時間、ウィンドウの動きの時間と曲線と有無（`windowsMove`）、ワークスペースの切り替えのアニメーション（時間、曲線、style、有無、`gaps_workspaces`、`workspace_wraparound`、ルールの `animation`）、`SUPER` の意味、バインドである。アニメーションを切る（`animations.enabled = false` や、使う葉をすべて無効にする）と、すぐにアニメーションなしと同じく置く。ボーダーの幅は、再起動まで変わらない（警告が出る）。アニメーションなしで始めたら、リロードでアニメーションを入れても動かない（警告が出る）。表示のフレームを受け取る仕組みを、起動のときにしか用意しないためである。
+- リロードで当たり直すのは、隙間（タイルをすぐ配置し直す）、ボーダーの色とフェードの時間、ウィンドウの動きの時間と曲線と有無（`windowsMove`）、ワークスペースとスペシャルワークスペースの切り替えのアニメーション（時間、曲線、style、有無、`gaps_workspaces`、`workspace_wraparound`、ルールの `animation`）、不透明度のフェード（`fadeSwitch`）、`SUPER` の意味、バインドである。アニメーションを切る（`animations.enabled = false` や、使う葉をすべて無効にする）と、すぐにアニメーションなしと同じく置く。ボーダーの幅は、再起動まで変わらない（警告が出る）。アニメーションなしで始めたら、リロードでアニメーションを入れても動かない（警告が出る）。表示のフレームを受け取る仕組みを、起動のときにしか用意しないためである。
 - 新しい設定が入り終わるまで、コアは前の設定のまま動く（値が既定に戻った瞬間の配置は起きない）。起動の途中（Dock への注入を待つ間など）にリロードした設定は、コアが動き始めたときに当てる。
 - 押しているキーの間にバインドが変わったとき: リロードなら、そのキーのリピートと離したことは飲み込むだけで、何も実行しない。設定の実行中の再登録（`hl.bind`、`remove`、`set_enabled`）なら、押したときに当たったバインドのうち、残っているものだけを実行する。
 
@@ -386,7 +388,6 @@ Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通す
 - **キーのバインドは、配置の対象のアプリが前面にあるときだけ働く。** `exec_cmd` のような、ウィンドウに関係ないバインドも同じである。Hyprland ではいつも働く。
 - **ウィンドウルールは、ウィンドウを置く静的な効果だけが効く。** 不透明度、ボーダーの色や太さなどの動的な効果、`hl.exec_cmd` の第 2 引数のルール、`monitor`、`no_initial_focus` などは効果なしである。ルールを読むのは初めて管理するときだけなので、後から題が変わっても当て直さない（Hyprland の静的な効果と同じ）。
 - **Hyprland の機能の多くがない。** ワークスペースルールの隙間と `animation` 以外のフィールド、モニタ、入力デバイス、ジェスチャー、カスタムレイアウト、グループ、全画面、閉じる操作など。バインドは外し、設定は効果なしと通知する。
-- **spring の曲線は使えない。** 既定の bezier で動かす。
 - **ボーダーの幅は、リロードで変わらない。アニメーションなしで始めたら、リロードでアニメーションを入れられない。**
 - **設定ファイルを新しく作っても、読み込まない。** 組み込みの設定で動いている間は何も監視しないので、再起動が要る。
 - **キーのタップは、設定のスレッドとロックを共有する。** タップのコールバックは、どのキーでも `Tap` の Mutex を取る。設定のスレッドがそれを持つのは、表を差し替えるとき、submap を変えるとき、`hl.get_current_submap()` で読むときだけで、短い。当たったキーでは、小さな `Vec` を確保する。

@@ -15,7 +15,9 @@ milliseconds. A window parked in its corner (mostly off the display) reads about
 of its alpha in a picture (also at alpha 1), so only windows on screen are checked
 at rest. Checks:
 - windows opened while another app is in front rest at INACTIVE;
-- focusing A (which activates the fixture) takes it to ACTIVE, the others stay;
+- focusing A (which activates the fixture) takes it to ACTIVE, the others stay; the
+  change fades (`fadeSwitch`, 800 ms by default): sampled meanwhile, A only grows
+  more opaque and shows alphas between the two, and B only ever fades;
 - fading switches back and forth (--switches), where the focus moves to the window
   coming in while it fades in: sampled as fast as pictures go, the window coming in
   only ever grows more opaque and never past ACTIVE (an alpha set at once while it
@@ -234,8 +236,30 @@ def main():
         alphas_become("windows opened behind another app rest at the inactive opacity",
                       {"A": INACTIVE, "B": INACTIVE})
 
-        # Focusing A activates the fixture.
+        # Focusing A activates the fixture; its alpha fades there.
+        samples = {"A": [], "B": []}
+        stop = threading.Event()
+
+        def sample_focus():
+            while not stop.is_set():
+                for w in samples:
+                    if (a := alpha(wid[w])) is not None:
+                        samples[w].append(a)
+
+        sampler = threading.Thread(target=sample_focus)
+        sampler.start()
         command(f"focus left {wid['B']}")
+        time.sleep(FADE_S + 0.3)
+        stop.set()
+        sampler.join()
+        a_s = samples["A"]
+        check("focused, A only grows more opaque", a_s and monotonic(a_s, True),
+              " ".join(f"{a:.2f}" for a in a_s))
+        check("focused, A fades: it shows alphas between the two",
+              any(INACTIVE + 3 * EPS < a < ACTIVE - 3 * EPS for a in a_s),
+              " ".join(f"{a:.2f}" for a in a_s))
+        check("B, not focused, never grows more opaque",
+              samples["B"] and monotonic(samples["B"], False))
         alphas_become("the focused window goes to the active opacity, the other stays",
                       {"A": ACTIVE, "B": INACTIVE})
 

@@ -38,6 +38,10 @@ pub struct Settings {
     /// `None` for a leaf disabled: its windows are placed at once.
     pub incoming: Option<Leaf>,
     pub outgoing: Option<Leaf>,
+    /// A special workspace opening and closing (`specialWorkspaceIn` and
+    /// `specialWorkspaceOut`).
+    pub special_in: Option<Leaf>,
+    pub special_out: Option<Leaf>,
     /// `general:gaps_workspaces`.
     pub gap: f64,
     /// `animations:workspace_wraparound`.
@@ -93,6 +97,29 @@ impl Settings {
             })
         };
         (slide(&self.incoming, true), slide(&self.outgoing, false))
+    }
+
+    /// The slide of the windows of a special workspace that opens (`incoming`) or
+    /// closes on a display of `size`, as Hyprland's `setSpecialWorkspace` starts it:
+    /// one opening moves left (it comes in from the right, across by default), one
+    /// closing moves right, and the numbered workspace under it stays. The style is
+    /// that of the rules for `facts`, else the leaf's: for a special workspace closed
+    /// for another, Hyprland gives the one opening, so `facts` describe that one.
+    pub fn special(&self, incoming: bool, size: Size, facts: &Facts) -> Option<Slide> {
+        let leaf = if incoming {
+            &self.special_in
+        } else {
+            &self.special_out
+        };
+        let leaf = leaf.as_ref()?;
+        let style = rule::style(&self.rules, facts).unwrap_or(&leaf.style);
+        let (offset, fade) = offset(style, incoming, incoming, size, self.gap);
+        Some(Slide {
+            animation: leaf.animation,
+            offset,
+            fade,
+            incoming,
+        })
     }
 }
 
@@ -358,5 +385,51 @@ mod tests {
         );
         settings.incoming = None;
         assert_eq!(settings.slides(1, 2, SIZE, &facts, []).0, None);
+    }
+
+    #[test]
+    fn a_special_workspace_comes_in_from_the_right_and_goes_out_to_it() {
+        let leaf = |style: &str| {
+            Some(Leaf {
+                animation: Animation::default(),
+                style: style.into(),
+            })
+        };
+        let mut settings = Settings {
+            special_in: leaf(""),
+            special_out: leaf(""),
+            gap: 10.0,
+            ..Settings::default()
+        };
+        let facts = Facts {
+            id: WorkspaceId::Special(crate::workspace::Special::named("term")),
+            tiled: 1,
+            floating: 0,
+            pinned: 0,
+            monitor: None,
+            screens: rule::Screens::default(),
+        };
+        let opens = settings.special(true, SIZE, &facts).unwrap();
+        let closes = settings.special(false, SIZE, &facts).unwrap();
+        assert_eq!((opens.offset, opens.incoming), (at(3450.0, 0.0), true));
+        assert_eq!((closes.offset, closes.incoming), (at(3450.0, 0.0), false));
+        // slidevert: from below, and back down.
+        settings.special_in = leaf("slidevert");
+        settings.special_out = leaf("slidefadevert");
+        assert_eq!(
+            settings.special(true, SIZE, &facts).unwrap().offset,
+            at(0.0, 1450.0)
+        );
+        let closes = settings.special(false, SIZE, &facts).unwrap();
+        assert_eq!((closes.offset, closes.fade), (at(0.0, 1440.0), true));
+        // A rule's style goes for both.
+        settings.rules = vec![StyleRule {
+            filter: Filter::parse("special:term").unwrap(),
+            style: "fade".into(),
+        }];
+        assert!(settings.special(true, SIZE, &facts).unwrap().fade);
+        assert!(settings.special(false, SIZE, &facts).unwrap().fade);
+        settings.special_out = None;
+        assert_eq!(settings.special(false, SIZE, &facts), None);
     }
 }

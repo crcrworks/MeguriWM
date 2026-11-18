@@ -40,7 +40,8 @@ the way is not checked); showing it again,
 and moving a window to another workspace, must put every window where its workspace
 has it. A window moved to a special workspace opens it over the workspace shown,
 which stays (its window in front of theirs); closing it parks its window, and
-moving its last window back closes it. Last, it stops meguriwm (SIGTERM) with every
+moving its last window back closes it. With animations, its window must be seen on
+its way as it closes and opens again (the `specialWorkspace` animations). Last, it stops meguriwm (SIGTERM) with every
 window parked, and the parked windows must be back where their workspace has them.
 
 Tiles keep their border inside their share of the layout. After each step, every
@@ -53,7 +54,8 @@ windows must be gone. Other windows are read for their ids and owners only.
 
 Needs the Dock bridge of this build: `meguriwm dock inject`.
 Usage: tools/fixture/tile_e2e.py [--step-ms N] [--no-animations] [--no-borders] [--focus]
-                                 [--log PATH]
+                                 [--spring] [--log PATH]
+--spring moves windows and switches workspaces along Hyprland's example spring.
 Build first: cargo build && tools/fixture/build.sh
 """
 
@@ -77,6 +79,12 @@ MEGURIWM = ROOT / "target/debug/meguriwm"
 # The built-in config, named so that a config of your own does not change the gaps
 # and borders this expects.
 CONFIG = ROOT / "crates/meguriwm/src/config/default.lua"
+# --spring: Hyprland's example spring, which overshoots, for the moves and switches.
+SPRING = """
+hl.curve("easy", { type = "spring", mass = 1, stiffness = 238.1191, damping = 24.21279333 })
+hl.animation({ leaf = "windowsMove", enabled = true, speed = 4, spring = "easy" })
+hl.animation({ leaf = "workspaces", enabled = true, speed = 4, spring = "easy" })
+"""
 # The session is saved here rather than in yours, and not taken up: a run starts afresh
 # and leaves your saved workspaces alone.
 STATE = Path(tempfile.mkdtemp(prefix="meguriwm-e2e-")) / "session"
@@ -492,6 +500,8 @@ def main():
     parser.add_argument("--no-animations", action="store_true", help="run meguriwm without them")
     parser.add_argument("--no-borders", action="store_true", help="run meguriwm without them")
     parser.add_argument("--focus", action="store_true", help="also check focus commands")
+    parser.add_argument("--spring", action="store_true",
+                        help="move windows and switch workspaces along a spring")
     parser.add_argument("--log", type=Path)
     args = parser.parse_args()
     for path in (MEGURIWM, FIXTURE):
@@ -520,10 +530,16 @@ def main():
         shrink(r, border)
         for r in (inset, left, right, top_right, bottom_right, narrow_left, wide_right))
 
+    config = CONFIG
+    if args.spring:
+        config = STATE.parent / "spring.lua"
+        config.write_text(CONFIG.read_text() + SPRING)
+        # meguriwm names it as resolved (/private/var, not /var).
+        config = config.resolve()
     wm = subprocess.Popen(
         [MEGURIWM, "run", "--manage", BUNDLE, "--area", ",".join(map(str, area)),
          "--pointer", ",".join(map(str, pointer)),
-         "--config", str(CONFIG), "--state", str(STATE), "--no-restore",
+         "--config", str(config), "--state", str(STATE), "--no-restore",
          "--no-keys", "--commands-stdin", "--redact"]
         + (["--no-animations"] if args.no_animations else [])
         + (["--no-borders"] if args.no_borders else []),
@@ -1259,15 +1275,15 @@ def main():
         mark = len(out.lines)
         command("togglespecialworkspace magic")
         hidden.add("A")
+        # It slides out, and back in (`specialWorkspaceOut` and `specialWorkspaceIn`).
         layout("closing it parks its window and leaves workspace 1 shown",
-               {"A": None, "B": inset, "F": f_frame}, moves=False)
+               {"A": None, "B": inset, "F": f_frame})
         corner("its window is parked", {"A": parked(inset)})
         check("the special workspace is reported closed",
               out.wait_for(r"^\s+workspace special:magic monitor=\S+ closed$", 1, mark))
         command("togglespecialworkspace magic")
         hidden.discard("A")
-        layout("opening it again brings its window back", {"A": inset, "B": inset, "F": f_frame},
-               moves=False)
+        layout("opening it again brings its window back", {"A": inset, "B": inset, "F": f_frame})
         in_front("it comes back in front of the one under it", "A", ["B", "F"])
         mark = len(out.lines)
         command(f"movetoworkspace 1 {fx.wid['A']}")
@@ -1411,7 +1427,7 @@ def main():
         check("no animation was cut short before the fixture exits",
               not re.search(r"^\s+anim .* cut$", before_teardown, re.M))
     # meguriwm names the config it runs at start: not a warning.
-    warnings = [l for l in err.lines if l != f"meguriwm: config: {CONFIG}"]
+    warnings = [l for l in err.lines if l != f"meguriwm: config: {config}"]
     check("no warnings on stderr", not warnings)
 
     failed = 0

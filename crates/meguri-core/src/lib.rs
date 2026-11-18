@@ -19,7 +19,7 @@ pub mod window_rule;
 pub mod workspace;
 pub mod world;
 
-pub use animation::{Animation, Bezier, Motion};
+pub use animation::{Animation, Bezier, Motion, Spring};
 pub use border::{Color, Fade, Style};
 pub use event::{
     ActivationPolicy, AppInfo, Display, DisplayId, Event, Monitor, Pid, ServerNotice, ServerWindow,

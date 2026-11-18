@@ -534,6 +534,49 @@ impl Tiler {
         }
     }
 
+    /// Has the placer slide the windows of the special workspaces that open and
+    /// close in `switches`, as Hyprland's `specialWorkspace` animations move them.
+    /// A special workspace closed for another takes the style of the one opening.
+    fn slide_specials(&mut self, world: &World, switches: &[Switch]) {
+        if !self.placer.animates() {
+            return;
+        }
+        for switch in switches {
+            let (Switch::Shown(monitor, ws) | Switch::Closed(monitor, ws)) = *switch;
+            if ws.as_special().is_none() {
+                continue;
+            }
+            let Some(display) = world.displays().iter().find(|d| d.monitor == monitor) else {
+                continue;
+            };
+            let incoming = matches!(switch, Switch::Shown(..));
+            let styled = if incoming {
+                ws
+            } else {
+                switches
+                    .iter()
+                    .find_map(|s| match *s {
+                        Switch::Shown(m, opened)
+                            if m == monitor && opened.as_special().is_some() =>
+                        {
+                            Some(opened)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(ws)
+            };
+            let Some(slide) =
+                self.switching
+                    .special(incoming, display.bounds.size, &self.tiling.facts(styled))
+            else {
+                continue;
+            };
+            for id in self.tiling.windows_of(ws) {
+                self.placer.slide(id, slide);
+            }
+        }
+    }
+
     /// Focuses the window under the pointer as `settings` say.
     pub fn set_follow(&mut self, settings: FollowSettings) {
         self.hover.set_settings(settings);
@@ -1539,6 +1582,7 @@ impl Core {
         }
         self.raise_in_apps();
         let now = Instant::now();
+        self.rest_windows();
         if let Some(tiler) = self.tiler.as_mut()
             && (std::mem::take(&mut tiler.show_drag)
                 || tiler.placer.frame_due(now)
@@ -1550,7 +1594,6 @@ impl Core {
         }
         self.flush_covers(now);
         self.layer_windows();
-        self.rest_windows();
         self.shade_windows();
         self.update_borders(&restack, now);
         self.keep_floats_in_front(&restack, &changes, &actions);
@@ -1611,6 +1654,7 @@ impl Core {
         tiler.tiling.set_bindings(settings.bindings);
         tiler.set_switching(settings.workspaces);
         tiler.set_opacity(settings.opacity);
+        tiler.placer.set_switch_fade(settings.switch_fade);
         tiler.set_shadows(settings.shadows);
         tiler.reconfigured = true;
         // Turned off, windows move as without animations, though frames still come.
@@ -1826,6 +1870,7 @@ impl Core {
         for shift in tiler.tiling.take_shifts() {
             tiler.slide(&self.world, shift);
         }
+        tiler.slide_specials(&self.world, &switches);
         // A special workspace opened comes in front of the numbered one under it
         // before its windows come back from their corner, so they show over it at
         // once (and the pinned windows over them).

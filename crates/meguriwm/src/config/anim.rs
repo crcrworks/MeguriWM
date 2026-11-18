@@ -5,7 +5,7 @@
 //! colours), and the `workspacesIn` and `workspacesOut` leaves (workspace switches,
 //! [`meguri_core::switch`]).
 
-use meguri_core::{Animation, Bezier};
+use meguri_core::{Animation, Bezier, Spring};
 use std::{collections::HashMap, time::Duration};
 
 /// The leaves of the tree with their parents, from Hyprland's `AnimationTree.cpp`.
@@ -49,12 +49,17 @@ const TREE: &[(&str, Option<&str>)] = &[
 
 /// The leaves MeguriWM animates, and their parents only MeguriWM's leaves inherit
 /// from.
-pub const USED: [&str; 5] = [
+pub const USED: [&str; 10] = [
     "windowsMove",
     "border",
+    "fade",
+    "fadeSwitch",
     "workspaces",
     "workspacesIn",
     "workspacesOut",
+    "specialWorkspace",
+    "specialWorkspaceIn",
+    "specialWorkspaceOut",
 ];
 
 /// What a node of the tree is set to.
@@ -211,27 +216,32 @@ impl Animations {
         self.node(leaf).map(|n| n.style.clone()).unwrap_or_default()
     }
 
-    /// How `leaf` animates in MeguriWM: `None` when it is disabled. A spring is not
-    /// supported; the leaf then takes the default bezier, which `Err` reports.
-    pub fn animation(&self, leaf: &str) -> Option<Result<Animation, Animation>> {
+    /// How `leaf` animates in MeguriWM: `None` when it is disabled. Along a spring,
+    /// the speed does not count, as in hyprutils: it lasts until the spring settles.
+    pub fn animation(&self, leaf: &str) -> Option<Animation> {
         let node = self.node(leaf)?;
         if !node.enabled {
             return None;
         }
-        let duration = Duration::from_secs_f64(node.speed * 0.1);
-        Some(match node.curve.strip_prefix("spring:") {
-            Some(_) => Err(Animation {
-                duration,
-                curve: Bezier::DEFAULT,
-            }),
-            None => Ok(Animation {
-                duration,
-                curve: self
-                    .beziers
-                    .get(&node.curve)
-                    .copied()
-                    .unwrap_or(Bezier::DEFAULT),
-            }),
+        if let Some(&[stiffness, damping, mass]) = node
+            .curve
+            .strip_prefix("spring:")
+            .and_then(|s| self.springs.get(s))
+        {
+            return Some(Animation::spring(Spring {
+                stiffness,
+                damping,
+                mass,
+            }));
+        }
+        Some(Animation {
+            duration: Duration::from_secs_f64(node.speed * 0.1),
+            curve: self
+                .beziers
+                .get(&node.curve)
+                .copied()
+                .unwrap_or(Bezier::DEFAULT),
+            spring: None,
         })
     }
 }
@@ -290,21 +300,21 @@ mod tests {
     #[test]
     fn leaves_take_the_closest_set_parent_whatever_the_order() {
         let mut a = Animations::default();
-        assert_eq!(a.animation("windowsMove"), Some(Ok(Animation::default())));
+        assert_eq!(a.animation("windowsMove"), Some(Animation::default()));
         a.set(spec("windows", 3.0, "linear")).unwrap();
         a.set(spec("global", 10.0, "default")).unwrap();
-        let moved = a.animation("windowsMove").unwrap().unwrap();
+        let moved = a.animation("windowsMove").unwrap();
         assert_eq!(moved.duration, Duration::from_millis(300));
         assert_eq!(moved.curve, Bezier::new(0.0, 0.0, 1.0, 1.0));
         assert_eq!(
-            a.animation("border").unwrap().unwrap().duration,
+            a.animation("border").unwrap().duration,
             Duration::from_secs(1)
         );
         assert_eq!(a.animation("borderangle"), None);
     }
 
     #[test]
-    fn disabled_leaves_do_not_animate_and_springs_fall_back() {
+    fn disabled_leaves_do_not_animate_and_springs_last_until_they_settle() {
         let mut a = Animations::default();
         a.set(Spec {
             leaf: "border".into(),
@@ -323,7 +333,18 @@ mod tests {
             ..spec("windowsMove", 4.0, "")
         })
         .unwrap();
-        assert!(a.animation("windowsMove").unwrap().is_err());
+        let spring = Spring {
+            stiffness: 238.0,
+            damping: 24.0,
+            mass: 1.0,
+        };
+        let moved = a.animation("windowsMove").unwrap();
+        assert_eq!(moved, Animation::spring(spring));
+        assert_ne!(
+            moved.duration,
+            Duration::from_millis(400),
+            "the speed does not count"
+        );
     }
 
     #[test]
