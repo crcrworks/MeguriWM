@@ -2,7 +2,7 @@
 """End-to-end check of tiling with the self-driven fixture.
 
 Runs `meguriwm run --manage dev.meguri.fixture` confined to a rectangle in the
-bottom-right corner of the primary display (--area), then the fixture's `tile`
+bottom-right corner of the test display (--area), then the fixture's `tile`
 script, and after each step compares the frames AppKit reports for the fixture's
 windows (SIGUSR1) with the dwindle layout expected in that rectangle. Then it drives
 swap, float, resize and resize drags (as Option + the right mouse button sends them)
@@ -29,10 +29,10 @@ Tiles go behind every window of an app out of scope (their WindowServer sublevel
 below the default), and only the fixture is in scope here: where another app's
 window overlaps the area, a press or the pointer finds that window, not a tile. The
 steps that press tiles or point at them are then skipped (and say so); move the
-other windows off the bottom-right corner of the primary display to run them.
+other windows off the bottom-right corner of the test display to run them.
 
 Then it switches workspaces: the windows of a hidden workspace must be parked with
-their top-left point in the bottom-right corner of the primary display (one point
+their top-left point in the bottom-right corner of the test display (one point
 across left on it, at their own size), and stay there; with animations, a window
 of each switch must be seen shown away from its bounds on the way, as for the steps
 that move tiles (a slide of Hyprland's `workspaces` animations; where it is shown on
@@ -73,6 +73,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+from display import displays, test_display
 
 ROOT = Path(__file__).resolve().parents[2]
 MEGURIWM = ROOT / "target/debug/meguriwm"
@@ -351,26 +353,6 @@ def window_frames(out):
     }
 
 
-def primary_visible(out):
-    """The visible frame of the display at the origin, from `debug windows`."""
-    for m in re.finditer(
-        r"^\s+\d+ bounds \((-?\d+),(-?\d+) \d+x\d+\) visible \((-?\d+),(-?\d+) (\d+)x(\d+)\)",
-        out,
-        re.M,
-    ):
-        if (m[1], m[2]) == ("0", "0"):
-            return tuple(int(m[i]) for i in range(3, 7))
-    sys.exit("no display at the origin in `meguriwm debug windows`")
-
-
-def displays(out):
-    """(bounds, visible frame) of every display, from `debug windows`."""
-    pattern = (r"^\s+\d+ bounds \((-?\d+),(-?\d+) (\d+)x(\d+)\) "
-               r"visible \((-?\d+),(-?\d+) (\d+)x(\d+)\)")
-    return [(tuple(int(m[i]) for i in range(1, 5)), tuple(int(m[i]) for i in range(5, 9)))
-            for m in re.finditer(pattern, out, re.M)]
-
-
 def overlap(a, b):
     w = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
     h = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
@@ -510,9 +492,8 @@ def main():
 
     before = debug_windows()
     others_before = window_frames(before)
-    vx, vy, vw, vh = primary_visible(before)
-    primary = next(b for b, _ in displays(before) if b[:2] == (0, 0))
-    others = [b for b, _ in displays(before) if b[:2] != (0, 0)]
+    screen, (vx, vy, vw, vh) = test_display(before)
+    others = [b for b, _ in displays(before).values() if b != screen]
     area = (vx + vw - AREA_W - MARGIN, vy + vh - AREA_H - MARGIN, AREA_W, AREA_H)
     inset = (area[0] + OUTER, area[1] + OUTER, area[2] - 2 * OUTER, area[3] - 2 * OUTER)
     left, right = split(inset)
@@ -1178,15 +1159,15 @@ def main():
         # Workspaces. Nothing is focused (the fixture is not frontmost), so focus
         # stays where it is.
         def parked(frame):
-            return park(primary, (vx, vy, vw, vh), frame, others)
+            return park(screen, (vx, vy, vw, vh), frame, others)
 
         # The Dock at the bottom: an app keeps the title bar above it.
-        lift = LIFT + (primary[1] + primary[3]) - (vy + vh)
+        lift = LIFT + (screen[1] + screen[3]) - (vy + vh)
 
         def showing(frame):
-            """Points of `frame` on the primary display, across and down."""
-            w = min(frame[0] + frame[2], primary[0] + primary[2]) - max(frame[0], primary[0])
-            h = min(frame[1] + frame[3], primary[1] + primary[3]) - max(frame[1], primary[1])
+            """Points of `frame` on the test display, across and down."""
+            w = min(frame[0] + frame[2], screen[0] + screen[2]) - max(frame[0], screen[0])
+            h = min(frame[1] + frame[3], screen[1] + screen[3]) - max(frame[1], screen[1])
             return max(w, 0), max(h, 0)
 
         def in_corner(got, want):

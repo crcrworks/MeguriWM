@@ -2,7 +2,7 @@
 """End-to-end check of taking windows' shadows away.
 
 Runs `meguriwm run --manage dev.meguri.fixture` confined to a rectangle in the
-bottom-right corner of the primary display, as tile_e2e.py does, twice, with the
+bottom-right corner of the test display, as tile_e2e.py does, twice, with the
 built-in config plus:
 - `decoration.shadow.enabled = false`: every fixture window goes without its shadow,
   also once focused, moved by a switch and back, and resized;
@@ -29,9 +29,10 @@ import sys
 import time
 from pathlib import Path
 
+from display import test_display
 from tile_e2e import (AREA_H, AREA_W, BUNDLE, CONFIG, FIXTURE, LOOK_S, MARGIN, MEGURIWM,
                       SETTLE_S, SKY, STATE, Lines, bounds, debug_windows, natural,
-                      primary_visible, transform)
+                      transform)
 
 NO_SHADOW = 1 << 3
 SKY.SLSGetWindowTags.argtypes = [ctypes.c_int, ctypes.c_uint32,
@@ -58,7 +59,7 @@ def shadowless(wid):
 def run(name, settings, scenario, checks, log):
     config = STATE.parent / f"shadow-{name}.lua"
     config.write_text(CONFIG.read_text() + settings)
-    vx, vy, vw, vh = primary_visible(debug_windows())
+    _, (vx, vy, vw, vh) = test_display(debug_windows())
     area = (vx + vw - AREA_W - MARGIN, vy + vh - AREA_H - MARGIN, AREA_W, AREA_H)
     pointer = (area[0] + area[2] - 1, area[1] + area[3] - 1)
     wm = subprocess.Popen(

@@ -37,6 +37,7 @@
 
 static NSDate *started;
 static NSMutableDictionary<NSString *, NSWindow *> *windows;
+static NSScreen *test_screen;
 // Set while a multi-frame step runs; the script waits for it.
 static BOOL busy;
 
@@ -78,11 +79,24 @@ static NSWindow *show(NSString *name, NSWindow *w) {
     return w;
 }
 
+static NSWindow *new_window(Class type, NSRect content, NSWindowStyleMask style) {
+    if (test_screen) {
+        // AppKit's screen-specific initializer takes coordinates local to that screen.
+        content = NSOffsetRect(content, -NSMinX(test_screen.frame), -NSMinY(test_screen.frame));
+        return [[type alloc] initWithContentRect:content
+                                       styleMask:style
+                                         backing:NSBackingStoreBuffered
+                                           defer:NO
+                                          screen:test_screen];
+    }
+    return [[type alloc] initWithContentRect:content
+                                   styleMask:style
+                                     backing:NSBackingStoreBuffered
+                                       defer:NO];
+}
+
 static NSWindow *make_styled(NSString *name, NSRect frame, NSWindowStyleMask style) {
-    return show(name, [[NSWindow alloc] initWithContentRect:frame
-                                                  styleMask:style
-                                                    backing:NSBackingStoreBuffered
-                                                      defer:NO]);
+    return show(name, new_window(NSWindow.class, frame, style));
 }
 
 static NSWindow *make_window(NSString *name, NSRect frame) {
@@ -90,10 +104,7 @@ static NSWindow *make_window(NSString *name, NSRect frame) {
 }
 
 static NSPanel *make_panel(NSString *name, NSRect frame, NSWindowStyleMask style, BOOL floating) {
-    NSPanel *p = [[NSPanel alloc] initWithContentRect:frame
-                                            styleMask:style
-                                              backing:NSBackingStoreBuffered
-                                                defer:NO];
+    NSPanel *p = (NSPanel *)new_window(NSPanel.class, frame, style);
     p.floatingPanel = floating;
     p.hidesOnDeactivate = NO;
     p.becomesKeyOnlyIfNeeded = YES;
@@ -163,12 +174,14 @@ static NSArray<void (^)(void)> *basic_script(CGFloat x, CGFloat y) {
             make_window(@"C", NSMakeRect(x + 170, y + 120, 260, 160));
         },
         ^{
-            // 60 moves at about 144 Hz, like a drag.
+            // Move once per display frame on the test screen, up to 144 Hz.
+            NSInteger refresh = test_screen ? test_screen.maximumFramesPerSecond : 144;
+            double rate = refresh > 0 ? MIN(refresh, 144) : 60;
             NSWindow *c = windows[@"C"];
             __block int n = 0;
             busy = YES;
             say(@"burst C start");
-            [NSTimer scheduledTimerWithTimeInterval:1.0 / 144
+            [NSTimer scheduledTimerWithTimeInterval:1.0 / rate
                                             repeats:YES
                                               block:^(NSTimer *t) {
                                                   NSPoint o = c.frame.origin;
@@ -285,10 +298,7 @@ static NSArray<void (^)(void)> *kinds_script(CGFloat x, CGFloat y) {
             // out, and selecting A again orders T out.
             NSWindow *a = windows[@"A"];
             a.tabbingMode = NSWindowTabbingModePreferred;
-            NSWindow *t = [[NSWindow alloc] initWithContentRect:NSMakeRect(x, y, 300, 200)
-                                                      styleMask:STANDARD
-                                                        backing:NSBackingStoreBuffered
-                                                          defer:NO];
+            NSWindow *t = new_window(NSWindow.class, NSMakeRect(x, y, 300, 200), STANDARD);
             t.tabbingMode = NSWindowTabbingModePreferred;
             t.title = @"Meguri Fixture T";
             t.releasedWhenClosed = NO;
@@ -439,6 +449,17 @@ static dispatch_source_t on_signal(int number, void (^handler)(void)) {
     return source;
 }
 
+static NSScreen *fixture_screen(const char *target) {
+    for (NSScreen *screen in NSScreen.screens) {
+        NSNumber *number = screen.deviceDescription[@"NSScreenNumber"];
+        if ([number.stringValue isEqualToString:@(target)]) {
+            return screen;
+        }
+    }
+    fprintf(stderr, "fixture display %s is not available in AppKit\n", target);
+    return nil;
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         started = [NSDate date];
@@ -463,11 +484,24 @@ int main(int argc, char **argv) {
         }
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        const char *target = getenv("MEGURIWM_TEST_DISPLAY_ID");
+        if (target) {
+            test_screen = fixture_screen(target);
+            if (!test_screen) {
+                return 1;
+            }
+        }
+        NSScreen *screen = test_screen ?: NSScreen.mainScreen;
+        if (!screen) {
+            fputs("fixture requires an active screen\n", stderr);
+            return 1;
+        }
         say(@"pid=%d", getpid());
 
-        // Bottom-right corner of the main screen, clear of the Dock.
-        NSRect area = NSScreen.mainScreen.visibleFrame;
-        CGFloat x = NSMaxX(area) - 700, y = NSMinY(area) + 40;
+        // Bottom-right corner of the selected screen, clear of the Dock.
+        NSRect area = screen.visibleFrame;
+        CGFloat offset = test_screen ? 800 : 700;
+        CGFloat x = NSMaxX(area) - offset, y = NSMinY(area) + 40;
 
         NSDictionary<NSString *, NSArray<void (^)(void)> *> *scripts = @{
             @"basic" : basic_script(x, y),

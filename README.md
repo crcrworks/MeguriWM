@@ -51,6 +51,20 @@ cargo fmt --check
 
 観測の E2E は `tools/fixture/build.sh` で作る fixture アプリを使い、`tools/fixture/e2e.py`（`--scenario basic|kinds`）で結果を照合する。fixture は自分のウィンドウだけを変化させる。手順は [observation.md](docs/development/observation.md#e2e-fixture) にある。タイル配置の E2E は `tools/fixture/tile_e2e.py` で、fixture のウィンドウだけを画面右下の矩形に配置して照合する（Dock ブリッジが必要。手順は [tiling.md](docs/development/tiling.md#e2e)）。native コードは `xcrun clang-format --dry-run --Werror` で確認する。
 
+### 仮想ディスプレイで E2E を実行する
+
+物理モニターを使わずに E2E を実行するには、ログイン済みでロックされていない macOS の GUI セッションで、テストコマンドを `with_virtual_display.py` に渡す。
+
+```sh
+cargo build
+tools/fixture/build.sh
+tools/fixture/with_virtual_display.py -- tools/fixture/e2e.py --scenario basic
+tools/fixture/with_virtual_display.py -- tools/fixture/e2e.py --scenario kinds
+tools/fixture/with_virtual_display.py -- tools/fixture/tile_e2e.py
+```
+
+ランナーはテスト中だけ `CGVirtualDisplay` で 1920×1080 の仮想ディスプレイを作り、`MEGURIWM_TEST_DISPLAY_ID` で対象画面を渡す。fixture のウィンドウとタイル配置の検証範囲は、その ID の画面を使う。`close_e2e.py`、`shadow_e2e.py`、`opacity_e2e.py` も同じランナーで実行できる。既に別のウィンドウマネージャーが稼働している場合は、fixture を操作しない状態にしてから実行する。Dock ブリッジやアクセス権限は各 E2E の手順を参照。
+
 - [プラットフォーム方針（SIP 無効前提・SkyLight 優先）](docs/design/platform-policy.md)
 - [観測パイプラインの構成・検証結果](docs/development/observation.md)
 - [タイル配置（M2）の構成・使い方・検証結果](docs/development/tiling.md)

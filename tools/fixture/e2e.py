@@ -16,12 +16,15 @@ Build first: cargo build && tools/fixture/build.sh
 
 import argparse
 import math
+import os
 import re
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+from display import test_display
 
 ROOT = Path(__file__).resolve().parents[2]
 MEGURIWM = ROOT / "target/debug/meguriwm"
@@ -191,10 +194,10 @@ def kinds_checks(s, steps, pid, wid):
         ("P (floating panel) floats", added(during("create P"), pid, p, "float:floating")),
         ("Q (plain panel) floats", added(during("create Q"), pid, q, "float:not-tileable")),
         ("K (child) is read and skipped", during("create K", "sheet S").has(
-            rf"^\s+skip {k} \({pid} \S+\) child$") and not s.has(rf"^\s+win\+ {k} ")),
+            rf"^\s+skip {k} \({pid} \S+\) child\b") and not s.has(rf"^\s+win\+ {k} ")),
         # While shown, a sheet is a child of its window (attached, floating).
         ("S (sheet) is read and skipped", during("sheet S").has(
-            rf"^\s+skip {sh} \({pid} \S+\) child$") and not s.has(rf"^\s+win\+ {sh} ")),
+            rf"^\s+skip {sh} \({pid} \S+\) child\b") and not s.has(rf"^\s+win\+ {sh} ")),
         ("A floats while raised", during("level A floating").has(state(a, "float:floating"))),
         ("A tiles when lowered", during("level A normal").has(state(a, "tile"))),
         ("alpha changes nothing", not during("alpha A 0", "order out Q").has(rf" {a} ")),
@@ -253,6 +256,8 @@ def main():
             text=True,
             timeout=60,
         )
+        if fixture.returncode:
+            sys.exit(f"fixture exited with {fixture.returncode}: {fixture.stderr.strip()}")
         out.wait_for(r"^\s+app- \d+ MeguriFixture$", 3)
         time.sleep(0.2)
     finally:
@@ -288,6 +293,18 @@ def main():
         (f"processing p50 within {PROCESSING_P50_LIMIT_MS} ms",
          processing and p50(processing) <= PROCESSING_P50_LIMIT_MS),
     ]
+    if "MEGURIWM_TEST_DISPLAY_ID" in os.environ:
+        (x, y, w, h), _ = test_display("\n".join(lines))
+        expected = "ABC" if args.scenario == "basic" else "AF"
+        on_display = []
+        for name in expected:
+            frames = s.frames(wid[name])
+            if frames:
+                (left, top), size = frames[0]
+                width, height = map(int, size.split("x"))
+                on_display.append(x <= left and left + width <= x + w
+                                  and y <= top and top + height <= y + h)
+        checks.append(("fixture windows open on the test display", sum(on_display) == len(expected)))
 
     failed = 0
     for name, ok in checks:

@@ -2,7 +2,7 @@
 """End-to-end check that the border of a window that goes goes with it.
 
 Runs `meguriwm run --manage dev.meguri.fixture` confined to a rectangle in the
-bottom-right corner of the primary display, as tile_e2e.py does, and the fixture's
+bottom-right corner of the test display, as tile_e2e.py does, and the fixture's
 `commands` scenario, which opens and destroys its windows when told. Each fixture
 window that goes, its border (meguriwm's window around it) must leave the screen within
 FRAMES display frames of the window, and WindowServer within LIST_MS (WindowServer can be
@@ -34,9 +34,10 @@ import sys
 import time
 from pathlib import Path
 
+from display import test_display
 from tile_e2e import (AREA_H, AREA_W, BORDER, BUNDLE, CF, CG, CONFIG, FIXTURE, LOOK_S, MARGIN,
                       MEGURIWM, SETTLE_S, STATE, Lines, bounds, debug_windows, natural,
-                      owner, primary_visible, shown_elsewhere, transform)
+                      owner, shown_elsewhere, transform)
 
 # A display frame at 144 Hz, and how many a border may take after its window.
 FRAME_MS = 1000 / 144
@@ -69,7 +70,7 @@ def main():
         if not path.exists():
             sys.exit(f"missing {path}; run `cargo build` and tools/fixture/build.sh")
 
-    vx, vy, vw, vh = primary_visible(debug_windows())
+    _, (vx, vy, vw, vh) = test_display(debug_windows())
     area = (vx + vw - AREA_W - MARGIN, vy + vh - AREA_H - MARGIN, AREA_W, AREA_H)
     pointer = (area[0] + area[2] - 1, area[1] + area[3] - 1)
     wm = subprocess.Popen(

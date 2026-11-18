@@ -2,7 +2,7 @@
 """End-to-end check of the opacity of focused and other windows.
 
 Runs `meguriwm run --manage dev.meguri.fixture` confined to a rectangle in the
-bottom-right corner of the primary display, as tile_e2e.py does, with the built-in
+bottom-right corner of the test display, as tile_e2e.py does, with the built-in
 config plus `decoration.active_opacity = ACTIVE`, `decoration.inactive_opacity =
 INACTIVE`, and workspace switches that fade (`style = "fade"`). The fixture's
 `commands` scenario opens its windows: A and B on workspace 1, C on workspace 2.
@@ -43,9 +43,10 @@ import threading
 import time
 from pathlib import Path
 
+from display import test_display
 from tile_e2e import (AREA_H, AREA_W, BUNDLE, CF, CONFIG, FIXTURE, LOOK_S, MARGIN, MEGURIWM,
                       SETTLE_S, SKY, STATE, Lines, bounds, debug_windows, natural,
-                      primary_visible, transform)
+                      transform)
 
 ACTIVE, INACTIVE = 0.9, 0.6
 # How far a sample may be off: alphas are read back as bytes.
@@ -129,7 +130,7 @@ def main():
 
     config = STATE.parent / "opacity.lua"
     config.write_text(CONFIG.read_text() + SETTINGS)
-    vx, vy, vw, vh = primary_visible(debug_windows())
+    _, (vx, vy, vw, vh) = test_display(debug_windows())
     area = (vx + vw - AREA_W - MARGIN, vy + vh - AREA_H - MARGIN, AREA_W, AREA_H)
     pointer = (area[0] + area[2] - 1, area[1] + area[3] - 1)
     wm = subprocess.Popen(
