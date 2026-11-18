@@ -2082,7 +2082,6 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
             }
             None => {
                 let filter = Filter::parse(&workspace);
-                let names_monitor = filter.as_ref().is_ok_and(Filter::names_monitor);
                 let failed = filter.as_ref().err().cloned();
                 s.workspace_rules.push(WorkspaceRuleEntry {
                     workspace: workspace.clone(),
@@ -2100,13 +2099,6 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                     error(
                         lua,
                         format!("hl.workspace_rule: invalid workspace filter '{workspace}': {e}"),
-                    );
-                }
-                if names_monitor {
-                    notice(
-                        lua,
-                        NO_EFFECT,
-                        "m[…] in hl.workspace_rule (the rule never matches)",
                     );
                 }
                 let s = st(lua);
@@ -2309,17 +2301,11 @@ fn match_prop(lua: &Lua, key: &str, text: &str) -> Option<Prop> {
         "namespace" => Some(Prop::Namespace),
         "workspace" => {
             let filter = Filter::parse(text);
-            match &filter {
-                Err(e) => error(
+            if let Err(e) = &filter {
+                error(
                     lua,
                     format!("hl.window_rule: invalid workspace filter '{text}': {e}"),
-                ),
-                Ok(f) if f.names_monitor() => notice(
-                    lua,
-                    NO_EFFECT,
-                    "m[…] in the workspace match of hl.window_rule (it never matches)",
-                ),
-                Ok(_) => {}
+                );
             }
             Some(Prop::Workspace(filter))
         }
@@ -3267,7 +3253,7 @@ mod tests {
             none.contains("layout_opts of hl.workspace_rule"),
             "{none:?}"
         );
-        assert!(none.contains("m[…] in hl.workspace_rule (the rule never matches)"));
+        assert!(!none.iter().any(|n| n.contains("m[…]")), "{none:?}");
         assert!(!none.contains("animation of hl.workspace_rule"), "{none:?}");
         assert_eq!(
             config.deprecated(),

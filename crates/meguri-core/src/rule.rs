@@ -6,12 +6,16 @@
 //!
 //! The grammar is Hyprland's `WorkspaceFilter.cpp`. What MeguriWM lacks is still
 //! parsed, and matches as Hyprland's would with none of it: there are no named
-//! workspaces, no groups and no fullscreen. A monitor (`m[…]`) never matches
-//! ([`Filter::names_monitor`]).
+//! workspaces, no groups and no fullscreen. A monitor (`m[…]`) is a monitor
+//! selector, as the `monitor` of a rule ([`MonitorRef`]), resolved among the
+//! displays laid out ([`Screens`]) from the focused one, as Hyprland resolves it.
 
+use crate::event::{Display, Monitor};
 use crate::layout::{Gaps, Sides};
-use crate::tiling::Workspace as WorkspaceId;
+use crate::tiling::{MonitorRef, Workspace as WorkspaceId, resolve_monitor};
 use crate::workspace::Special;
+use std::borrow::Borrow;
+use std::sync::Arc;
 
 /// Hyprland's workspace filter: the workspaces a rule applies to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,12 +45,51 @@ pub enum Statement {
     Prefix(String),
     /// `n[e:S]`: the name ends with S.
     Suffix(String),
-    /// `m[M]`: on the monitor M.
-    Monitor(String),
+    /// `m[M]`: on the monitor M. `None` for a selector that names none (`+x`),
+    /// which Hyprland's resolves to no monitor either.
+    Monitor(Option<Selector>),
     /// `w[FN]`, `w[FA-B]`: holds from `from` to `to` windows of the kind `count`.
     Windows { count: Count, from: u32, to: u32 },
     /// `f[S]`: the fullscreen state, from -1 (no window fullscreen) to 2.
     Fullscreen(i32),
+}
+
+/// The selector of an `m[…]` statement: a [`MonitorRef`], with the text of a name
+/// or `desc:` taken out as it is parsed, so that matching takes no lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selector {
+    /// The display with this UUID (any case), or this name.
+    Named(Box<str>),
+    /// The display whose name starts with this.
+    Desc(Box<str>),
+    /// The others, which name a display by its place or from the focused one.
+    Place(MonitorRef),
+}
+
+impl Selector {
+    fn parse(text: &str) -> Option<Self> {
+        Some(match MonitorRef::parse(text)? {
+            MonitorRef::Named(name) => Self::Named(name.text().as_ref().into()),
+            MonitorRef::Desc(prefix) => Self::Desc(prefix.text().as_ref().into()),
+            other => Self::Place(other),
+        })
+    }
+
+    /// The display it names, as [`resolve_monitor`] finds it.
+    fn resolve(&self, screens: Screens) -> Option<Monitor> {
+        let displays = screens.displays;
+        let found = match self {
+            Self::Named(name) => displays
+                .iter()
+                .find(|s| s.uuid.eq_ignore_ascii_case(name))
+                .or_else(|| displays.iter().find(|s| *s.display.name == **name)),
+            Self::Desc(prefix) => displays
+                .iter()
+                .find(|s| s.display.name.starts_with(&**prefix)),
+            Self::Place(place) => return resolve_monitor(displays, screens.focused, *place),
+        };
+        found.map(|s| s.display.monitor)
+    }
 }
 
 /// Which windows a `w[…]` statement counts: its flags.
@@ -62,17 +105,51 @@ pub struct Count {
     pub visible: bool,
 }
 
-/// What a filter is matched against: a workspace and its windows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Facts {
+/// What a filter is matched against: a workspace, its windows and its display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Facts<'a> {
     pub id: WorkspaceId,
     pub tiled: usize,
     pub floating: usize,
     /// Of the floating ones, the pinned ones.
     pub pinned: usize,
+    /// The display it is on, if it exists.
+    pub monitor: Option<Monitor>,
+    /// The displays an `m[…]` statement is resolved among.
+    pub screens: Screens<'a>,
 }
 
-impl Facts {
+/// The displays laid out, in their order (the main one first), and the focused
+/// one, which Hyprland resolves the selector of `m[…]` from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Screens<'a> {
+    pub displays: &'a [Screen],
+    pub focused: Option<Monitor>,
+}
+
+/// A display laid out, with its UUID read once (reading it takes a lock).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Screen {
+    pub display: Display,
+    pub uuid: Arc<str>,
+}
+
+impl Screen {
+    pub fn new(display: Display) -> Self {
+        Self {
+            uuid: display.monitor.uuid(),
+            display,
+        }
+    }
+}
+
+impl Borrow<Display> for Screen {
+    fn borrow(&self) -> &Display {
+        &self.display
+    }
+}
+
+impl Facts<'_> {
     /// The windows a `w[…]` statement counts. Every window of a workspace is
     /// visible in Hyprland's sense (one parked with its workspace is not hidden, as
     /// a window on a workspace not shown is not in Hyprland), and there are no
@@ -157,12 +234,6 @@ impl Filter {
         Ok(Filter::Statements(statements))
     }
 
-    /// Whether the filter names a monitor (`m[…]`), which MeguriWM cannot match: the
-    /// filter then never matches.
-    pub fn names_monitor(&self) -> bool {
-        matches!(self, Filter::Statements(s) if s.iter().any(|s| matches!(s, Statement::Monitor(_))))
-    }
-
     pub fn matches(&self, ws: &Facts) -> bool {
         match self {
             Filter::All => true,
@@ -188,7 +259,12 @@ impl Statement {
             Statement::Named(named) => !named,
             Statement::Prefix(p) => name().starts_with(p.as_str()),
             Statement::Suffix(s) => name().ends_with(s.as_str()),
-            Statement::Monitor(_) => false,
+            Statement::Monitor(selector) => {
+                ws.monitor.is_some()
+                    && selector
+                        .as_ref()
+                        .is_some_and(|s| s.resolve(ws.screens) == ws.monitor)
+            }
             Statement::Windows { count, from, to } => {
                 let n = ws.count(*count);
                 u32::try_from(n).is_ok_and(|n| (*from..=*to).contains(&n))
@@ -221,7 +297,7 @@ fn statement(kind: char, value: &str) -> Result<Statement, String> {
             }
             boolean(value, kind).map(Statement::Named)
         }
-        'm' => Ok(Statement::Monitor(value.to_owned())),
+        'm' => Ok(Statement::Monitor(Selector::parse(value))),
         'w' => {
             let mut count = Count::default();
             let mut rest = value;
@@ -402,16 +478,18 @@ pub fn gaps(rules: &[GapRule], base: Gaps, ws: &Facts) -> Gaps {
 mod tests {
     use super::*;
 
-    fn facts(number: u8, tiled: usize, floating: usize) -> Facts {
+    fn facts(number: u8, tiled: usize, floating: usize) -> Facts<'static> {
         Facts {
             id: WorkspaceId::Number(number),
             tiled,
             floating,
             pinned: 0,
+            monitor: None,
+            screens: Screens::default(),
         }
     }
 
-    fn matches(filter: &str, ws: Facts) -> bool {
+    fn matches(filter: &str, ws: Facts<'_>) -> bool {
         Filter::parse(filter).unwrap().matches(&ws)
     }
 
@@ -467,9 +545,62 @@ mod tests {
         assert!(!matches("name:dev", facts(2, 0, 0)));
         assert!(!matches("dev", facts(2, 0, 0)));
         assert!(!matches("special", facts(2, 0, 0)));
-        let monitor = Filter::parse("m[DP-1] w[1]").unwrap();
-        assert!(monitor.names_monitor());
-        assert!(!monitor.matches(&facts(1, 1, 0)));
+    }
+
+    /// The built-in display on the left, a DELL on its right.
+    fn screens() -> Vec<Screen> {
+        use crate::event::DisplayId;
+        use crate::geometry::Rect;
+        let display = |id, uuid: &str, name: &str, x| Display {
+            id: DisplayId(id),
+            monitor: Monitor::named(uuid),
+            name: name.into(),
+            bounds: Rect::new(x, 0.0, 1000.0, 600.0),
+            visible: Rect::new(x, 30.0, 1000.0, 570.0),
+            current_space: None,
+            scale: 1.0,
+        };
+        vec![
+            Screen::new(display(1, "BUILT-IN-UUID", "Built-in Retina Display", 0.0)),
+            Screen::new(display(2, "DELL-UUID", "DELL U3417W", 1000.0)),
+        ]
+    }
+
+    #[test]
+    fn monitors_are_named_as_by_a_rule_s_monitor() {
+        let displays = screens();
+        let (built_in, dell) = (displays[0].display.monitor, displays[1].display.monitor);
+        let on = |monitor, focused, tiled| Facts {
+            monitor: Some(monitor),
+            screens: Screens {
+                displays: &displays,
+                focused: Some(focused),
+            },
+            ..facts(1, tiled, 0)
+        };
+        for selector in ["desc:DELL", "DELL U3417W", "dell-uuid", "1", "r"] {
+            let filter = format!("m[{selector}]");
+            assert!(matches(&filter, on(dell, built_in, 0)), "{filter}");
+            assert!(!matches(&filter, on(built_in, built_in, 0)), "{filter}");
+        }
+        assert!(matches("m[desc:Built-in]", on(built_in, dell, 0)));
+        assert!(matches("m[0]", on(built_in, dell, 0)));
+        // Counted from the focused display, as Hyprland counts them.
+        assert!(matches("m[current]", on(dell, dell, 0)));
+        assert!(!matches("m[current]", on(dell, built_in, 0)));
+        assert!(matches("m[+1]", on(dell, built_in, 0)));
+        assert!(matches("m[-1]", on(built_in, dell, 0)));
+        assert!(matches("m[l]", on(built_in, dell, 0)));
+        // Along with the other statements.
+        assert!(matches("m[desc:DELL] w[tv1]", on(dell, built_in, 1)));
+        assert!(!matches("m[desc:DELL] w[tv1]", on(dell, built_in, 2)));
+        assert!(!matches("m[desc:DELL] w[tv1]", on(built_in, built_in, 1)));
+        // A selector that names no display, and a workspace on none.
+        assert!(!matches("m[desc:LG]", on(dell, dell, 0)));
+        assert!(!matches("m[2]", on(dell, dell, 0)));
+        assert!(!matches("m[+x]", on(dell, dell, 0)));
+        assert!(!matches("m[desc:DELL]", facts(1, 0, 0)));
+        assert!(Filter::parse("m[]").is_err());
     }
 
     #[test]

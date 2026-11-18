@@ -1043,6 +1043,27 @@ mod tests {
     }
 
     #[test]
+    fn rules_on_a_monitor_are_taken_without_a_notice() {
+        let (s, notices) = settings_of(
+            r#"
+            hl.workspace_rule({ workspace = "m[desc:DELL] w[tv1]", gaps_out = 10 })
+            hl.window_rule({ match = { class = "x", workspace = "m[desc:DELL]" }, float = true })
+            "#,
+            Overrides::default(),
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(
+            s.rules,
+            [GapRule {
+                filter: meguri_core::Filter::parse("m[desc:DELL] w[tv1]").unwrap(),
+                inner: None,
+                outer: Some(Sides::all(10.0)),
+            }]
+        );
+        assert_eq!(s.window_rules.len(), 1);
+    }
+
+    #[test]
     fn settings_follow_the_config_and_the_overrides() {
         let (s, notices) = settings_of(
             r#"

@@ -150,7 +150,7 @@ pub struct Subject<'a> {
     pub pinned: bool,
     pub focused: bool,
     /// The workspace it is in, or would join without a `workspace` effect.
-    pub workspace: Option<Facts>,
+    pub workspace: Option<Facts<'a>>,
 }
 
 /// A static effect of a rule, as written.
@@ -794,6 +794,8 @@ mod tests {
                 tiled: 0,
                 floating: 0,
                 pinned: 0,
+                monitor: None,
+                screens: crate::rule::Screens::default(),
             }),
             ..Subject::default()
         }

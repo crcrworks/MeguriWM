@@ -18,11 +18,12 @@ use crate::event::{
 };
 use crate::geometry::{Point, Rect, Size};
 use crate::layout::{self, Direction, Dwindle, Gaps, Shape, neighbor};
-use crate::rule::{self, Facts, GapRule};
+use crate::rule::{self, Facts, GapRule, Screen, Screens};
 use crate::session::{Choice, SavedWindow, Session};
 use crate::window_rule::{self, Scene, Statics, Subject, WindowRule};
 use crate::workspace::{self, Label, Special, display_at, hidden, park};
 use crate::world::{Manage, Window, World};
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Apps whose windows may be laid out.
@@ -457,8 +458,9 @@ pub struct Tiling {
     shown: BTreeMap<Monitor, u8>,
     /// The special workspace open on a display, over the numbered one it shows.
     special: BTreeMap<Monitor, Special>,
-    /// The displays laid out on at the last update, in the order of the displays.
-    monitors: Vec<Monitor>,
+    /// The displays laid out on at the last update, in the order of the displays,
+    /// as they were then (also for the `m[…]` of rules, [`Screens`]).
+    laid: Vec<Screen>,
     /// The bindings changed: the next update moves the workspaces they bind.
     rebind: bool,
     /// The focused display, as Hyprland's: workspace commands act on it, and new
@@ -738,7 +740,7 @@ impl Tiling {
             homes: BTreeMap::new(),
             shown: BTreeMap::new(),
             special: BTreeMap::new(),
-            monitors: Vec::new(),
+            laid: Vec::new(),
             rebind: false,
             focused: None,
             remembered: BTreeMap::new(),
@@ -883,8 +885,8 @@ impl Tiling {
     }
 
     /// The displays laid out on at the last update, in the order of the displays.
-    pub fn monitors(&self) -> &[Monitor] {
-        &self.monitors
+    pub fn monitors(&self) -> impl ExactSizeIterator<Item = Monitor> + '_ {
+        self.laid.iter().map(|s| s.display.monitor)
     }
 
     /// The workspaces that exist, as Hyprland's (every one shown, open, or with
@@ -1012,8 +1014,13 @@ impl Tiling {
     }
 
     /// What workspace rules are matched against for `ws`.
-    pub fn facts(&self, ws: Workspace) -> Facts {
+    pub fn facts(&self, ws: Workspace) -> Facts<'_> {
         Facts {
+            monitor: self.monitor_of(ws),
+            screens: Screens {
+                displays: &self.laid,
+                focused: self.focused,
+            },
             id: ws,
             tiled: self.placed.values().filter(|&&w| w == ws).count(),
             floating: self.floating.values().filter(|&&w| w == ws).count(),
@@ -1406,22 +1413,20 @@ impl Tiling {
     ///   default, else the lowest number free (that no rule binds to another
     ///   display).
     fn sync_monitors(&mut self, world: &World) {
-        let same = self
-            .surfaces(world.displays())
-            .map(|(d, _)| d.monitor)
-            .eq(self.monitors.iter().copied());
+        let laid = self.surfaces(world.displays()).map(|(d, _)| d);
+        // The displays first seen show their first workspace as they start, which
+        // is no switch.
+        let starting = self.laid.is_empty();
+        let same = laid.clone().map(|d| d.monitor).eq(self.monitors());
+        // Copied only as they change (moved, renamed, another Space shown).
+        if !laid.clone().eq(self.laid.iter().map(|s| &s.display)) {
+            self.laid = laid.cloned().map(Screen::new).collect();
+        }
         if same && !self.rebind {
             return;
         }
-        let now: Vec<Monitor> = self
-            .surfaces(world.displays())
-            .map(|(d, _)| d.monitor)
-            .collect();
+        let now: Vec<Monitor> = self.monitors().collect();
         self.rebind = false;
-        // The displays first seen show their first workspace as they start, which
-        // is no switch.
-        let starting = self.monitors.is_empty();
-        self.monitors = now.clone();
         let Some(&backup) = now.first() else {
             return;
         };
@@ -2251,7 +2256,7 @@ impl Tiling {
     /// the workspace with the focus there, as Hyprland's join the workspace of the
     /// display a drag lets them go on. Not one MeguriWM is placing, nor one carried.
     fn follow_displays(&mut self, world: &World, fresh: &[WindowId]) {
-        if self.monitors.len() < 2 {
+        if self.laid.len() < 2 {
             return;
         }
         let strays: Vec<(WindowId, Workspace, Monitor, Monitor)> = self
@@ -4135,13 +4140,18 @@ impl Resized {
 /// `directionLookup`: one whose facing side is less than 2 points from `from`'s,
 /// sharing the most of it (touching at a corner will do). None that are apart, and
 /// it does not go round.
-pub fn monitor_toward(from: &Display, dir: Direction, displays: &[&Display]) -> Option<Monitor> {
+pub fn monitor_toward<D: Borrow<Display>>(
+    from: &Display,
+    dir: Direction,
+    displays: &[D],
+) -> Option<Monitor> {
     const STICKS: f64 = 2.0;
     let a = from.bounds;
     let sticks = |x: f64, y: f64| (x - y).abs() < STICKS;
     let shared = |a0: f64, a1: f64, b0: f64, b1: f64| (a1.min(b1) - a0.max(b0)).max(0.0);
     let mut best: Option<(f64, Monitor)> = None;
     for d in displays {
+        let d = d.borrow();
         if d.monitor == from.monitor {
             continue;
         }
@@ -4268,21 +4278,21 @@ pub fn resolve_workspace(
 /// The display among `displays` (in their order) that a selector names on its own:
 /// by index, by UUID (any case) or name, or by the start of its name. `None` for the
 /// selectors counted from another display.
-pub fn monitor_named(displays: &[&Display], selector: MonitorRef) -> Option<Monitor> {
+pub fn monitor_named<D: Borrow<Display>>(displays: &[D], selector: MonitorRef) -> Option<Monitor> {
+    let mut displays = displays.iter().map(Borrow::borrow);
     match selector {
-        MonitorRef::Index(i) => displays.get(usize::from(i)).map(|d| d.monitor),
+        MonitorRef::Index(i) => displays.nth(usize::from(i)).map(|d| d.monitor),
         MonitorRef::Named(name) => {
             let name = name.text();
             displays
-                .iter()
+                .clone()
                 .find(|d| d.monitor.uuid().eq_ignore_ascii_case(&name))
-                .or_else(|| displays.iter().find(|d| d.name == *name))
+                .or_else(|| displays.find(|d| d.name == *name))
                 .map(|d| d.monitor)
         }
         MonitorRef::Desc(prefix) => {
             let prefix = prefix.text();
             displays
-                .iter()
                 .find(|d| d.name.starts_with(&*prefix))
                 .map(|d| d.monitor)
         }
@@ -4292,22 +4302,27 @@ pub fn monitor_named(displays: &[&Display], selector: MonitorRef) -> Option<Moni
 
 /// The display among `displays` (in their order) that `selector` names, counted
 /// from `from` where it says so.
-pub fn resolve_monitor(
-    displays: &[&Display],
+pub fn resolve_monitor<D: Borrow<Display>>(
+    displays: &[D],
     from: Option<Monitor>,
     selector: MonitorRef,
 ) -> Option<Monitor> {
     match selector {
         MonitorRef::Current => from,
         MonitorRef::Direction(dir) => {
-            let from = displays.iter().find(|d| Some(d.monitor) == from)?;
+            let from = displays
+                .iter()
+                .map(Borrow::borrow)
+                .find(|d| Some(d.monitor) == from)?;
             monitor_toward(from, dir, displays)
         }
         MonitorRef::Relative(by) => {
-            let i = displays.iter().position(|d| Some(d.monitor) == from)?;
+            let i = displays
+                .iter()
+                .position(|d| Some(d.borrow().monitor) == from)?;
             let n = displays.len() as i64;
             let to = (i as i64 + i64::from(by)).rem_euclid(n);
-            displays.get(to as usize).map(|d| d.monitor)
+            displays.get(to as usize).map(|d| d.borrow().monitor)
         }
         _ => monitor_named(displays, selector),
     }
@@ -8111,6 +8126,110 @@ mod tests {
         assert_eq!((t.shown(upper()), t.shown(lower())), (Some(1), Some(2)));
         assert_eq!(t.monitor_of(Workspace::numbered(2)), Some(lower()));
         assert_eq!(world.window(WindowId(2)).map(|w| w.frame), Some(LOWER));
+    }
+
+    /// A rule that puts 300 points on the left and right of the workspaces `filter`
+    /// matches.
+    fn wide_rule(filter: &str) -> GapRule {
+        GapRule {
+            filter: crate::Filter::parse(filter).unwrap(),
+            inner: None,
+            outer: Some(crate::layout::Sides {
+                top: 0.0,
+                right: 300.0,
+                bottom: 0.0,
+                left: 300.0,
+            }),
+        }
+    }
+
+    fn frame_of(t: &mut Tiling, world: &World, id: u32) -> Option<Rect> {
+        t.update(world)
+            .iter()
+            .find(|x| x.id == WindowId(id))
+            .map(|x| x.frame)
+    }
+
+    /// The frame of a tile alone on the upper display, and on the lower one, with
+    /// [`wide_rule`].
+    const NARROW_UPPER: Rect = Rect::new(300.0, 30.0, 400.0, 600.0);
+    const NARROW_LOWER: Rect = Rect::new(300.0, 660.0, 400.0, 600.0);
+
+    #[test]
+    fn a_rule_on_a_monitor_follows_workspaces_across_displays() {
+        let (mut t, mut world) = two_displays();
+        t.settings.rules = vec![wide_rule("m[desc:Low] w[tv1]")];
+        assert_eq!(frame_of(&mut t, &world, 1), Some(VISIBLE));
+        assert_eq!(frame_of(&mut t, &world, 2), Some(NARROW_LOWER));
+        // Workspace 2 on the upper display, as the lower one is unplugged, and back.
+        world.apply(Event::DisplaysChanged(vec![upper_display()]));
+        t.update(&world);
+        t.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
+        assert_eq!(frame_of(&mut t, &world, 2), Some(VISIBLE));
+        world.apply(Event::DisplaysChanged(vec![
+            upper_display(),
+            lower_display(),
+        ]));
+        settle(&mut t, &mut world);
+        assert_eq!(frame_of(&mut t, &world, 2), Some(NARROW_LOWER));
+        // Workspace 1 moved to the lower display.
+        t.command(&world, Command::FocusMonitor(MonitorRef::Index(0)), None);
+        t.command(
+            &world,
+            Command::MoveWorkspace {
+                workspace: Some(WorkspaceRef::Number(1)),
+                to: MonitorRef::Index(1),
+            },
+            None,
+        );
+        assert_eq!(t.shown(lower()), Some(1));
+        assert_eq!(frame_of(&mut t, &world, 1), Some(NARROW_LOWER));
+    }
+
+    #[test]
+    fn a_rule_on_the_current_monitor_follows_the_focus() {
+        let (mut t, mut world) = two_displays();
+        t.settings.rules = vec![wide_rule("m[current] w[tv1]")];
+        assert_eq!(frame_of(&mut t, &world, 1), Some(NARROW_UPPER));
+        assert_eq!(frame_of(&mut t, &world, 2), Some(LOWER));
+        focus(&mut world, 2);
+        assert_eq!(frame_of(&mut t, &world, 1), Some(VISIBLE));
+        assert_eq!(frame_of(&mut t, &world, 2), Some(NARROW_LOWER));
+        // From the focused display too.
+        t.settings.rules = vec![wide_rule("m[+1] w[tv1]")];
+        assert_eq!(frame_of(&mut t, &world, 1), Some(NARROW_UPPER));
+        assert_eq!(frame_of(&mut t, &world, 2), Some(LOWER));
+    }
+
+    #[test]
+    fn a_rule_on_a_monitor_matches_the_special_workspace_open_there() {
+        let (mut t, mut world) = two_displays();
+        focus(&mut world, 2);
+        t.update(&world);
+        t.command(&world, toggle(), None);
+        open_at(&mut world, 3, Rect::new(100.0, 800.0, 300.0, 200.0));
+        t.update(&world);
+        assert_eq!(t.workspace_of(WindowId(3)), Some(scratch()));
+        t.settings.rules = vec![wide_rule("m[desc:Low] s[true]")];
+        assert_eq!(frame_of(&mut t, &world, 3), Some(NARROW_LOWER));
+        t.settings.rules = vec![wide_rule("m[desc:Upp] s[true]")];
+        assert_eq!(frame_of(&mut t, &world, 3), Some(LOWER));
+    }
+
+    #[test]
+    fn a_window_rule_on_a_monitor_matches_the_workspace_a_window_joins() {
+        let (mut t, mut world) = two_displays();
+        let mut rule = window_rule(vec![window_rule::Static::Float(true)]);
+        rule.matcher
+            .set(window_rule::Prop::Workspace(crate::Filter::parse(
+                "m[desc:Low]",
+            )));
+        t.set_window_rules(vec![rule]);
+        open_at(&mut world, 3, Rect::new(100.0, 800.0, 300.0, 200.0));
+        open_at(&mut world, 4, Rect::new(100.0, 100.0, 300.0, 200.0));
+        t.update(&world);
+        assert!(!t.is_tiled(WindowId(3)), "opened on the lower display");
+        assert!(t.is_tiled(WindowId(4)), "opened on the upper display");
     }
 
     #[test]

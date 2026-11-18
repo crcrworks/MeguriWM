@@ -82,8 +82,7 @@ impl Snapshot {
         let displays = world.displays();
         let laid_out: Vec<&Display> = tiling
             .monitors()
-            .iter()
-            .filter_map(|m| displays.iter().find(|d| d.monitor == *m))
+            .filter_map(|m| displays.iter().find(|d| d.monitor == m))
             .collect();
         // Where the windows of hidden workspaces go back to; made only when asked.
         let unparked: HashMap<WindowId, Rect> = tiling

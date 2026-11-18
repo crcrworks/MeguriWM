@@ -330,6 +330,8 @@ mod tests {
             tiled: 1,
             floating: 0,
             pinned: 0,
+            monitor: None,
+            screens: rule::Screens::default(),
         };
         let (incoming, outgoing) = settings.slides(1, 2, SIZE, &facts, [1, 2]);
         let (incoming, outgoing) = (incoming.unwrap(), outgoing.unwrap());
