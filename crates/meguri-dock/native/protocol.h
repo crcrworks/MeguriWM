@@ -78,10 +78,18 @@
 // window is read in the same request, as for SHOW.
 #define MG_UPDATE_RAISE 32u
 // Sets the window's system alpha (0 to 1; WindowServer's, apart from the alpha its
-// app sets) in the same transaction: a window fading as it is shown elsewhere. Only
-// with SHOW (and MOVE, besides SUBLEVEL), and only with MG_CAP_ALPHA. The window's
-// system alpha goes back to 1 when it is reset, and when the client goes away.
+// app sets) in the same transaction. With SHOW (and MOVE, besides SUBLEVEL): a window
+// fading as it is shown elsewhere; its system alpha goes back to the alpha it rests
+// at when it is reset. Alone (besides SUBLEVEL): the alpha the window rests at from
+// now on, set at once as well unless the window is fading (shown with an alpha and
+// not reset since), which takes it with its reset (1 forgets it; an opacity that
+// stays, such as that of a window not focused). A client gives at most MG_MAX_RESTED windows that are still
+// there an alpha to rest at other than 1. Only for a window of a managed process (or
+// 1 for one resting at another, also after its owner left the managed set), and only
+// with MG_CAP_ALPHA. Every window whose system alpha the client set goes
+// back to 1 when the client goes away, whether a read finds it or not.
 #define MG_UPDATE_ALPHA 64u
+#define MG_MAX_RESTED 512u
 // Sets the window's sublevel, which orders it among the windows of its level: above
 // every window of a lower sublevel and below every one of a higher, whatever raises
 // it (SLSTransactionSetWindowSubLevel; a window taken to another sublevel goes to the

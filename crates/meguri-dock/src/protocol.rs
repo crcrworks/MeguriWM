@@ -50,6 +50,10 @@ pub(crate) const UPDATE_GROUP: u32 = 256;
 /// bridge forgets the ones that are gone when it needs room); it gives them all 0
 /// back when the connection closes.
 pub const MAX_LAYERED: usize = 512;
+/// Most windows still there one connection may give an alpha to rest at other than
+/// 1 at a time ([`crate::Show::Opacity`]; the bridge forgets the ones that are gone
+/// when it needs room); it gives them all 1 back when the connection closes.
+pub const MAX_RESTED: usize = 512;
 /// Most windows one connection may show elsewhere at a time (not reset since); the
 /// bridge refuses to show more and resets them all when the connection closes.
 pub const MAX_SHOWN: usize = 256;

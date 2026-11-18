@@ -16,7 +16,7 @@ use crate::{
         app::AppHandle,
         runloop::{Mailbox, Timer, Waker},
     },
-    place::{Companions, Follow, Placed, Placer, Want},
+    place::{Companions, Follow, Placed, Placer, Rest, Want},
     query::{History, Snapshot},
     session::Saver,
 };
@@ -435,6 +435,8 @@ pub struct Tiler {
     several: bool,
     /// How workspace switches animate.
     switching: meguri_core::switch::Settings,
+    /// How opaque the focused window and the others are.
+    opacity: config::Opacity,
     /// What had the focus, for the config's queries.
     history: History,
     /// Called once the windows are first laid out (the config's `hyprland.start`).
@@ -474,9 +476,16 @@ impl Tiler {
             warps: true,
             several: false,
             switching: meguri_core::switch::Settings::default(),
+            opacity: config::Opacity::default(),
             history: History::default(),
             on_start: None,
         }
+    }
+
+    /// Has the focused window and the others as opaque as `opacity` says, from the
+    /// next pass ([`Tiler::rest_windows`]).
+    pub fn set_opacity(&mut self, opacity: config::Opacity) {
+        self.opacity = opacity;
     }
 
     /// Animates workspace switches as `settings` say.
@@ -811,6 +820,56 @@ impl Tiler {
             .map(|w| w.id)
             .filter(|&id| tiling.workspace_of(id).is_some());
         placer.layer(ids, want, companions);
+    }
+
+    /// Has every window in scope rest at the alpha of its focus, as the bridge can
+    /// ([`Placer::rest`]): the focused window at `decoration.active_opacity`, the
+    /// others at `decoration.inactive_opacity`, as Hyprland has them. The focus is
+    /// that of the toplevel, so that a popup open leaves its window as it is. Only
+    /// the windows whose alpha changes are sent. A window away from its workspace
+    /// (minimized, its app hidden, on another Space) keeps its alpha, so that it
+    /// comes back at it, as it keeps its sublevel; one gone, out of scope or no
+    /// longer tiled or floating is given 1 back. Not when stopping: closing the
+    /// bridge's connection gives every window 1 back.
+    fn rest_windows(&mut self, world: &World) {
+        if self.stopping.is_some() || !self.placer.rests() {
+            return;
+        }
+        let Tiler {
+            tiling,
+            placer,
+            opacity,
+            ..
+        } = self;
+        let focused = world.focused_toplevel();
+        let want = |id: WindowId| {
+            let Some(w) = world.window(id) else {
+                return Rest::Release;
+            };
+            // Away, a window is not tiled or floating either: asked first.
+            if tiling.workspace_of(id).is_none() {
+                return if tiling.is_away(id) && tiling.in_scope(world, w.pid) {
+                    Rest::Keep
+                } else {
+                    Rest::Release
+                };
+            }
+            if !tiling.in_scope(world, w.pid)
+                || !matches!(world.manage(id), Some(Manage::Tile | Manage::Float(_)))
+            {
+                return Rest::Release;
+            }
+            Rest::At(if focused == Some(id) {
+                opacity.active
+            } else {
+                opacity.inactive
+            })
+        };
+        let ids = world
+            .windows()
+            .map(|w| w.id)
+            .filter(|&id| tiling.workspace_of(id).is_some());
+        placer.rest(ids, want);
     }
 
     /// Ends the drag in progress, if any.
@@ -1432,6 +1491,7 @@ impl Core {
         }
         self.flush_covers(now);
         self.layer_windows();
+        self.rest_windows();
         self.update_borders(&restack, now);
         self.keep_floats_in_front(&restack, &changes, &actions);
         self.sync_clock();
@@ -1490,6 +1550,7 @@ impl Core {
         tiler.set_monitors(settings.monitors);
         tiler.tiling.set_bindings(settings.bindings);
         tiler.set_switching(settings.workspaces);
+        tiler.set_opacity(settings.opacity);
         tiler.reconfigured = true;
         // Turned off, windows move as without animations, though frames still come.
         tiler
@@ -1824,6 +1885,16 @@ impl Core {
     fn update_borders(&mut self, restack: &[WindowId], now: Instant) {
         if let (Some(borders), Some(tiler)) = (&mut self.borders, &mut self.tiler) {
             update_borders(borders, tiler, &self.world, restack, now);
+        }
+    }
+
+    /// Has the windows in scope rest at the alphas of their focus, once the world is
+    /// synced ([`Tiler::rest_windows`]).
+    fn rest_windows(&mut self) {
+        if let Some(tiler) = self.tiler.as_mut()
+            && self.world.is_synced()
+        {
+            tiler.rest_windows(&self.world);
         }
     }
 
@@ -2977,6 +3048,92 @@ mod tests {
         assert!(!tiler.placer.raises());
         tiler.follow_mouse(&world, &[to(302.0, Some(tile))], &mut actions);
         assert_eq!(focuses.try_recv(), Ok((Pid(10), tile, false)));
+    }
+
+    /// The alpha each window rests at, and its changes: the focused window at the
+    /// active opacity, the others at the inactive one, one away keeps its alpha, and
+    /// one that leaves gets 1 back.
+    #[test]
+    fn windows_rest_at_the_opacity_of_their_focus() {
+        use meguri_core::{Event, ServerWindow};
+        let Rig {
+            mut tiler,
+            mut world,
+            requests,
+            ..
+        } = carrying_tiler();
+        let alphas = || -> Vec<(u32, f32)> {
+            requests
+                .try_iter()
+                .filter_map(|r| match r {
+                    bridge::Request::Update { updates, .. } => Some(updates),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|u| match u.show {
+                    meguri_dock::Show::Opacity { alpha } => Some((u.window, alpha)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let window = |id| ServerWindow {
+            id: WindowId(id),
+            pid: Pid(10),
+            bounds: Rect::new(200.0, 100.0, 300.0, 300.0),
+            level: 0,
+            alpha: 1.0,
+            parent: None,
+            tags: WindowTags(STANDARD),
+            on_screen: true,
+            title: None,
+        };
+        world.apply(Event::ServerWindows {
+            windows: vec![window(2)],
+            titles: true,
+        });
+        tiler.tiling.update(&world);
+        // Opaque by default: nothing goes.
+        tiler.rest_windows(&world);
+        assert_eq!(alphas(), []);
+        tiler.set_opacity(config::Opacity {
+            active: 1.0,
+            inactive: 0.8,
+        });
+        world.apply(Event::AppActivated(Pid(10)));
+        let focus = |world: &mut World, id| {
+            world.apply(Event::FocusedWindowChanged {
+                pid: Pid(10),
+                id: Some(WindowId(id)),
+            });
+        };
+        focus(&mut world, 1);
+        tiler.rest_windows(&world);
+        assert_eq!(alphas(), [(2, 0.8)]);
+        tiler.rest_windows(&world);
+        assert_eq!(alphas(), []);
+        focus(&mut world, 2);
+        tiler.rest_windows(&world);
+        assert_eq!(alphas(), [(1, 0.8), (2, 1.0)]);
+        // Its app hidden, its windows are away: they keep their alphas, and come back
+        // at them.
+        world.apply(Event::AppHidden(Pid(10)));
+        tiler.tiling.update(&world);
+        assert!(tiler.tiling.is_away(WindowId(1)));
+        tiler.rest_windows(&world);
+        assert_eq!(alphas(), []);
+        world.apply(Event::AppShown(Pid(10)));
+        tiler.tiling.update(&world);
+        tiler.rest_windows(&world);
+        assert_eq!(alphas(), []);
+        // Window 1 is gone: 1 back, which lets the bridge forget it.
+        world.apply(Event::Server {
+            notice: meguri_core::ServerNotice::Destroyed,
+            id: WindowId(1),
+        });
+        assert!(world.window(WindowId(1)).is_none());
+        tiler.tiling.update(&world);
+        tiler.rest_windows(&world);
+        assert_eq!(alphas(), [(1, 1.0)]);
     }
 
     /// The sublevel each window gets, and its changes: tiles below, floating windows

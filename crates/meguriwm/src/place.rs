@@ -703,6 +703,17 @@ pub enum Want {
     Release,
 }
 
+/// The alpha a window wants to rest at ([`Placer::rest`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rest {
+    /// This one, from 0 to 1.
+    At(f32),
+    /// The one it has: it is away from its workspace for now.
+    Keep,
+    /// None: it is gone or out of scope, and is given 1 back.
+    Release,
+}
+
 pub struct Placer {
     link: Link,
     /// The bridge is reachable; while not, nothing is planned and passes wait for
@@ -734,6 +745,20 @@ pub struct Placer {
     /// not asked again until they no longer want one, the processes in scope change,
     /// or the bridge comes back.
     unlayered: HashSet<WindowId>,
+    /// The alphas other than 1 the bridge was asked to have windows rest at, on this
+    /// connection ([`Placer::rest`]): it gives them 1 back when the connection closes.
+    opacities: HashMap<WindowId, f32>,
+    /// Windows the bridge refused an alpha to rest at (not managed, or too many):
+    /// not asked again until they want 1, the processes in scope change, or the
+    /// bridge comes back.
+    unrested: HashSet<WindowId>,
+    /// Windows whose alpha the bridge may have otherwise than `opacities` says: it
+    /// refused a change, and kept the alpha it had. They are sent what they want
+    /// next, 1 too.
+    unknown: HashSet<WindowId>,
+    /// The bridge came back, maybe to a Dock started again, which may have left the
+    /// alphas the old one set: every window is sent its alpha once, 1 too.
+    resend: bool,
     /// A pass is due at once (the bridge came back).
     kick: bool,
     /// Pids last sent to the bridge thread.
@@ -834,6 +859,10 @@ impl Placer {
             group_warned: false,
             sublevels: HashMap::new(),
             unlayered: HashSet::new(),
+            opacities: HashMap::new(),
+            unrested: HashSet::new(),
+            unknown: HashSet::new(),
+            resend: false,
             kick: false,
             managed: None,
             schedule: Schedule::default(),
@@ -1167,6 +1196,93 @@ impl Placer {
         }
     }
 
+    /// Whether windows can be given an alpha to rest at now ([`Placer::rest`]).
+    pub fn rests(&self) -> bool {
+        self.up && self.fades
+    }
+
+    /// The alpha `id` was asked to rest at, as far as known (1 if none).
+    pub fn opacity(&self, id: WindowId) -> f32 {
+        self.opacities.get(&id).copied().unwrap_or(1.0)
+    }
+
+    /// Has windows rest at the alphas they want ([`Show::Opacity`]): set now, and
+    /// given back by the bridge when a fading slide ends. `ids` are the windows that
+    /// may want one, and `want` says which ([`Rest`]). Only windows whose alpha
+    /// changes are sent, in one transaction per [`MAX_MOVES`] (every window once
+    /// after the bridge came back, and a window whose alpha is not known after a
+    /// refusal); one released is given 1 back, which also lets the bridge forget a
+    /// window that is gone. An alpha that is not finite counts as 1. Companions keep
+    /// theirs.
+    pub fn rest(
+        &mut self,
+        ids: impl IntoIterator<Item = WindowId>,
+        want: impl Fn(WindowId) -> Rest,
+    ) {
+        if !self.rests() {
+            return;
+        }
+        let resend = std::mem::take(&mut self.resend);
+        let mut changes: Vec<(WindowId, f32)> = ids
+            .into_iter()
+            .filter_map(|id| match want(id) {
+                Rest::At(a) if a.is_finite() => Some((id, a.clamp(0.0, 1.0))),
+                Rest::At(_) => Some((id, 1.0)),
+                Rest::Keep | Rest::Release => None,
+            })
+            .filter(|&(id, a)| {
+                (resend || self.opacity(id) != a || self.unknown.contains(&id))
+                    && (a == 1.0 || !self.unrested.contains(&id))
+            })
+            .collect();
+        changes.extend(
+            self.opacities
+                .keys()
+                .chain(&self.unknown)
+                .filter(|&&id| want(id) == Rest::Release)
+                .map(|&id| (id, 1.0)),
+        );
+        self.unrested
+            .retain(|&id| !matches!(want(id), Rest::Release | Rest::At(1.0)));
+        if changes.is_empty() {
+            return;
+        }
+        changes.sort_unstable_by_key(|&(id, _)| id);
+        changes.dedup_by_key(|&mut (id, _)| id);
+        for chunk in changes.chunks(MAX_MOVES) {
+            let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
+            updates.clear();
+            for &(id, alpha) in chunk {
+                updates.push(WindowUpdate {
+                    window: id.0,
+                    move_to: None,
+                    show: Show::Opacity { alpha },
+                    sublevel: None,
+                });
+                self.unknown.remove(&id);
+                if alpha == 1.0 {
+                    self.opacities.remove(&id);
+                } else {
+                    self.opacities.insert(id, alpha);
+                }
+            }
+            let batch = self.batch();
+            if !self.send(Request::Update {
+                batch,
+                updates,
+                verify: false,
+                statuses,
+            }) {
+                return;
+            }
+        }
+    }
+
+    /// The alpha a fading slide shows `id` with: the slide's, of the one it rests at.
+    fn faded(opacities: &HashMap<WindowId, f32>, id: WindowId, alpha: Option<f32>) -> Option<f32> {
+        alpha.map(|a| a * opacities.get(&id).copied().unwrap_or(1.0))
+    }
+
     /// The bridge answered updates. A sublevel it refused is taken for 0, and not
     /// asked again while it wants one (`unlayered`). A group it did not apply
     /// ([`Placer::group`]: the window's app no longer managed, the window gone, or
@@ -1181,6 +1297,15 @@ impl Placer {
                 && self.sublevels.remove(&id).is_some()
             {
                 self.unlayered.insert(id);
+            }
+            // Refused, the bridge kept the alpha it had, which may be another than 1.
+            if let Show::Opacity { alpha } = u.show
+                && alpha != 1.0
+                && status == MoveStatus::Refused
+            {
+                self.opacities.remove(&id);
+                self.unrested.insert(id);
+                self.unknown.insert(id);
             }
             if let Show::Group { window } = u.show
                 && status != MoveStatus::Moved
@@ -1301,8 +1426,9 @@ impl Placer {
         }
         if self.managed.as_deref() != Some(pids) && self.send(Request::Manage(pids.to_vec())) {
             self.managed = Some(pids.to_vec());
-            // A sublevel refused for a window not managed may now be given.
+            // A sublevel or alpha refused for a window not managed may now be given.
             self.unlayered.clear();
+            self.unrested.clear();
         }
         let mut sends = std::mem::take(&mut self.sends);
         sends.clear();
@@ -1765,7 +1891,10 @@ impl Placer {
                     updates.push(WindowUpdate {
                         window: s.id.0,
                         move_to: Some((s.frame.origin.x, s.frame.origin.y)),
-                        show: show_with(motion.at(animation, now), motion.alpha(now)),
+                        show: show_with(
+                            motion.at(animation, now),
+                            Self::faded(&self.opacities, s.id, motion.alpha(now)),
+                        ),
                         sublevel: None,
                     });
                     orders.push(*s);
@@ -1782,12 +1911,12 @@ impl Placer {
                         self.resets.push(s.id);
                     }
                     self.reset_failures.remove(&s.id);
-                    // Faded, at full alpha until the reset sets it back.
+                    // Faded, at the alpha it rests at until the reset sets that.
                     let faded = motion.is_some_and(|m| m.faded) || held.is_some_and(|h| h.faded);
                     updates.push(WindowUpdate {
                         window: s.id.0,
                         move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
-                        show: show_with(s.frame, faded.then_some(1.0)),
+                        show: show_with(s.frame, faded.then(|| self.opacity(s.id))),
                         sublevel: None,
                     });
                     orders.push(*s);
@@ -1803,10 +1932,11 @@ impl Placer {
                     self.show_held(s.id, s.frame, Some(now));
                 }
             }
+            let rest = self.opacity(s.id);
             if let Some(h) = self.held.get_mut(&s.id) {
                 // Shown at the target already: the move changes nothing on screen.
                 h.rect = s.frame;
-                let alpha = h.faded.then_some(1.0);
+                let alpha = h.faded.then_some(rest);
                 self.cover_send(s);
                 if !s.moved {
                     out.push(s.placed());
@@ -1868,7 +1998,11 @@ impl Placer {
                 self.resize(s, apps, now);
                 continue;
             }
-            let alpha = self.motions.get(&s.id).and_then(|m| m.alpha(now));
+            let alpha = Self::faded(
+                &self.opacities,
+                s.id,
+                self.motions.get(&s.id).and_then(|m| m.alpha(now)),
+            );
             updates.push(WindowUpdate {
                 window: s.id.0,
                 move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
@@ -1978,7 +2112,11 @@ impl Placer {
         self.stats.started += 1;
         self.began.get_or_insert(now);
         self.last_frame = now;
-        let alpha = self.motions.get(&s.id).and_then(|m| m.alpha(now));
+        let alpha = Self::faded(
+            &self.opacities,
+            s.id,
+            self.motions.get(&s.id).and_then(|m| m.alpha(now)),
+        );
         Some(WindowUpdate {
             window: s.id.0,
             move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
@@ -2032,6 +2170,7 @@ impl Placer {
         // waits is shown at a point under its stand-in once that has been there
         // for a while. A window, companion or stand-in shown as before at the same
         // scale needs nothing sent.
+        let opacities = &self.opacities;
         self.held.retain(|id, h| {
             let now_frame = frame(*id);
             let there = now_frame.is_some_and(|f| f.approx_eq(&h.rect, EPSILON));
@@ -2049,11 +2188,12 @@ impl Placer {
             let look = (rect, now_frame.map(|f| f.size), c);
             if h.shown != Some(look) {
                 h.shown = Some(look);
+                // Faded, at full alpha (the window at the one it rests at).
                 let alpha = h.faded.then_some(1.0);
                 updates.push(WindowUpdate {
                     window: id.0,
                     move_to: None,
-                    show: show_with(rect, alpha),
+                    show: show_with(rect, Self::faded(opacities, *id, alpha)),
                     sublevel: None,
                 });
                 if let Some(c) = c {
@@ -2106,7 +2246,7 @@ impl Placer {
             updates.push(WindowUpdate {
                 window: id.0,
                 move_to: None,
-                show: show_with(r, alpha),
+                show: show_with(r, Self::faded(opacities, *id, alpha)),
                 sublevel: None,
             });
             let c = if motion.slide.is_some() {
@@ -2279,9 +2419,12 @@ impl Placer {
     /// resets every window a connection showed elsewhere when it closes.
     fn went_down(&mut self) {
         self.up = false;
-        // Closing the connection gives every window its sublevel 0 back.
+        // Closing the connection gives every window its sublevel 0 and alpha 1 back.
         self.sublevels.clear();
         self.unlayered.clear();
+        self.opacities.clear();
+        self.unrested.clear();
+        self.unknown.clear();
         if self.animating() {
             self.stats.cut = true;
         }
@@ -2326,10 +2469,14 @@ impl Placer {
                 self.up = true;
                 self.kick = true;
                 self.regroup = true;
-                // A new connection: the old one gave every window 0 back when it
-                // closed, and a Dock started again knows none.
+                // A new connection: the old one gave every window 0 (and alpha 1)
+                // back when it closed, and a Dock started again knows none.
                 self.sublevels.clear();
                 self.unlayered.clear();
+                self.opacities.clear();
+                self.unrested.clear();
+                self.unknown.clear();
+                self.resend = true;
             }
             Reply::Moved {
                 batch,
@@ -3766,6 +3913,222 @@ mod tests {
             panic!("{done:?}");
         };
         assert_eq!((a.started, a.cut), (2, false));
+    }
+
+    /// A window resting at another alpha than 1 fades to it, not past it: every frame
+    /// of a fading slide shows it at the slide's alpha of its own.
+    #[test]
+    fn a_fading_slide_fades_a_window_to_the_alpha_it_rests_at() {
+        let (mut p, rx) = animated();
+        let t0 = Instant::now();
+        p.rest([B], |id| {
+            if id == B {
+                Rest::At(0.5)
+            } else {
+                Rest::Release
+            }
+        });
+        update(&rx);
+        let (_, incoming) = slides(true);
+        p.slide(B, incoming);
+        let w = on_display(&[(B, CORNER)]);
+        p.apply_at(
+            &w,
+            &[target(B, LEFT)],
+            &[10],
+            &HashMap::new(),
+            t0,
+            None,
+            &mut Vec::new(),
+        );
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(faded(&updates[0]).1, 0.0);
+        answer(&mut p, batch, updates, moved(1), t0);
+        let mid = t0 + Duration::from_millis(400);
+        let w = on_display(&[(B, LEFT)]);
+        p.frame(mid, None, |id| w.window(id).map(|w| w.frame), &mut ());
+        let (batch, updates, _) = update(&rx);
+        let k = Animation::default().curve.at(0.5) as f32;
+        assert!((faded(&updates[0]).1 - 0.5 * k).abs() < 1e-6);
+        answer(&mut p, batch, updates, moved(1), mid);
+        // Focused mid-way: the frames from then on fade it to its new alpha (the
+        // bridge sets that only with its reset).
+        p.rest([B], |id| {
+            if id == B {
+                Rest::At(1.0)
+            } else {
+                Rest::Release
+            }
+        });
+        assert_eq!(shows(&update(&rx).1), [(B.0, Show::Opacity { alpha: 1.0 })]);
+        let later = t0 + Duration::from_millis(600);
+        p.frame(later, None, |id| w.window(id).map(|w| w.frame), &mut ());
+        let (_, updates, _) = update(&rx);
+        let k = Animation::default().curve.at(0.75) as f32;
+        assert!((faded(&updates[0]).1 - k).abs() < 1e-6);
+    }
+
+    /// A window picked up or let go of mid-fade is shown at the alpha it rests at,
+    /// not at full alpha, until its reset sets that.
+    #[test]
+    fn a_window_picked_up_while_it_fades_in_is_held_at_the_alpha_it_rests_at() {
+        let (mut p, rx) = animated();
+        let t0 = Instant::now();
+        p.rest([B], |id| {
+            if id == B {
+                Rest::At(0.5)
+            } else {
+                Rest::Release
+            }
+        });
+        update(&rx);
+        let (_, incoming) = slides(true);
+        p.slide(B, incoming);
+        let w = on_display(&[(B, CORNER)]);
+        pass(&mut p, &w, &[target(B, LEFT)], Follow::No, t0);
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0);
+        let w = on_display(&[(B, LEFT)]);
+        let frames = |id| w.window(id).map(|w| w.frame);
+        let mid = t0 + ms(400);
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        pass(&mut p, &w, &[target(B, carried)], Follow::Move(B), mid);
+        p.frame(mid, None, frames, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(faded(&updates[0]), (carried, 0.5));
+        answer(&mut p, batch, updates, moved(1), mid);
+        pass_dropping(&mut p, &w, &[target(B, LEFT)], Follow::No, Some(B), mid);
+        p.frame(mid + ms(7), None, frames, &mut ());
+        let (_, updates, _) = update(&rx);
+        assert_eq!(faded(&updates[0]).1, 0.5);
+    }
+
+    /// Windows rest at the alphas they want; only changes go out, one that no longer
+    /// wants one (or is gone) gets 1 back, one away keeps its alpha, and one the
+    /// bridge refused is not asked again until it wants 1, the processes in scope
+    /// change, or the bridge comes back.
+    #[test]
+    fn windows_rest_at_the_alphas_they_want() {
+        let (mut p, rx) = animated();
+        let rested = |u: &[WindowUpdate]| -> Vec<(u32, Show)> {
+            u.iter().map(|u| (u.window, u.show)).collect()
+        };
+        let both = |a: Rest, b: Rest| {
+            move |id: WindowId| {
+                [(A, a), (B, b)]
+                    .iter()
+                    .find(|w| w.0 == id)
+                    .map_or(Rest::Release, |w| w.1)
+            }
+        };
+        let only = |w: WindowId, rest: Rest| {
+            move |id: WindowId| if id == w { rest } else { Rest::Release }
+        };
+        let refuse = |p: &mut Placer, rx: &mpsc::Receiver<Request>| {
+            let (batch, updates, _) = update(rx);
+            let statuses = vec![MoveStatus::Refused; updates.len()];
+            p.reply(
+                Reply::Updated {
+                    batch,
+                    updates,
+                    statuses,
+                    timing: Timing::at(Instant::now()),
+                },
+                &HashMap::new(),
+                Instant::now(),
+                &mut Vec::new(),
+            );
+        };
+        // The focused window at 1 sends nothing; the other goes to its alpha.
+        p.rest([A, B], both(Rest::At(1.0), Rest::At(0.8)));
+        let (_, updates, verify) = update(&rx);
+        assert!(!verify);
+        assert_eq!(rested(&updates), [(B.0, Show::Opacity { alpha: 0.8 })]);
+        assert_eq!((p.opacity(A), p.opacity(B)), (1.0, 0.8));
+        p.rest([A, B], both(Rest::At(1.0), Rest::At(0.8)));
+        assert!(rx.try_recv().is_err(), "nothing changed");
+        // The focus goes to B.
+        p.rest([A, B], both(Rest::At(0.8), Rest::At(1.0)));
+        assert_eq!(
+            rested(&update(&rx).1),
+            [
+                (A.0, Show::Opacity { alpha: 0.8 }),
+                (B.0, Show::Opacity { alpha: 1.0 })
+            ]
+        );
+        // A is away: it keeps its alpha. Then it is gone: 1 back.
+        p.rest([B], both(Rest::Keep, Rest::At(1.0)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(p.opacity(A), 0.8);
+        p.rest([B], only(B, Rest::At(1.0)));
+        assert_eq!(
+            rested(&update(&rx).1),
+            [(A.0, Show::Opacity { alpha: 1.0 })]
+        );
+        // Refused: not asked again while it wants another alpha.
+        p.rest([B], only(B, Rest::At(0.5)));
+        refuse(&mut p, &rx);
+        assert_eq!(p.opacity(B), 1.0);
+        p.rest([B], only(B, Rest::At(0.5)));
+        assert!(rx.try_recv().is_err());
+        // Wanting 1, it is sent 1: the bridge kept whatever it had.
+        p.rest([B], only(B, Rest::At(1.0)));
+        assert_eq!(
+            rested(&update(&rx).1),
+            [(B.0, Show::Opacity { alpha: 1.0 })]
+        );
+        p.rest([B], only(B, Rest::At(0.5)));
+        assert_eq!(
+            rested(&update(&rx).1),
+            [(B.0, Show::Opacity { alpha: 0.5 })],
+            "wanting 1 asks again"
+        );
+        // Refused a change, B keeps the alpha it had (0.5): wanting 1, it gets 1,
+        // though 1 is what is known of it.
+        p.rest([B], only(B, Rest::At(0.7)));
+        refuse(&mut p, &rx);
+        assert_eq!(p.opacity(B), 1.0);
+        p.rest([B], only(B, Rest::At(1.0)));
+        assert_eq!(
+            rested(&update(&rx).1),
+            [(B.0, Show::Opacity { alpha: 1.0 })]
+        );
+        p.rest([B], only(B, Rest::At(1.0)));
+        assert!(rx.try_recv().is_err(), "known again");
+        // So with one released.
+        p.rest([B], only(B, Rest::At(0.7)));
+        refuse(&mut p, &rx);
+        p.rest([], only(A, Rest::At(1.0)));
+        assert_eq!(
+            rested(&update(&rx).1),
+            [(B.0, Show::Opacity { alpha: 1.0 })]
+        );
+        // An alpha that is not a number counts as 1.
+        p.rest([B], only(B, Rest::At(f32::NAN)));
+        assert!(rx.try_recv().is_err());
+        p.rest([B], only(B, Rest::At(0.5)));
+        update(&rx);
+        // The bridge going down gives every window 1 back: all go out again.
+        p.went_down();
+        assert_eq!(p.opacity(B), 1.0);
+        p.rest([B], only(B, Rest::At(0.5)));
+        assert!(rx.try_recv().is_err(), "not while it is down");
+        p.reply(Reply::Up, &HashMap::new(), Instant::now(), &mut Vec::new());
+        // Back, maybe to a Dock started again: every window goes once, 1 too.
+        p.rest([A, B], both(Rest::At(1.0), Rest::At(0.5)));
+        assert_eq!(
+            rested(&update(&rx).1),
+            [
+                (A.0, Show::Opacity { alpha: 1.0 }),
+                (B.0, Show::Opacity { alpha: 0.5 })
+            ]
+        );
+        p.rest([A, B], both(Rest::At(1.0), Rest::At(0.5)));
+        assert!(rx.try_recv().is_err(), "once");
+        // Without a bridge that sets alphas, nothing goes.
+        p.fades = false;
+        p.rest([B], only(B, Rest::At(0.4)));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

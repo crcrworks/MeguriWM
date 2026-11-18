@@ -570,17 +570,17 @@ fn updates_check_windows_and_a_client_may_reset_what_it_showed() {
         Err(Error::Protocol(_))
     ));
     // Above window 0, above with a reset or an out, out without a reset or with a
-    // show, a raise with anything else, an alpha without a show or with anything but
-    // a show and a move.
+    // show, a raise with anything else, an alpha with anything but a show and a
+    // move (or alone).
     for (ops, above) in [
         (0u32, 0u32),
         (256, 0),
-        (64, 0),
         (64 | 1, 0),
         (64 | 4, 0),
         (64 | 2 | 8, 1),
         (64 | 32, 0),
-        (128 | 64, 0),
+        (64 | 8, 1),
+        (64 | 4 | 16, 0),
         (4 | 1, 0),
         (4 | 2, 0),
         (2 | 8, 0),
@@ -712,6 +712,147 @@ fn fade(window: u32, alpha: f32) -> WindowUpdate {
         },
         sublevel: None,
     }
+}
+
+fn opacity(window: u32, alpha: f32) -> WindowUpdate {
+    WindowUpdate {
+        window,
+        move_to: None,
+        show: Show::Opacity { alpha },
+        sublevel: None,
+    }
+}
+
+/// An alpha alone (the one a window rests at) goes for a managed window, from 0 to
+/// 1, with a sublevel or not, and never with a move. Once its owner is no longer
+/// managed, only 1 goes, and only for a window resting at another alpha.
+#[test]
+fn an_alpha_to_rest_at_goes_only_for_managed_windows_or_gives_1_back() {
+    let host = Host::start();
+    let mut client = host.client();
+    let own = OwnWindow::new();
+    let other = OwnWindow::new();
+    let mut statuses = Vec::new();
+    client
+        .update(&[opacity(own.0, 0.5)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused], "not managed");
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let layered = WindowUpdate {
+        sublevel: Some(0),
+        ..opacity(other.0, 1.0)
+    };
+    client
+        .update(
+            &[
+                opacity(own.0, 0.5),
+                layered,
+                opacity(own.0, -0.1),
+                opacity(own.0, 1.5),
+                opacity(own.0, f32::NAN),
+            ],
+            false,
+            &mut statuses,
+        )
+        .unwrap();
+    assert_eq!(
+        statuses,
+        [
+            MoveStatus::Moved,
+            MoveStatus::Moved,
+            MoveStatus::Refused,
+            MoveStatus::Refused,
+            MoveStatus::Refused
+        ]
+    );
+    assert!(matches!(
+        client.update(
+            &[WindowUpdate {
+                move_to: Some((0.0, 0.0)),
+                ..opacity(own.0, 0.5)
+            }],
+            false,
+            &mut statuses
+        ),
+        Err(Error::Protocol(_))
+    ));
+    client.manage(&[1]).unwrap();
+    client
+        .update(
+            &[
+                opacity(own.0, 0.7),
+                opacity(other.0, 1.0),
+                opacity(own.0, 1.0),
+            ],
+            false,
+            &mut statuses,
+        )
+        .unwrap();
+    assert_eq!(
+        statuses,
+        [MoveStatus::Refused, MoveStatus::Refused, MoveStatus::Moved],
+        "only 1, and only for a window resting at another alpha"
+    );
+    client
+        .update(&[opacity(own.0, 1.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused], "forgotten");
+    // A window faded and reset after its owner left the managed set: the reset goes.
+    client.manage(&[std::process::id() as i32]).unwrap();
+    client
+        .update(
+            &[opacity(own.0, 0.5), fade(own.0, 0.2)],
+            false,
+            &mut statuses,
+        )
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved, MoveStatus::Moved]);
+    // Fading, it takes another alpha to rest at (set with its reset).
+    client
+        .update(&[opacity(own.0, 0.3)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    client.manage(&[1]).unwrap();
+    client
+        .update(&[reset(own.0)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+}
+
+/// At most 512 windows that are still there rest at an alpha other than 1 at once;
+/// one that is gone frees its place when room is needed, and 1 always goes.
+#[test]
+fn a_client_rests_at_most_512_windows_that_are_there_at_another_alpha() {
+    let host = Host::start();
+    let mut client = host.client();
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let mut windows: Vec<OwnWindow> = (0..crate::MAX_RESTED + 1)
+        .map(|_| OwnWindow::new())
+        .collect();
+    let mut statuses = Vec::new();
+    for chunk in windows[..crate::MAX_RESTED].chunks(protocol::MAX_MOVES) {
+        let updates: Vec<_> = chunk.iter().map(|w| opacity(w.0, 0.5)).collect();
+        client.update(&updates, false, &mut statuses).unwrap();
+        assert!(statuses.iter().all(|s| *s == MoveStatus::Moved));
+    }
+    let last = [opacity(windows[crate::MAX_RESTED].0, 0.5)];
+    client.update(&last, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    // Another alpha for one resting already, and 1 for one that is not: no new place.
+    client
+        .update(
+            &[
+                opacity(windows[0].0, 0.8),
+                opacity(windows[crate::MAX_RESTED].0, 1.0),
+            ],
+            false,
+            &mut statuses,
+        )
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved, MoveStatus::Moved]);
+    windows.swap_remove(1).release();
+    client.update(&last, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
 }
 
 /// A client sets the alpha of at most 256 windows; when that is full, the windows

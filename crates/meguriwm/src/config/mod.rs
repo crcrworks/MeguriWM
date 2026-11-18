@@ -38,7 +38,7 @@ use std::{
 pub const DEFAULT: &str = include_str!("default.lua");
 
 /// The keys of `hl.config` MeguriWM acts on.
-pub const USED: [&str; 26] = [
+pub const USED: [&str; 28] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -46,6 +46,8 @@ pub const USED: [&str; 26] = [
     "general.border_size",
     "general.col.active_border",
     "general.col.inactive_border",
+    "decoration.active_opacity",
+    "decoration.inactive_opacity",
     "general.layout",
     "animations.enabled",
     "misc.disable_autoreload",
@@ -94,6 +96,27 @@ pub struct Settings {
     pub monitors: MonitorSettings,
     /// The workspaces rules bind to displays (`monitor` of `hl.workspace_rule`).
     pub bindings: Vec<Binding>,
+    /// How opaque windows are.
+    pub opacity: Opacity,
+}
+
+/// How opaque the windows in scope are, from 0 to 1 (`decoration.active_opacity`
+/// and `decoration.inactive_opacity`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Opacity {
+    /// The focused window's.
+    pub active: f32,
+    /// Every other window's.
+    pub inactive: f32,
+}
+
+impl Default for Opacity {
+    fn default() -> Self {
+        Self {
+            active: 1.0,
+            inactive: 1.0,
+        }
+    }
 }
 
 /// Command-line options that override the config.
@@ -235,6 +258,20 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
         };
         let switches = workspaces.incoming.is_some() || workspaces.outgoing.is_some();
         let width = store.int("general.border_size") as f64;
+        // A number that is not one (0/0 passes Hyprland's range check) is 1.
+        let mut opacity = |key: &str| {
+            let v = store.float(key);
+            if v.is_finite() {
+                v.clamp(0.0, 1.0) as f32
+            } else {
+                note(format!("{key} = {v} (not a number: 1 is used)"));
+                1.0
+            }
+        };
+        let opacity = Opacity {
+            active: opacity("decoration.active_opacity"),
+            inactive: opacity("decoration.inactive_opacity"),
+        };
         let mode = FollowMouse::from_number(store.int("input.follow_mouse"));
         if mode == FollowMouse::Separate {
             note("input.follow_mouse = 3 (a click still focuses, as macOS has it)".into());
@@ -295,6 +332,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                     as i8,
             },
             bindings,
+            opacity,
         }
     })
 }
@@ -937,6 +975,38 @@ mod tests {
                 special: SpecialSettings::default(),
                 monitors: MonitorSettings::default(),
                 bindings: Vec::new(),
+                opacity: Opacity::default(),
+            }
+        );
+    }
+
+    #[test]
+    fn an_opacity_that_is_not_a_number_is_1() {
+        let (s, notices) = settings_of(
+            "hl.config({ decoration = { inactive_opacity = 0/0 } })",
+            Overrides::default(),
+        );
+        assert_eq!(s.opacity, Opacity::default());
+        assert!(
+            notices[lua::NO_EFFECT]
+                .iter()
+                .any(|n| n.starts_with("decoration.inactive_opacity")),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn the_focused_window_and_the_others_take_their_opacities() {
+        let (s, notices) = settings_of(
+            "hl.config({ decoration = { active_opacity = 0.9, inactive_opacity = 0.75 } })",
+            Overrides::default(),
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(
+            s.opacity,
+            Opacity {
+                active: 0.9,
+                inactive: 0.75,
             }
         );
     }

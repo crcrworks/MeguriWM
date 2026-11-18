@@ -56,6 +56,11 @@ typedef struct {
     // though it may still be there with its alpha.
     uint32_t faded[MG_MAX_SHOWN];
     uint32_t faded_count;
+    // Windows this client gave an alpha to rest at other than 1 (UPDATE ALPHA alone),
+    // with that alpha: a RESET of a window faded gives it this alpha back instead of 1.
+    uint32_t rested[MG_MAX_RESTED];
+    float rest_alpha[MG_MAX_RESTED];
+    uint32_t rested_count;
     // Windows this client gave a sublevel other than 0 (UPDATE SUBLEVEL).
     uint32_t layered[MG_MAX_LAYERED];
     uint32_t layered_count;
@@ -345,6 +350,69 @@ static void prune_faded(Client *c) {
             c->faded[kept++] = c->faded[i];
     c->faded_count = kept;
 }
+// The alpha `wid` rests at for the client: the one it gave it alone, else 1.
+static float rest_of(const Client *c, uint32_t wid) {
+    for (uint32_t i = 0; i < c->rested_count; i++)
+        if (c->rested[i] == wid)
+            return c->rest_alpha[i];
+    return 1;
+}
+// Forgets the rested windows that two reads in a row do not return: they are gone.
+static void prune_rested(Client *c) {
+    bool seen[MG_MAX_RESTED] = {false}, *s = seen;
+    const uint32_t *rested = c->rested;
+    uint32_t n = c->rested_count;
+    void (^take)(uint32_t, CGRect, uint64_t) = ^(uint32_t wid, CGRect r, uint64_t a) {
+        (void)r;
+        (void)a;
+        for (uint32_t i = 0; i < n; i++)
+            if (rested[i] == wid)
+                s[i] = true;
+    };
+    NSMutableArray *wids = [NSMutableArray arrayWithCapacity:n];
+    for (uint32_t i = 0; i < n; i++)
+        [wids addObject:@(rested[i])];
+    if (!read_windows(wids, take))
+        return;
+    NSMutableArray *missed = [NSMutableArray array];
+    for (uint32_t i = 0; i < n; i++)
+        if (!seen[i])
+            [missed addObject:@(rested[i])];
+    if (missed.count && !read_windows(missed, take))
+        return;
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (seen[i]) {
+            c->rested[kept] = c->rested[i];
+            c->rest_alpha[kept++] = c->rest_alpha[i];
+        }
+    c->rested_count = kept;
+}
+// Records that `wid` rests at `alpha` (1 forgets it); false when the client has too
+// many windows resting at another alpha that are still there. The windows are pruned
+// at most once per request (`pruned`), as for sublevels.
+static bool set_rest(Client *c, uint32_t wid, float alpha, bool *pruned) {
+    for (uint32_t i = 0; i < c->rested_count; i++)
+        if (c->rested[i] == wid) {
+            if (alpha == 1) {
+                c->rested[i] = c->rested[--c->rested_count];
+                c->rest_alpha[i] = c->rest_alpha[c->rested_count];
+            } else
+                c->rest_alpha[i] = alpha;
+            return true;
+        }
+    if (alpha == 1)
+        return true;
+    if (c->rested_count == MG_MAX_RESTED && !*pruned) {
+        *pruned = true;
+        prune_rested(c);
+    }
+    if (c->rested_count == MG_MAX_RESTED)
+        return false;
+    c->rested[c->rested_count] = wid;
+    c->rest_alpha[c->rested_count++] = alpha;
+    return true;
+}
 // Records that the client sets the system alpha of `wid`; false when it has too
 // many, even without the ones gone.
 static bool add_faded(Client *c, uint32_t wid) {
@@ -392,31 +460,35 @@ static void redo_moved_resets(const uint32_t *wids, const CGRect *before, uint32
     }
 }
 // Gives every window the client still shows elsewhere its own transform back, at
-// the origin read now, and every window whose system alpha it set an alpha of 1:
-// the client went away (closed, failed, timed out, or STOP).
+// the origin read now, and every window whose system alpha it set (in a fade, or to
+// rest at) an alpha of 1: the client went away (closed, failed, timed out, or STOP).
 static void restore_shown(Client *c) {
-    if ((!c->shown_count && !c->faded_count) || !can_update) {
-        c->shown_count = c->faded_count = 0;
+    if ((!c->shown_count && !c->faded_count && !c->rested_count) || !can_update) {
+        c->shown_count = c->faded_count = c->rested_count = 0;
         return;
     }
     @autoreleasepool {
         @try {
-            NSMutableArray *wids =
-                [NSMutableArray arrayWithCapacity:c->shown_count + c->faded_count];
+            NSMutableArray *wids = [NSMutableArray arrayWithCapacity:c->shown_count];
             for (uint32_t i = 0; i < c->shown_count; i++)
                 [wids addObject:@(c->shown[i])];
-            for (uint32_t i = 0; i < c->faded_count; i++)
-                if (!is_shown(c, c->faded[i]))
-                    [wids addObject:@(c->faded[i])];
             CFTypeRef tx = sky.transaction(server.cid);
             if (tx) {
+                // Alphas need no size: every window recorded gets 1, without a read
+                // that could miss one still there (one gone takes nothing), as
+                // sublevels go back.
+                if (can_fade) {
+                    for (uint32_t i = 0; i < c->faded_count; i++)
+                        sky.transaction_system_alpha(tx, c->faded[i], 1);
+                    for (uint32_t i = 0; i < c->rested_count; i++)
+                        if (!is_faded(c, c->rested[i]))
+                            sky.transaction_system_alpha(tx, c->rested[i], 1);
+                }
                 uint32_t reset[MG_MAX_SHOWN], *rs = reset;
                 CGRect before[MG_MAX_SHOWN], *bs = before;
                 __block uint32_t n = 0;
                 read_windows(wids, ^(uint32_t wid, CGRect bounds, uint64_t attributes) {
                     (void)attributes;
-                    if (is_faded(c, wid) && can_fade)
-                        sky.transaction_system_alpha(tx, wid, 1);
                     if (!is_shown(c, wid) || n == MG_MAX_SHOWN)
                         return;
                     sky.transaction_transform(tx, wid, 0, 0, own_transform(bounds));
@@ -431,7 +503,7 @@ static void restore_shown(Client *c) {
             NSLog(@"Meguri Dock bridge restoring transforms: %@", e);
         }
     }
-    c->shown_count = c->faded_count = 0;
+    c->shown_count = c->faded_count = c->rested_count = 0;
 }
 static bool is_layered(const Client *c, uint32_t wid) {
     for (uint32_t i = 0; i < c->layered_count; i++)
@@ -524,7 +596,8 @@ static void restore_layered(Client *c) {
 // windows of the client's own process are ordered so. RAISE brings a managed window
 // to the front, read as for SHOW, and only if that read finds it on screen. ALPHA
 // sets the system alpha of a window shown (in the transform's pass); a reset puts
-// it back to 1. SUBLEVEL sets the sublevel of a managed window (or gives one this
+// it back to the alpha it rests at. ALPHA alone sets that alpha, and the window's
+// alpha now unless it is fading (its reset sets it then). SUBLEVEL sets the sublevel of a managed window (or gives one this
 // client layered 0 back), after every transform and before every order. GROUP puts a
 // window of the client into the ordering group of a managed window of another
 // process, after the transaction.
@@ -548,7 +621,7 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             ((base & MG_UPDATE_ABOVE) && ((base & MG_UPDATE_RESET) || !mg_u32(e + 8))) ||
             ((base & MG_UPDATE_OUT) && base != (MG_UPDATE_RESET | MG_UPDATE_OUT)) ||
             ((base & MG_UPDATE_RAISE) && base != MG_UPDATE_RAISE) ||
-            ((base & MG_UPDATE_ALPHA) &&
+            ((base & MG_UPDATE_ALPHA) && base != MG_UPDATE_ALPHA &&
              (base & ~MG_UPDATE_MOVE) != (MG_UPDATE_SHOW | MG_UPDATE_ALPHA)) ||
             ((op & MG_UPDATE_GROUP) && (op != MG_UPDATE_GROUP || !mg_u32(e + 8))))
             return MG_BAD_REQUEST;
@@ -559,7 +632,8 @@ static uint32_t handle_update(Client *c, uint32_t length) {
     uint64_t attributes[MG_MAX_MOVES] = {0}, *as = attributes;
     const uint32_t reads = MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_RAISE;
     NSMutableArray *read = [NSMutableArray array];
-    bool pruned = false;
+    // Whether the layered and the rested windows were pruned in this request, each.
+    bool pruned = false, pruned_rested = false;
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
         uint32_t wid = mg_u32(e), op = ops[i] = mg_u32(e + 4);
@@ -581,6 +655,10 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         bool allowed = true;
         if ((base & ~MG_UPDATE_OUT) == MG_UPDATE_RESET)
             allowed = is_shown(c, wid) || is_faded(c, wid) || may_move(c, wid);
+        // An alpha of 1 given back to a window resting at another, also after its
+        // owner left the managed set.
+        else if (base == MG_UPDATE_ALPHA && mg_f32(e + 60) == 1 && rest_of(c, wid) != 1)
+            allowed = true;
         else if (base)
             allowed = may_move(c, wid);
         // Whatever else goes with it: a reset is allowed for a window shown that left
@@ -602,7 +680,11 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         if (status[i] == MG_OK && (op & MG_UPDATE_SHOW) && !add_shown(c, wid))
             status[i] = MG_MOVE_REFUSED;
         // Recorded before it is set, so that nothing set goes unrecorded.
-        if (status[i] == MG_OK && (op & MG_UPDATE_ALPHA) && !add_faded(c, wid))
+        if (status[i] == MG_OK && (op & MG_UPDATE_SHOW) && (op & MG_UPDATE_ALPHA) &&
+            !add_faded(c, wid))
+            status[i] = MG_MOVE_REFUSED;
+        if (status[i] == MG_OK && base == MG_UPDATE_ALPHA &&
+            !set_rest(c, wid, mg_f32(e + 60), &pruned_rested))
             status[i] = MG_MOVE_REFUSED;
         if (status[i] == MG_OK && (op & reads))
             [read addObject:@(wid)];
@@ -671,10 +753,13 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             sky.transaction_transform(tx, wid, 0, 0, own_transform(bounds[i]));
             forget_shown(c, wid);
             if (forget_faded(c, wid) && can_fade)
-                sky.transaction_system_alpha(tx, wid, 1);
+                sky.transaction_system_alpha(tx, wid, rest_of(c, wid));
             reset[resets] = wid;
             reset_bounds[resets++] = bounds[i];
-        }
+        } else if ((ops[i] & MG_UPDATE_ALPHA) && !is_faded(c, wid))
+            // A window fading takes the alpha it rests at with the reset that ends
+            // its fade: set now, it would show at it until the next frame.
+            sky.transaction_system_alpha(tx, wid, mg_f32(e + 60));
     }
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;

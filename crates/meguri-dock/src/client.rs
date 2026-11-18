@@ -95,8 +95,9 @@ pub enum Show {
     Group { window: u32 },
     /// As [`Show::At`], and set its system alpha (WindowServer's, apart from the one
     /// its app sets) to `alpha`, from 0 to 1: a window fading as it moves. A reset
-    /// gives it back 1, and so does the bridge when the connection closes. Only
-    /// with [`DockInfo::can_fade`].
+    /// gives it back the alpha it rests at ([`Show::Opacity`], else 1), and the
+    /// bridge gives it 1 when the connection closes. Only with
+    /// [`DockInfo::can_fade`].
     Faded {
         x: f64,
         y: f64,
@@ -104,6 +105,14 @@ pub enum Show {
         height: f64,
         alpha: f32,
     },
+    /// Keep its transform and have it rest at the system alpha `alpha`, from 0 to 1:
+    /// set now, and given back by a reset after a fade ([`Show::Faded`]). 1 forgets
+    /// it, and may be given to a window resting at another also after its owner left
+    /// the managed set. The bridge gives every window resting at another alpha 1 when
+    /// the connection closes. At most [`crate::MAX_RESTED`] windows still there rest
+    /// at another alpha than 1 at a time; more are refused. May not be combined with a
+    /// move. Only with [`DockInfo::can_fade`].
+    Opacity { alpha: f32 },
 }
 
 /// One window of an [`DockClient::update`].
@@ -326,10 +335,14 @@ impl DockClient {
             )));
         }
         if updates.iter().any(|u| {
-            u.move_to.is_some() && matches!(u.show, Show::Reset | Show::Away | Show::Raise)
+            u.move_to.is_some()
+                && matches!(
+                    u.show,
+                    Show::Reset | Show::Away | Show::Raise | Show::Opacity { .. }
+                )
         }) {
             return Err(Error::Protocol(
-                "a reset or a raise cannot move the window".into(),
+                "a reset, a raise or an opacity cannot move the window".into(),
             ));
         }
         if updates.iter().any(|u| {
@@ -357,6 +370,15 @@ impl DockClient {
         if !self.hello.can_group() && updates.iter().any(|u| matches!(u.show, Show::Group { .. })) {
             return Err(Error::Protocol(
                 "the bridge cannot group windows (capability bit 5)".into(),
+            ));
+        }
+        if !self.hello.can_fade()
+            && updates
+                .iter()
+                .any(|u| matches!(u.show, Show::Opacity { .. }))
+        {
+            return Err(Error::Protocol(
+                "the bridge cannot set alphas (capability bit 3)".into(),
             ));
         }
         let flags = if verify { protocol::MOVE_VERIFY } else { 0 };
@@ -405,6 +427,10 @@ impl DockClient {
                 Show::Raise => (protocol::UPDATE_RAISE, 0, [0.0; 4]),
                 Show::Over { window } => (protocol::UPDATE_ABOVE, window, [0.0; 4]),
                 Show::Group { window } => (protocol::UPDATE_GROUP, window, [0.0; 4]),
+                Show::Opacity { alpha: a } => {
+                    alpha = a;
+                    (protocol::UPDATE_ALPHA, 0, [0.0; 4])
+                }
             };
             let ops =
                 show | if u.move_to.is_some() {

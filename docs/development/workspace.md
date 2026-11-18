@@ -88,7 +88,7 @@ Hyprland の `workspaces` アニメーション（`src/animation/WorkspaceAnimat
 | `slidefade` で始まるもの、`slidefadevert` で始まるもの | 横か縦に、幅か高さだけ（`gaps_workspaces` は足さない）動かし、alpha も変える |
 
 - 空白で区切った 2 語目が `top`・`bottom`・`left`・`right` なら、向きと軸をそれで決める（`slide top` は上から入る）。最後の語が `%` で終われば、ずらす量をその割合にする（`slide 20%`。`std::stoi` と同じく、小数点以下は捨てる）。
-- フェードでは、入ってくるウィンドウの alpha を 0 から 1 へ、出ていくウィンドウを 1 から 0 へ、動きと同じ曲線で変える。alpha は Dock のブリッジが、ウィンドウの system alpha として、transform と同じ transaction で設定する（[dock-injection.md](dock-injection.md)）。RESET で 1 に戻す。ブリッジが system alpha を変えられない（capabilities bit 3 がない）ときは、動きだけにする。`fade` だけの style は、そのときすぐに切り替える。
+- フェードでは、入ってくるウィンドウの alpha を 0 から 1 へ、出ていくウィンドウを 1 から 0 へ、動きと同じ曲線で変える。alpha は Dock のブリッジが、ウィンドウの system alpha として、transform と同じ transaction で設定する（[dock-injection.md](dock-injection.md)）。ウィンドウに不透明度（`decoration.active_opacity` / `inactive_opacity`）があるときは、0 からその値へ（出ていくときはその値から 0 へ）変え、RESET でその値に戻す（ないときは 1）。ブリッジが system alpha を変えられない（capabilities bit 3 がない）ときは、動きだけにする。`fade` だけの style は、そのときすぐに切り替える。
 - 回り込みは、Hyprland と同じく、切り替えの 2 つの番号が、そのディスプレイに存在するワークスペース（表示しているものと、ウィンドウのあるもの）の最小と最大のときに、向きを逆にする。存在するワークスペースが 2 つだけなら、どちらへの切り替えも逆になる。
 - 1 回のバッチで同じディスプレイを何度か切り替えたときは、ウィンドウごとに最後の切り替えのスライドを使う。
 - 途中で元のワークスペースへ戻すと、Hyprland と同じく、入ってくる方は、ずらした場所から改めて動き出す（途中の位置からではない）。出ていく方は、今見えている場所から動き出す。
