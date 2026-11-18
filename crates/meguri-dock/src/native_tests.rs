@@ -161,6 +161,7 @@ unsafe extern "C" {
     fn SLSNewWindow(cid: i32, kind: i32, x: f32, y: f32, region: *const u8, wid: *mut u32) -> i32;
     fn SLSReleaseWindow(cid: i32, wid: u32) -> i32;
     fn SLSOrderWindow(cid: i32, wid: u32, order: i32, relative: u32) -> i32;
+    fn SLSGetWindowTags(cid: i32, wid: u32, tags: *mut u64, size: i32) -> i32;
     fn CGSNewRegionWithRect(rect: *const CgRect, region: *mut *const u8) -> i32;
     fn SLSWindowQueryWindows(cid: i32, windows: *const u8, flags: u32) -> *const u8;
     fn SLSWindowQueryResultCopyWindows(query: *const u8) -> *const u8;
@@ -816,6 +817,143 @@ fn an_alpha_to_rest_at_goes_only_for_managed_windows_or_gives_1_back() {
     client
         .update(&[reset(own.0)], false, &mut statuses)
         .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+}
+
+fn shadow(window: u32, shown: bool) -> WindowUpdate {
+    WindowUpdate {
+        window,
+        move_to: None,
+        show: Show::Shadow { shown },
+        sublevel: None,
+    }
+}
+
+/// Whether a window of this process has its shadow taken away (tag bit 3).
+fn shadowless(window: &OwnWindow) -> bool {
+    let mut tags = 0;
+    // SAFETY: our own window, and a valid out-pointer.
+    assert_eq!(
+        unsafe { SLSGetWindowTags(SLSMainConnectionID(), window.0, &mut tags, 64) },
+        0
+    );
+    tags & 1 << 3 != 0
+}
+
+/// A shadow is taken away only from a managed window, alone, and given back also
+/// after its owner left the managed set, but only to a window whose shadow the
+/// client took. Whatever goes with it makes the request malformed. (The test host
+/// is not Dock: WindowServer changes the tags of no window for it, not even its
+/// own, so only the statuses are seen here; the real Dock takes the shadow,
+/// `tools/fixture/shadow_e2e.py`.)
+#[test]
+fn a_shadow_goes_only_for_managed_windows_and_comes_back_to_those_it_left() {
+    let host = Host::start();
+    let mut client = host.client();
+    assert!(client.info().unwrap().can_shade());
+    let (own, other) = (OwnWindow::new(), OwnWindow::new());
+    let mut statuses = Vec::new();
+    client
+        .update(&[shadow(own.0, false)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused], "not managed");
+    client.manage(&[std::process::id() as i32]).unwrap();
+    client
+        .update(
+            &[shadow(own.0, false), shadow(other.0, true)],
+            false,
+            &mut statuses,
+        )
+        .unwrap();
+    assert_eq!(
+        statuses,
+        [MoveStatus::Moved, MoveStatus::Moved],
+        "back to one it did not take the shadow of: nothing to do"
+    );
+    for wrong in [
+        WindowUpdate {
+            move_to: Some((0.0, 0.0)),
+            ..shadow(own.0, false)
+        },
+        WindowUpdate {
+            sublevel: Some(0),
+            ..shadow(own.0, true)
+        },
+    ] {
+        assert!(
+            matches!(
+                client.update(&[wrong], false, &mut statuses),
+                Err(Error::Protocol(_))
+            ),
+            "{wrong:?}"
+        );
+    }
+    client.manage(&[1]).unwrap();
+    client
+        .update(
+            &[
+                shadow(own.0, true),
+                shadow(other.0, true),
+                shadow(own.0, false),
+            ],
+            false,
+            &mut statuses,
+        )
+        .unwrap();
+    assert_eq!(
+        statuses,
+        [MoveStatus::Moved, MoveStatus::Refused, MoveStatus::Refused],
+        "back only to the window it took the shadow of, and none taken"
+    );
+    client
+        .update(&[shadow(own.0, true)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused], "forgotten");
+    assert!(!shadowless(&own));
+    // Nor does the bridge take a shadow with another operation, or another value.
+    let shade = protocol::UPDATE_SHADOW;
+    for (ops, value) in [
+        (shade, 2),
+        (shade | protocol::UPDATE_SUBLEVEL, 1),
+        (shade | protocol::UPDATE_MOVE, 1),
+        (shade | protocol::UPDATE_ALPHA, 1),
+    ] {
+        let mut body = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        body.extend_from_slice(&own.0.to_be_bytes());
+        body.extend_from_slice(&ops.to_be_bytes());
+        body.extend_from_slice(&(value as u32).to_be_bytes());
+        body.resize(8 + protocol::UPDATE_ENTRY, 0);
+        assert_eq!(raw_status(&host, protocol::UPDATE, &body), 1, "ops {ops}");
+    }
+    client.info().unwrap();
+}
+
+/// At most 512 windows that are still there go without their shadow at once; one
+/// that is gone frees its place when room is needed.
+#[test]
+fn a_client_takes_the_shadow_of_at_most_512_windows_that_are_there() {
+    let host = Host::start();
+    let mut client = host.client();
+    client.manage(&[std::process::id() as i32]).unwrap();
+    let mut windows: Vec<OwnWindow> = (0..crate::MAX_SHADED + 1)
+        .map(|_| OwnWindow::new())
+        .collect();
+    let mut statuses = Vec::new();
+    for chunk in windows[..crate::MAX_SHADED].chunks(protocol::MAX_MOVES) {
+        let updates: Vec<_> = chunk.iter().map(|w| shadow(w.0, false)).collect();
+        client.update(&updates, false, &mut statuses).unwrap();
+        assert!(statuses.iter().all(|s| *s == MoveStatus::Moved));
+    }
+    let last = [shadow(windows[crate::MAX_SHADED].0, false)];
+    client.update(&last, false, &mut statuses).unwrap();
+    assert_eq!(statuses, [MoveStatus::Refused]);
+    // Again for one without it: no new place.
+    client
+        .update(&[shadow(windows[0].0, false)], false, &mut statuses)
+        .unwrap();
+    assert_eq!(statuses, [MoveStatus::Moved]);
+    windows.swap_remove(1).release();
+    client.update(&last, false, &mut statuses).unwrap();
     assert_eq!(statuses, [MoveStatus::Moved]);
 }
 

@@ -450,6 +450,24 @@ pub struct StyleRule {
     pub style: String,
 }
 
+/// A workspace rule that says whether the windows of its workspaces go without their
+/// shadow (`no_shadow`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShadowRule {
+    pub filter: Filter,
+    pub no_shadow: bool,
+}
+
+/// Whether the rules matching a workspace take the shadow of its windows away, later
+/// rules winning.
+pub fn no_shadow(rules: &[ShadowRule], ws: &Facts) -> bool {
+    rules
+        .iter()
+        .rev()
+        .find(|r| r.filter.matches(ws))
+        .is_some_and(|r| r.no_shadow)
+}
+
 /// The style the rules matching a workspace set, later rules winning.
 pub fn style<'a>(rules: &'a [StyleRule], ws: &Facts) -> Option<&'a str> {
     rules
@@ -491,6 +509,18 @@ mod tests {
 
     fn matches(filter: &str, ws: Facts<'_>) -> bool {
         Filter::parse(filter).unwrap().matches(&ws)
+    }
+
+    #[test]
+    fn the_last_workspace_rule_matching_says_whether_windows_have_a_shadow() {
+        let rule = |filter: &str, no_shadow| ShadowRule {
+            filter: Filter::parse(filter).unwrap(),
+            no_shadow,
+        };
+        let rules = [rule("r[1-3]", true), rule("2", false)];
+        assert!(no_shadow(&rules, &facts(1, 0, 0)));
+        assert!(!no_shadow(&rules, &facts(2, 0, 0)));
+        assert!(!no_shadow(&rules, &facts(4, 0, 0)));
     }
 
     #[test]

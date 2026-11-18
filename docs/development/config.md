@@ -68,8 +68,8 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `hl.env` | 受け付ける。以後 `exec_cmd` で起動するプロセスの環境変数に足す。`dbus` は効果なし |
 | `hl.exec_cmd`、`hl.dsp.exec_cmd` | `/bin/sh -c` で起動する。標準入出力は閉じ、自分のプロセスグループにする。待たない。ウィンドウのルールの引数は効果なし |
 | `hl.version()` | `"0.57.0"`（対応する Hyprland の版） |
-| `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation`、`monitor`、`default` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
-| `hl.window_rule` | 受け付ける。効くのはウィンドウを置く静的な効果（`float`、`tile`、`workspace`、`pin`、`size`、`move`、`center`）だけ（[ウィンドウルール](#ウィンドウルール)）。返す WindowRule の `set_enabled`、`is_enabled` も同じ |
+| `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation`、`monitor`、`default`、`no_shadow` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
+| `hl.window_rule` | 受け付ける。効くのはウィンドウを置く静的な効果（`float`、`tile`、`workspace`、`pin`、`size`、`move`、`center`）と、動的な効果の `no_shadow` だけ（[ウィンドウルール](#ウィンドウルール)）。返す WindowRule の `set_enabled`、`is_enabled` も同じ |
 | `hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
 | `hl.get_*`（ウィンドウ、ワークスペース、モニタ、カーソルの問い合わせ） | 受け付ける（[問い合わせ](#問い合わせ)）。`hl.get_layers` と `hl.get_devices` は、効果なしと通知して空のテーブルを返す |
 | `hl.get_scrolling_offset`、`hl.set_scrolling_offset`、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
@@ -86,6 +86,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `general.gaps_workspaces` | 切り替えのアニメーションで、ワークスペースどうしの間に空ける幅（[workspace.md](workspace.md#切り替えのアニメーション)） |
 | `general.col.active_border`、`general.col.inactive_border` | ボーダーの色。グラデーションは最初の色だけを使う（通知が出る） |
 | `decoration.active_opacity`、`decoration.inactive_opacity` | フォーカスしているウィンドウと、それ以外のウィンドウの不透明度（0〜1、既定 1）。対象は、範囲内のアプリのタイルと浮動のウィンドウ。フォーカスは、ポインタと同じくトップレベルのもので見るので、ポップアップを開いても元のウィンドウは変わらない。Dock のブリッジが、ウィンドウの system alpha として設定する（[dock-injection.md](dock-injection.md)。アプリ自身が設定する alpha とは別の値で、掛け合わされる）。値が変わったウィンドウだけを送る。ワークスペースの切り替えのフェードは、この値まで変える。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは 1 に戻す。ボーダーは変えない。フォーカスが移ったときは、すぐに変わる（Hyprland の `fadeSwitch` のようには、フェードしない）。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは値を保ち、戻ったときもその値で現れる。リサイズのドラッグの後の代役（[animation.md](animation.md#代役)）は、alpha 1 のまま出す。代役の画像（`SLSHWCaptureWindowList`）に、ウィンドウの system alpha がもう入っている（`tools/fixture/opacity_e2e.py` で確かめた）。値が数でない（`0/0`）ときは 1 を使い、通知する。ブリッジにつなぎ直したときは、Dock が再起動して前の値が残っている場合に備えて、すべてのウィンドウへ一度ずつ送り直す。ブリッジが system alpha を変えられない（capabilities bit 3 がない）ときは効果なし。`decoration.fullscreen_opacity` とウィンドウルールの `opacity` は、まだ効果なし |
+| `decoration.shadow.enabled` | false で、すべてのウィンドウの影を消す。対象は、範囲内のアプリのタイルと浮動のウィンドウ（`decoration.active_opacity` と同じ）。true でも、ウィンドウルールとワークスペースルールの `no_shadow` で、ウィンドウごとに消せる（[ウィンドウルール](#ウィンドウルール)、[ワークスペースルール](#ワークスペースルール)）。Dock のブリッジが、ウィンドウの tags の bit 3 を立てて消す（[dock-injection.md](dock-injection.md)。PoC 1 の 1-6 で、影と縁の白い線が消えることを目で確かめた）。macOS は影の形や色を、ほかのアプリのウィンドウに対しては変えさせないので、`decoration.shadow` のほかのキー（`range`、`color` など）は効果なし。影が変わるウィンドウだけを送る。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは影を戻す。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは、そのままにする。アプリがもともと影なしで描いているウィンドウ（bit 3 が立っているもの）には触らない。ブリッジが影を変えられない（capabilities bit 6 がない）ときは効果なし |
 | `general.layout` | `dwindle` 以外は効果なし（通知が出る） |
 | `animations.enabled` | false でアニメーションなし |
 | `animations.workspace_wraparound` | true で、存在するワークスペースのうち最小と最大の番号の間の切り替えを、逆向きに動かす |
@@ -116,7 +117,7 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 - 同じ条件の文字列で、有効なルールがあれば、そのルールに重ねて、同じハンドルを返す（Hyprland と同じ）。
 - 空白は、Hyprland と同じく ASCII の空白（`\v` を含む）だけを読み飛ばす。全角の空白は空白とみなさない。
 - 条件が読めないとき、Hyprland は照合のたびにログを出し、当たらないものとして扱う。MeguriWM では、登録したときに設定のエラーにする。ルールは残るが、どこにも当たらない。
-- `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。`animation` は、そのワークスペースへ切り替えるときのアニメーションの style になる（入ってくる方にも出ていく方にも効く。Hyprland と同じく、検証しない）。`monitor` はワークスペースをそのディスプレイに結び付け、`default = true` はそのディスプレイが最初に表示するワークスペースにする（[workspace.md](workspace.md#ワークスペースのルールの-monitor-と-default)）。`monitor` の書き方は Hyprland のモニタのセレクタと同じである。結び付けられるのは、番号（1〜10）か `special:<名前>` の条件のルールだけで、ほかの条件の `monitor` と、`monitor` のない `default` は効果なしと通知する。ほかのフィールド（`border_size`、`layout`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
+- `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。`animation` は、そのワークスペースへ切り替えるときのアニメーションの style になる（入ってくる方にも出ていく方にも効く。Hyprland と同じく、検証しない）。`monitor` はワークスペースをそのディスプレイに結び付け、`default = true` はそのディスプレイが最初に表示するワークスペースにする（[workspace.md](workspace.md#ワークスペースのルールの-monitor-と-default)）。`monitor` の書き方は Hyprland のモニタのセレクタと同じである。`no_shadow = true` は、そのワークスペースのウィンドウの影を消す（`decoration.shadow.enabled` を参照）。ウィンドウルールの `no_shadow` があれば、Hyprland と同じくそちらが勝つ。`no_shadow = false` は何もしない（Hyprland でも、true のときだけ当てる）。結び付けられるのは、番号（1〜10）か `special:<名前>` の条件のルールだけで、ほかの条件の `monitor` と、`monitor` のない `default` は効果なしと通知する。ほかのフィールド（`border_size`、`layout`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
 - ハンドルの `set_enabled` は、Hyprland と同じく真偽値でなければ Lua のエラーにする。読み込みの後（バインドやタイマーの中）で `set_enabled` を呼ぶか、ルールを作り直すと、すぐに隙間が変わる。
 
 ## ウィンドウルール
@@ -153,14 +154,16 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 | `workspace` | 番号（1〜10）、`+N`/`-N`（表示中の番号から）、`special`/`special:<名前>`。後ろに ` silent` で、切り替えずに送る。`unset` か空の文字列で、前のルールの指定を取り消す。ほかの書き方（`name:`、`empty`、`previous` など）は効果なしと通知する |
 | `pin` | 浮いたウィンドウをピン留めする。タイルなら何もしない |
 | `size`、`move`、`center` | 浮いたウィンドウの大きさと位置。順に `size`（左上の角を保って大きさを変える。Hyprland で位置を持つウィンドウと同じで、macOS のウィンドウはいつも位置を持つ）、`move` か `center` を当てる。`center = false` と空の `move` は、前の `move`・`center` を取り消す。空の `size` は前の `size` を取り消す。アプリが描く前の小さなウィンドウ（5pt 未満）は、大きさが付いてから置く |
+| `no_shadow` | true でウィンドウの影を消し、false で（ワークスペースルールの `no_shadow` があっても）残す（`decoration.shadow.enabled` を参照。それが false なら、どのウィンドウにも影はない）。Hyprland と同じく動的な効果で、下のとおり照合し直す |
 | ほか（`opacity`、`border_color`、`border_size`、`rounding`、`no_focus` など） | 値を Hyprland の型で確かめた上で、効果なしと通知する。知らないキーはエラー |
 
 - `size` と `move` の式は、Hyprland の muParser と同じ演算子、関数（`log` は自然対数、`rint` は `floor(x + 0.5)`）、定数（`_pi`、`_e`）、変数（`monitor_w`、`monitor_h`、`window_w`、`window_h`、`window_x`、`window_y`、`cursor_x`、`cursor_y`）で読む。`monitor_*` と位置の原点は、ウィンドウのディスプレイの可視領域（メニューバーと Dock を除いた、タイルを並べる領域）にした。`move = "0 0"` はメニューバーのすぐ下の左端になる。式の誤りは、Hyprland はウィンドウに当てるときにログを出すが、MeguriWM では作ったときに設定のエラーにする。
-- ルールを読むのは、MeguriWM がウィンドウを初めて管理するときの 1 回だけである（Hyprland がウィンドウを map したときに静的な効果を読むのと同じ）。起動したときに開いていたウィンドウも、このときに読む。ただし、`workspace` で送っても切り替えない（起動のたびに表示が動かないように）。前回のセッションから引き継いだウィンドウは、前と同じ場所に戻すので読まない。リロードや `set_enabled` でルールが変わっても、管理中のウィンドウはそのままである。
+- 動的な効果（`no_shadow`）は、Hyprland と同じく、照合する値が変わるたびに照合し直す。MeguriWM では、処理のたびに範囲内のすべてのウィンドウを照合する（`no_shadow` のあるルールがないときは照合しない）。このときの `title` は今の題、`initial_title` は初めて管理したときの題、`float` は浮いているか、`pin` はピン留めしているか、`focus` はフォーカスしているか（不透明度と同じく、トップレベルのウィンドウで見る）、`workspace` は今いるワークスペースである。
+- 静的な効果を読むのは、MeguriWM がウィンドウを初めて管理するときの 1 回だけである（Hyprland がウィンドウを map したときに静的な効果を読むのと同じ）。起動したときに開いていたウィンドウも、このときに読む。ただし、`workspace` で送っても切り替えない（起動のたびに表示が動かないように）。前回のセッションから引き継いだウィンドウは、前と同じ場所に戻すので読まない。リロードや `set_enabled` でルールが変わっても、管理中のウィンドウはそのままである。
 - 当たったルールを作った順に重ね、後が勝つ。1 つのテーブルの中の効果の順は、Hyprland と同じく Lua の `pairs` の順で、決まらない。同じ `name` で作り直すと、前のルールに足す（照合は同じ性質を置き換え、効果は後ろに足す。`enabled` を書かなければ有効に戻る）。
 - `workspace` で表示していないワークスペースへ送ると、Hyprland と同じくそこへ切り替え、そのウィンドウにフォーカスする（前面のアプリのウィンドウなら macOS がフォーカスするので、後ろのアプリのものだけ MeguriWM がフォーカスを頼む）。
 - ` silent` のときと、スペシャルワークスペースが開いている上で番号のワークスペースへ送るとき（Hyprland と同じ）は切り替えない。前面のアプリのウィンドウには macOS がフォーカスを移すので、前に MeguriWM の管理するウィンドウでフォーカスがあったもの（なければ、表示中のワークスペースで最後にフォーカスしたもの）へ戻す。フォーカスが macOS から届く順序（ウィンドウより先か後か、起動中に一瞬どこにもないか）によらない。後ろのアプリのウィンドウは macOS がフォーカスしないので、何もしない。送った後で、そのウィンドウをユーザーがフォーカスすれば（Cmd-Tab など）、そのワークスペースを表示する。フォーカスを戻すのは、同じ処理の中でユーザーのコマンドがフォーカスを動かしていないときだけである。
-- 実装は、照合と式が `meguri-core/src/window_rule.rs`、ウィンドウへの適用が `meguri-core/src/tiling.rs`（`map_new`、`arriving`、`arrived`）にある。
+- 実装は、照合と式が `meguri-core/src/window_rule.rs`、ウィンドウへの適用が `meguri-core/src/tiling.rs`（`map_new`、`arriving`、`arrived`、`no_shadow`）にある。
 
 ## アニメーション
 
@@ -373,6 +376,7 @@ Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通す
 - E2E（`tools/fixture/tile_e2e.py`）は、組み込みの設定を `--config` で指して動かす（自分の設定ファイルで隙間やボーダーが変わらないように）。リサイズの手順は Hyprland の向きに書き直した。起動時に標準エラーへ出す `meguriwm: config: <パス>` の行は、警告として数えない。2026-11-15 に、アニメーションありで 2 回、`--no-animations` で 1 回実行し、全項目合格した（capabilities `0x7`、build `cbd6842bb058b8dd`）。ワークスペースルールは、E2E では確かめていない（組み込みの設定にはルールがない）。
 - ワークスペースルールの条件の照合（`m[…]` のセレクタを含む）は `cargo test -p meguri-core rule::` で確かめた。`m[…]` については、`cargo test -p meguri-core monitor` で次を確かめた。ルールの隙間が変わること（ディスプレイを外してつなぎ直したとき、ワークスペースを別のディスプレイへ移したとき、`m[current]` と `m[+1]` でフォーカスが移ったとき）。スペシャルワークスペースに当たること。ウィンドウルールの `match.workspace` で、ウィンドウが入るワークスペースのディスプレイに当たること。設定から通知なしで読むことは `cargo test -p meguriwm rules_on_a_monitor` で確かめた。実機ではまだ確かめていない。
 - ウィンドウルールの照合、式、重ね方は `cargo test -p meguri-core window_rule`、ウィンドウへの適用（浮かせる、タイルにする、ワークスペースへ送る・静かに送ってフォーカスを戻す（フォーカスが届く順序、後ろのアプリ、スペシャルワークスペースが開いているとき）、起動時のウィンドウ、セッションから引き継いだウィンドウ、大きさと位置、描く前の小さなウィンドウ、隠れたワークスペースから戻すときの位置、ピン留め）は `cargo test -p meguri-core tiling` の単体テストで確かめた。実機と E2E では、まだ確かめていない。
+- 影は、`cargo test -p meguri-core shadow`（ルールの重ね方）、`cargo test -p meguriwm shadow`（設定の読み方、ウィンドウごとの決め方、変わったものだけを送ること、拒否されたウィンドウ、ブリッジのつなぎ直し）と、実機の `tools/fixture/shadow_e2e.py` で確かめた。E2E は、`decoration.shadow.enabled = false` で fixture のウィンドウすべての tags に bit 3 が立ち、フォーカス、ワークスペースの切り替えと戻り、リサイズの後も立ったままであること、フォーカスしたウィンドウのルールと 2 番のワークスペースのルールで、フォーカスしたウィンドウと 2 番のウィンドウだけに立ち、フォーカスが移ると入れ替わること、止めるとすべて下りることを確かめる。2026-11-18 に全項目合格した（capabilities `0x7f`）。影が見た目でも消えることは PoC 1 で確かめたもので、今回は目で見ていない。
 
 ## 既知の課題
 

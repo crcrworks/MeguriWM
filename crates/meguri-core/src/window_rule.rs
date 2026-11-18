@@ -170,11 +170,45 @@ pub enum Static {
     Center(bool),
 }
 
-/// A window rule: what it matches and its static effects, in order.
+/// A dynamic effect of a rule, as written: one matched again whenever what its
+/// window is matched against changes, as Hyprland's are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dynamic {
+    /// `no_shadow`.
+    NoShadow(bool),
+}
+
+/// A window rule: what it matches and its static and dynamic effects, in order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WindowRule {
     pub matcher: Match,
     pub statics: Vec<Static>,
+    pub dynamics: Vec<Dynamic>,
+}
+
+impl WindowRule {
+    /// Whether it has an effect MeguriWM acts on.
+    pub fn acts(&self) -> bool {
+        !self.statics.is_empty() || !self.dynamics.is_empty()
+    }
+}
+
+/// Whether the rules matching `w` now take its shadow away (`no_shadow`), the later
+/// ones winning; `None` when none says.
+pub fn no_shadow(rules: &[WindowRule], w: &Subject) -> Option<bool> {
+    let mut out = None;
+    for rule in rules {
+        let said = rule.dynamics.iter().rev().map(|d| match d {
+            Dynamic::NoShadow(b) => *b,
+        });
+        // Matched only for a rule that says: matching is the cost.
+        if let Some(b) = said.into_iter().next()
+            && rule.matcher.matches(w)
+        {
+            out = Some(b);
+        }
+    }
+    out
 }
 
 /// Where a floating window goes, from `move` and `center`.
@@ -833,7 +867,44 @@ mod tests {
     fn rule(class: &str, statics: Vec<Static>) -> WindowRule {
         let mut matcher = Match::default();
         matcher.set(Prop::Class(Pattern::new(class)));
-        WindowRule { matcher, statics }
+        WindowRule {
+            matcher,
+            statics,
+            dynamics: Vec::new(),
+        }
+    }
+
+    /// `no_shadow` of the rules matching a window now, the later ones winning; none
+    /// when no rule matching it says.
+    #[test]
+    fn the_last_rule_matching_a_window_says_whether_it_has_a_shadow() {
+        let shadow = |class: &str, b| WindowRule {
+            dynamics: vec![Dynamic::NoShadow(b)],
+            ..rule(class, Vec::new())
+        };
+        let rules = [
+            shadow(".*", true),
+            rule("a", vec![Static::Float(true)]),
+            shadow("b", false),
+        ];
+        assert_eq!(no_shadow(&rules, &subject("a", "")), Some(true));
+        assert_eq!(no_shadow(&rules, &subject("b", "")), Some(false));
+        assert_eq!(no_shadow(&rules[1..], &subject("a", "")), None);
+        let mut focused = Match::default();
+        focused.set(Prop::Focus(true));
+        let rules = [WindowRule {
+            matcher: focused,
+            statics: Vec::new(),
+            dynamics: vec![Dynamic::NoShadow(true)],
+        }];
+        assert_eq!(no_shadow(&rules, &subject("a", "")), None);
+        let w = Subject {
+            focused: true,
+            ..subject("a", "")
+        };
+        assert_eq!(no_shadow(&rules, &w), Some(true));
+        assert!(rules[0].acts());
+        assert!(!WindowRule::default().acts());
     }
 
     #[test]

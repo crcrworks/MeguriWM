@@ -18,7 +18,7 @@ use crate::event::{
 };
 use crate::geometry::{Point, Rect, Size};
 use crate::layout::{self, Direction, Dwindle, Gaps, Shape, neighbor};
-use crate::rule::{self, Facts, GapRule, Screen, Screens};
+use crate::rule::{self, Facts, GapRule, Screen, Screens, ShadowRule};
 use crate::session::{Choice, SavedWindow, Session};
 use crate::window_rule::{self, Scene, Statics, Subject, WindowRule};
 use crate::workspace::{self, Label, Special, display_at, hidden, park};
@@ -545,8 +545,11 @@ pub struct Tiling {
     rules: Vec<WindowRule>,
     /// Windows whose static rules were read: those MeguriWM has managed since they
     /// were first seen, as Hyprland reads them when a window maps. Rules made later
-    /// leave them be.
-    mapped: BTreeSet<WindowId>,
+    /// leave them be. With the title each had then, which the dynamic rules match as
+    /// its initial title.
+    mapped: BTreeMap<WindowId, String>,
+    /// The workspace rules that say whether windows go without their shadow.
+    shadow_rules: Vec<ShadowRule>,
     /// What the rules gave windows just mapped, for when they join a workspace; then,
     /// for a floating one, where it goes, until it has a size to place it by
     /// ([`floats_at`]).
@@ -771,7 +774,8 @@ impl Tiling {
             shapes: BTreeMap::new(),
             lifted: None,
             rules: Vec::new(),
-            mapped: BTreeSet::new(),
+            mapped: BTreeMap::new(),
+            shadow_rules: Vec::new(),
             arrivals: BTreeMap::new(),
             quiet: BTreeMap::new(),
             last_focus: None,
@@ -1812,9 +1816,51 @@ impl Tiling {
     }
 
     /// Changes the window rules. Like Hyprland's static effects, they apply to the
-    /// windows MeguriWM comes to manage from now on.
+    /// windows MeguriWM comes to manage from now on; the dynamic ones to every
+    /// window, as they are asked ([`Tiling::no_shadow`]).
     pub fn set_window_rules(&mut self, rules: Vec<WindowRule>) {
         self.rules = rules;
+    }
+
+    /// Changes the workspace rules that say whether windows go without their shadow.
+    pub fn set_shadow_rules(&mut self, rules: Vec<ShadowRule>) {
+        self.shadow_rules = rules;
+    }
+
+    /// Whether the rules take the shadow of `id`, a window in scope, away now: the
+    /// `no_shadow` of the window rules matching it, else of the workspace rules
+    /// matching its workspace, as Hyprland ranks a window rule above a workspace
+    /// rule. `focused` is the window that has the focus. False for a window in no
+    /// workspace.
+    pub fn no_shadow(&self, world: &World, id: WindowId, focused: Option<WindowId>) -> bool {
+        let dynamic = self.rules.iter().any(|r| !r.dynamics.is_empty());
+        let Some(ws) = self
+            .workspace_of(id)
+            .filter(|_| dynamic || !self.shadow_rules.is_empty())
+        else {
+            return false;
+        };
+        let facts = self.facts(ws);
+        if let Some((w, app)) = world
+            .window(id)
+            .and_then(|w| Some((w, world.app(w.pid)?)))
+            .filter(|_| dynamic)
+        {
+            let title = w.title.as_deref().unwrap_or_default();
+            let subject = Subject {
+                class: class_of(&app.info),
+                title,
+                initial_title: self.mapped.get(&id).map_or(title, String::as_str),
+                floating: self.floating.contains_key(&id),
+                pinned: self.pinned.contains(&id),
+                focused: focused == Some(id),
+                workspace: Some(facts),
+            };
+            if let Some(b) = window_rule::no_shadow(&self.rules, &subject) {
+                return b;
+            }
+        }
+        rule::no_shadow(&self.shadow_rules, &facts)
     }
 
     /// The window the rules want focused: the one the focus was taken from by a
@@ -1829,7 +1875,7 @@ impl Tiling {
     /// a workspace ([`Tiling::arrivals`]). Not those of the session taken up, which
     /// go back to where they were.
     fn map_new(&mut self, world: &World) {
-        self.mapped.retain(|id| world.window(*id).is_some());
+        self.mapped.retain(|id, _| world.window(*id).is_some());
         let placed = &self.placed;
         self.arrivals
             .retain(|id, _| world.window(*id).is_some() && !placed.contains_key(id));
@@ -1837,14 +1883,15 @@ impl Tiling {
         let new: Vec<WindowId> = world
             .windows()
             .filter(|w| {
-                !self.mapped.contains(&w.id)
+                !self.mapped.contains_key(&w.id)
                     && self.in_scope(world, w.pid)
                     && matches!(world.manage(w.id), Some(Manage::Tile | Manage::Float(_)))
             })
             .map(|w| w.id)
             .collect();
         for id in new {
-            self.mapped.insert(id);
+            let title = world.window(id).and_then(|w| w.title.clone());
+            self.mapped.insert(id, title.unwrap_or_default());
             if self.rules.is_empty()
                 || self.placed.contains_key(&id)
                 || self.floating.contains_key(&id)
@@ -7490,7 +7537,11 @@ mod tests {
         matcher.set(window_rule::Prop::Class(window_rule::Pattern::new(
             r"dev\.meguri\..*",
         )));
-        WindowRule { matcher, statics }
+        WindowRule {
+            matcher,
+            statics,
+            dynamics: Vec::new(),
+        }
     }
 
     fn to_workspace(n: u8, silent: bool) -> WindowRule {

@@ -21,7 +21,7 @@ use meguri_core::Point;
 use meguri_core::{
     Bezier, Command, Direction, Filter, Grab, MonitorRef, Special, Toggle, WindowRule,
     WorkspaceRef,
-    window_rule::{Pattern, Prop, Static, Vec2},
+    window_rule::{Dynamic, Pattern, Prop, Static, Vec2},
     workspace::COUNT,
 };
 use meguri_sys::{display::Hardware, input::Modifiers};
@@ -163,6 +163,8 @@ pub struct WorkspaceRuleEntry {
     pub monitor: Option<String>,
     /// Whether its workspace is the one its display shows first.
     pub default: Option<bool>,
+    /// Whether the windows of its workspaces go without their shadow.
+    pub no_shadow: Option<bool>,
 }
 
 /// A rule made by `hl.window_rule`.
@@ -1970,7 +1972,7 @@ const WORKSPACE_RULE_FIELDS: [(&str, value::Kind); 15] = {
 /// `hl.workspace_rule(spec)`, as Hyprland's `hlWorkspaceRule`: a rule for the
 /// workspaces its filter matches. One with the same filter as an enabled rule
 /// merges into it, and its handle is returned. MeguriWM acts on its gaps, its
-/// animation style, and the display it binds its workspace to.
+/// animation style, the display it binds its workspace to, and `no_shadow`.
 fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
     let Some(Value::Table(t)) = args.front() else {
         error(lua, "hl.workspace_rule: argument must be a table");
@@ -1995,7 +1997,7 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         }
     }
     let (mut gaps_in, mut gaps_out, mut animation) = (None, None, None);
-    let (mut monitor, mut default) = (None, None);
+    let (mut monitor, mut default, mut no_shadow) = (None, None, None);
     for (key, v) in pairs {
         match key.as_str() {
             "workspace" | "enabled" => {}
@@ -2045,6 +2047,7 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                     Ok(value::Value::Str(style)) if name == "animation" => animation = Some(style),
                     Ok(value::Value::Str(m)) if name == "monitor" => monitor = Some(m),
                     Ok(value::Value::Bool(b)) if name == "default" => default = Some(b),
+                    Ok(value::Value::Bool(b)) if name == "no_shadow" => no_shadow = Some(b),
                     Ok(_) => {
                         if name == "on_created_empty" {
                             st(lua)
@@ -2072,12 +2075,14 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                     || gaps_out.is_some()
                     || animation.is_some()
                     || monitor.is_some()
-                    || default.is_some();
+                    || default.is_some()
+                    || no_shadow.is_some();
                 r.gaps_in = gaps_in.or(r.gaps_in);
                 r.gaps_out = gaps_out.or(r.gaps_out);
                 r.animation = animation.or(r.animation.take());
                 r.monitor = monitor.or(r.monitor.take());
                 r.default = default.or(r.default);
+                r.no_shadow = no_shadow.or(r.no_shadow);
                 (i, changed && !loading)
             }
             None => {
@@ -2092,6 +2097,7 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                     animation,
                     monitor,
                     default,
+                    no_shadow,
                 });
                 drop(s);
                 // Hyprland logs a bad filter each time it matches the rule.
@@ -2116,9 +2122,9 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
 }
 
 /// The effects of `hl.window_rule` other than those MeguriWM acts on (`float`,
-/// `tile`, `pin`, `center`, `workspace`, `move` and `size`), with their kinds, as
-/// Hyprland's `WINDOW_RULE_EFFECT_DESCS`.
-const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 53] = {
+/// `tile`, `pin`, `center`, `workspace`, `move`, `size` and `no_shadow`), with their
+/// kinds, as Hyprland's `WINDOW_RULE_EFFECT_DESCS`.
+const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 52] = {
     use value::Kind;
     const STR: Kind = Kind::Str { choices: &[] };
     const INT: Kind = Kind::Int {
@@ -2195,7 +2201,6 @@ const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 53] = {
         ("no_focus", Kind::Bool),
         ("no_follow_mouse", Kind::Bool),
         ("no_max_size", Kind::Bool),
-        ("no_shadow", Kind::Bool),
         ("no_glow", Kind::Bool),
         ("no_wobble", Kind::Bool),
         ("no_shortcuts_inhibit", Kind::Bool),
@@ -2428,9 +2433,18 @@ fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         }
     }
     let mut statics = Vec::new();
+    let mut dynamics = Vec::new();
     for (key, v) in pairs {
         let effect = match key.as_str() {
             "name" | "enabled" | "match" => continue,
+            "no_shadow" => {
+                match value::parse(value::Kind::Bool, &v) {
+                    Ok(value::Value::Bool(b)) => dynamics.push(Dynamic::NoShadow(b)),
+                    Ok(_) => {}
+                    Err(e) => error(lua, format!("hl.window_rule: field '{key}': {e}")),
+                }
+                continue;
+            }
             "float" | "tile" | "pin" | "center" => {
                 value::parse(value::Kind::Bool, &v).map(|parsed| {
                     let value::Value::Bool(b) = parsed else {
@@ -2500,12 +2514,16 @@ fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
             }
         };
         let r = &mut s.window_rules[index];
-        let changed = r.enabled != enabled || !props.is_empty() || !statics.is_empty();
+        let changed = r.enabled != enabled
+            || !props.is_empty()
+            || !statics.is_empty()
+            || !dynamics.is_empty();
         r.enabled = enabled;
         for p in props {
             r.rule.matcher.set(p);
         }
         r.rule.statics.extend(statics);
+        r.rule.dynamics.extend(dynamics);
         (index, changed && !loading)
     };
     if changed {

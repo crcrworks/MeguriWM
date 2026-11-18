@@ -714,6 +714,17 @@ pub enum Rest {
     Release,
 }
 
+/// Whether a window wants its shadow ([`Placer::shade`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shadow {
+    /// Taken away.
+    Off,
+    /// Its own: also for a window gone or out of scope, given back what was taken.
+    On,
+    /// As it has it: it is away from its workspace for now.
+    Keep,
+}
+
 pub struct Placer {
     link: Link,
     /// The bridge is reachable; while not, nothing is planned and passes wait for
@@ -759,6 +770,16 @@ pub struct Placer {
     /// The bridge came back, maybe to a Dock started again, which may have left the
     /// alphas the old one set: every window is sent its alpha once, 1 too.
     resend: bool,
+    /// The bridge can take windows' shadows away ([`Placer::shade`]).
+    shades: bool,
+    /// Windows the bridge was asked to take the shadow of, on this connection: it
+    /// gives them their shadow back when the connection closes.
+    shaded: HashSet<WindowId>,
+    /// Windows the bridge did not take the shadow of (not managed, too many, or
+    /// WindowServer's error), which have it still: a shadow is taken only from a
+    /// window not in `shaded`. Not asked again until they want it, the processes in
+    /// scope change, or the bridge comes back.
+    unshaded: HashSet<WindowId>,
     /// A pass is due at once (the bridge came back).
     kick: bool,
     /// Pids last sent to the bridge thread.
@@ -836,11 +857,13 @@ impl Placer {
         let fades = dock.hello().can_fade();
         let layers = dock.hello().can_layer();
         let groups = dock.hello().can_group();
+        let shades = dock.hello().can_shade();
         Self {
             raises,
             fades,
             layers,
             groups,
+            shades,
             ..Self::with_link(Link::Ready(dock), animation)
         }
     }
@@ -863,6 +886,9 @@ impl Placer {
             unrested: HashSet::new(),
             unknown: HashSet::new(),
             resend: false,
+            shades: true,
+            shaded: HashSet::new(),
+            unshaded: HashSet::new(),
             kick: false,
             managed: None,
             schedule: Schedule::default(),
@@ -1278,6 +1304,71 @@ impl Placer {
         }
     }
 
+    /// Whether windows can be given and taken their shadow now ([`Placer::shade`]).
+    pub fn shades(&self) -> bool {
+        self.up && self.shades
+    }
+
+    /// Has windows go without their shadow or with it, as they want
+    /// ([`Show::Shadow`]). `ids` are the windows that may want it away, and `want`
+    /// says ([`Shadow`]); it is also asked of every window whose shadow was taken,
+    /// which is given it back when it wants it (also when it is gone, which lets the
+    /// bridge forget it). Only changes are sent, in one request per [`MAX_MOVES`].
+    pub fn shade(
+        &mut self,
+        ids: impl IntoIterator<Item = WindowId>,
+        want: impl Fn(WindowId) -> Shadow,
+    ) {
+        if !self.shades() {
+            return;
+        }
+        let mut changes: Vec<(WindowId, bool)> = ids
+            .into_iter()
+            .filter(|id| {
+                !self.shaded.contains(id) && !self.unshaded.contains(id) && want(*id) == Shadow::Off
+            })
+            .map(|id| (id, false))
+            .collect();
+        changes.extend(
+            self.shaded
+                .iter()
+                .filter(|&&id| want(id) == Shadow::On)
+                .map(|&id| (id, true)),
+        );
+        self.unshaded.retain(|&id| want(id) != Shadow::On);
+        if changes.is_empty() {
+            return;
+        }
+        changes.sort_unstable_by_key(|&(id, _)| id);
+        changes.dedup_by_key(|&mut (id, _)| id);
+        for chunk in changes.chunks(MAX_MOVES) {
+            let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
+            updates.clear();
+            for &(id, shown) in chunk {
+                updates.push(WindowUpdate {
+                    window: id.0,
+                    move_to: None,
+                    show: Show::Shadow { shown },
+                    sublevel: None,
+                });
+                if shown {
+                    self.shaded.remove(&id);
+                } else {
+                    self.shaded.insert(id);
+                }
+            }
+            let batch = self.batch();
+            if !self.send(Request::Update {
+                batch,
+                updates,
+                verify: false,
+                statuses,
+            }) {
+                return;
+            }
+        }
+    }
+
     /// The alpha a fading slide shows `id` with: the slide's, of the one it rests at.
     fn faded(opacities: &HashMap<WindowId, f32>, id: WindowId, alpha: Option<f32>) -> Option<f32> {
         alpha.map(|a| a * opacities.get(&id).copied().unwrap_or(1.0))
@@ -1306,6 +1397,11 @@ impl Placer {
                 self.opacities.remove(&id);
                 self.unrested.insert(id);
                 self.unknown.insert(id);
+            }
+            // Not taken, the window has its shadow still.
+            if u.show == (Show::Shadow { shown: false }) && status != MoveStatus::Moved {
+                self.shaded.remove(&id);
+                self.unshaded.insert(id);
             }
             if let Show::Group { window } = u.show
                 && status != MoveStatus::Moved
@@ -1426,9 +1522,11 @@ impl Placer {
         }
         if self.managed.as_deref() != Some(pids) && self.send(Request::Manage(pids.to_vec())) {
             self.managed = Some(pids.to_vec());
-            // A sublevel or alpha refused for a window not managed may now be given.
+            // A sublevel, alpha or shadow refused for a window not managed may now be
+            // given.
             self.unlayered.clear();
             self.unrested.clear();
+            self.unshaded.clear();
         }
         let mut sends = std::mem::take(&mut self.sends);
         sends.clear();
@@ -2419,12 +2517,15 @@ impl Placer {
     /// resets every window a connection showed elsewhere when it closes.
     fn went_down(&mut self) {
         self.up = false;
-        // Closing the connection gives every window its sublevel 0 and alpha 1 back.
+        // Closing the connection gives every window its sublevel 0, alpha 1 and
+        // shadow back.
         self.sublevels.clear();
         self.unlayered.clear();
         self.opacities.clear();
         self.unrested.clear();
         self.unknown.clear();
+        self.shaded.clear();
+        self.unshaded.clear();
         if self.animating() {
             self.stats.cut = true;
         }
@@ -2469,14 +2570,16 @@ impl Placer {
                 self.up = true;
                 self.kick = true;
                 self.regroup = true;
-                // A new connection: the old one gave every window 0 (and alpha 1)
-                // back when it closed, and a Dock started again knows none.
+                // A new connection: the old one gave every window 0 (alpha 1, its
+                // shadow) back when it closed, and a Dock started again knows none.
                 self.sublevels.clear();
                 self.unlayered.clear();
                 self.opacities.clear();
                 self.unrested.clear();
                 self.unknown.clear();
                 self.resend = true;
+                self.shaded.clear();
+                self.unshaded.clear();
             }
             Reply::Moved {
                 batch,
@@ -4128,6 +4231,91 @@ mod tests {
         // Without a bridge that sets alphas, nothing goes.
         p.fades = false;
         p.rest([B], only(B, Rest::At(0.4)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Windows go without their shadow as they want; only changes go out, one that
+    /// wants it again (or is gone) is given it back, one away keeps what it has, and
+    /// one the bridge did not take the shadow of is not asked again until it wants
+    /// it, the processes in scope change, or the bridge comes back.
+    #[test]
+    fn windows_go_without_their_shadow_as_they_want() {
+        let (mut p, rx) = animated();
+        let shadows = |u: &[WindowUpdate]| -> Vec<(u32, Show)> {
+            u.iter().map(|u| (u.window, u.show)).collect()
+        };
+        let off = Show::Shadow { shown: false };
+        let on = Show::Shadow { shown: true };
+        let both = |a: Shadow, b: Shadow| {
+            move |id: WindowId| {
+                [(A, a), (B, b)]
+                    .iter()
+                    .find(|w| w.0 == id)
+                    .map_or(Shadow::On, |w| w.1)
+            }
+        };
+        let answer_with = |p: &mut Placer, rx: &mpsc::Receiver<Request>, status| {
+            let (batch, updates, _) = update(rx);
+            let statuses = vec![status; updates.len()];
+            p.reply(
+                Reply::Updated {
+                    batch,
+                    updates,
+                    statuses,
+                    timing: Timing::at(Instant::now()),
+                },
+                &HashMap::new(),
+                Instant::now(),
+                &mut Vec::new(),
+            );
+        };
+        // Everything with its shadow sends nothing.
+        p.shade([A, B], both(Shadow::On, Shadow::On));
+        assert!(rx.try_recv().is_err());
+        p.shade([A, B], both(Shadow::On, Shadow::Off));
+        let (_, updates, verify) = update(&rx);
+        assert!(!verify);
+        assert_eq!(shadows(&updates), [(B.0, off)]);
+        p.shade([A, B], both(Shadow::On, Shadow::Off));
+        assert!(rx.try_recv().is_err(), "nothing changed");
+        p.shade([A, B], both(Shadow::Off, Shadow::On));
+        assert_eq!(shadows(&update(&rx).1), [(A.0, off), (B.0, on)]);
+        // A is away: it keeps what it has. Then it is gone: its shadow back.
+        p.shade([B], both(Shadow::Keep, Shadow::On));
+        assert!(rx.try_recv().is_err());
+        p.shade([B], both(Shadow::On, Shadow::On));
+        assert_eq!(shadows(&update(&rx).1), [(A.0, on)]);
+        // Refused: not asked again while it wants it away.
+        p.shade([B], both(Shadow::On, Shadow::Off));
+        answer_with(&mut p, &rx, MoveStatus::Refused);
+        p.shade([B], both(Shadow::On, Shadow::Off));
+        assert!(rx.try_recv().is_err());
+        // Wanting it, nothing goes: it was never taken. Then it is asked again.
+        p.shade([B], both(Shadow::On, Shadow::On));
+        assert!(rx.try_recv().is_err());
+        p.shade([B], both(Shadow::On, Shadow::Off));
+        assert_eq!(shadows(&update(&rx).1), [(B.0, off)]);
+        // Not taken for WindowServer's error: as refused.
+        p.shade([B], both(Shadow::On, Shadow::On));
+        update(&rx);
+        p.shade([B], both(Shadow::On, Shadow::Off));
+        answer_with(&mut p, &rx, MoveStatus::Failed(1000));
+        p.shade([B], both(Shadow::On, Shadow::Off));
+        assert!(rx.try_recv().is_err(), "not asked again");
+        p.shade([B], both(Shadow::On, Shadow::On));
+        assert!(rx.try_recv().is_err(), "it has it");
+        // The bridge going down gives every window its shadow back: all go out again.
+        p.shade([B], both(Shadow::On, Shadow::Off));
+        update(&rx);
+        p.went_down();
+        p.shade([B], both(Shadow::On, Shadow::Off));
+        assert!(rx.try_recv().is_err(), "not while it is down");
+        p.reply(Reply::Up, &HashMap::new(), Instant::now(), &mut Vec::new());
+        p.shade([A, B], both(Shadow::On, Shadow::Off));
+        assert_eq!(shadows(&update(&rx).1), [(B.0, off)], "asked afresh");
+        // Without a bridge that takes shadows, nothing goes.
+        p.shades = false;
+        p.shade([A], both(Shadow::Off, Shadow::Off));
         assert!(rx.try_recv().is_err());
     }
 

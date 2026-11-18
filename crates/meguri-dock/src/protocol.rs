@@ -36,6 +36,9 @@ pub const CAPABILITY_SUBLEVEL: u32 = 16;
 /// HELLO capability: UPDATE can also put a window into another's ordering group
 /// ([`crate::Show::Group`]).
 pub const CAPABILITY_GROUP: u32 = 32;
+/// HELLO capability: UPDATE can also take a window's shadow away and give it back
+/// ([`crate::Show::Shadow`]).
+pub const CAPABILITY_SHADOW: u32 = 64;
 pub(crate) const UPDATE_ENTRY: usize = 68;
 pub(crate) const UPDATE_MOVE: u32 = 1;
 pub(crate) const UPDATE_SHOW: u32 = 2;
@@ -46,6 +49,7 @@ pub(crate) const UPDATE_RAISE: u32 = 32;
 pub(crate) const UPDATE_ALPHA: u32 = 64;
 pub(crate) const UPDATE_SUBLEVEL: u32 = 128;
 pub(crate) const UPDATE_GROUP: u32 = 256;
+pub(crate) const UPDATE_SHADOW: u32 = 512;
 /// Most windows one connection may give a sublevel other than 0 at a time (the
 /// bridge forgets the ones that are gone when it needs room); it gives them all 0
 /// back when the connection closes.
@@ -54,6 +58,10 @@ pub const MAX_LAYERED: usize = 512;
 /// 1 at a time ([`crate::Show::Opacity`]; the bridge forgets the ones that are gone
 /// when it needs room); it gives them all 1 back when the connection closes.
 pub const MAX_RESTED: usize = 512;
+/// Most windows still there whose shadow one connection may take away at a time
+/// ([`crate::Show::Shadow`]; the bridge forgets the ones that are gone when it needs
+/// room); it gives them all their shadow back when the connection closes.
+pub const MAX_SHADED: usize = 512;
 /// Most windows one connection may show elsewhere at a time (not reset since); the
 /// bridge refuses to show more and resets them all when the connection closes.
 pub const MAX_SHOWN: usize = 256;

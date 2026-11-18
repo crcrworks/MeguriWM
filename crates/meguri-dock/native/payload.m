@@ -64,6 +64,9 @@ typedef struct {
     // Windows this client gave a sublevel other than 0 (UPDATE SUBLEVEL).
     uint32_t layered[MG_MAX_LAYERED];
     uint32_t layered_count;
+    // Windows whose shadow this client took away (UPDATE SHADOW) and did not give back.
+    uint32_t shaded[MG_MAX_SHADED];
+    uint32_t shaded_count;
 } Client;
 typedef struct {
     int fd, cid;
@@ -75,10 +78,10 @@ typedef struct {
 } Server;
 // SkyLight entry points, resolved at start. Window moves are offered only when all
 // but `iterator_attributes`, `transaction_transform`, `transaction_order`,
-// `transaction_system_alpha`, `transaction_sublevel` and `group` resolve (MG_CAP_MOVE);
-// UPDATE needs all but the last three too (MG_CAP_UPDATE), its ALPHA the first of them
-// as well (MG_CAP_ALPHA), its SUBLEVEL the second (MG_CAP_SUBLEVEL), and its GROUP the
-// last (MG_CAP_GROUP).
+// `transaction_system_alpha`, `transaction_sublevel`, `group` and the tags resolve
+// (MG_CAP_MOVE); UPDATE needs all but the last four too (MG_CAP_UPDATE), its ALPHA the
+// first of them as well (MG_CAP_ALPHA), its SUBLEVEL the second (MG_CAP_SUBLEVEL), its
+// GROUP the third (MG_CAP_GROUP), and its SHADOW the tags (MG_CAP_SHADOW).
 typedef struct {
     int (*window_owner)(int cid, uint32_t wid, int *owner);
     int (*connection_pid)(int cid, pid_t *pid);
@@ -109,10 +112,14 @@ typedef struct {
     // Puts `child` into the ordering group of `parent`, above it (order 1). Not a
     // transaction's: SLSTransactionAddWindowToWindowOrderingGroup is untried.
     int (*group)(int cid, uint32_t parent, uint32_t child, int order);
+    // A window's tags, 64 bits of them: read, and bits set or cleared.
+    int (*get_tags)(int cid, uint32_t wid, uint64_t *tags, int size);
+    int (*set_tags)(int cid, uint32_t wid, const uint64_t *tags, int size);
+    int (*clear_tags)(int cid, uint32_t wid, const uint64_t *tags, int size);
 } Sky;
 static Server server = {.fd = -1};
 static Sky sky;
-static bool can_move, can_update, can_fade, can_layer, can_group;
+static bool can_move, can_update, can_fade, can_layer, can_group, can_shade;
 static Client clients[MG_CLIENTS];
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static double now(void) {
@@ -127,9 +134,11 @@ static void reset_client(Client *c) {
 }
 static void restore_shown(Client *c);
 static void restore_layered(Client *c);
+static void restore_shaded(Client *c);
 static void close_client(Client *c) {
     restore_shown(c);
     restore_layered(c);
+    restore_shaded(c);
     if (c->fd >= 0)
         close(c->fd);
     reset_client(c);
@@ -511,20 +520,22 @@ static bool is_layered(const Client *c, uint32_t wid) {
             return true;
     return false;
 }
-// Forgets the windows that are gone. A window one query misses is read once more
-// before it counts as gone, as in handle_update: a reply can miss a window that is
-// still there (forgotten, it would keep its sublevel once the client went away).
-static void prune_layered(Client *c) {
-    NSMutableArray *wids = [NSMutableArray arrayWithCapacity:c->layered_count];
-    for (uint32_t i = 0; i < c->layered_count; i++)
-        [wids addObject:@(c->layered[i])];
+_Static_assert(MG_MAX_SHADED == MG_MAX_LAYERED, "prune_list fits both lists");
+// Forgets the windows of a list (of at most MG_MAX_LAYERED) that are gone. A window
+// one query misses is read once more before it counts as gone, as in handle_update:
+// a reply can miss a window that is still there (forgotten, it would keep its
+// sublevel, or go without its shadow, once the client went away).
+static void prune_list(uint32_t *list, uint32_t *count) {
+    NSMutableArray *wids = [NSMutableArray arrayWithCapacity:*count];
+    for (uint32_t i = 0; i < *count; i++)
+        [wids addObject:@(list[i])];
     bool alive[MG_MAX_LAYERED] = {false}, *a = alive;
-    uint32_t n = c->layered_count, *layered = c->layered;
+    uint32_t n = *count;
     void (^seen)(uint32_t, CGRect, uint64_t) = ^(uint32_t wid, CGRect bounds, uint64_t attributes) {
         (void)bounds;
         (void)attributes;
         for (uint32_t i = 0; i < n; i++)
-            if (layered[i] == wid)
+            if (list[i] == wid)
                 a[i] = true;
     };
     if (!read_windows(wids, seen))
@@ -532,14 +543,14 @@ static void prune_layered(Client *c) {
     NSMutableArray *missed = [NSMutableArray array];
     for (uint32_t i = 0; i < n; i++)
         if (!alive[i])
-            [missed addObject:@(layered[i])];
+            [missed addObject:@(list[i])];
     if (missed.count && !read_windows(missed, seen))
         return;
     uint32_t kept = 0;
     for (uint32_t i = 0; i < n; i++)
         if (alive[i])
-            c->layered[kept++] = c->layered[i];
-    c->layered_count = kept;
+            list[kept++] = list[i];
+    *count = kept;
 }
 // Records that `wid` has a sublevel other than 0; false when the client has too many
 // windows that are still there. The windows are pruned at most once per request
@@ -549,7 +560,7 @@ static bool add_layered(Client *c, uint32_t wid, bool *pruned) {
         return true;
     if (c->layered_count == MG_MAX_LAYERED && !*pruned) {
         *pruned = true;
-        prune_layered(c);
+        prune_list(c->layered, &c->layered_count);
     }
     if (c->layered_count == MG_MAX_LAYERED)
         return false;
@@ -585,6 +596,37 @@ static void restore_layered(Client *c) {
     }
     c->layered_count = 0;
 }
+static bool is_shaded(const Client *c, uint32_t wid) {
+    return listed(c->shaded, c->shaded_count, wid);
+}
+// Records that the client takes the shadow of `wid` away; false when it has too
+// many windows without their shadow that are still there. Pruned at most once per
+// request (`pruned`), as for sublevels.
+static bool add_shaded(Client *c, uint32_t wid, bool *pruned) {
+    if (is_shaded(c, wid))
+        return true;
+    if (c->shaded_count == MG_MAX_SHADED && !*pruned) {
+        *pruned = true;
+        prune_list(c->shaded, &c->shaded_count);
+    }
+    if (c->shaded_count == MG_MAX_SHADED)
+        return false;
+    c->shaded[c->shaded_count++] = wid;
+    return true;
+}
+static bool forget_shaded(Client *c, uint32_t wid) {
+    return list_remove(c->shaded, &c->shaded_count, wid);
+}
+// Gives every window whose shadow the client took its shadow back: the client went
+// away. A window that is gone takes nothing.
+static void restore_shaded(Client *c) {
+    if (can_shade)
+        for (uint32_t i = 0; i < c->shaded_count; i++) {
+            uint64_t tag = MG_TAG_NO_SHADOW;
+            sky.clear_tags(server.cid, c->shaded[i], &tag, 64);
+        }
+    c->shaded_count = 0;
+}
 // Moves windows and sets what they look like, in one transaction (see protocol.h).
 // SHOW scales the window's current size to the visual rectangle; RESET restores the
 // transform of its current origin. Both read the windows first, in one query, and
@@ -600,7 +642,8 @@ static void restore_layered(Client *c) {
 // alpha now unless it is fading (its reset sets it then). SUBLEVEL sets the sublevel of a managed window (or gives one this
 // client layered 0 back), after every transform and before every order. GROUP puts a
 // window of the client into the ordering group of a managed window of another
-// process, after the transaction.
+// process, after the transaction. SHADOW takes a managed window's shadow away or
+// gives it back, after the transaction too.
 static uint32_t handle_update(Client *c, uint32_t length) {
     const uint8_t *b = c->in + MG_HEADER_SIZE;
     if (length < 8)
@@ -612,7 +655,8 @@ static uint32_t handle_update(Client *c, uint32_t length) {
     const uint8_t *entries = b + 8;
     uint32_t all = MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_ABOVE |
                    MG_UPDATE_OUT | MG_UPDATE_RAISE | (can_fade ? MG_UPDATE_ALPHA : 0) |
-                   (can_layer ? MG_UPDATE_SUBLEVEL : 0) | (can_group ? MG_UPDATE_GROUP : 0);
+                   (can_layer ? MG_UPDATE_SUBLEVEL : 0) | (can_group ? MG_UPDATE_GROUP : 0) |
+                   (can_shade ? MG_UPDATE_SHADOW : 0);
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
         uint32_t op = mg_u32(e + 4), base = op & ~MG_UPDATE_SUBLEVEL;
@@ -623,7 +667,8 @@ static uint32_t handle_update(Client *c, uint32_t length) {
             ((base & MG_UPDATE_RAISE) && base != MG_UPDATE_RAISE) ||
             ((base & MG_UPDATE_ALPHA) && base != MG_UPDATE_ALPHA &&
              (base & ~MG_UPDATE_MOVE) != (MG_UPDATE_SHOW | MG_UPDATE_ALPHA)) ||
-            ((op & MG_UPDATE_GROUP) && (op != MG_UPDATE_GROUP || !mg_u32(e + 8))))
+            ((op & MG_UPDATE_GROUP) && (op != MG_UPDATE_GROUP || !mg_u32(e + 8))) ||
+            ((op & MG_UPDATE_SHADOW) && (op != MG_UPDATE_SHADOW || mg_u32(e + 8) > 1)))
             return MG_BAD_REQUEST;
     }
     uint32_t status[MG_MAX_MOVES], ops[MG_MAX_MOVES];
@@ -632,8 +677,11 @@ static uint32_t handle_update(Client *c, uint32_t length) {
     uint64_t attributes[MG_MAX_MOVES] = {0}, *as = attributes;
     const uint32_t reads = MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_RAISE;
     NSMutableArray *read = [NSMutableArray array];
-    // Whether the layered and the rested windows were pruned in this request, each.
-    bool pruned = false, pruned_rested = false;
+    // Whether the layered, the rested and the shaded windows were pruned in this
+    // request, each.
+    bool pruned = false, pruned_rested = false, pruned_shaded = false;
+    // The entries that take a shadow away, once the transaction is committed.
+    bool shading[MG_MAX_MOVES] = {false};
     for (uint32_t i = 0; i < count; i++) {
         const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
         uint32_t wid = mg_u32(e), op = ops[i] = mg_u32(e + 4);
@@ -658,6 +706,10 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         // An alpha of 1 given back to a window resting at another, also after its
         // owner left the managed set.
         else if (base == MG_UPDATE_ALPHA && mg_f32(e + 60) == 1 && rest_of(c, wid) != 1)
+            allowed = true;
+        // A shadow given back to a window whose shadow the client took, also after its
+        // owner left the managed set.
+        else if (base == MG_UPDATE_SHADOW && !mg_u32(e + 8) && is_shaded(c, wid))
             allowed = true;
         else if (base)
             allowed = may_move(c, wid);
@@ -686,6 +738,20 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         if (status[i] == MG_OK && base == MG_UPDATE_ALPHA &&
             !set_rest(c, wid, mg_f32(e + 60), &pruned_rested))
             status[i] = MG_MOVE_REFUSED;
+        // Recorded before it is taken, so that nothing taken goes unrecorded. A window
+        // its app draws without a shadow is left as it is.
+        if (status[i] == MG_OK && base == MG_UPDATE_SHADOW && mg_u32(e + 8)) {
+            uint64_t tags = 0;
+            int error = sky.get_tags(server.cid, wid, &tags, 64);
+            if (error)
+                status[i] = (uint32_t)error;
+            else if (!(tags & MG_TAG_NO_SHADOW) || is_shaded(c, wid)) {
+                if (add_shaded(c, wid, &pruned_shaded))
+                    shading[i] = true;
+                else
+                    status[i] = MG_MOVE_REFUSED;
+            }
+        }
         if (status[i] == MG_OK && (op & reads))
             [read addObject:@(wid)];
     }
@@ -793,6 +859,22 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         if (status[i] == MG_OK && (ops[i] & MG_UPDATE_GROUP))
             status[i] = (uint32_t)sky.group(server.cid, mg_u32(e + 8), mg_u32(e), 1);
     }
+    // In the order of the entries, so that the last one for a window decides.
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *e = entries + i * MG_UPDATE_ENTRY;
+        uint32_t wid = mg_u32(e);
+        uint64_t tag = MG_TAG_NO_SHADOW;
+        if (status[i] != MG_OK || ops[i] != MG_UPDATE_SHADOW)
+            continue;
+        if (mg_u32(e + 8)) {
+            if (!shading[i])
+                continue;
+            // Recorded again: an entry before may have given it back.
+            add_shaded(c, wid, &pruned_shaded);
+            status[i] = (uint32_t)sky.set_tags(server.cid, wid, &tag, 64);
+        } else if (forget_shaded(c, wid))
+            status[i] = (uint32_t)sky.clear_tags(server.cid, wid, &tag, 64);
+    }
     redo_moved_resets(reset, reset_bounds, resets);
     if (flags & MG_MOVE_VERIFY)
         verify_moves(entries, count, MG_UPDATE_ENTRY, 12, moving, status);
@@ -868,7 +950,8 @@ static void handle(Client *c) {
                 mg_put32(b + 12,
                          MG_CAP_SKYLIGHT | (can_move ? MG_CAP_MOVE : 0) |
                              (can_update ? MG_CAP_UPDATE : 0) | (can_fade ? MG_CAP_ALPHA : 0) |
-                             (can_layer ? MG_CAP_SUBLEVEL : 0) | (can_group ? MG_CAP_GROUP : 0));
+                             (can_layer ? MG_CAP_SUBLEVEL : 0) | (can_group ? MG_CAP_GROUP : 0) |
+                             (can_shade ? MG_CAP_SHADOW : 0));
                 mg_put64(b + 16, server.identity.start_us);
                 memcpy(b + 24, MG_BUILD_ID, strlen(MG_BUILD_ID));
                 respond(c, MG_OK, MG_HELLO_SIZE);
@@ -1057,6 +1140,9 @@ static void resolve_skylight(void) {
         .transaction_system_alpha = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowSystemAlpha"),
         .transaction_sublevel = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowSubLevel"),
         .group = dlsym(RTLD_DEFAULT, "SLSAddWindowToWindowOrderingGroup"),
+        .get_tags = dlsym(RTLD_DEFAULT, "SLSGetWindowTags"),
+        .set_tags = dlsym(RTLD_DEFAULT, "SLSSetWindowTags"),
+        .clear_tags = dlsym(RTLD_DEFAULT, "SLSClearWindowTags"),
     };
     can_move = sky.window_owner && sky.connection_pid && sky.move && sky.transaction &&
                sky.transaction_move && sky.commit && sky.reassociate && sky.query &&
@@ -1067,6 +1153,7 @@ static void resolve_skylight(void) {
     can_fade = can_update && sky.transaction_system_alpha;
     can_layer = can_update && sky.transaction_sublevel;
     can_group = can_update && sky.group;
+    can_shade = can_update && sky.get_tags && sky.set_tags && sky.clear_tags;
 }
 static int start_locked(void) {
     if (server.running)

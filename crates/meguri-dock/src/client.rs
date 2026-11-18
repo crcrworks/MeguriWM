@@ -41,6 +41,11 @@ impl DockInfo {
     pub fn can_group(&self) -> bool {
         self.can_update() && self.capabilities & protocol::CAPABILITY_GROUP != 0
     }
+
+    /// Whether an update can also take a window's shadow away ([`Show::Shadow`]).
+    pub fn can_shade(&self) -> bool {
+        self.can_update() && self.capabilities & protocol::CAPABILITY_SHADOW != 0
+    }
 }
 
 /// What a window should look like after an [`DockClient::update`].
@@ -113,6 +118,16 @@ pub enum Show {
     /// at another alpha than 1 at a time; more are refused. May not be combined with a
     /// move. Only with [`DockInfo::can_fade`].
     Opacity { alpha: f32 },
+    /// Keep its transform, and take its shadow away (`shown: false`) or give it back
+    /// (`true`), once the transaction is committed. A window its app draws without a
+    /// shadow is left as it is, and a shadow is given back only to a window this
+    /// connection took it from, also after its owner left the managed set. The bridge
+    /// gives every window whose shadow it took its shadow back when the connection
+    /// closes. At most [`crate::MAX_SHADED`] windows still there go without their
+    /// shadow at a time; more are refused. A status other than [`MoveStatus::Moved`]
+    /// or [`MoveStatus::Refused`] is WindowServer's error. May not be combined with a
+    /// move or a sublevel. Only with [`DockInfo::can_shade`].
+    Shadow { shown: bool },
 }
 
 /// One window of an [`DockClient::update`].
@@ -338,11 +353,15 @@ impl DockClient {
             u.move_to.is_some()
                 && matches!(
                     u.show,
-                    Show::Reset | Show::Away | Show::Raise | Show::Opacity { .. }
+                    Show::Reset
+                        | Show::Away
+                        | Show::Raise
+                        | Show::Opacity { .. }
+                        | Show::Shadow { .. }
                 )
         }) {
             return Err(Error::Protocol(
-                "a reset, a raise or an opacity cannot move the window".into(),
+                "a reset, a raise, an opacity or a shadow cannot move the window".into(),
             ));
         }
         if updates.iter().any(|u| {
@@ -356,10 +375,20 @@ impl DockClient {
             return Err(Error::Protocol("a window is ordered above window 0".into()));
         }
         if updates.iter().any(|u| {
-            matches!(u.show, Show::Group { .. }) && (u.move_to.is_some() || u.sublevel.is_some())
+            matches!(u.show, Show::Group { .. } | Show::Shadow { .. })
+                && (u.move_to.is_some() || u.sublevel.is_some())
         }) {
             return Err(Error::Protocol(
-                "a window put into a group is neither moved nor layered".into(),
+                "a window put into a group or given a shadow is neither moved nor layered".into(),
+            ));
+        }
+        if !self.hello.can_shade()
+            && updates
+                .iter()
+                .any(|u| matches!(u.show, Show::Shadow { .. }))
+        {
+            return Err(Error::Protocol(
+                "the bridge cannot take shadows away (capability bit 6)".into(),
             ));
         }
         if !self.hello.can_layer() && updates.iter().any(|u| u.sublevel.is_some()) {
@@ -427,6 +456,7 @@ impl DockClient {
                 Show::Raise => (protocol::UPDATE_RAISE, 0, [0.0; 4]),
                 Show::Over { window } => (protocol::UPDATE_ABOVE, window, [0.0; 4]),
                 Show::Group { window } => (protocol::UPDATE_GROUP, window, [0.0; 4]),
+                Show::Shadow { shown } => (protocol::UPDATE_SHADOW, u32::from(!shown), [0.0; 4]),
                 Show::Opacity { alpha: a } => {
                     alpha = a;
                     (protocol::UPDATE_ALPHA, 0, [0.0; 4])

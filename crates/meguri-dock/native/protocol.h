@@ -29,6 +29,8 @@
 #define MG_CAP_SUBLEVEL 16u
 // UPDATE takes MG_UPDATE_GROUP.
 #define MG_CAP_GROUP 32u
+// UPDATE takes MG_UPDATE_SHADOW.
+#define MG_CAP_SHADOW 64u
 // MANAGE: count (4) + count pids (4 each). Replaces the client's managed set.
 #define MG_MAX_MANAGED 64u
 // MOVE: flags (4) + count (4) + count entries of wid (4), x (8), y (8) as IEEE 754
@@ -112,6 +114,19 @@
 // (never one of the client's own, nor the window itself); its status is then
 // WindowServer's error, if any. Needs MG_CAP_GROUP.
 #define MG_UPDATE_GROUP 256u
+// Takes the window's shadow away (the window given in the entry is 1) or gives it
+// back (0), with its tag bit 3 (SLSSetWindowTags and SLSClearWindowTags, after the
+// transaction is committed; their error, if any, is the status). A window that has
+// the bit already (its app draws it without a shadow) is left as it is, and so is
+// one this client did not take the shadow of when given it back. Only on its own,
+// and only for a window of a managed process, or one whose shadow the client took
+// (also after its owner left the managed set) given it back. A window whose shadow
+// a client took is remembered (at most MG_MAX_SHADED per client that are still
+// there) and given it back when the client goes away. Needs MG_CAP_SHADOW.
+#define MG_UPDATE_SHADOW 512u
+#define MG_MAX_SHADED 512u
+// The tag that takes a window's shadow away (docs/research/poc-results.md, 1-6).
+#define MG_TAG_NO_SHADOW (1ull << 3)
 // SLSWindowIteratorGetAttributes: set while the window is on screen.
 #define MG_ATTRIBUTE_ON_SCREEN 2u
 // Windows one client has shown elsewhere and not reset (a window stays until a

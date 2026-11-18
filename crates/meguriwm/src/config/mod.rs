@@ -20,8 +20,8 @@ use keymap::{Keymap, Tap};
 use lua::{Config, Host, Notices, Source};
 use meguri_core::{
     Animation, Binding, Color, Command, Filter, FollowMouse, FollowSettings, GapRule, Gaps,
-    MonitorRef, MonitorSettings, Point, Sides, SpecialSettings, Style, StyleRule, WindowRule,
-    Workspace, switch, workspace,
+    MonitorRef, MonitorSettings, Point, ShadowRule, Sides, SpecialSettings, Style, StyleRule,
+    WindowRule, Workspace, switch, workspace,
 };
 use meguri_sys::{display::Hardware, input::Modifiers};
 use std::{
@@ -38,7 +38,7 @@ use std::{
 pub const DEFAULT: &str = include_str!("default.lua");
 
 /// The keys of `hl.config` MeguriWM acts on.
-pub const USED: [&str; 28] = [
+pub const USED: [&str; 29] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -48,6 +48,7 @@ pub const USED: [&str; 28] = [
     "general.col.inactive_border",
     "decoration.active_opacity",
     "decoration.inactive_opacity",
+    "decoration.shadow.enabled",
     "general.layout",
     "animations.enabled",
     "misc.disable_autoreload",
@@ -98,6 +99,26 @@ pub struct Settings {
     pub bindings: Vec<Binding>,
     /// How opaque windows are.
     pub opacity: Opacity,
+    /// Which windows have their shadow.
+    pub shadows: Shadows,
+}
+
+/// Which windows have their shadow: all, unless `decoration.shadow.enabled` is false,
+/// or a rule takes it (`no_shadow` of `hl.window_rule` and `hl.workspace_rule`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shadows {
+    pub enabled: bool,
+    /// The enabled workspace rules that say, in order.
+    pub rules: Vec<ShadowRule>,
+}
+
+impl Default for Shadows {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rules: Vec::new(),
+        }
+    }
 }
 
 /// How opaque the windows in scope are, from 0 to 1 (`decoration.active_opacity`
@@ -162,6 +183,18 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             })
             .collect()
     });
+    let shadow_rules: Vec<ShadowRule> = config.workspace_rules(|rules| {
+        rules
+            .iter()
+            .filter(|r| r.enabled)
+            .filter_map(|r| {
+                Some(ShadowRule {
+                    filter: r.filter.clone().ok()?,
+                    no_shadow: r.no_shadow?,
+                })
+            })
+            .collect()
+    });
     let mut unbound = Vec::new();
     let bindings: Vec<Binding> = config.workspace_rules(|rules| {
         let mut bindings = Vec::new();
@@ -203,7 +236,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
     let window_rules: Vec<WindowRule> = config.window_rules(|rules| {
         rules
             .iter()
-            .filter(|r| r.enabled && !r.rule.statics.is_empty())
+            .filter(|r| r.enabled && r.rule.acts())
             .map(|r| r.rule.clone())
             .collect()
     });
@@ -333,6 +366,10 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             },
             bindings,
             opacity,
+            shadows: Shadows {
+                enabled: store.bool("decoration.shadow.enabled"),
+                rules: shadow_rules,
+            },
         }
     })
 }
@@ -976,6 +1013,7 @@ mod tests {
                 monitors: MonitorSettings::default(),
                 bindings: Vec::new(),
                 opacity: Opacity::default(),
+                shadows: Shadows::default(),
             }
         );
     }
@@ -992,6 +1030,35 @@ mod tests {
                 .iter()
                 .any(|n| n.starts_with("decoration.inactive_opacity")),
             "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn shadows_go_as_decoration_and_the_rules_say() {
+        let (s, notices) = settings_of("", Overrides::default());
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(s.shadows, Shadows::default());
+        let (s, notices) = settings_of(
+            r#"hl.config({ decoration = { shadow = { enabled = false } } })
+            hl.workspace_rule({ workspace = "2", no_shadow = true })
+            hl.workspace_rule({ workspace = "3", gaps_in = 1 })
+            hl.window_rule({ match = { class = "a" }, no_shadow = true })
+            hl.window_rule({ match = { class = "b" }, no_shadow = false, enabled = false })"#,
+            Overrides::default(),
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(!s.shadows.enabled);
+        assert_eq!(
+            s.shadows.rules,
+            [ShadowRule {
+                filter: Filter::parse("2").unwrap(),
+                no_shadow: true,
+            }]
+        );
+        assert_eq!(s.window_rules.len(), 1, "a rule with only a dynamic effect");
+        assert_eq!(
+            s.window_rules[0].dynamics,
+            [meguri_core::window_rule::Dynamic::NoShadow(true)]
         );
     }
 

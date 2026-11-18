@@ -205,6 +205,7 @@ pub fn run(options: Options) -> Result<()> {
     tiler.set_monitors(settings.monitors);
     tiler.set_switching(settings.workspaces.clone());
     tiler.set_opacity(settings.opacity);
+    tiler.set_shadows(settings.shadows.clone());
     if let Some(path) = state {
         match Saver::spawn(path) {
             Ok(saver) => tiler.saver = Some(saver),

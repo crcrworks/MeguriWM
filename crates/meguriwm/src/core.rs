@@ -16,7 +16,7 @@ use crate::{
         app::AppHandle,
         runloop::{Mailbox, Timer, Waker},
     },
-    place::{Companions, Follow, Placed, Placer, Rest, Want},
+    place::{Companions, Follow, Placed, Placer, Rest, Shadow, Want},
     query::{History, Snapshot},
     session::Saver,
 };
@@ -437,6 +437,9 @@ pub struct Tiler {
     switching: meguri_core::switch::Settings,
     /// How opaque the focused window and the others are.
     opacity: config::Opacity,
+    /// Whether windows have their shadow, unless a rule takes it
+    /// (`decoration.shadow.enabled`).
+    shadows: bool,
     /// What had the focus, for the config's queries.
     history: History,
     /// Called once the windows are first laid out (the config's `hyprland.start`).
@@ -477,6 +480,7 @@ impl Tiler {
             several: false,
             switching: meguri_core::switch::Settings::default(),
             opacity: config::Opacity::default(),
+            shadows: true,
             history: History::default(),
             on_start: None,
         }
@@ -486,6 +490,13 @@ impl Tiler {
     /// next pass ([`Tiler::rest_windows`]).
     pub fn set_opacity(&mut self, opacity: config::Opacity) {
         self.opacity = opacity;
+    }
+
+    /// Has windows go with or without their shadow as `shadows` says, from the next
+    /// pass ([`Tiler::shade_windows`]).
+    pub fn set_shadows(&mut self, shadows: config::Shadows) {
+        self.shadows = shadows.enabled;
+        self.tiling.set_shadow_rules(shadows.rules);
     }
 
     /// Animates workspace switches as `settings` say.
@@ -870,6 +881,54 @@ impl Tiler {
             .map(|w| w.id)
             .filter(|&id| tiling.workspace_of(id).is_some());
         placer.rest(ids, want);
+    }
+
+    /// Has every window in scope go without its shadow when `decoration.shadow.enabled`
+    /// is false or a rule says (`no_shadow` of a window rule matching it now, else of
+    /// a workspace rule matching its workspace), as the bridge can
+    /// ([`Placer::shade`]). The focus the rules match is that of the toplevel, as for
+    /// the opacity. Only changes are sent. A window away from its workspace keeps
+    /// what it has, as it keeps its alpha; one gone, out of scope or no longer tiled
+    /// or floating is given its shadow back. Not when stopping: closing the bridge's
+    /// connection gives every window its shadow back.
+    fn shade_windows(&mut self, world: &World) {
+        if self.stopping.is_some() || !self.placer.shades() {
+            return;
+        }
+        let Tiler {
+            tiling,
+            placer,
+            shadows,
+            ..
+        } = self;
+        let focused = world.focused_toplevel();
+        let want = |id: WindowId| {
+            let Some(w) = world.window(id) else {
+                return Shadow::On;
+            };
+            if tiling.workspace_of(id).is_none() {
+                return if tiling.is_away(id) && tiling.in_scope(world, w.pid) {
+                    Shadow::Keep
+                } else {
+                    Shadow::On
+                };
+            }
+            if !tiling.in_scope(world, w.pid)
+                || !matches!(world.manage(id), Some(Manage::Tile | Manage::Float(_)))
+            {
+                return Shadow::On;
+            }
+            if !*shadows || tiling.no_shadow(world, id, focused) {
+                Shadow::Off
+            } else {
+                Shadow::On
+            }
+        };
+        let ids = world
+            .windows()
+            .map(|w| w.id)
+            .filter(|&id| tiling.workspace_of(id).is_some());
+        placer.shade(ids, want);
     }
 
     /// Ends the drag in progress, if any.
@@ -1492,6 +1551,7 @@ impl Core {
         self.flush_covers(now);
         self.layer_windows();
         self.rest_windows();
+        self.shade_windows();
         self.update_borders(&restack, now);
         self.keep_floats_in_front(&restack, &changes, &actions);
         self.sync_clock();
@@ -1551,6 +1611,7 @@ impl Core {
         tiler.tiling.set_bindings(settings.bindings);
         tiler.set_switching(settings.workspaces);
         tiler.set_opacity(settings.opacity);
+        tiler.set_shadows(settings.shadows);
         tiler.reconfigured = true;
         // Turned off, windows move as without animations, though frames still come.
         tiler
@@ -1895,6 +1956,16 @@ impl Core {
             && self.world.is_synced()
         {
             tiler.rest_windows(&self.world);
+        }
+    }
+
+    /// Has the windows in scope go with or without their shadow, once the world is
+    /// synced ([`Tiler::shade_windows`]).
+    fn shade_windows(&mut self) {
+        if let Some(tiler) = self.tiler.as_mut()
+            && self.world.is_synced()
+        {
+            tiler.shade_windows(&self.world);
         }
     }
 
@@ -3134,6 +3205,110 @@ mod tests {
         tiler.tiling.update(&world);
         tiler.rest_windows(&world);
         assert_eq!(alphas(), [(1, 1.0)]);
+    }
+
+    /// Which windows go without their shadow, and its changes: none by default, all
+    /// with `decoration.shadow.enabled` false, else those a window rule matching
+    /// them now says (here, the focused one), then those of a workspace rule; one
+    /// away keeps what it has, and one gone is given it back.
+    #[test]
+    fn windows_go_without_their_shadow_as_the_config_says() {
+        use meguri_core::{Event, ServerWindow, window_rule};
+        let Rig {
+            mut tiler,
+            mut world,
+            requests,
+            ..
+        } = carrying_tiler();
+        let shadows = || -> Vec<(u32, bool)> {
+            requests
+                .try_iter()
+                .filter_map(|r| match r {
+                    bridge::Request::Update { updates, .. } => Some(updates),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|u| match u.show {
+                    meguri_dock::Show::Shadow { shown } => Some((u.window, shown)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let window = |id| ServerWindow {
+            id: WindowId(id),
+            pid: Pid(10),
+            bounds: Rect::new(200.0, 100.0, 300.0, 300.0),
+            level: 0,
+            alpha: 1.0,
+            parent: None,
+            tags: WindowTags(STANDARD),
+            on_screen: true,
+            title: None,
+        };
+        world.apply(Event::ServerWindows {
+            windows: vec![window(2)],
+            titles: true,
+        });
+        tiler.tiling.update(&world);
+        tiler.shade_windows(&world);
+        assert_eq!(shadows(), [], "every window has its shadow by default");
+        tiler.set_shadows(config::Shadows {
+            enabled: false,
+            rules: Vec::new(),
+        });
+        tiler.shade_windows(&world);
+        assert_eq!(shadows(), [(1, false), (2, false)]);
+        tiler.shade_windows(&world);
+        assert_eq!(shadows(), [], "only changes");
+        // Enabled, a rule takes the shadow of the focused window only.
+        let mut focused = window_rule::Match::default();
+        focused.set(window_rule::Prop::Focus(true));
+        tiler.tiling.set_window_rules(vec![meguri_core::WindowRule {
+            matcher: focused,
+            statics: Vec::new(),
+            dynamics: vec![window_rule::Dynamic::NoShadow(true)],
+        }]);
+        tiler.set_shadows(config::Shadows::default());
+        world.apply(Event::AppActivated(Pid(10)));
+        let focus = |world: &mut World, id| {
+            world.apply(Event::FocusedWindowChanged {
+                pid: Pid(10),
+                id: Some(WindowId(id)),
+            });
+        };
+        focus(&mut world, 1);
+        tiler.shade_windows(&world);
+        assert_eq!(shadows(), [(2, true)]);
+        focus(&mut world, 2);
+        tiler.shade_windows(&world);
+        assert_eq!(shadows(), [(1, true), (2, false)]);
+        // A workspace rule takes the others' too.
+        tiler.set_shadows(config::Shadows {
+            enabled: true,
+            rules: vec![meguri_core::ShadowRule {
+                filter: meguri_core::Filter::parse("1").unwrap(),
+                no_shadow: true,
+            }],
+        });
+        tiler.shade_windows(&world);
+        assert_eq!(shadows(), [(1, false)]);
+        // Its app hidden, its windows are away: they keep what they have.
+        world.apply(Event::AppHidden(Pid(10)));
+        tiler.tiling.update(&world);
+        assert!(tiler.tiling.is_away(WindowId(1)));
+        tiler.set_shadows(config::Shadows::default());
+        tiler.shade_windows(&world);
+        assert_eq!(shadows(), []);
+        world.apply(Event::AppShown(Pid(10)));
+        tiler.tiling.update(&world);
+        tiler.tiling.set_window_rules(Vec::new());
+        world.apply(Event::Server {
+            notice: meguri_core::ServerNotice::Destroyed,
+            id: WindowId(1),
+        });
+        tiler.tiling.update(&world);
+        tiler.shade_windows(&world);
+        assert_eq!(shadows(), [(1, true), (2, true)], "gone, or wanting it");
     }
 
     /// The sublevel each window gets, and its changes: tiles below, floating windows
