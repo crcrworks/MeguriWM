@@ -55,6 +55,26 @@ pub enum Request {
     Quit { moves: Vec<Move>, code: i32 },
 }
 
+/// When the bridge thread took a request from its queue, and when it had the
+/// answer of the Dock (or gave up on it): with the time it was sent and the time
+/// the core took the reply, it tells where a slow round trip went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    pub picked: Instant,
+    pub answered: Instant,
+}
+
+impl Timing {
+    /// Both at `at`, for replies made up without the thread.
+    #[cfg(test)]
+    pub fn at(at: Instant) -> Self {
+        Self {
+            picked: at,
+            answered: at,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum Reply {
     /// What became of the moves of `batch`: `statuses` covers the first moves; the
@@ -63,12 +83,14 @@ pub enum Reply {
         batch: u64,
         moves: Vec<Move>,
         statuses: Vec<MoveStatus>,
+        timing: Timing,
     },
     /// What became of the updates of `batch`, as for [`Reply::Moved`].
     Updated {
         batch: u64,
         updates: Vec<WindowUpdate>,
         statuses: Vec<MoveStatus>,
+        timing: Timing,
     },
     /// The bridge is reachable again after being down.
     Up,
@@ -150,8 +172,9 @@ impl Worker {
                     moves,
                     mut statuses,
                 }) => {
+                    let picked = Instant::now();
                     statuses.clear();
-                    if self.dock.is_none() && Instant::now() >= self.reconnect_at {
+                    if self.dock.is_none() && picked >= self.reconnect_at {
                         self.reconnect();
                     }
                     if self.dock.is_some() && self.sync_managed() {
@@ -161,6 +184,10 @@ impl Worker {
                         batch,
                         moves,
                         statuses,
+                        timing: Timing {
+                            picked,
+                            answered: Instant::now(),
+                        },
                     });
                 }
                 Ok(Request::Update {
@@ -169,8 +196,9 @@ impl Worker {
                     verify,
                     mut statuses,
                 }) => {
+                    let picked = Instant::now();
                     statuses.clear();
-                    if self.dock.is_none() && Instant::now() >= self.reconnect_at {
+                    if self.dock.is_none() && picked >= self.reconnect_at {
                         self.reconnect();
                     }
                     if self.dock.is_some() && self.sync_managed() {
@@ -180,6 +208,10 @@ impl Worker {
                         batch,
                         updates,
                         statuses,
+                        timing: Timing {
+                            picked,
+                            answered: Instant::now(),
+                        },
                     });
                 }
                 Ok(Request::Quit { moves, code }) => {

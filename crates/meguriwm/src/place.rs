@@ -78,7 +78,7 @@
 //! [`COVER_SETTLE`].
 
 use crate::{
-    bridge::{self, Reply, Request},
+    bridge::{self, Reply, Request, Timing},
     core::Inbox,
     cover,
     observe::app::AppHandle,
@@ -121,6 +121,12 @@ const HOLD: Duration = SETTLE;
 /// it: a window just ordered in shows a few frames later, and hiding the window
 /// before would leave a hole (`docs/development/animation.md`).
 const COVER_SETTLE: Duration = Duration::from_millis(50);
+/// A request with the bridge slower than this, from sending it until its reply is
+/// taken, is reported ([`Placed::Slow`]): beyond a frame at 144 Hz, with room.
+const SLOW: Duration = Duration::from_millis(10);
+/// A resize that takes the AX thread longer than this is reported
+/// ([`Placed::Resized`]).
+const SLOW_RESIZE: Duration = Duration::from_millis(50);
 
 /// A window on its way, and the workspace switch it is part of, if any.
 #[derive(Clone, Copy, Debug)]
@@ -356,6 +362,76 @@ pub enum Placed {
     MoveFailed { id: WindowId, status: MoveStatus },
     /// Animations ran until every window was shown at its own frame again.
     Animated(Animations),
+    /// A request with the bridge took longer than [`SLOW`].
+    Slow(Slow),
+    /// The AX thread took `took` to resize `id` to `frame` (longer than
+    /// [`SLOW_RESIZE`]), from handing it the resize until it said so.
+    Resized {
+        id: WindowId,
+        frame: Rect,
+        took: Duration,
+    },
+}
+
+/// What a request with the bridge was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carried {
+    /// A frame of an animation.
+    Frame,
+    /// Targets, read back (with what they show, when windows animate).
+    Place,
+    /// Moves only, read back.
+    Move,
+}
+
+/// Where the time of a slow request with the bridge went.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slow {
+    pub carried: Carried,
+    pub batch: u64,
+    /// Since the first motion of the animation it was sent in, if any.
+    pub since: Option<Duration>,
+    /// Requests sent before it and not answered yet when it was sent: the thread
+    /// handles them first.
+    pub ahead: u32,
+    /// From sending it until the bridge thread took it, from then until the Dock
+    /// answered, and from then until the core took the reply.
+    pub queue: Duration,
+    pub dock: Duration,
+    pub inbox: Duration,
+    /// Its entries, those showing a window elsewhere, and those resetting one.
+    pub entries: u32,
+    pub shown: u32,
+    pub resets: u32,
+}
+
+impl Slow {
+    pub fn total(&self) -> Duration {
+        self.queue + self.dock + self.inbox
+    }
+}
+
+/// Display frames that sent nothing, and what still kept the animation going then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Idle {
+    pub frames: u32,
+    /// Held windows shown as they were (waiting to reach their targets).
+    pub held: u32,
+    /// Stand-ins being made, or over their windows.
+    pub covers: u32,
+    /// Stand-ins waiting to go.
+    pub leaving: u32,
+}
+
+/// A request with the bridge thread, for [`Placed::Slow`].
+#[derive(Clone, Copy, Debug)]
+struct Sending {
+    batch: u64,
+    sent: Instant,
+    ahead: u32,
+    entries: u32,
+    shown: u32,
+    resets: u32,
 }
 
 /// What animations did, from the first motion until every window was reset.
@@ -371,6 +447,15 @@ pub struct Animations {
     /// The longest a frame took, from sending it until the bridge answered.
     pub slowest: Duration,
     pub took: Duration,
+    /// Display frames while windows animated (sent, skipped or idle), those that
+    /// sent nothing, and the longest between two of them: a long gap is the core
+    /// thread or the display link stalling.
+    pub ticks: u32,
+    pub idle: Idle,
+    pub gap: Duration,
+    /// From the first motion until the last frame a window still moved in; the
+    /// rest of `took` waited for held windows, stand-ins and resets.
+    pub moving: Duration,
     /// A press on a moving window or the bridge going down ended a motion early.
     pub cut: bool,
 }
@@ -400,6 +485,8 @@ struct Sent {
     /// target must be handed over too, even if the window already has it, or the
     /// older request would still land.
     ax_pending: Option<Rect>,
+    /// When `ax_pending` was handed over.
+    ax_since: Option<Instant>,
 }
 
 /// Which targets to send and when to look again. Pure: the caller supplies frames,
@@ -482,6 +569,7 @@ impl Schedule {
                 }
                 entry => {
                     let pending = entry.as_ref().and_then(|s| s.ax_pending);
+                    let since = entry.as_ref().and_then(|s| s.ax_since);
                     let stale = pending.is_some_and(|p| !p.approx_eq(&t.frame, EPSILON));
                     if dragging && !(reached && !stale) {
                         // Not recorded as sent, so it goes out once the drag ends.
@@ -501,6 +589,7 @@ impl Schedule {
                                 gave_up: false,
                                 reached_at: Some(now),
                                 ax_pending: pending,
+                                ax_since: since,
                             },
                         );
                         continue;
@@ -521,6 +610,7 @@ impl Schedule {
                 gave_up: false,
                 reached_at: None,
                 ax_pending: None,
+                ax_since: None,
             });
             s.target = t.frame;
             s.deadline = Some(now + SETTLE);
@@ -550,6 +640,7 @@ impl Schedule {
     fn resize_requested(&mut self, id: WindowId, frame: Rect, now: Instant) {
         if let Some(s) = self.sent.get_mut(&id) {
             s.ax_pending = Some(frame);
+            s.ax_since = Some(now);
             if s.deadline.is_some() {
                 s.deadline = Some(now + AX_PATIENCE);
             }
@@ -557,17 +648,20 @@ impl Schedule {
     }
 
     /// The AX thread finished resizing `id` to `frame` (whether or not the app
-    /// accepted it). The settle time starts now.
-    fn resized(&mut self, id: WindowId, frame: Rect, now: Instant) {
-        let Some(s) = self.sent.get_mut(&id) else {
-            return;
-        };
-        if s.ax_pending.is_some_and(|p| p.approx_eq(&frame, EPSILON)) {
-            s.ax_pending = None;
-            if s.deadline.is_some() && s.target.approx_eq(&frame, EPSILON) {
-                s.deadline = Some(now + SETTLE);
-            }
+    /// accepted it). The settle time starts now. Returns how long it took since
+    /// the resize was handed over.
+    fn resized(&mut self, id: WindowId, frame: Rect, now: Instant) -> Option<Duration> {
+        let s = self.sent.get_mut(&id)?;
+        if !s.ax_pending.is_some_and(|p| p.approx_eq(&frame, EPSILON)) {
+            return None;
         }
+        s.ax_pending = None;
+        if s.deadline.is_some() && s.target.approx_eq(&frame, EPSILON) {
+            s.deadline = Some(now + SETTLE);
+        }
+        s.ax_since
+            .take()
+            .map(|since| now.saturating_duration_since(since))
     }
 
     /// Forgets that `id` was sent: the send did not go out (the bridge failed), so
@@ -647,7 +741,7 @@ pub struct Placer {
     schedule: Schedule,
     next_batch: u64,
     /// Moves and updates handed to the bridge thread and not answered yet, in order.
-    in_flight: VecDeque<(u64, Vec<Order>)>,
+    in_flight: VecDeque<(Sending, Vec<Order>)>,
     /// How windows animate; `None` places them at once.
     animation: Option<Animation>,
     /// How this pass stands to a drag.
@@ -684,8 +778,12 @@ pub struct Placer {
     /// Resizes handed to the apps, for the tests.
     #[cfg(test)]
     resizes: Vec<(WindowId, Rect)>,
-    /// The frame with the bridge thread: its batch and when it was sent.
-    frame: Option<(u64, Instant)>,
+    /// The frame with the bridge thread.
+    frame: Option<Sending>,
+    /// The last display frame while windows animated, for [`Animations::gap`].
+    last_tick: Option<Instant>,
+    /// Slow requests with the bridge since [`Placer::take_slow`].
+    slow: Vec<Placed>,
     /// When a frame was last sent or a motion last started.
     last_frame: Instant,
     /// The animations since every window was last shown at its own frame.
@@ -762,6 +860,8 @@ impl Placer {
             frame: None,
             last_frame: Instant::now(),
             stats: Animations::default(),
+            last_tick: None,
+            slow: Vec::new(),
             began: None,
             sends: Vec::new(),
             spare_orders: Vec::new(),
@@ -872,6 +972,48 @@ impl Placer {
             self.went_down();
         }
         sent
+    }
+
+    /// What a request about to go to the bridge thread carries, sent now.
+    fn sending(&self, batch: u64, updates: &[WindowUpdate], entries: usize) -> Sending {
+        let (mut shown, mut resets) = (0, 0);
+        for u in updates {
+            match u.show {
+                Show::At { .. } | Show::Faded { .. } | Show::Above { .. } => shown += 1,
+                Show::Reset => resets += 1,
+                _ => {}
+            }
+        }
+        Sending {
+            batch,
+            sent: Instant::now(),
+            ahead: (self.in_flight.len() + usize::from(self.frame.is_some())) as u32,
+            entries: entries as u32,
+            shown,
+            resets,
+        }
+    }
+
+    /// Keeps `sending` for [`Placer::take_slow`] if its reply, taken at `now`, came
+    /// later than [`SLOW`].
+    fn note_reply(&mut self, carried: Carried, sending: &Sending, timing: Timing, now: Instant) {
+        if now.saturating_duration_since(sending.sent) < SLOW {
+            return;
+        }
+        self.slow.push(Placed::Slow(Slow {
+            carried,
+            batch: sending.batch,
+            since: self
+                .began
+                .map(|b| sending.sent.saturating_duration_since(b)),
+            ahead: sending.ahead,
+            queue: timing.picked.saturating_duration_since(sending.sent),
+            dock: timing.answered.saturating_duration_since(timing.picked),
+            inbox: now.saturating_duration_since(timing.answered),
+            entries: sending.entries,
+            shown: sending.shown,
+            resets: sending.resets,
+        }));
     }
 
     fn batch(&mut self) -> u64 {
@@ -1234,12 +1376,13 @@ impl Placer {
             return;
         }
         let batch = self.batch();
+        let sending = self.sending(batch, &[], moves.len());
         if self.send(Request::Move {
             batch,
             moves,
             statuses,
         }) {
-            self.in_flight.push_back((batch, moved));
+            self.in_flight.push_back((sending, moved));
         } else {
             for s in &moved {
                 self.schedule.forget(s.id);
@@ -1740,13 +1883,14 @@ impl Placer {
             return;
         }
         let batch = self.batch();
+        let sending = self.sending(batch, &updates, updates.len());
         if self.send(Request::Update {
             batch,
             updates,
             verify: true,
             statuses,
         }) {
-            self.in_flight.push_back((batch, orders));
+            self.in_flight.push_back((sending, orders));
         } else {
             for s in &orders {
                 self.schedule.forget(s.id);
@@ -1860,6 +2004,16 @@ impl Placer {
         };
         if !self.up || !self.animating() {
             return;
+        }
+        let now = Instant::now();
+        self.stats.ticks += 1;
+        if let Some(last) = self.last_tick.replace(now) {
+            self.stats.gap = self.stats.gap.max(now.saturating_duration_since(last));
+        }
+        if !self.motions.is_empty()
+            && let Some(began) = self.began
+        {
+            self.stats.moving = now.saturating_duration_since(began);
         }
         if self.frame.is_some() {
             self.stats.skipped += 1;
@@ -2009,20 +2163,25 @@ impl Placer {
         if updates.is_empty() {
             // Only held windows, shown as they were: the clock runs, so the core
             // owes no frame.
+            let idle = &mut self.stats.idle;
+            idle.frames += 1;
+            idle.held += u32::from(!self.held.is_empty());
+            idle.covers += u32::from(!self.covers.is_empty());
+            idle.leaving += u32::from(!self.leaving.is_empty());
             self.last_frame = Instant::now();
             self.spare_updates.push((updates, statuses));
             return;
         }
         let batch = self.batch();
-        let sent = Instant::now();
+        let sending = self.sending(batch, &updates, updates.len());
         if self.send(Request::Update {
             batch,
             updates,
             verify: false,
             statuses,
         }) {
-            self.frame = Some((batch, sent));
-            self.last_frame = sent;
+            self.frame = Some(sending);
+            self.last_frame = sending.sent;
             self.stats.frames += 1;
             for id in advanced.into_iter().flatten() {
                 if let Some(c) = self.covers.get_mut(&id) {
@@ -2176,8 +2335,10 @@ impl Placer {
                 batch,
                 moves,
                 statuses,
+                timing,
             } => {
-                if let Some(orders) = self.answered(batch) {
+                if let Some((sending, orders)) = self.answered(batch) {
+                    self.note_reply(Carried::Move, &sending, timing, now);
                     self.placed(&orders, &statuses, apps, now, out);
                     self.spare_orders.push(orders);
                 }
@@ -2187,14 +2348,17 @@ impl Placer {
                 batch,
                 updates,
                 statuses,
+                timing,
             } => {
                 self.updates_answered(&updates, &statuses);
                 // Unanswered entries: the connection went down. Said here too for
                 // updates neither placing nor showing a frame (raises, sublevels).
                 let down = statuses.len() < updates.len();
-                if self.frame.is_some_and(|(b, _)| b == batch) {
+                if let Some(sending) = self.frame.filter(|f| f.batch == batch) {
+                    self.note_reply(Carried::Frame, &sending, timing, now);
                     self.framed(batch, &updates, &statuses, now);
-                } else if let Some(orders) = self.answered(batch) {
+                } else if let Some((sending, orders)) = self.answered(batch) {
+                    self.note_reply(Carried::Place, &sending, timing, now);
                     self.placed(&orders, &statuses, apps, now, out);
                     self.spare_orders.push(orders);
                 }
@@ -2208,9 +2372,9 @@ impl Placer {
         self.finish(now, out);
     }
 
-    fn answered(&mut self, batch: u64) -> Option<Vec<Order>> {
-        let index = self.in_flight.iter().position(|(b, _)| *b == batch)?;
-        self.in_flight.remove(index).map(|(_, orders)| orders)
+    fn answered(&mut self, batch: u64) -> Option<(Sending, Vec<Order>)> {
+        let index = self.in_flight.iter().position(|(s, _)| s.batch == batch)?;
+        self.in_flight.remove(index)
     }
 
     fn placed(
@@ -2256,8 +2420,11 @@ impl Placer {
         statuses: &[MoveStatus],
         now: Instant,
     ) {
-        if let Some((_, sent)) = self.frame.take() {
-            self.stats.slowest = self.stats.slowest.max(now.saturating_duration_since(sent));
+        if let Some(f) = self.frame.take() {
+            self.stats.slowest = self
+                .stats
+                .slowest
+                .max(now.saturating_duration_since(f.sent));
         }
         let mut refused = None;
         let mut stayed = None;
@@ -2343,6 +2510,7 @@ impl Placer {
             return;
         }
         let mut stats = std::mem::take(&mut self.stats);
+        self.last_tick = None;
         // Frames that only showed held windows started no motion: no animation.
         if let Some(began) = self.began.take() {
             stats.took = now.saturating_duration_since(began);
@@ -2350,9 +2518,19 @@ impl Placer {
         }
     }
 
-    /// The AX thread finished resizing `id` to `frame`.
-    pub fn resized(&mut self, id: WindowId, frame: Rect, now: Instant) {
-        self.schedule.resized(id, frame, now);
+    /// The requests with the bridge that were slower than [`SLOW`], since the last
+    /// call. Kept apart from what passes and replies report, which tests compare.
+    pub fn take_slow(&mut self) -> impl Iterator<Item = Placed> + '_ {
+        self.slow.drain(..)
+    }
+
+    /// The AX thread finished resizing `id` to `frame`: reported if that took
+    /// longer than [`SLOW_RESIZE`].
+    pub fn resized(&mut self, id: WindowId, frame: Rect, now: Instant) -> Option<Placed> {
+        self.schedule
+            .resized(id, frame, now)
+            .filter(|took| *took >= SLOW_RESIZE)
+            .map(|took| Placed::Resized { id, frame, took })
     }
 
     /// When the next pass should run without an event: a settle time ends or a drag
@@ -2629,7 +2807,11 @@ mod tests {
         assert_eq!(b.wake_ms(), Some(2000));
         // A slow app: the AX thread finishes after 800 ms.
         assert!(b.pass(600, &t, false).is_empty());
-        b.schedule.resized(A, LEFT, b.at(800));
+        assert_eq!(
+            b.schedule.resized(A, LEFT, b.at(800)),
+            Some(Duration::from_millis(800)),
+            "how long the resize took"
+        );
         assert_eq!(b.wake_ms(), Some(1300));
         assert!(b.pass(1000, &t, false).is_empty());
         assert_eq!(b.pass(1300, &t, false)[0].attempt, 2);
@@ -2682,7 +2864,17 @@ mod tests {
             &mut sends,
             &mut out,
         );
-        p.in_flight.push_back((7, sends));
+        p.in_flight.push_back((
+            Sending {
+                batch: 7,
+                sent: t0,
+                ahead: 0,
+                entries: 0,
+                shown: 0,
+                resets: 0,
+            },
+            sends,
+        ));
         let apps = HashMap::new();
         // A was refused; B was not sent because the bridge went down.
         p.reply(
@@ -2690,6 +2882,7 @@ mod tests {
                 batch: 7,
                 moves: Vec::new(),
                 statuses: vec![MoveStatus::Refused],
+                timing: Timing::at(t0),
             },
             &apps,
             t0,
@@ -2784,6 +2977,7 @@ mod tests {
                 batch,
                 updates,
                 statuses,
+                timing: Timing::at(Instant::now()),
             },
             &HashMap::new(),
             at,
@@ -2806,6 +3000,61 @@ mod tests {
             } => Rect::new(x, y, width, height),
             other => panic!("{other:?} is not a show"),
         }
+    }
+
+    /// A frame whose reply comes later than [`SLOW`] is reported, split into the
+    /// time in the bridge thread's queue, with the Dock and in the core's inbox; a
+    /// quick one is not. Display frames are counted with the gap between them.
+    #[test]
+    fn a_slow_frame_is_reported_with_where_its_time_went() {
+        let (mut p, rx) = animated();
+        let w = world(&[(A, FULL)]);
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        p.apply_at(
+            &w,
+            &[target(A, RIGHT)],
+            &[10],
+            &HashMap::new(),
+            t0,
+            None,
+            &mut out,
+        );
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0);
+        assert_eq!(p.take_slow().count(), 0, "answered at once");
+
+        p.frame(t0 + Duration::from_millis(100), None, |_| None, &mut ());
+        let (batch, updates, _) = update(&rx);
+        let sent = p.frame.expect("a frame with the bridge").sent;
+        let ms = Duration::from_millis;
+        p.reply(
+            Reply::Updated {
+                batch,
+                updates,
+                statuses: moved(1),
+                timing: Timing {
+                    picked: sent + ms(2),
+                    answered: sent + ms(30),
+                },
+            },
+            &HashMap::new(),
+            sent + ms(31),
+            &mut out,
+        );
+        let slow: Vec<_> = p.take_slow().collect();
+        let [Placed::Slow(s)] = slow[..] else {
+            panic!("{slow:?}");
+        };
+        assert_eq!(s.carried, Carried::Frame);
+        assert_eq!((s.queue, s.dock, s.inbox), (ms(2), ms(28), ms(1)));
+        assert_eq!((s.ahead, s.entries, s.shown, s.resets), (0, 1, 1, 0));
+        assert!(s.since.is_some(), "part of the animation");
+
+        p.frame(t0 + Duration::from_millis(107), None, |_| None, &mut ());
+        assert_eq!(p.stats.ticks, 2);
+        assert!(p.stats.gap > Duration::ZERO);
+        assert!(p.stats.moving > Duration::ZERO);
     }
 
     #[test]
@@ -3713,6 +3962,7 @@ mod tests {
                 batch,
                 updates,
                 statuses,
+                timing: Timing::at(Instant::now()),
             },
             &HashMap::new(),
             Instant::now(),
@@ -3847,6 +4097,7 @@ mod tests {
                     batch,
                     updates,
                     statuses,
+                    timing: Timing::at(Instant::now()),
                 },
                 &HashMap::new(),
                 Instant::now(),

@@ -215,6 +215,7 @@ cargo run -- run [--config <file>] [--manage <bundle-id> …] [--exclude <bundle
 - `follow-mouse focus <wid>`: ポインタの下のウィンドウにフォーカスを移した（[マウスに従うフォーカス](#マウスに従うフォーカス)）
 - `drag move|resize begin <wid>|none`、`drag move|resize end <wid>`: マウスでの移動・リサイズの始まりと終わり（`none` は、押した点に対象のウィンドウがなかった）
 - `anim motions=<n> … took=<ms>`: アニメーションの 1 回分（[animation.md](animation.md#使い方)）
+- `slow frame|place|move …`: ブリッジとのやり取りが 10ms を超えた 1 件、`resized <wid> (...) ax=<ms>`: AX スレッドのリサイズが 50ms を超えた 1 件（[animation.md](animation.md#使い方)）
 - `workspace <n> monitor=<uuid>`、`stop unpark=<n>`: ワークスペースの表示と、停止するときに戻すウィンドウの数（[workspace.md](workspace.md#コマンド)）
 - バッチの見出しの ` layout=`: コマンドとレイアウトの計算、ブリッジと AX スレッドへの受け渡しの合計時間（IPC と AX の処理は含まない）
 

@@ -1292,8 +1292,10 @@ impl Core {
                 Input::Drag(drag) => drags.push(drag),
                 Input::Pointer { at, under } => moves.push((stamp, at, under)),
                 Input::Resized { id, frame } => {
-                    if let Some(tiler) = &mut self.tiler {
-                        tiler.placer.resized(id, frame, Instant::now());
+                    if let Some(tiler) = &mut self.tiler
+                        && let Some(slow) = tiler.placer.resized(id, frame, Instant::now())
+                    {
+                        actions.push(Action::Placed(slow));
                     }
                 }
                 Input::Bridge(reply) => {
@@ -1303,6 +1305,7 @@ impl Core {
                             .placer
                             .reply(reply, &self.apps, Instant::now(), &mut placed);
                         actions.extend(placed.into_iter().map(Action::Placed));
+                        actions.extend(tiler.placer.take_slow().map(Action::Placed));
                     }
                 }
                 Input::Border(border::Reply::Settled { id }) => {
@@ -2543,6 +2546,7 @@ mod tests {
                         sublevel: None,
                     }],
                     statuses: vec![meguri_dock::MoveStatus::Refused],
+                    timing: bridge::Timing::at(Instant::now()),
                 },
                 &HashMap::new(),
                 Instant::now(),

@@ -141,7 +141,7 @@ cargo run -- run [--manage <bundle-id>] [--no-animations] …
 - 出力に次の行が加わる。最初の `Motion` から、すべてのウィンドウを戻すまでを 1 回と数える。
 
 ```
-anim motions=<n> retargets=<n> frames=<n> skipped=<n> slowest=<ms> took=<ms>[ cut]
+anim motions=<n> retargets=<n> frames=<n> skipped=<n> slowest=<ms> took=<ms> moving=<ms> ticks=<n> gap=<ms> idle=<n>(held=<n> covers=<n> leaving=<n>)[ cut]
 ```
 
 | 項目 | 内容 |
@@ -152,7 +152,29 @@ anim motions=<n> retargets=<n> frames=<n> skipped=<n> slowest=<ms> took=<ms>[ cu
 | `skipped` | 前のフレームの応答を待っていて、飛ばした表示フレームの数 |
 | `slowest` | フレームを送ってから応答が返るまでの最大の時間 |
 | `took` | 最初の `Motion` を始めてから、最後の RESET の応答まで |
+| `moving` | 最初の `Motion` から、まだ動いているウィンドウがあった最後の表示フレームまで。`took` の残りは、保持したウィンドウ・代わりの絵・RESET を待った時間 |
+| `ticks` | アニメーション中の表示フレームの数（送った・飛ばした・何も送らなかったものすべて） |
+| `gap` | 表示フレームの間の最大の時間。長ければ、コアスレッドか display link が止まった |
+| `idle` | 何も送らなかった表示フレームの数と、そのときに残っていたもの（`held`: 目標に着くのを待つ保持したウィンドウ、`covers`: 作っている最中かウィンドウの上にある代わりの絵、`leaving`: 消えるのを待つ代わりの絵） |
 | `cut` | ウィンドウの上での左ボタンの押下、またはブリッジの切断で、途中で終えた |
+
+ブリッジとのやり取りが、送ってから応答を受け取るまで 10ms を超えると、その 1 件を次の行で出す。
+
+```
+slow frame|place|move batch=<n>[ at=+<ms>] total=<ms> queue=<ms> dock=<ms> inbox=<ms> ahead=<n> entries=<n> shown=<n> resets=<n>
+```
+
+| 項目 | 内容 |
+|---|---|
+| `frame` / `place` / `move` | アニメーションのフレーム、読み戻す配置（`UPDATE`）、移動だけ（`MOVE`） |
+| `at` | アニメーションの最初の `Motion` から、送るまで |
+| `queue` | 送ってから、ブリッジのスレッドが取り出すまで（前の要求を処理していた時間） |
+| `dock` | 取り出してから、Dock が応答するまで（IPC と Dock 側の処理） |
+| `inbox` | 応答してから、コアスレッドが受け取るまで（コアが別の処理をしていた時間） |
+| `ahead` | 送った時点で、応答を待っていた先の要求の数 |
+| `entries` / `shown` / `resets` | 項目の数、別の矩形に見せるもの、RESET |
+
+AX スレッドのリサイズが、渡してから終わるまで 50ms を超えると、`resized <wid> (<矩形>) ax=<ms>` を出す。アプリがリサイズに応えるまでの時間である。
 
 ## 確かめ方
 

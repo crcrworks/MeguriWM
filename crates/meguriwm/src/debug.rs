@@ -4,7 +4,7 @@
 use crate::{
     core::{self, Action, BatchStats, Call, Outcome, Output},
     observe::{server, workspace},
-    place::Placed,
+    place::{Carried, Placed},
 };
 use meguri_core::{
     App, Change, Command, Direction, Display, Effect, FloatReason, Grab, IgnoreReason, Manage,
@@ -410,15 +410,47 @@ fn action_line(out: &mut String, action: &Action) {
         ),
         Action::Placed(Placed::Animated(a)) => write!(
             out,
-            "anim motions={} retargets={} frames={} skipped={} slowest={} took={}{}",
+            "anim motions={} retargets={} frames={} skipped={} slowest={} took={} \
+             moving={} ticks={} gap={} idle={}(held={} covers={} leaving={}){}",
             a.started,
             a.retargeted,
             a.frames,
             a.skipped,
             ms(a.slowest),
             ms(a.took),
+            ms(a.moving),
+            a.ticks,
+            ms(a.gap),
+            a.idle.frames,
+            a.idle.held,
+            a.idle.covers,
+            a.idle.leaving,
             if a.cut { " cut" } else { "" }
         ),
+        Action::Placed(Placed::Slow(s)) => write!(
+            out,
+            "slow {} batch={}{} total={} queue={} dock={} inbox={} ahead={} entries={} \
+             shown={} resets={}",
+            match s.carried {
+                Carried::Frame => "frame",
+                Carried::Place => "place",
+                Carried::Move => "move",
+            },
+            s.batch,
+            s.since
+                .map_or_else(String::new, |d| format!(" at=+{}", ms(d))),
+            ms(s.total()),
+            ms(s.queue),
+            ms(s.dock),
+            ms(s.inbox),
+            s.ahead,
+            s.entries,
+            s.shown,
+            s.resets,
+        ),
+        Action::Placed(Placed::Resized { id, frame, took }) => {
+            write!(out, "resized {id} {frame} ax={}", ms(*took))
+        }
     };
 }
 
