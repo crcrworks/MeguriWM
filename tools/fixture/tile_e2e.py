@@ -1395,7 +1395,8 @@ def main():
           not re.search(r"^\s+move! ", before_teardown, re.M))
     anims = re.findall(
         r"^\s+anim motions=(\d+) retargets=(\d+) frames=(\d+) skipped=(\d+) "
-        r"slowest=([\d.]+)ms took=([\d.]+)ms( cut)?$", text, re.M)
+        r"slowest=([\d.]+)ms took=([\d.]+)ms moving=[\d.]+ms ticks=\d+ gap=[\d.]+ms "
+        r"idle=\d+\(held=\d+ covers=\d+ leaving=\d+\)( cut)?$", text, re.M)
     if args.no_animations:
         check("nothing animated", not anims)
         check("no window was ever shown away from its bounds", not away, ", ".join(away))
