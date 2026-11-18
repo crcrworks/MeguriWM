@@ -1,0 +1,7 @@
+[package]
+name = "dockmove"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+meguri-dock = { path = "/Users/heisannn/ghq/github.com/heisannn/MeguriWM/crates/meguri-dock" }
+[workspace]
