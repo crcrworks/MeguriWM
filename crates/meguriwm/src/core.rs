@@ -17,6 +17,7 @@ use crate::{
         runloop::{Mailbox, Timer, Waker},
     },
     place::{Companions, Follow, Placed, Placer, Want},
+    query::{History, Snapshot},
     session::Saver,
 };
 use meguri_core::{
@@ -109,6 +110,9 @@ enum Input {
     },
     /// The config was loaded again: lay out, border and animate as it says.
     Configure(Box<config::Settings>),
+    /// The config asks what the state is (`hl.get_*`): answered at the end of the
+    /// batch, after the commands sent before it.
+    Query(mpsc::Sender<Arc<Snapshot>>),
 }
 
 /// A drag with the mouse: the window under the press follows the pointer until the
@@ -244,6 +248,16 @@ impl Inbox {
             at: Instant::now(),
             source: Source::Platform,
             input: Input::Configure(Box::new(settings)),
+        });
+    }
+
+    /// Asks what the state is: `reply` gets a [`Snapshot`] once the inputs sent
+    /// before this one (the commands of the config among them) have been handled.
+    pub fn query(&self, reply: mpsc::Sender<Arc<Snapshot>>) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::Query(reply),
         });
     }
 
@@ -421,6 +435,10 @@ pub struct Tiler {
     several: bool,
     /// How workspace switches animate.
     switching: meguri_core::switch::Settings,
+    /// What had the focus, for the config's queries.
+    history: History,
+    /// Called once the windows are first laid out (the config's `hyprland.start`).
+    pub on_start: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Tiler {
@@ -456,6 +474,8 @@ impl Tiler {
             warps: true,
             several: false,
             switching: meguri_core::switch::Settings::default(),
+            history: History::default(),
+            on_start: None,
         }
     }
 
@@ -1198,6 +1218,7 @@ impl Core {
                 && live
             {
                 tiler.follow_mouse(&self.world, &moves, &mut actions);
+                tiler.history.observe(&self.world, &tiler.tiling);
             }
             self.raise_in_apps();
             if !actions.is_empty() {
@@ -1223,6 +1244,7 @@ impl Core {
         let mut actions = Vec::new();
         let mut restack = Vec::new();
         let mut quit = None;
+        let mut queries = Vec::new();
         for Stamped {
             source,
             input,
@@ -1327,6 +1349,7 @@ impl Core {
                     quit.get_or_insert(code);
                 }
                 Input::Configure(settings) => self.configure(*settings),
+                Input::Query(reply) => queries.push(reply),
             }
         }
         self.inputs = inputs;
@@ -1376,6 +1399,11 @@ impl Core {
         }
         let layout = self.tile(&changes, commands, drags, &mut actions);
         if layout.is_some()
+            && let Some(start) = self.tiler.as_mut().and_then(|t| t.on_start.take())
+        {
+            start();
+        }
+        if layout.is_some()
             && quit.is_none()
             && let Some(tiler) = self.tiler.as_mut()
             && let Some(saver) = tiler.saver.as_mut()
@@ -1422,6 +1450,19 @@ impl Core {
             layout,
             processing: begin.elapsed(),
         };
+        // After the pointer had its say on the focus.
+        if let Some(tiler) = self.tiler.as_mut() {
+            tiler.history.observe(&self.world, &tiler.tiling);
+        }
+        if !queries.is_empty() {
+            let snapshot = Arc::new(match &self.tiler {
+                Some(tiler) => Snapshot::new(&self.world, &tiler.tiling, &tiler.history),
+                None => Snapshot::displays(&self.world),
+            });
+            for reply in queries {
+                let _ = reply.send(snapshot.clone());
+            }
+        }
         if let Some(code) = quit {
             self.quit(code, &mut actions);
         }

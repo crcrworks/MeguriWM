@@ -33,8 +33,8 @@ pub use stacking::{Layer, Stacked, floats_to_raise, in_front_at};
 pub use switch::Slide;
 pub use tiling::{
     Binding, Command, Effect, Grab, MonitorRef, MonitorSettings, PointerSource, Scope, Settings,
-    Shift, SpecialSettings, Switch, Target, Tiling, Toggle, Workspace, WorkspaceRef,
-    monitor_toward,
+    Shift, SpecialSettings, Switch, Target, Tiling, Toggle, Workspace, WorkspaceRef, class_of,
+    monitor_named, monitor_near, monitor_toward, resolve_monitor, resolve_workspace,
 };
 pub use window_rule::WindowRule;
 pub use workspace::{Label, Special};

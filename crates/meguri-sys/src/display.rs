@@ -89,3 +89,42 @@ pub fn active_displays(cid: ConnectionId) -> Vec<DisplayRecord> {
         })
         .collect()
 }
+
+/// What CoreGraphics says of a display's hardware and mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hardware {
+    /// The mode's size in pixels.
+    pub pixel_width: usize,
+    pub pixel_height: usize,
+    /// Hz; 0 when the display does not say (some built-in panels).
+    pub refresh_rate: f64,
+    /// The size of the panel in millimetres; 0 when unknown.
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub serial: u32,
+    /// Degrees clockwise.
+    pub rotation: f64,
+    pub built_in: bool,
+}
+
+/// The hardware of display `id`. Reads CoreGraphics' own copy of the mode, so it
+/// costs no round trip to WindowServer.
+pub fn hardware(id: u32) -> Hardware {
+    use objc2_core_graphics::{
+        CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGDisplayRotation,
+        CGDisplayScreenSize, CGDisplaySerialNumber,
+    };
+    let mode = CGDisplayCopyDisplayMode(id);
+    let mode = mode.as_deref();
+    let size = CGDisplayScreenSize(id);
+    Hardware {
+        pixel_width: CGDisplayMode::pixel_width(mode),
+        pixel_height: CGDisplayMode::pixel_height(mode),
+        refresh_rate: CGDisplayMode::refresh_rate(mode),
+        width_mm: size.width,
+        height_mm: size.height,
+        serial: CGDisplaySerialNumber(id),
+        rotation: CGDisplayRotation(id),
+        built_in: CGDisplayIsBuiltin(id),
+    }
+}

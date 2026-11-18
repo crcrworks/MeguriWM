@@ -10,6 +10,7 @@ mod debug;
 mod input;
 mod observe;
 mod place;
+mod query;
 mod run;
 mod service;
 mod session;

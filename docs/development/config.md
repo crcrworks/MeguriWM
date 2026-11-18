@@ -10,6 +10,8 @@ Hyprland の仕様は [hyprland-lua-config.md](../research/hyprland-lua-config.m
 |---|---|
 | `meguriwm/src/config/mod.rs` | 設定ファイルの場所、MeguriWM が使う値（`Settings`）、設定のスレッド（`meguri-config`）、リロード、`config check` |
 | `meguriwm/src/config/lua.rs` | Lua のステート、`hl` の関数と `hl.dsp`、実行時間の制限、`require`、エラーと通知 |
+| `meguriwm/src/config/objects.rs` | `hl.get_*` の問い合わせと、`HL.Window`・`HL.Workspace`・`HL.Monitor`（`lua.rs` の子モジュール） |
+| `meguriwm/src/query.rs` | 問い合わせが読む状態（`Snapshot`）と、フォーカスの履歴（`History`）。どちらもコアのスレッドで作る |
 | `meguriwm/src/config/value.rs` | `hl.config` の値の型と検証（色、グラデーション、隙間など）、値の置き場所（`Store`） |
 | `meguriwm/src/config/options.rs` | Hyprland の 408 個の設定キーの型・範囲・既定値。`tools/config/gen_options.py` が調査の表から生成する（手で直さない） |
 | `meguriwm/src/config/anim.rs` | `hl.curve` と `hl.animation`、アニメーションの木 |
@@ -18,7 +20,7 @@ Hyprland の仕様は [hyprland-lua-config.md](../research/hyprland-lua-config.m
 | `meguriwm/src/config/watch.rs` | 自動リロードのためのファイルの監視（kqueue） |
 | `meguriwm/src/config/default.lua` | 設定ファイルがないときの設定（バイナリに埋め込む） |
 | `meguriwm/src/input.rs` | キーとマウスのタップから `Tap` を引き、コマンドをコアへ、Lua の関数を設定のスレッドへ渡す。標準入力のコマンド |
-| `meguriwm/src/core.rs` | `Input::Configure`: リロードした設定（隙間、ボーダーの色、アニメーションの時間）を当てる |
+| `meguriwm/src/core.rs` | `Input::Configure`: リロードした設定（隙間、ボーダーの色、アニメーションの時間）を当てる。`Input::Query`: 問い合わせに `Snapshot` を返す |
 
 ## 設定ファイル
 
@@ -69,7 +71,8 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation`、`monitor`、`default` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
 | `hl.window_rule` | 受け付ける。効くのはウィンドウを置く静的な効果（`float`、`tile`、`workspace`、`pin`、`size`、`move`、`center`）だけ（[ウィンドウルール](#ウィンドウルール)）。返す WindowRule の `set_enabled`、`is_enabled` も同じ |
 | `hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
-| `hl.get_*`（ウィンドウ、ワークスペース、モニタなどの問い合わせ）、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
+| `hl.get_*`（ウィンドウ、ワークスペース、モニタ、カーソルの問い合わせ） | 受け付ける（[問い合わせ](#問い合わせ)）。`hl.get_layers` と `hl.get_devices` は、効果なしと通知して空のテーブルを返す |
+| `hl.get_scrolling_offset`、`hl.set_scrolling_offset`、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
 
 ## 設定値
 
@@ -253,10 +256,65 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 - `hl.dsp.submap(name)` で入る。`"reset"` で既定の submap に戻る。バインドのない submap には入れない（エラーを記録する）。
 - submap が変わると、`keybinds.submap` のイベントが発火する。リロードで、新しい設定にない submap にいたら、既定に戻る。
 
+## 問い合わせ
+
+`hl.get_*` は Hyprland と同じ名前、引数、返り値で、MeguriWM の状態を読む（[queries-layouts.md](../research/hyprland-lua-config/queries-layouts.md)）。
+
+```lua
+hl.bind("SUPER + i", function()
+    local w = hl.get_active_window()
+    if w then print(w.class, w.title, w.workspace.id, w.at.x, w.size.x) end
+    for _, m in ipairs(hl.get_monitors()) do
+        print(m.id, m.name, m.active_workspace and m.active_workspace.id)
+    end
+end)
+```
+
+### 状態の読み方
+
+- 状態はコアのスレッドにある。Lua の 1 回の呼び出し（バインド、タイマー、イベント、`hl.dispatch` の関数）の最初の問い合わせで、設定のスレッドがコアに `Snapshot` を頼み、答えを待つ。コアは、それより前に送られた入力（設定が送ったコマンドを含む）を処理したバッチの終わりに作って返す。頼まれなければ何も作らないので、問い合わせを使わない設定では、コアの仕事は増えない（フォーカスの履歴を 2 つの比較で更新するだけ）。
+- 同じ呼び出しの中の問い合わせとオブジェクトのフィールドは、同じ `Snapshot` を読む。dispatcher（コマンド）を実行すると捨て、次の問い合わせでまた頼む。そのため、`hl.dispatch(hl.dsp.focus({ workspace = 2 }))` の後の `hl.get_active_workspace()` は 2 を返す。フォーカスなど、アプリが後から答えるものは、まだ変わっていないことがある。
+- コアが動き始める前（起動時の設定の読み込み中）と `config check` では、何も見つからない（ウィンドウもモニタもない）。コアが 250ms 答えないときも同じで、警告を出す。コアを待った時間は、Lua の実行時間の制限（バインド 100ms、イベントとタイマー 50ms）に数えない。
+- `hl.get_cursor_pos` と `hl.get_monitor_at_cursor` のポインタの位置は、設定のスレッドが CoreGraphics から読む。
+
+### オブジェクト
+
+- `HL.Window`、`HL.Workspace`、`HL.Monitor` は、それぞれウィンドウの番号、ワークスペース、ディスプレイの UUID を持つだけで、フィールドを読むたびにその時の `Snapshot` を引く（Hyprland の参照と同じ）。ウィンドウが閉じた、ワークスペースがなくなった、ディスプレイが外れたら、フィールドはすべて `nil`、`tostring` は `HL.Window(expired)` などになる。
+- 書き込みはエラー（`attempt to modify read-only hl object`）として記録し、無視する。知らないキーは `nil`。`==` は同じものを指すかで比べる。Hyprland と違い、消えた別々のワークスペースどうしは等しくならず、種類の違うものと比べても Lua のエラーにしない。
+- ワークスペースのオブジェクトは番号（か `special:<名前>`）で持つ。そのため、空になって消えたワークスペースにまたウィンドウが入ると、前に得たオブジェクトもまた読める（Hyprland の弱参照は消えたままになる）。
+- `HL.Workspace` と `HL.Monitor` は、dispatcher のセレクタとして渡せる（`hl.dsp.focus({ monitor = m })` など）。ワークスペースはその番号か `special:<名前>`、ディスプレイはその UUID になる。`HL.Window` を渡すのは、ほかのウィンドウのセレクタと同じく、まだ外す。
+
+### 何を返すか
+
+| もの | MeguriWM での値 |
+|---|---|
+| ウィンドウ | 配置の対象のアプリの、ワークスペースのあるウィンドウ（タイル、浮動、ワークスペースから離れているもの）。順は開いた順（ウィンドウの番号の順）で、Hyprland の重ね順ではない |
+| `mapped`、`visible`、`hidden` | 最小化した、アプリを隠した、別の Space にある、で離れているウィンドウは `mapped = false`、`hidden = true`。`hl.get_windows()` は既定で `mapped` のものだけを返し、`{ mapped = false }` で離れているものを返す。`get_window` などのセレクタも `mapped` のものだけを見る |
+| `at`、`size` | タイルは配置の目標、隠れたワークスペースのウィンドウは戻ったときの位置、ほかは今の位置（整数に切り捨て） |
+| `class`、`initial_class` | アプリのバンドル ID。なければアプリの名前（ウィンドウルールと同じ）。`initial_*` は今の値と同じ |
+| `address`、`stable_id` | `0x` と 16 進のウィンドウ番号、`0x` のない 16 進。セレクタの `address:`、`stableid:` もこれで探す |
+| `fullscreen` | macOS の全画面なら 2、ほかは 0 |
+| `layout` | タイルは `{ name = "dwindle" }`、浮動と離れているものは `nil` |
+| `hl.get_active_window`、`active` | フォーカスのあるウィンドウ。ウィンドウのないディスプレイへフォーカスを移した後（ポインタや `focus({ monitor })`）は、macOS のフォーカスが別のディスプレイのウィンドウに残っていても `nil`（Hyprland と、MeguriWM のコマンドの扱いと同じ）。セレクタの `active`、`floating`、`tiled` も同じ |
+| `focus_history_id`、`hl.get_last_window` | コアがバッチごとに記録するフォーカスの順。一度もフォーカスしていないウィンドウは、開いた順でその後ろに続く（Hyprland の履歴と同じ） |
+| `group`、`swallowing`、`tags`、`xdg_*`、`xwayland`、`inhibiting_idle`、`tearing_hint` など | ないもの。`nil`、空のテーブル、`false` |
+| ワークスペース | Hyprland と同じく、表示中か、開いているか、ウィンドウがあるもの。番号の順、続いてスペシャルワークスペース。`name` と `addressable_name` は番号か `special:<名前>`、`tiled_layout` は `"dwindle"` |
+| `hl.get_last_workspace`、セレクタの `previous`・`prev`・`previous_per_monitor` | Hyprland と同じく、フォーカスのあるディスプレイに表示した番号のワークスペースの履歴（スペシャルワークスペースは入らない）で、今表示している番号より前のもの。モニタを渡すと（`previous_per_monitor` はフォーカスのあるディスプレイ）、そのディスプレイが表示している番号から数え、そのディスプレイで表示したものだけを見る |
+| モニタ | 配置するディスプレイ。順はディスプレイの順（メインが先）で、`id` はその位置（セレクタの番号と同じ）。`name` と `description` は macOS の名前（`NSScreen.localizedName`）。セレクタは名前のほか UUID でも探す |
+| `x`、`y`、`mode` | 左上の原点からのポイント。`mode` の幅と高さはポイント |
+| `width`、`height`、`size`、`refresh_rate`、`physical_*`、`serial`、`transform` | CoreGraphics の今のモード（ピクセル）、パネルの寸法（mm）、回転。`available_modes` は今のモードだけ |
+| `reserved` | メニューバーと Dock の分（`bounds` と `visibleFrame` の差） |
+| `hl.get_urgent_window` | いつも `nil`（macOS のウィンドウに urgent の印はない） |
+| `hl.get_layers`、`hl.get_devices`、`hl.get_loaded_plugins` | 空のテーブル。前の 2 つは効果なしと通知する |
+
+- セレクタの文法は Hyprland と同じ（[binds.md](../research/hyprland-lua-config/binds.md#セレクタ)）。ウィンドウは `active`、`floating`、`tiled`、`class:`、`title:`、`initialclass:`、`initialtitle:`、`stableid:`、`address:`、`pid:`、接頭辞なし（class の正規表現）を読む。正規表現は全体に一致させる。`tag:` はどれにも当たらない。ワークスペースは、dispatcher と同じもの（1〜10、`+N`/`-N`、`r+N`/`r-N`/`r~N`、`special`、`special:<名前>`）と `previous` などで、フォーカスのあるディスプレイから数え、あるものだけを返す。モニタは dispatcher と同じ。
+- 引数の誤りは Hyprland と同じく、エラーとして記録して `nil` を返す（`hl.get_window()` の引数なし、表でないフィルタなど）。`hl.get_monitor_at` に数でないものを渡したときだけ Lua のエラーになる。
+- `HL.Monitor:set_workspace` と `set_special_workspace` は、効果なしと通知して何もしない。
+
 ## イベントとタイマー
 
 - `hl.on(event, function)` は、Hyprland の 36 のイベントすべてを受け付ける。MeguriWM で発火するのは、次の 5 つだけである。ほかのイベント（`window.open` など）を購読しても、効果なしの通知が出て、発火しない。
-  - `hyprland.start`: コアが動き始めたとき（最初の 1 回）
+  - `hyprland.start`: コアが動き始め、最初にウィンドウを配置した後（最初の 1 回）。その中の問い合わせは、ウィンドウもモニタも読める
   - `hyprland.shutdown`: `exit()` で終えるとき
   - `config.reloaded`: 設定を読み込み終えたとき（起動時とリロードのたび）
   - `config.unload`: リロードか `exit()` で、今の設定を捨てる前
@@ -299,7 +357,7 @@ Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通す
 | 修飾キー | `SUPER` を Command にする設定は `meguriwm.super`。`ALT`/`MOD1` は Option。`CMD`/`COMMAND`、`OPT`/`OPTION` も受け付ける。`CAPS`/`MOD2`/`MOD3`/`MOD5` はエラー。左右付きの名前と、修飾キーそのもののトリガーは外す |
 | ウィンドウルールの `class` | アプリのバンドル ID。バンドル ID のないアプリは、アプリの名前 |
 | モニタの名前 | まだない（モニタの設定がないため、決めていない） |
-| Lua のスレッド | 専用のスレッド。`hl.get_*` とカスタムレイアウトは、まだない |
+| Lua のスレッド | 専用のスレッド。`hl.get_*` は、Lua の呼び出しごとに 1 回、コアに状態を頼む（[状態の読み方](#状態の読み方)）。カスタムレイアウトは、まだない |
 | リロード | ステートを作り直す。kqueue で監視し、100ms まとめる |
 | ワークスペース | 1〜10 の番号、`"+N"`/`"-N"`、`"special"`/`"special:<名前>"`。ほかの書き方（`e+1`、`name:`、`previous` など）は外す |
 | 外からの操作 | `--commands-stdin` を残す。`hyprctl dispatch`/`eval` に当たるものは、まだない |
@@ -307,16 +365,20 @@ Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通す
 
 ## 確かめ方
 
-- 単体テスト（`cargo test -p meguriwm config`）: 値の解析（色、整数、真偽値、隙間、グラデーション）、全 408 キーの表、組み込みの設定にエラーも通知もないこと、入れ子とドットのキー、エラーの位置（`ファイル:行`）、実行時のエラーの前に登録したものが残ること、構文エラーで何も登録しないこと、実行時間の制限、バインドの誤りと外すもの、submap、Lua の関数のバインドと `hl.dispatch`、実行中の再登録、ワークスペースルール（重ね方、エラー、読み込み後の切り替え）、ウィンドウルール（名前での重ね方、照合と効果の読み方、エラーと通知、読み込み後の切り替え）、タイマーとイベント、`require`、Lua 5.5 であること、キーの照合（修飾キー、リピート、離したとき、`non_consuming`、`catchall`、リロードを挟んだキー）、ファイルの監視によるリロード、壊れた設定で前の設定が残ること。
+- 単体テスト（`cargo test -p meguriwm config`）: 値の解析（色、整数、真偽値、隙間、グラデーション）、全 408 キーの表、組み込みの設定にエラーも通知もないこと、入れ子とドットのキー、エラーの位置（`ファイル:行`）、実行時のエラーの前に登録したものが残ること、構文エラーで何も登録しないこと、実行時間の制限、バインドの誤りと外すもの、submap、Lua の関数のバインドと `hl.dispatch`、実行中の再登録、ワークスペースルール（重ね方、エラー、読み込み後の切り替え）、ウィンドウルール（名前での重ね方、照合と効果の読み方、エラーと通知、読み込み後の切り替え）、タイマーとイベント、`require`、Lua 5.5 であること、キーの照合（修飾キー、リピート、離したとき、`non_consuming`、`catchall`、リロードを挟んだキー）、ファイルの監視によるリロード、壊れた設定で前の設定が残ること、問い合わせ（ウィンドウ、ワークスペース、モニタのセレクタとフィルタ、オブジェクトのフィールド、消えたオブジェクト、書き込みと引数の誤り、1 回の呼び出しで頼むのは dispatcher の前後で 1 回ずつであること、オブジェクトを dispatcher に渡すこと）。
+- `Snapshot` の作り方（タイルは配置の目標、隠れたワークスペースのタイルは戻る位置、フォーカスとワークスペースの履歴）は `cargo test -p meguriwm query` で確かめた。コアとの実際のやり取り（`Input::Query`）は、2026-11-18 に実機（DELL S3422DWG の 1 台、ウィンドウ 5 枚、スペシャルワークスペースあり）で確かめた。組み込みの設定に、起動後のタイマーで問い合わせる設定を足して `run` し、モニタ（3440x1440、144Hz、メニューバーの 30pt の `reserved`）、ワークスペース、ウィンドウ（隠れたワークスペースのタイルが戻る位置を返すこと）、アドレスと PID のセレクタ、dispatcher の直後と次の呼び出しで切り替えが見えること、`get_last_workspace`、オブジェクトを dispatcher に渡して戻ることが、すべて期待どおりだった。警告は出ず、1 回の呼び出しで全ウィンドウを 200 回読んで CPU 2.1ms だった。
 - `config check` で、組み込みの設定（0 errors、36 bindings）と、Hyprland の `example/hyprland.lua`（上記）。
 - E2E（`tools/fixture/tile_e2e.py`）は、組み込みの設定を `--config` で指して動かす（自分の設定ファイルで隙間やボーダーが変わらないように）。リサイズの手順は Hyprland の向きに書き直した。起動時に標準エラーへ出す `meguriwm: config: <パス>` の行は、警告として数えない。2026-11-15 に、アニメーションありで 2 回、`--no-animations` で 1 回実行し、全項目合格した（capabilities `0x7`、build `cbd6842bb058b8dd`）。ワークスペースルールは、E2E では確かめていない（組み込みの設定にはルールがない）。
 - ウィンドウルールの照合、式、重ね方は `cargo test -p meguri-core window_rule`、ウィンドウへの適用（浮かせる、タイルにする、ワークスペースへ送る・静かに送ってフォーカスを戻す（フォーカスが届く順序、後ろのアプリ、スペシャルワークスペースが開いているとき）、起動時のウィンドウ、セッションから引き継いだウィンドウ、大きさと位置、描く前の小さなウィンドウ、隠れたワークスペースから戻すときの位置、ピン留め）は `cargo test -p meguri-core tiling` の単体テストで確かめた。実機と E2E では、まだ確かめていない。
 
 ## 既知の課題
 
+- **起動時の設定の読み込み中は、問い合わせが何も見つけない。** コアがまだ動いていないためである。リロードの後と、バインド、タイマー、イベント（`hyprland.start` を含む）の中では読める。
+- **問い合わせは、コアのバッチが終わるまで設定のスレッドを止める。** 普通は数ミリ秒だが、その間、設定のスレッドはほかのバインドの Lua の関数を実行しない。コアは設定のスレッドを待たないので、互いに待つことはない。
+
 - **キーのバインドは、配置の対象のアプリが前面にあるときだけ働く。** `exec_cmd` のような、ウィンドウに関係ないバインドも同じである。Hyprland ではいつも働く。
 - **ウィンドウルールは、ウィンドウを置く静的な効果だけが効く。** 不透明度、ボーダーの色や太さなどの動的な効果、`hl.exec_cmd` の第 2 引数のルール、`monitor`、`no_initial_focus` などは効果なしである。ルールを読むのは初めて管理するときだけなので、後から題が変わっても当て直さない（Hyprland の静的な効果と同じ）。
-- **Hyprland の機能の多くがない。** ワークスペースルールの隙間と `animation` 以外のフィールド、モニタ、入力デバイス、ジェスチャー、`hl.get_*` の問い合わせ、カスタムレイアウト、グループ、全画面、閉じる操作など。バインドは外し、設定は効果なしと通知する。
+- **Hyprland の機能の多くがない。** ワークスペースルールの隙間と `animation` 以外のフィールド、モニタ、入力デバイス、ジェスチャー、カスタムレイアウト、グループ、全画面、閉じる操作など。バインドは外し、設定は効果なしと通知する。
 - **spring の曲線は使えない。** 既定の bezier で動かす。
 - **ボーダーの幅は、リロードで変わらない。アニメーションなしで始めたら、リロードでアニメーションを入れられない。**
 - **設定ファイルを新しく作っても、読み込まない。** 組み込みの設定で動いている間は何も監視しないので、再起動が要る。

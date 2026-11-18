@@ -7,19 +7,24 @@
 //! The state lives on the config thread ([`super`]); nothing here waits for the
 //! core. A new load makes a new state.
 
+#[path = "objects.rs"]
+mod objects;
+
 use super::{
     anim::{Animations, Spec},
     keymap::{Action, Bind, Dsp, Flags, Keymap},
     keys::{self, Combo, KeyError, Trigger},
     value::{self, Store},
 };
+use crate::query::Snapshot;
+use meguri_core::Point;
 use meguri_core::{
     Bezier, Command, Direction, Filter, Grab, MonitorRef, Special, Toggle, WindowRule,
     WorkspaceRef,
     window_rule::{Pattern, Prop, Static, Vec2},
     workspace::COUNT,
 };
-use meguri_sys::input::Modifiers;
+use meguri_sys::{display::Hardware, input::Modifiers};
 use mlua::{
     AnyUserData, FromLuaMulti, Function, HookTriggers, IntoLuaMulti, Lua, LuaOptions, MetaMethod,
     MultiValue, StdLib, Table, UserData, UserDataFields, UserDataMethods, Value, VmState,
@@ -30,6 +35,7 @@ use std::{
     ffi::{CStr, CString},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -114,6 +120,13 @@ pub trait Host {
     /// What the settings are made from (the workspace rules) changed after the
     /// load.
     fn reconfigure(&self);
+    /// The state now, once the commands sent before have run (`hl.get_*`). `None`
+    /// while nothing runs to ask (before the core starts, `config check`).
+    fn query(&self) -> Option<Arc<Snapshot>>;
+    /// Where the pointer is (global top-left points).
+    fn cursor(&self) -> Option<Point>;
+    /// What CoreGraphics says of a display.
+    fn hardware(&self, display: u32) -> Hardware;
 }
 
 /// A binding made by `hl.bind`.
@@ -178,6 +191,14 @@ struct Subscription {
 struct Watchdog(RefCell<Vec<(Instant, &'static str, Duration)>>);
 
 impl Watchdog {
+    /// Moves every deadline `by` later: time the Lua code spent waiting on
+    /// something else.
+    fn extend(&self, by: Duration) {
+        for (at, ..) in self.0.borrow_mut().iter_mut() {
+            *at += by;
+        }
+    }
+
     fn check(&self) -> mlua::Result<()> {
         let now = Instant::now();
         let late = self.0.borrow().iter().find(|(at, ..)| now > *at).copied();
@@ -216,6 +237,8 @@ struct St {
     subs: Vec<Subscription>,
     /// The `hl.dsp` factories, to tell one passed uncalled.
     factories: HashSet<usize>,
+    /// The state the queries of this call into Lua read ([`objects::view`]).
+    view: Option<Arc<Snapshot>>,
 }
 
 fn st(lua: &Lua) -> mlua::AppDataRefMut<'_, St> {
@@ -298,7 +321,10 @@ fn guarded<R: FromLuaMulti>(
     dog.0
         .borrow_mut()
         .push((Instant::now() + limit, what, limit));
+    // Each call into Lua reads the state as it is then.
+    objects::forget(lua);
     let result = f.call(args);
+    objects::forget(lua);
     dog.0.borrow_mut().pop();
     result
 }
@@ -784,6 +810,9 @@ fn toggle(t: Option<&Table>) -> Toggle {
 /// A monitor selector, as Hyprland's ([`MonitorRef::parse`]): a string, or a
 /// number for an index.
 fn monitor(v: &Value) -> Result<MonitorRef, String> {
+    if let Some(m) = objects::monitor_of_object(v) {
+        return Ok(m);
+    }
     match v {
         Value::Integer(i) => u8::try_from(*i).ok().map(MonitorRef::Index),
         Value::Number(n) if *n >= 0.0 => u8::try_from(n.trunc() as i64).ok().map(MonitorRef::Index),
@@ -797,6 +826,9 @@ fn monitor(v: &Value) -> Result<MonitorRef, String> {
 /// shown, or `special` / `special:<name>`. `Ok(None)` for one MeguriWM does not
 /// have.
 fn workspace(v: &Value) -> Result<Option<WorkspaceRef>, String> {
+    if let Some(ws) = objects::workspace_of_object(v) {
+        return Ok(Some(ws));
+    }
     // Above COUNT is a workspace of Hyprland's that MeguriWM does not have.
     let number = |n: i64| match u8::try_from(n) {
         Ok(n) if (1..=COUNT).contains(&n) => Ok(Some(WorkspaceRef::Number(n))),
@@ -1247,6 +1279,8 @@ fn run_dsp(lua: &Lua, dsp: &Dsp) -> mlua::Result<Table> {
     let failure = match dsp {
         Dsp::Command(command) => {
             host.command(*command);
+            // The next query sees what it did.
+            objects::forget(lua);
             None
         }
         Dsp::Drag(_) => Some((
@@ -2520,33 +2554,13 @@ fn hl_exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
 
 /// Functions MeguriWM has nothing behind: `(path, returns a handle)`; the others
 /// return nothing (the queries, as if there were nothing to find).
-const NOTHING_BEHIND: [(&str, bool); 35] = [
+const NOTHING_BEHIND: [(&str, bool); 15] = [
     ("gesture", true),
     ("layer_rule", true),
     ("monitor", true),
     ("device", true),
     ("permission", true),
     ("is_key_down", false),
-    ("get_active_window", false),
-    ("get_window", false),
-    ("get_windows", false),
-    ("get_last_window", false),
-    ("get_urgent_window", false),
-    ("get_workspace", false),
-    ("get_workspaces", false),
-    ("get_workspace_windows", false),
-    ("get_active_workspace", false),
-    ("get_active_special_workspace", false),
-    ("get_last_workspace", false),
-    ("get_monitor", false),
-    ("get_monitors", false),
-    ("get_active_monitor", false),
-    ("get_monitor_at", false),
-    ("get_monitor_at_cursor", false),
-    ("get_layers", false),
-    ("get_devices", false),
-    ("get_cursor_pos", false),
-    ("get_loaded_plugins", false),
     ("get_scrolling_offset", false),
     ("set_scrolling_offset", false),
     ("exec_scheduled_prop_refresh_immediately", false),
@@ -2575,6 +2589,9 @@ fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(host.submap())
         })?,
     )?;
+    for (name, f) in objects::QUERIES {
+        hl.set(name, lua.create_function(f)?)?;
+    }
     hl.set("dispatch", lua.create_function(hl_dispatch)?)?;
     hl.set("on", lua.create_function(hl_on)?)?;
     hl.set("timer", lua.create_function(hl_timer)?)?;
@@ -2950,6 +2967,7 @@ impl Config {
             timers: Vec::new(),
             subs: Vec::new(),
             factories: HashSet::new(),
+            view: None,
         });
         install(&lua).map_err(|e| message(&e))?;
         let main = lua
@@ -3140,9 +3158,30 @@ mod tests {
         env: RefCell<Vec<(String, String)>>,
         rebinds: RefCell<usize>,
         reconfigures: RefCell<usize>,
+        snapshot: RefCell<Option<Arc<Snapshot>>>,
+        queries: RefCell<usize>,
+        /// How long the core takes to answer a query.
+        answer: std::cell::Cell<Duration>,
     }
 
     impl Host for Recorder {
+        fn query(&self) -> Option<Arc<Snapshot>> {
+            *self.queries.borrow_mut() += 1;
+            std::thread::sleep(self.answer.get());
+            self.snapshot.borrow().clone()
+        }
+        fn cursor(&self) -> Option<Point> {
+            Some(Point {
+                x: 1200.0,
+                y: 300.0,
+            })
+        }
+        fn hardware(&self, _: u32) -> Hardware {
+            Hardware {
+                refresh_rate: 120.0,
+                ..Hardware::default()
+            }
+        }
         fn command(&self, command: Command) {
             self.commands.borrow_mut().push(command);
         }
@@ -3905,5 +3944,251 @@ mod tests {
     fn lua_is_5_5() {
         let (config, _) = load("assert(_VERSION == 'Lua 5.5')");
         assert_eq!(config.errors(), Vec::<String>::new());
+    }
+
+    /// Two displays side by side: the built-in one (focused, with workspace 1 and
+    /// `special:scratch` open over it) and a DELL with workspace 2.
+    fn state() -> Snapshot {
+        use crate::query::{MonitorInfo, WindowInfo, WorkspaceInfo};
+        use meguri_core::{Display, DisplayId, Monitor, Pid, Rect, Special, WindowId, Workspace};
+        let a = Monitor::named("AAAA-1");
+        let b = Monitor::named("BBBB-2");
+        let scratch = Workspace::special(Special::named("scratch"));
+        let (one, two) = (Workspace::numbered(1), Workspace::numbered(2));
+        let display = |id, monitor, name: &str, x| Display {
+            id: DisplayId(id),
+            monitor,
+            name: name.into(),
+            bounds: Rect::new(x, 0.0, 1000.0, 800.0),
+            visible: Rect::new(x, 25.0, 1000.0, 700.0),
+            current_space: None,
+            scale: 2.0,
+        };
+        let window =
+            |id: u32, class: &str, title: &str, ws, monitor, floating, mapped| WindowInfo {
+                id: WindowId(id),
+                pid: Pid(100 + id as i32),
+                class: class.into(),
+                title: title.into(),
+                frame: Rect::new(10.5, 20.9, 300.0, 200.0),
+                workspace: Some(ws),
+                monitor: Some(monitor),
+                floating,
+                pinned: false,
+                mapped,
+                fullscreen: false,
+            };
+        Snapshot {
+            windows: vec![
+                window(1, "com.apple.Terminal", "zsh", one, a, false, true),
+                window(2, "com.apple.Safari", "Apple", one, a, true, true),
+                window(3, "org.mozilla.firefox", "Mozilla", two, b, false, true),
+                window(4, "com.apple.Notes", "Notes", one, a, false, false),
+            ],
+            workspaces: vec![
+                WorkspaceInfo {
+                    workspace: one,
+                    monitor: a,
+                    last_window: Some(WindowId(2)),
+                },
+                WorkspaceInfo {
+                    workspace: two,
+                    monitor: b,
+                    last_window: None,
+                },
+                WorkspaceInfo {
+                    workspace: scratch,
+                    monitor: a,
+                    last_window: None,
+                },
+            ],
+            monitors: vec![
+                MonitorInfo {
+                    display: display(1, a, "Built-in", 0.0),
+                    shown: Some(1),
+                    special: Some(Special::named("scratch")),
+                    numbers: vec![1, 3, 4],
+                },
+                MonitorInfo {
+                    display: display(2, b, "DELL U2720Q", 1000.0),
+                    shown: Some(2),
+                    special: None,
+                    numbers: vec![2],
+                },
+            ],
+            focused_window: Some(WindowId(2)),
+            focused_monitor: Some(a),
+            focus_order: [2, 1, 3, 4].map(WindowId).to_vec(),
+            workspace_history: vec![(two, b), (one, a)],
+        }
+    }
+
+    fn load_with(text: &str, state: Snapshot) -> (Config, Rc<Recorder>) {
+        let host = Rc::new(Recorder::default());
+        *host.snapshot.borrow_mut() = Some(Arc::new(state));
+        let source = Source {
+            path: None,
+            dir: std::env::temp_dir(),
+            text: text.into(),
+        };
+        let config = Config::load(&source, host.clone()).unwrap();
+        (config, host)
+    }
+
+    #[test]
+    fn queries_find_windows_as_hyprland_s_do() {
+        let (config, _) = load_with(
+            r#"
+            local w = hl.get_active_window()
+            assert(w.class == "com.apple.Safari" and w.title == "Apple" and w.floating)
+            assert(w.active and w.mapped and w.pid == 102 and w.address == "0x2")
+            assert(tostring(w) == "HL.Window(0x2)")
+            assert(w.at.x == 10 and w.at.y == 20 and w.size.x == 300 and w.size.y == 200)
+            assert(w.workspace.id == 1 and w.monitor.name == "Built-in")
+            assert(w.layout == nil and w.focus_history_id == 0 and #w.tags == 0)
+            assert(w == hl.get_window("address:0x2") and w ~= hl.get_window("pid:101"))
+            assert(hl.get_window(w) == w)
+            assert(hl.get_window("class:com\\.apple\\..*").title == "zsh")
+            assert(hl.get_window("org") == nil)
+            assert(hl.get_window("  org.mozilla.firefox ").title == "Mozilla")
+            assert(hl.get_window("title:Notes") == nil)
+            assert(hl.get_window("tiled").title == "zsh")
+            assert(hl.get_window("floating") == w)
+            assert(hl.get_window("stableid:3").title == "Mozilla")
+            assert(hl.get_window(nil) == nil)
+            assert(hl.get_window("pid:101").layout.name == "dwindle")
+            assert(#hl.get_windows() == 3)
+            assert(#hl.get_windows({ mapped = false }) == 1)
+            assert(#hl.get_windows({ workspace = 1, floating = false }) == 1)
+            assert(#hl.get_windows({ workspace = hl.get_workspace(2) }) == 1)
+            assert(#hl.get_windows({ monitor = "DELL U2720Q" }) == 1)
+            assert(#hl.get_windows({ monitor = "nope" }) == 0)
+            assert(#hl.get_windows({ class = "com.apple.Safari" }) == 1)
+            assert(#hl.get_windows({ class = "com.apple.*" }) == 0)
+            assert(#hl.get_windows({ tag = "x" }) == 0)
+            assert(hl.get_last_window().title == "zsh")
+            assert(hl.get_urgent_window() == nil)
+            w.class = "x"
+            assert(w.class == "com.apple.Safari" and w.nope == nil)
+            assert(not pcall(function() return w[{}] end))
+            assert(hl.get_window() == nil)
+            "#,
+            state(),
+        );
+        let errors = config.errors();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors[0].contains("attempt to modify read-only hl object"),
+            "{errors:?}"
+        );
+        assert!(
+            errors[1].contains("expected a window object or selector"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn queries_find_workspaces_and_displays() {
+        let (config, _) = load_with(
+            r#"
+            local ws = hl.get_active_workspace()
+            assert(ws.id == 1 and ws.name == "1" and ws.addressable_name == "1")
+            assert(ws.visible and ws.active and not ws.special and ws.windows == 2)
+            assert(ws.last_window.title == "Apple" and ws.tiled_layout == "dwindle")
+            assert(tostring(ws) == "HL.Workspace(1:1)")
+            assert(#ws:get_windows() == 3 and #ws:get_groups() == 0)
+            assert(#hl.get_workspace_windows(1) == 2 and #hl.get_workspace_windows(7) == 0)
+            assert(#hl.get_workspaces() == 3)
+            local sp = hl.get_active_special_workspace()
+            assert(sp.name == "special:scratch" and sp.special and sp.id == nil and sp.is_empty)
+            assert(hl.get_workspace("special:scratch") == sp and sp ~= ws)
+            assert(hl.get_workspace(5) == nil and hl.get_workspace("name:x") == nil)
+            assert(hl.get_workspace("+1").id == 2)
+            assert(hl.get_workspace("previous").id == 2)
+            assert(hl.get_last_workspace().id == 2)
+            assert(hl.get_last_workspace("current") == nil)
+            assert(hl.get_last_workspace(1) == nil)
+            assert(hl.get_active_workspace("r").id == 2)
+            assert(hl.get_active_special_workspace(1) == nil)
+
+            local m = hl.get_active_monitor()
+            assert(m.id == 0 and m.focused and m.name == "Built-in" and m.x == 0 and m.y == 0)
+            assert(m.width == 2000 and m.height == 1600 and m.scale == 2 and m.refresh_rate == 120)
+            assert(m.mode.width == 1000 and m.size.width == 2000 and m.position.x == 0)
+            assert(m.reserved.top == 25 and m.reserved.bottom == 75 and m.reserved.left == 0)
+            assert(m.active_workspace == ws and m.active_special_workspace == sp)
+            assert(ws.monitor == m and tostring(m) == "HL.Monitor(0:Built-in)")
+            assert(hl.get_monitor("r").name == "DELL U2720Q")
+            assert(hl.get_monitor(1) == hl.get_monitor("desc:DELL"))
+            assert(hl.get_monitor("bbbb-2").id == 1 and hl.get_monitor(2) == nil)
+            assert(#hl.get_monitors() == 2 and #hl.get_monitors({ all = true }) == 2)
+            assert(hl.get_monitor_at(1500, 10).id == 1)
+            assert(hl.get_monitor_at({ x = -50, y = 10 }).id == 0)
+            assert(hl.get_monitor_at(hl.get_cursor_pos()).id == 1)
+            assert(hl.get_monitor_at_cursor().id == 1)
+            assert(not pcall(hl.get_monitor_at, "x"))
+            assert(#hl.get_layers() == 0 and #hl.get_devices() == 0)
+            assert(#hl.get_loaded_plugins() == 0)
+            assert(hl.get_monitors("x") == nil)
+            "#,
+            state(),
+        );
+        assert_eq!(config.errors().len(), 1, "{:?}", config.errors());
+        let notices = config.notices(&super::super::USED);
+        assert!(notices[NO_EFFECT].contains("hl.get_layers"), "{notices:?}");
+    }
+
+    #[test]
+    fn a_call_into_lua_reads_one_state_until_a_dispatcher_runs() {
+        let (config, host) = load_with(
+            r#"
+            function look()
+                assert(hl.get_active_window().title == "Apple")
+                assert(hl.get_active_monitor().id == 0)
+                hl.dispatch(hl.dsp.focus({ monitor = hl.get_monitor(1) }))
+                hl.dispatch(hl.dsp.focus({ workspace = hl.get_active_special_workspace() }))
+                kept = hl.get_window("pid:103")
+                assert(kept.title == "Mozilla")
+            end
+            "#,
+            state(),
+        );
+        assert_eq!(config.errors(), Vec::<String>::new());
+        let before = *host.queries.borrow();
+        config.eval("look()").unwrap();
+        // One query before the dispatchers, one between them, one after.
+        assert_eq!(*host.queries.borrow() - before, 3);
+        let commands = host.commands.borrow().clone();
+        assert_eq!(
+            commands,
+            vec![
+                Command::FocusMonitor(MonitorRef::Named(meguri_core::Label::new("BBBB-2"))),
+                Command::Workspace(WorkspaceRef::Special(Special::named("scratch"))),
+            ]
+        );
+        // The window closed: the object kept reads as nothing.
+        let mut gone = state();
+        gone.windows.retain(|w| w.id.0 != 3);
+        *host.snapshot.borrow_mut() = Some(Arc::new(gone));
+        config
+            .eval(r#"assert(kept.title == nil and tostring(kept) == "HL.Window(expired)")"#)
+            .unwrap();
+    }
+
+    #[test]
+    fn waiting_for_the_core_does_not_count_against_the_time_limit() {
+        let (config, host) = load_with(
+            r#"
+            function slow()
+                assert(hl.get_active_window().title == "Apple")
+                local n = 0
+                for i = 1, 100000 do n = n + i end
+            end
+            "#,
+            state(),
+        );
+        host.answer.set(Duration::from_millis(150));
+        // A binding may take 100 ms; the answer alone takes longer.
+        config.eval("slow()").unwrap();
     }
 }

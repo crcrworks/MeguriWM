@@ -824,6 +824,16 @@ impl Tiling {
         self.away.contains_key(&id)
     }
 
+    /// The workspace `id` left without closing, if it is away ([`Tiling::is_away`]).
+    pub fn away_from(&self, id: WindowId) -> Option<Workspace> {
+        self.away.get(&id).copied()
+    }
+
+    /// The windows away from their workspace, and the workspace of each.
+    pub fn away(&self) -> impl Iterator<Item = (WindowId, Workspace)> + '_ {
+        self.away.iter().map(|(&id, &ws)| (id, ws))
+    }
+
     /// Whether `id` is pinned ([`Command::Pin`]).
     pub fn is_pinned(&self, id: WindowId) -> bool {
         self.pinned.contains(&id)
@@ -870,6 +880,29 @@ impl Tiling {
     /// The focused display.
     pub fn focused_monitor(&self) -> Option<Monitor> {
         self.focused
+    }
+
+    /// The displays laid out on at the last update, in the order of the displays.
+    pub fn monitors(&self) -> &[Monitor] {
+        &self.monitors
+    }
+
+    /// The workspaces that exist, as Hyprland's (every one shown, open, or with
+    /// windows), and the display each is on: numbered ones first, by number.
+    pub fn workspaces(&self) -> impl Iterator<Item = (Workspace, Monitor)> + '_ {
+        self.homes.iter().map(|(&ws, &m)| (ws, m))
+    }
+
+    /// The window of `ws` focused or moved there last, which is focused when it is
+    /// shown.
+    pub fn recent(&self, ws: Workspace) -> Option<WindowId> {
+        self.recent.get(&ws).copied()
+    }
+
+    /// The workspace of `monitor` that has the focus: its special workspace if one
+    /// is open, else the numbered one it shows.
+    pub fn active_on(&self, monitor: Monitor) -> Option<Workspace> {
+        self.active(monitor)
     }
 
     /// Whether `id` is in a special workspace.
@@ -1223,18 +1256,8 @@ impl Tiling {
     /// The display laid out that holds `at`, else the closest one, as Hyprland's
     /// `closestTo`.
     fn monitor_near(&self, world: &World, at: Point) -> Option<Monitor> {
-        let surfaces = self.surfaces(world.displays());
-        if let Some((d, _)) = surfaces.clone().find(|(d, _)| d.bounds.contains(at)) {
-            return Some(d.monitor);
-        }
-        let distance = |r: Rect| {
-            let dx = (r.origin.x - at.x).max(at.x - r.max_x()).max(0.0);
-            let dy = (r.origin.y - at.y).max(at.y - r.max_y()).max(0.0);
-            dx * dx + dy * dy
-        };
-        surfaces
-            .min_by(|a, b| distance(a.0.bounds).total_cmp(&distance(b.0.bounds)))
-            .map(|(d, _)| d.monitor)
+        let surfaces: Vec<&Display> = self.surfaces(world.displays()).map(|(d, _)| d).collect();
+        monitor_near(&surfaces, at)
     }
 
     /// The display of `monitor`, if it is connected.
@@ -1347,26 +1370,8 @@ impl Tiling {
 
     /// The display laid out a selector names on its own (not from another one).
     fn monitor_named(&self, world: &World, selector: MonitorRef) -> Option<Monitor> {
-        let surfaces = self.surfaces(world.displays());
-        match selector {
-            MonitorRef::Index(i) => surfaces.clone().nth(usize::from(i)).map(|(d, _)| d.monitor),
-            MonitorRef::Named(name) => {
-                let name = name.text();
-                surfaces
-                    .clone()
-                    .find(|(d, _)| d.monitor.uuid().eq_ignore_ascii_case(&name))
-                    .or_else(|| surfaces.clone().find(|(d, _)| d.name == *name))
-                    .map(|(d, _)| d.monitor)
-            }
-            MonitorRef::Desc(prefix) => {
-                let prefix = prefix.text();
-                surfaces
-                    .clone()
-                    .find(|(d, _)| d.name.starts_with(&*prefix))
-                    .map(|(d, _)| d.monitor)
-            }
-            MonitorRef::Direction(_) | MonitorRef::Relative(_) | MonitorRef::Current => None,
-        }
+        let surfaces: Vec<&Display> = self.surfaces(world.displays()).map(|(d, _)| d).collect();
+        monitor_named(&surfaces, selector)
     }
 
     /// The display laid out `selector` names, counted from `from` where it says so.
@@ -1376,21 +1381,14 @@ impl Tiling {
         from: Monitor,
         selector: MonitorRef,
     ) -> Option<Monitor> {
-        let mut surfaces = self.surfaces(world.displays());
+        let surfaces: Vec<&Display> = self.surfaces(world.displays()).map(|(d, _)| d).collect();
         match selector {
             MonitorRef::Current => Some(from),
+            // From the display even if it is not laid out.
             MonitorRef::Direction(dir) => {
-                let d = Self::display(world, from)?;
-                let others: Vec<&Display> = surfaces.map(|(d, _)| d).collect();
-                monitor_toward(d, dir, &others)
+                monitor_toward(Self::display(world, from)?, dir, &surfaces)
             }
-            MonitorRef::Relative(by) => {
-                let i = surfaces.clone().position(|(d, _)| d.monitor == from)?;
-                let n = surfaces.clone().count() as i64;
-                let to = (i as i64 + i64::from(by)).rem_euclid(n);
-                surfaces.nth(to as usize).map(|(d, _)| d.monitor)
-            }
-            _ => self.monitor_named(world, selector),
+            _ => resolve_monitor(&surfaces, Some(from), selector),
         }
     }
 
@@ -2586,11 +2584,7 @@ impl Tiling {
         // pointer, or `focusmonitor`, went to a display with no window): Hyprland has
         // no focused window then, so it is no subject. Focus in a direction goes on
         // from the focused display.
-        let subject = subject.or_else(|| {
-            world
-                .focused_window()
-                .filter(|&id| !self.focus_elsewhere(world, id))
-        });
+        let subject = subject.or_else(|| self.focused_window(world));
         if subject.is_none()
             && let Command::Focus(dir) = command
         {
@@ -2618,6 +2612,15 @@ impl Tiling {
             self.settle(after);
         }
         effect
+    }
+
+    /// The focused window as Hyprland has it: none while the focus is left on
+    /// another display than the focused one (the pointer, or `focusmonitor`, went to
+    /// a display with no window).
+    pub fn focused_window(&self, world: &World) -> Option<WindowId> {
+        world
+            .focused_window()
+            .filter(|&id| !self.focus_elsewhere(world, id))
     }
 
     /// Whether window `id` is in a workspace on another display than the focused
@@ -3269,55 +3272,13 @@ impl Tiling {
     /// counts from the numbered workspace shown, as in Hyprland, whether a special
     /// one is open or not.
     fn resolve(&self, world: &World, monitor: Monitor, to: WorkspaceRef) -> Option<Workspace> {
-        match to {
-            WorkspaceRef::Number(n) => (1..=workspace::COUNT)
-                .contains(&n)
-                .then_some(Workspace::numbered(n)),
-            WorkspaceRef::Relative(by) => {
-                let from = i16::from(self.shown(monitor).unwrap_or(1));
-                Some(Workspace::numbered(
-                    (from + i16::from(by)).clamp(1, i16::from(workspace::COUNT)) as u8,
-                ))
-            }
-            WorkspaceRef::OnMonitor(by) => {
-                let numbers = self.numbers_for(world, monitor);
-                let from = self.shown(monitor).unwrap_or(1);
-                let steps = usize::from(by.unsigned_abs());
-                let n = if by >= 0 {
-                    let after: Vec<u8> = numbers.iter().copied().filter(|&n| n > from).collect();
-                    match steps {
-                        0 => Some(from),
-                        _ => after
-                            .get(steps - 1)
-                            .or(after.last())
-                            .copied()
-                            .or(Some(from)),
-                    }
-                } else {
-                    numbers
-                        .iter()
-                        .copied()
-                        .filter(|&n| n < from)
-                        .rev()
-                        .nth(steps - 1)
-                        .or_else(|| numbers.first().copied())
-                };
-                n.map(Workspace::numbered)
-            }
-            WorkspaceRef::OnMonitorAt(at) => {
-                let at = usize::try_from(at).ok()?.checked_sub(1)?;
-                self.numbers_for(world, monitor)
-                    .get(at)
-                    .map(|&n| Workspace::numbered(n))
-            }
-            WorkspaceRef::Special(s) => Some(Workspace::special(s)),
-        }
+        resolve_workspace(to, self.shown(monitor), || self.numbers_for(world, monitor))
     }
 
     /// The numbers `monitor` can show, in order, as Hyprland's `r` selectors count
     /// them: all but those of workspaces on other displays, and those a rule binds
     /// to another display laid out.
-    fn numbers_for(&self, world: &World, monitor: Monitor) -> Vec<u8> {
+    pub fn numbers_for(&self, world: &World, monitor: Monitor) -> Vec<u8> {
         (1..=workspace::COUNT)
             .filter(|&n| {
                 let ws = Workspace::numbered(n);
@@ -4249,6 +4210,122 @@ fn grown_along(start: f64, length: f64, delta: f64, low: f64, high: f64) -> (f64
         }
     }
     (at, new)
+}
+
+/// The workspace `to` names, counted from `shown`, the number its display shows
+/// ([`Tiling::shown`]); `numbers` gives the numbers that display can show
+/// ([`Tiling::numbers_for`]), for the `r` selectors.
+pub fn resolve_workspace(
+    to: WorkspaceRef,
+    shown: Option<u8>,
+    numbers: impl FnOnce() -> Vec<u8>,
+) -> Option<Workspace> {
+    match to {
+        WorkspaceRef::Number(n) => (1..=workspace::COUNT)
+            .contains(&n)
+            .then_some(Workspace::numbered(n)),
+        WorkspaceRef::Relative(by) => {
+            let from = i16::from(shown.unwrap_or(1));
+            Some(Workspace::numbered(
+                (from + i16::from(by)).clamp(1, i16::from(workspace::COUNT)) as u8,
+            ))
+        }
+        WorkspaceRef::OnMonitor(by) => {
+            let numbers = numbers();
+            let from = shown.unwrap_or(1);
+            let steps = usize::from(by.unsigned_abs());
+            let n = if by >= 0 {
+                let after: Vec<u8> = numbers.iter().copied().filter(|&n| n > from).collect();
+                match steps {
+                    0 => Some(from),
+                    _ => after
+                        .get(steps - 1)
+                        .or(after.last())
+                        .copied()
+                        .or(Some(from)),
+                }
+            } else {
+                numbers
+                    .iter()
+                    .copied()
+                    .filter(|&n| n < from)
+                    .rev()
+                    .nth(steps - 1)
+                    .or_else(|| numbers.first().copied())
+            };
+            n.map(Workspace::numbered)
+        }
+        WorkspaceRef::OnMonitorAt(at) => {
+            let at = usize::try_from(at).ok()?.checked_sub(1)?;
+            numbers().get(at).map(|&n| Workspace::numbered(n))
+        }
+        WorkspaceRef::Special(s) => Some(Workspace::special(s)),
+    }
+}
+
+/// The display among `displays` (in their order) that a selector names on its own:
+/// by index, by UUID (any case) or name, or by the start of its name. `None` for the
+/// selectors counted from another display.
+pub fn monitor_named(displays: &[&Display], selector: MonitorRef) -> Option<Monitor> {
+    match selector {
+        MonitorRef::Index(i) => displays.get(usize::from(i)).map(|d| d.monitor),
+        MonitorRef::Named(name) => {
+            let name = name.text();
+            displays
+                .iter()
+                .find(|d| d.monitor.uuid().eq_ignore_ascii_case(&name))
+                .or_else(|| displays.iter().find(|d| d.name == *name))
+                .map(|d| d.monitor)
+        }
+        MonitorRef::Desc(prefix) => {
+            let prefix = prefix.text();
+            displays
+                .iter()
+                .find(|d| d.name.starts_with(&*prefix))
+                .map(|d| d.monitor)
+        }
+        MonitorRef::Direction(_) | MonitorRef::Relative(_) | MonitorRef::Current => None,
+    }
+}
+
+/// The display among `displays` (in their order) that `selector` names, counted
+/// from `from` where it says so.
+pub fn resolve_monitor(
+    displays: &[&Display],
+    from: Option<Monitor>,
+    selector: MonitorRef,
+) -> Option<Monitor> {
+    match selector {
+        MonitorRef::Current => from,
+        MonitorRef::Direction(dir) => {
+            let from = displays.iter().find(|d| Some(d.monitor) == from)?;
+            monitor_toward(from, dir, displays)
+        }
+        MonitorRef::Relative(by) => {
+            let i = displays.iter().position(|d| Some(d.monitor) == from)?;
+            let n = displays.len() as i64;
+            let to = (i as i64 + i64::from(by)).rem_euclid(n);
+            displays.get(to as usize).map(|d| d.monitor)
+        }
+        _ => monitor_named(displays, selector),
+    }
+}
+
+/// The display among `displays` that holds `at`, else the closest one, as
+/// Hyprland's `closestTo`.
+pub fn monitor_near(displays: &[&Display], at: Point) -> Option<Monitor> {
+    if let Some(d) = displays.iter().find(|d| d.bounds.contains(at)) {
+        return Some(d.monitor);
+    }
+    let distance = |r: Rect| {
+        let dx = (r.origin.x - at.x).max(at.x - r.max_x()).max(0.0);
+        let dy = (r.origin.y - at.y).max(at.y - r.max_y()).max(0.0);
+        dx * dx + dy * dy
+    };
+    displays
+        .iter()
+        .min_by(|a, b| distance(a.bounds).total_cmp(&distance(b.bounds)))
+        .map(|d| d.monitor)
 }
 
 /// What a window rule's `class` matches for an app: its bundle id, or its name

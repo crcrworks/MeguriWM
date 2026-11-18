@@ -197,6 +197,10 @@ pub fn run(options: Options) -> Result<()> {
         border,
     );
     tiler.warps = options.pointer.is_none();
+    let started = config.tx.clone();
+    tiler.on_start = Some(Box::new(move || {
+        let _ = started.send(config::Msg::Started);
+    }));
     tiler.set_follow(settings.follow);
     tiler.set_monitors(settings.monitors);
     tiler.set_switching(settings.workspaces.clone());

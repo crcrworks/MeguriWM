@@ -15,15 +15,15 @@ mod options;
 mod value;
 mod watch;
 
-use crate::{core::Inbox, run::warn};
+use crate::{core::Inbox, query::Snapshot, run::warn};
 use keymap::{Keymap, Tap};
 use lua::{Config, Host, Notices, Source};
 use meguri_core::{
     Animation, Binding, Color, Command, Filter, FollowMouse, FollowSettings, GapRule, Gaps,
-    MonitorRef, MonitorSettings, Sides, SpecialSettings, Style, StyleRule, WindowRule, Workspace,
-    switch, workspace,
+    MonitorRef, MonitorSettings, Point, Sides, SpecialSettings, Style, StyleRule, WindowRule,
+    Workspace, switch, workspace,
 };
-use meguri_sys::input::Modifiers;
+use meguri_sys::{display::Hardware, input::Modifiers};
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -375,6 +375,9 @@ pub enum Msg {
     Exit,
     /// The core started: commands go to it from now on.
     Attach(Arc<Inbox>),
+    /// The core laid out the windows for the first time: what the queries read is
+    /// there.
+    Started,
 }
 
 /// The running config: its first settings, and what the key tap needs.
@@ -445,7 +448,37 @@ impl Host for Thread {
     fn reconfigure(&self) {
         self.reconfigure.set(true);
     }
+
+    fn query(&self) -> Option<Arc<Snapshot>> {
+        let inbox = self.inbox.borrow().clone()?;
+        let (tx, rx) = mpsc::channel();
+        inbox.query(tx);
+        match rx.recv_timeout(QUERY_WAIT) {
+            Ok(snapshot) => Some(snapshot),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                warn(format_args!(
+                    "config: MeguriWM did not answer a query within {}ms; it reads as nothing",
+                    QUERY_WAIT.as_millis()
+                ));
+                None
+            }
+            // The core is stopping.
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    fn cursor(&self) -> Option<Point> {
+        meguri_sys::input::pointer().map(|p| Point { x: p.x, y: p.y })
+    }
+
+    fn hardware(&self, display: u32) -> Hardware {
+        meguri_sys::display::hardware(display)
+    }
 }
+
+/// How long a query waits for the core, which answers at the end of the batch it
+/// is in (a few milliseconds).
+const QUERY_WAIT: Duration = Duration::from_millis(250);
 
 /// Starts `/bin/sh -c cmd` with `env` added, in its own process group, without
 /// waiting for it (a thread reaps it).
@@ -696,6 +729,9 @@ fn next(loaded: &Loaded, rx: &mpsc::Receiver<Msg>) -> Result<Option<Msg>, ()> {
 fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Receiver<Msg>) {
     // A message read while gathering reloads, handled next.
     let mut pending = None;
+    // `hyprland.start` fires once the core is attached and has laid out, in
+    // whichever order they come.
+    let (mut attached, mut laid_out) = (false, false);
     loop {
         let msg = match pending.take() {
             Some(m) => Some(m),
@@ -754,7 +790,16 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
                     inbox.command(command, None);
                 }
                 *runner.host.inbox.borrow_mut() = Some(inbox);
-                loaded.config.emit("hyprland.start", None);
+                attached = true;
+                if laid_out {
+                    loaded.config.emit("hyprland.start", None);
+                }
+            }
+            Some(Msg::Started) => {
+                laid_out = true;
+                if attached {
+                    loaded.config.emit("hyprland.start", None);
+                }
             }
         }
         if runner.host.rebind.get() {
@@ -775,6 +820,15 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
 pub fn check(explicit: Option<PathBuf>) -> Result<bool, String> {
     struct Dry;
     impl Host for Dry {
+        fn query(&self) -> Option<Arc<Snapshot>> {
+            None
+        }
+        fn cursor(&self) -> Option<Point> {
+            None
+        }
+        fn hardware(&self, _: u32) -> Hardware {
+            Hardware::default()
+        }
         fn command(&self, _: Command) {}
         fn submap(&self) -> String {
             String::new()
@@ -817,6 +871,15 @@ mod tests {
 
     struct Null;
     impl Host for Null {
+        fn query(&self) -> Option<Arc<Snapshot>> {
+            None
+        }
+        fn cursor(&self) -> Option<Point> {
+            None
+        }
+        fn hardware(&self, _: u32) -> Hardware {
+            Hardware::default()
+        }
         fn command(&self, _: Command) {}
         fn submap(&self) -> String {
             String::new()
