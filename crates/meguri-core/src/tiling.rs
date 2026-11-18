@@ -1872,14 +1872,17 @@ impl Tiling {
                         .map(|ws| self.facts(ws)),
                 },
             );
+            // Kept whether or not the window floats now, as Hyprland keeps it: a
+            // window that floats as it opens may become one that tiles (an app that
+            // turns its small window into a resizable one), and it floats still.
             match statics.float {
-                Some(true) if !floating => {
+                Some(true) => {
                     self.floated.insert(id);
                 }
-                Some(false) if floating => {
+                Some(false) => {
                     self.tiled.insert(id);
                 }
-                _ => {}
+                None => {}
             }
             if !statics.is_empty() {
                 self.arrivals.insert(id, statics);
@@ -2696,10 +2699,9 @@ impl Tiling {
                     return Effect::None;
                 }
                 if tiled {
+                    self.tiled.remove(&subject);
                     if tileable {
                         self.floated.insert(subject);
-                    } else {
-                        self.tiled.remove(&subject);
                     }
                     if let Some(t) = self.targets.iter().find(|t| t.id == subject) {
                         let frame = self.floated_frame(world, window, t.frame);
@@ -2708,9 +2710,9 @@ impl Tiling {
                         }
                     }
                 } else if tileable || floating {
-                    if tileable {
-                        self.floated.remove(&subject);
-                    } else {
+                    // A rule may have floated a window that floats anyway.
+                    self.floated.remove(&subject);
+                    if !tileable {
                         self.tiled.insert(subject);
                     }
                     // Its size is kept for the next time it floats; where it is, not.
@@ -7535,6 +7537,24 @@ mod tests {
             [(2, VISIBLE)],
             "rules made later leave the windows managed be"
         );
+    }
+
+    #[test]
+    fn a_window_floated_by_a_rule_floats_still_when_it_becomes_tileable() {
+        use window_rule::Static;
+        let mut world = world();
+        let mut t = tiling();
+        t.set_window_rules(vec![window_rule(vec![
+            Static::Float(true),
+            Static::Pin(true),
+        ])]);
+        open(&mut world, 1, 10, WindowTags::DOCUMENT); // fixed size: floats anyway
+        assert_eq!(frames(&mut t, &world), []);
+        assert!(t.is_pinned(WindowId(1)));
+        open(&mut world, 1, 10, STANDARD); // the app made it resizable
+        assert_eq!(frames(&mut t, &world), [], "floats still");
+        assert!(!t.is_tiled(WindowId(1)));
+        assert!(t.is_pinned(WindowId(1)), "and stays pinned");
     }
 
     #[test]
