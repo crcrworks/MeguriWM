@@ -20,8 +20,8 @@ use keymap::{Keymap, Tap};
 use lua::{Config, Host, Notices, Source};
 use meguri_core::{
     Animation, Binding, Color, Command, Filter, FollowMouse, FollowSettings, GapRule, Gaps,
-    MonitorRef, MonitorSettings, Point, ShadowRule, Sides, SpecialSettings, Style, StyleRule,
-    WindowRule, Workspace, switch, workspace,
+    Monitor, MonitorRef, MonitorSettings, Point, ShadowRule, Sides, SpecialSettings, Style,
+    StyleRule, WindowRule, Workspace, switch, workspace,
 };
 use meguri_sys::{display::Hardware, input::Modifiers};
 use std::{
@@ -448,6 +448,8 @@ pub enum Msg {
     Reload,
     /// The submap changed.
     Submap(String),
+    /// A different monitor has focus at the end of a core batch.
+    MonitorFocused(Monitor),
     /// Something to print.
     Report(String),
     Exit,
@@ -684,7 +686,7 @@ impl Runner {
 
     /// Loads the config again, keeping the one loaded if the new one cannot be.
     fn reload(&mut self, current: &mut Loaded, first: &Settings) {
-        current.config.emit("config.unload", None);
+        current.config.emit("config.unload", ());
         match self.load(false) {
             Ok(new) => {
                 restart_notes(first, &new.settings);
@@ -701,7 +703,7 @@ impl Runner {
                 warn(format_args!("config: keeping the config loaded before"));
             }
         }
-        current.config.emit("config.reloaded", None);
+        current.config.emit("config.reloaded", ());
     }
 }
 
@@ -781,7 +783,7 @@ pub fn start(explicit: Option<PathBuf>, overrides: Overrides) -> Result<Handle, 
             if ready_tx.send(Ok(first.clone())).is_err() {
                 return;
             }
-            loaded.config.emit("config.reloaded", None);
+            loaded.config.emit("config.reloaded", ());
             run(&mut runner, &mut loaded, &first, &rx);
         })
         .map_err(|e| format!("config thread: {e}"))?;
@@ -848,11 +850,12 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
                 }
                 runner.reload(loaded, first);
             }
-            Some(Msg::Submap(name)) => loaded.config.emit("keybinds.submap", Some(&name)),
+            Some(Msg::Submap(name)) => loaded.config.emit("keybinds.submap", name.as_str()),
+            Some(Msg::MonitorFocused(monitor)) => loaded.config.monitor_focused(monitor),
             Some(Msg::Report(message)) => warn(format_args!("config: {message}")),
             Some(Msg::Exit) => {
-                loaded.config.emit("config.unload", None);
-                loaded.config.emit("hyprland.shutdown", None);
+                loaded.config.emit("config.unload", ());
+                loaded.config.emit("hyprland.shutdown", ());
                 match &*runner.host.inbox.borrow() {
                     Some(inbox) => inbox.quit(0),
                     None => crate::run::exit(0),
@@ -870,13 +873,13 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
                 *runner.host.inbox.borrow_mut() = Some(inbox);
                 attached = true;
                 if laid_out {
-                    loaded.config.emit("hyprland.start", None);
+                    loaded.config.emit("hyprland.start", ());
                 }
             }
             Some(Msg::Started) => {
                 laid_out = true;
                 if attached {
-                    loaded.config.emit("hyprland.start", None);
+                    loaded.config.emit("hyprland.start", ());
                 }
             }
         }

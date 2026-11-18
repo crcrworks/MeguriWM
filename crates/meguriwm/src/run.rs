@@ -201,6 +201,10 @@ pub fn run(options: Options) -> Result<()> {
     tiler.on_start = Some(Box::new(move || {
         let _ = started.send(config::Msg::Started);
     }));
+    let events = config.tx.clone();
+    tiler.on_monitor_focused = Some(Box::new(move |monitor| {
+        let _ = events.send(config::Msg::MonitorFocused(monitor));
+    }));
     tiler.set_follow(settings.follow);
     tiler.set_monitors(settings.monitors);
     tiler.set_switching(settings.workspaces.clone());

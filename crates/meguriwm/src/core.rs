@@ -21,7 +21,7 @@ use crate::{
     session::Saver,
 };
 use meguri_core::{
-    Change, Command, Effect, Event, FollowSettings, Grab, Hover, Hovered, Layer, Manage,
+    Change, Command, Effect, Event, FollowSettings, Grab, Hover, Hovered, Layer, Manage, Monitor,
     Observation, Pid, Point, Reads, Rect, ServerNotice, ServerWindow, Stacked, Style, Switch,
     Tiling, WindowId, WindowTags, World, floats_to_raise, in_front_at, workspace::hidden,
 };
@@ -442,8 +442,12 @@ pub struct Tiler {
     shadows: bool,
     /// What had the focus, for the config's queries.
     history: History,
+    /// The focused monitor observed at the end of the previous batch.
+    observed_monitor: Option<Monitor>,
     /// Called once the windows are first laid out (the config's `hyprland.start`).
     pub on_start: Option<Box<dyn FnOnce() + Send>>,
+    /// Called when a different monitor gets focus (the config's `monitor.focused`).
+    pub on_monitor_focused: Option<Box<dyn Fn(Monitor) + Send>>,
 }
 
 impl Tiler {
@@ -482,7 +486,24 @@ impl Tiler {
             opacity: config::Opacity::default(),
             shadows: true,
             history: History::default(),
+            observed_monitor: None,
             on_start: None,
+            on_monitor_focused: None,
+        }
+    }
+
+    fn observe_focus(&mut self, world: &World) {
+        self.history.observe(world, &self.tiling);
+        let monitor = self
+            .tiling
+            .focused_monitor()
+            .filter(|m| self.tiling.monitors().any(|laid_out| laid_out == *m));
+        let previous = std::mem::replace(&mut self.observed_monitor, monitor);
+        if monitor != previous
+            && let Some(monitor) = monitor
+            && let Some(notify) = &self.on_monitor_focused
+        {
+            notify(monitor);
         }
     }
 
@@ -1379,7 +1400,7 @@ impl Core {
                 && live
             {
                 tiler.follow_mouse(&self.world, &moves, &mut actions);
-                tiler.history.observe(&self.world, &tiler.tiling);
+                tiler.observe_focus(&self.world);
             }
             self.raise_in_apps();
             if !actions.is_empty() {
@@ -1618,7 +1639,7 @@ impl Core {
         };
         // After the pointer had its say on the focus.
         if let Some(tiler) = self.tiler.as_mut() {
-            tiler.history.observe(&self.world, &tiler.tiling);
+            tiler.observe_focus(&self.world);
         }
         if !queries.is_empty() {
             let snapshot = Arc::new(match &self.tiler {
@@ -2834,6 +2855,55 @@ mod tests {
             ..meguri_core::MonitorSettings::default()
         });
         assert!(!tiler.follows.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn monitor_focus_is_reported_once_per_change() {
+        let Rig {
+            mut tiler,
+            mut world,
+            ..
+        } = carrying_tiler();
+        let first = world.displays()[0].clone();
+        let second = meguri_core::Display {
+            id: meguri_core::DisplayId(2),
+            monitor: Monitor::named("monitor-focus-second"),
+            bounds: Rect::new(1000.0, 0.0, 1000.0, 630.0),
+            visible: Rect::new(1000.0, 30.0, 1000.0, 600.0),
+            ..first.clone()
+        };
+        world.apply(Event::DisplaysChanged(vec![first.clone(), second.clone()]));
+        tiler.tiling.update(&world);
+        let (send, focused) = mpsc::channel();
+        tiler.on_monitor_focused = Some(Box::new(move |monitor| send.send(monitor).unwrap()));
+
+        tiler.observe_focus(&world);
+        tiler.observe_focus(&world);
+        assert_eq!(focused.try_iter().collect::<Vec<_>>(), [first.monitor]);
+
+        let focus_second = Command::FocusMonitor(meguri_core::MonitorRef::Named(
+            meguri_core::Label::new(&second.monitor.uuid()),
+        ));
+        tiler.tiling.command(&world, focus_second, None);
+        tiler.observe_focus(&world);
+        tiler.tiling.command(&world, focus_second, None);
+        tiler.observe_focus(&world);
+        assert_eq!(focused.try_iter().collect::<Vec<_>>(), [second.monitor]);
+
+        world.apply(Event::DisplaysChanged(vec![first.clone()]));
+        tiler.tiling.update(&world);
+        tiler.observe_focus(&world);
+        assert_eq!(focused.try_iter().collect::<Vec<_>>(), [first.monitor]);
+
+        world.apply(Event::DisplaysChanged(Vec::new()));
+        tiler.tiling.update(&world);
+        tiler.observe_focus(&world);
+        assert!(focused.try_recv().is_err());
+
+        world.apply(Event::DisplaysChanged(vec![first.clone()]));
+        tiler.tiling.update(&world);
+        tiler.observe_focus(&world);
+        assert_eq!(focused.try_iter().collect::<Vec<_>>(), [first.monitor]);
     }
 
     #[test]

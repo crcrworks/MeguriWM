@@ -19,7 +19,7 @@ use super::{
 use crate::query::Snapshot;
 use meguri_core::Point;
 use meguri_core::{
-    Bezier, Command, Direction, Filter, Grab, MonitorRef, Special, Toggle, WindowRule,
+    Bezier, Command, Direction, Filter, Grab, Monitor, MonitorRef, Special, Toggle, WindowRule,
     WorkspaceRef,
     window_rule::{Dynamic, Pattern, Prop, Static, Vec2},
     workspace::COUNT,
@@ -57,16 +57,17 @@ pub const NO_EFFECT: &str = "no effect in MeguriWM";
 pub const LEFT_OUT: &str = "not supported by MeguriWM, so their bindings are left out";
 
 /// Events that fire in MeguriWM.
-const EVENTS: [&str; 5] = [
+const EVENTS: [&str; 6] = [
     "hyprland.start",
     "hyprland.shutdown",
     "config.reloaded",
     "config.unload",
     "keybinds.submap",
+    "monitor.focused",
 ];
 
 /// Hyprland's other events: subscribing works, they never fire.
-const QUIET_EVENTS: [&str; 31] = [
+const QUIET_EVENTS: [&str; 30] = [
     "window.open",
     "window.open_early",
     "window.close",
@@ -87,7 +88,6 @@ const QUIET_EVENTS: [&str; 31] = [
     "layer.closed",
     "monitor.added",
     "monitor.removed",
-    "monitor.focused",
     "monitor.layout_changed",
     "workspace.active",
     "workspace.special_active",
@@ -3085,7 +3085,7 @@ impl Config {
     }
 
     /// Calls the subscribers of `event` (as they were when it fired).
-    pub fn emit(&self, event: &str, arg: Option<&str>) {
+    pub fn emit(&self, event: &str, args: impl IntoLuaMulti + Clone) {
         let funcs: Vec<Function> = st(&self.lua)
             .subs
             .iter()
@@ -3093,17 +3093,17 @@ impl Config {
             .filter_map(|s| s.func.clone())
             .collect();
         for f in funcs {
-            let result = match arg {
-                Some(a) => guarded::<Value>(&self.lua, "an event", EVENT_LIMIT, &f, a),
-                None => guarded::<Value>(&self.lua, "an event", EVENT_LIMIT, &f, ()),
-            };
-            if let Err(e) = result {
+            if let Err(e) = guarded::<Value>(&self.lua, "an event", EVENT_LIMIT, &f, args.clone()) {
                 crate::run::warn(format_args!(
                     "config: runtime error in {event}: {}",
                     message(&e)
                 ));
             }
         }
+    }
+
+    pub fn monitor_focused(&self, monitor: Monitor) {
+        self.emit("monitor.focused", objects::MonitorUd(monitor));
     }
 
     /// When the next timer is due.
@@ -3924,8 +3924,8 @@ mod tests {
         config.run_timers(due + Duration::from_millis(10));
         config.eval("assert(ticks == 2)").unwrap();
         assert_eq!(*host.execs.borrow(), ["once"]);
-        config.emit("hyprland.start", None);
-        config.emit("config.reloaded", None);
+        config.emit("hyprland.start", ());
+        config.emit("config.reloaded", ());
         assert_eq!(*host.env.borrow(), [("A".to_owned(), "1".to_owned())]);
     }
 
@@ -4164,6 +4164,26 @@ mod tests {
         assert_eq!(config.errors().len(), 1, "{:?}", config.errors());
         let notices = config.notices(&super::super::USED);
         assert!(notices[NO_EFFECT].contains("hl.get_layers"), "{notices:?}");
+    }
+
+    #[test]
+    fn monitor_focused_passes_a_monitor_object() {
+        let mut snapshot = state();
+        let monitor = snapshot.monitors[1].display.monitor;
+        snapshot.focused_monitor = Some(monitor);
+        let (config, _) = load_with(
+            r#"
+            hl.on("monitor.focused", function(m) focused = m end)
+            "#,
+            snapshot,
+        );
+        assert!(config.errors().is_empty(), "{:?}", config.errors());
+        assert!(config.notices(&super::super::USED).is_empty());
+
+        config.monitor_focused(monitor);
+        config
+            .eval(r#"assert(focused == hl.get_active_monitor() and focused.name == "DELL U2720Q")"#)
+            .unwrap();
     }
 
     #[test]

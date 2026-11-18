@@ -63,7 +63,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `hl.bind`、`hl.unbind` | 受け付ける（[キーバインド](#キーバインド)）。返す Keybind の `set_enabled`、`is_enabled`、`remove` なども同じ |
 | `hl.define_submap`、`hl.get_current_submap`、`hl.dsp.submap` | 受け付ける（[submap](#submap)） |
 | `hl.dispatch` | 受け付ける。dispatcher か Lua の関数を、その場で実行する |
-| `hl.on` | 受け付ける。発火するのは 5 つのイベントだけ（[イベントとタイマー](#イベントとタイマー)） |
+| `hl.on` | 受け付ける。発火するのは 6 つのイベント（[イベントとタイマー](#イベントとタイマー)） |
 | `hl.timer` | 受け付ける |
 | `hl.env` | 受け付ける。以後 `exec_cmd` で起動するプロセスの環境変数に足す。`dbus` は効果なし |
 | `hl.exec_cmd`、`hl.dsp.exec_cmd` | `/bin/sh -c` で起動する。標準入出力は閉じ、自分のプロセスグループにする。待たない。ウィンドウのルールの引数は効果なし |
@@ -320,12 +320,13 @@ end)
 
 ## イベントとタイマー
 
-- `hl.on(event, function)` は、Hyprland の 36 のイベントすべてを受け付ける。MeguriWM で発火するのは、次の 5 つだけである。ほかのイベント（`window.open` など）を購読しても、効果なしの通知が出て、発火しない。
+- `hl.on(event, function)` は、Hyprland の 36 のイベントすべてを受け付ける。MeguriWM で発火するのは、次の 6 つである。ほかのイベント（`window.open` など）を購読しても、効果なしの通知が出て、発火しない。
   - `hyprland.start`: コアが動き始め、最初にウィンドウを配置した後（最初の 1 回）。その中の問い合わせは、ウィンドウもモニタも読める
   - `hyprland.shutdown`: `exit()` で終えるとき
   - `config.reloaded`: 設定を読み込み終えたとき（起動時とリロードのたび）
   - `config.unload`: リロードか `exit()` で、今の設定を捨てる前
   - `keybinds.submap`: submap が変わったとき（引数は submap の名前。既定は `""`）
+  - `monitor.focused`: コアのバッチ終了時に、前のバッチと異なるディスプレイにフォーカスがあるとき（引数は新しい `HL.Monitor`）。起動時に最初のディスプレイにフォーカスしたときも発火する
 - `hl.timer(function, { timeout = ms, type = "repeat" | "oneshot" })` は、設定のスレッドで時刻が来たら呼ぶ。返すハンドルの `set_enabled`、`is_enabled`、`set_timeout` が使える。
 - イベントもタイマーも、設定のスレッドで動き、制限は 50ms である。
 
