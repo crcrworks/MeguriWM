@@ -1211,7 +1211,7 @@ def main():
                {"A": away_a, "B": away_b, "F": away_f})
         check("the switch is reported and moves no focus",
               out.wait_for(r"command workspace-2 focused -> switched$", 1, workspaces)
-              and out.wait_for(r"^\s+workspace 2 space=\d+$", 1, workspaces))
+              and out.wait_for(r"^\s+workspace 2 monitor=\S+$", 1, workspaces))
         stays("parked windows stay in their corner", {"A": away_a, "B": away_b, "F": away_f})
         command("workspace 1")
         hidden.difference_update("ABF")
@@ -1254,7 +1254,7 @@ def main():
         layout("a window moved to a special workspace opens it over workspace 1",
                {"A": inset, "B": inset, "F": f_frame})
         check("the special workspace is reported open",
-              out.wait_for(r"^\s+workspace special:magic space=\d+$", 1, mark))
+              out.wait_for(r"^\s+workspace special:magic monitor=\S+$", 1, mark))
         in_front("the special workspace is in front of the one under it", "A", ["B", "F"])
         mark = len(out.lines)
         command("togglespecialworkspace magic")
@@ -1263,7 +1263,7 @@ def main():
                {"A": None, "B": inset, "F": f_frame}, moves=False)
         corner("its window is parked", {"A": parked(inset)})
         check("the special workspace is reported closed",
-              out.wait_for(r"^\s+workspace special:magic space=\d+ closed$", 1, mark))
+              out.wait_for(r"^\s+workspace special:magic monitor=\S+ closed$", 1, mark))
         command("togglespecialworkspace magic")
         hidden.discard("A")
         layout("opening it again brings its window back", {"A": inset, "B": inset, "F": f_frame},
@@ -1274,7 +1274,7 @@ def main():
         layout("its last window moved back splits the tile it left",
                {"B": left, "A": right, "F": f_frame})
         check("emptied, the special workspace closes",
-              out.wait_for(r"^\s+workspace special:magic space=\d+ closed$", 1, mark))
+              out.wait_for(r"^\s+workspace special:magic monitor=\S+ closed$", 1, mark))
 
         if args.focus:
             command(f"focus left {fx.wid['A']}")

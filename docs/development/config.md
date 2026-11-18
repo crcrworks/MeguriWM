@@ -66,7 +66,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `hl.env` | 受け付ける。以後 `exec_cmd` で起動するプロセスの環境変数に足す。`dbus` は効果なし |
 | `hl.exec_cmd`、`hl.dsp.exec_cmd` | `/bin/sh -c` で起動する。標準入出力は閉じ、自分のプロセスグループにする。待たない。ウィンドウのルールの引数は効果なし |
 | `hl.version()` | `"0.57.0"`（対応する Hyprland の版） |
-| `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
+| `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation`、`monitor`、`default` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
 | `hl.window_rule` | 受け付ける。効くのはウィンドウを置く静的な効果（`float`、`tile`、`workspace`、`pin`、`size`、`move`、`center`）だけ（[ウィンドウルール](#ウィンドウルール)）。返す WindowRule の `set_enabled`、`is_enabled` も同じ |
 | `hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
 | `hl.get_*`（ウィンドウ、ワークスペース、モニタなどの問い合わせ）、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
@@ -88,6 +88,8 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `misc.disable_autoreload` | true で自動リロードしない |
 | `input.follow_mouse`、`input.follow_mouse_threshold`、`input.mouse_refocus`、`input.follow_mouse_shrink`、`input.float_switch_override_focus` | ポインタの下のウィンドウへのフォーカス（[tiling.md](tiling.md#マウスに従うフォーカス)）。`follow_mouse = 3` は、クリックでフォーカスが移るのを止められないので、通知が出る |
 | `misc.close_special_on_empty`、`binds.hide_special_on_workspace_change`、`input.special_fallthrough` | スペシャルワークスペース（[workspace.md](workspace.md#スペシャルワークスペース)）。最後のウィンドウがなくなったら閉じる（既定 true）、番号のワークスペースを切り替えたら閉じる（既定 false）、下のウィンドウにフォーカスしても閉じない（既定 false） |
+| `misc.mouse_move_focuses_monitor`、`binds.window_direction_monitor_fallback`、`general.no_focus_fallback` | 複数のディスプレイ（[workspace.md](workspace.md#複数のディスプレイ)）。ポインタが入ったディスプレイにフォーカスする（既定 true）、方向のフォーカスと移動が隣のディスプレイへ続く（既定 true）、方向のフォーカスが回り込まない（既定 false） |
+| `binds.workspace_center_on`、`cursor.no_warps`、`cursor.warp_on_change_workspace`、`cursor.warp_on_monitor_change` | ポインタを動かすこと（[workspace.md](workspace.md#ポインタ)）。別のディスプレイへ切り替えたとき、ウィンドウ（1、既定）かディスプレイの中央（0）へ動かす、動かさない（既定 false）、切り替えで動かす（0〜2、既定 0）、別のディスプレイへの切り替えで動かす（-1〜2、既定 -1 で前者に従う） |
 | `meguriwm.super` | MeguriWM だけのキー。`"option"`（既定）か `"command"`。`SUPER` の意味を決める（[キー文字列](#キー文字列)） |
 
 - `meguriwm.super` は `hl.config({ meguriwm = { super = "command" } })` と書く。Hyprland はこのキーを知らないので、同じファイルを Hyprland で読むと、このキーだけがエラーとして記録される（ほかの設定は効く）。両方で使うなら、MeguriWM 用のファイルに書き、共通の部分を `require` する。
@@ -109,7 +111,7 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 - 同じ条件の文字列で、有効なルールがあれば、そのルールに重ねて、同じハンドルを返す（Hyprland と同じ）。
 - 空白は、Hyprland と同じく ASCII の空白（`\v` を含む）だけを読み飛ばす。全角の空白は空白とみなさない。
 - 条件が読めないとき、Hyprland は照合のたびにログを出し、当たらないものとして扱う。MeguriWM では、登録したときに設定のエラーにする。ルールは残るが、どこにも当たらない。
-- `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。`animation` は、そのワークスペースへ切り替えるときのアニメーションの style になる（入ってくる方にも出ていく方にも効く。Hyprland と同じく、検証しない）。ほかのフィールド（`monitor`、`border_size`、`layout`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
+- `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。`animation` は、そのワークスペースへ切り替えるときのアニメーションの style になる（入ってくる方にも出ていく方にも効く。Hyprland と同じく、検証しない）。`monitor` はワークスペースをそのディスプレイに結び付け、`default = true` はそのディスプレイが最初に表示するワークスペースにする（[workspace.md](workspace.md#ワークスペースのルールの-monitor-と-default)）。`monitor` の書き方は Hyprland のモニタのセレクタと同じである。結び付けられるのは、番号（1〜10）か `special:<名前>` の条件のルールだけで、ほかの条件の `monitor` と、`monitor` のない `default` は効果なしと通知する。ほかのフィールド（`border_size`、`layout`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
 - ハンドルの `set_enabled` は、Hyprland と同じく真偽値でなければ Lua のエラーにする。読み込みの後（バインドやタイマーの中）で `set_enabled` を呼ぶか、ルールを作り直すと、すぐに隙間が変わる。
 
 ## ウィンドウルール
@@ -197,7 +199,12 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 | dispatcher | MeguriWM での動作 |
 |---|---|
 | `focus({ direction })` | その方向のウィンドウにフォーカスを移す。方向は `left`/`right`/`up`/`down`（`l`/`r`/`u`/`d` も） |
-| `focus({ workspace })` | ワークスペースを表示する。1〜10 の番号か、`"+N"`/`"-N"`（今の番号のワークスペースからの相対。1〜10 で止まる）、`"special"`/`"special:<名前>"`（スペシャルワークスペースを開く。開いていれば何もしない）。11 以上と、ほかの書き方（`e+1`、`name:` など）は外す。`special:` の後ろが空なら、Hyprland と同じく `Invalid workspace` のエラー。`on_current_monitor` は効果なし |
+| `focus({ workspace })` | ワークスペースを表示する。1〜10 の番号か、`"+N"`/`"-N"`（今の番号のワークスペースからの相対。1〜10 で止まる）、`"r+N"`/`"r-N"`/`"r~N"`（今のディスプレイが表示できる番号で数える。[workspace.md](workspace.md#ディスプレイで数える番号)）、`"special"`/`"special:<名前>"`（スペシャルワークスペースを開く。開いていれば何もしない）。11 以上と、ほかの書き方（`e+1`、`m~1`、`name:` など）は外す。`special:` の後ろが空なら、Hyprland と同じく `Invalid workspace` のエラー。別のディスプレイにあれば、そこへフォーカスが移る。`on_current_monitor = true` なら、今のディスプレイに持ってくる（旧 `focusworkspaceoncurrentmonitor`） |
+| `focus({ monitor })` | そのディスプレイにフォーカスする（旧 `focusmonitor`）。`monitor` は Hyprland のモニタのセレクタ（`current`、`l`/`r`/`u`/`d`、`+1`/`-1`、番号、名前、`desc:…`。数値でもよい） |
+| `window.move({ direction })` | その方向へ動かす（旧 `movewindow <dir>`）。端を越えると、隣のディスプレイのワークスペースへ入る。`group_aware` は効果なし |
+| `window.move({ monitor, follow })` | そのディスプレイで表示しているワークスペースへ移す（旧 `movewindow mon:`）。`follow = false` ならフォーカスを残す |
+| `workspace.move({ workspace, monitor })` | ワークスペース（省くと今のもの）をそのディスプレイへ移す（旧 `moveworkspacetomonitor`）。`monitor` がなければエラー |
+| `workspace.swap_monitors({ monitor1, monitor2 })` | 2 つのディスプレイが表示しているワークスペースを入れ替える（旧 `swapactiveworkspaces`） |
 | `window.move({ workspace, follow })` | フォーカスのあるウィンドウを、そのワークスペースへ移す（`workspace` は `focus` と同じ書き方）。`follow = false` なら表示は変えない（旧 `movetoworkspacesilent`） |
 | `workspace.toggle_special(name)` | スペシャルワークスペースを開く / 閉じる（旧 `togglespecialworkspace`）。`name` を省くか空なら `special` |
 | `window.swap({ direction })` | その方向のウィンドウと入れ替える |

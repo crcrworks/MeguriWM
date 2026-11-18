@@ -84,8 +84,8 @@ use crate::{
     observe::app::AppHandle,
 };
 use meguri_core::{
-    Animation, Motion, Pid, Point, Rect, Size, Slide, Target, WindowId, World, border,
-    workspace::hidden,
+    Animation, Display, Motion, Pid, Point, Rect, Size, Slide, Target, WindowId, World, border,
+    workspace::{display_at, hidden},
 };
 use meguri_dock::{DockClient, MAX_MOVES, MAX_SHOWN, Move, MoveStatus, Show, WindowUpdate};
 use std::{
@@ -414,11 +414,14 @@ struct Schedule {
 impl Schedule {
     /// Decides the sends for `targets`. `frame` gives a window's current frame.
     /// `carried` is a window shown where a drag carries it: nothing is sent to it
-    /// until it is let go.
+    /// until it is let go. A window going onto another of `displays` is resized
+    /// too, which sets its position through AX as well: moved by WindowServer
+    /// alone, its app puts it back on the display it was on.
     #[allow(clippy::too_many_arguments)]
     fn plan(
         &mut self,
         targets: &[Target],
+        displays: &[Display],
         frame: impl Fn(WindowId) -> Option<Rect>,
         dragging: bool,
         carried: Option<WindowId>,
@@ -506,7 +509,11 @@ impl Schedule {
                 }
             };
             let moved = !same_point(current, t.frame);
-            let resized = !same_size(current, t.frame) || stale_ax;
+            let crosses = moved && {
+                let on = |f| display_at(displays, f).map(|d| d.monitor);
+                on(current) != on(t.frame)
+            };
+            let resized = !same_size(current, t.frame) || stale_ax || crosses;
             let s = self.sent.entry(t.id).or_insert(Sent {
                 target: t.frame,
                 deadline: None,
@@ -1168,6 +1175,7 @@ impl Placer {
             .filter(|id| self.held.contains_key(id) || self.room_for(2));
         self.schedule.plan(
             targets,
+            world.displays(),
             |id| world.window(id).map(|w| w.frame),
             press.is_some() || shows_drag,
             carried,
@@ -2463,6 +2471,7 @@ mod tests {
     /// Runs passes against a world of frames, with time in ms from `t0`.
     struct Bench {
         schedule: Schedule,
+        displays: Vec<Display>,
         frames: HashMap<WindowId, Rect>,
         t0: Instant,
         out: Vec<Placed>,
@@ -2472,6 +2481,7 @@ mod tests {
         fn new(frames: &[(WindowId, Rect)]) -> Self {
             Self {
                 schedule: Schedule::default(),
+                displays: Vec::new(),
                 frames: frames.iter().copied().collect(),
                 t0: Instant::now(),
                 out: Vec::new(),
@@ -2489,6 +2499,7 @@ mod tests {
             let frames = &self.frames;
             self.schedule.plan(
                 targets,
+                &self.displays,
                 |id| frames.get(&id).copied(),
                 dragging,
                 None,
@@ -2525,6 +2536,27 @@ mod tests {
         assert!(b.gave_up());
         assert_eq!(b.wake_ms(), None);
         assert_eq!(b.pass(2000, &[target(A, RIGHT)], false)[0].attempt, 1);
+    }
+
+    #[test]
+    fn a_window_moved_onto_another_display_is_set_through_ax_too() {
+        let mut b = Bench::new(&[(A, LEFT)]);
+        let display = |n: u32, x| meguri_core::Display {
+            id: meguri_core::DisplayId(n),
+            monitor: meguri_core::Monitor::named(&n.to_string()),
+            name: String::new(),
+            bounds: Rect::new(x, 0.0, 1008.0, 400.0),
+            visible: Rect::new(x, 0.0, 1008.0, 400.0),
+            current_space: None,
+            scale: 1.0,
+        };
+        b.displays = vec![display(1, 0.0), display(2, 1008.0)];
+        // Within the display, a move alone.
+        let sends = b.pass(0, &[target(A, RIGHT)], false);
+        assert!(sends[0].moved && !sends[0].resized);
+        // Onto the other one, a move and a resize to the same frame.
+        let sends = b.pass(10, &[target(A, LEFT.offset(1008.0, 0.0))], false);
+        assert!(sends[0].moved && sends[0].resized);
     }
 
     #[test]
@@ -2642,6 +2674,7 @@ mod tests {
         let mut out = Vec::new();
         p.schedule.plan(
             &[target(A, RIGHT), target(B, RIGHT)],
+            &[],
             |_| Some(FULL),
             false,
             None,
@@ -3276,6 +3309,8 @@ mod tests {
         let mut w = world(frames);
         w.apply(Event::DisplaysChanged(vec![Display {
             id: DisplayId(1),
+            monitor: meguri_core::Monitor::named("1"),
+            name: String::new(),
             bounds: Rect::new(0.0, 0.0, 1100.0, 500.0),
             visible: Rect::new(0.0, 0.0, 1100.0, 500.0),
             current_space: Some(SpaceId(1)),

@@ -4,7 +4,9 @@
 
 use crate::core::Inbox;
 use block2::RcBlock;
-use meguri_core::{ActivationPolicy, AppInfo, Display, DisplayId, Event, Pid, Rect, SpaceId};
+use meguri_core::{
+    ActivationPolicy, AppInfo, Display, DisplayId, Event, Monitor, Pid, Rect, SpaceId,
+};
 use meguri_sys::{display, skylight::ConnectionId};
 use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{
@@ -46,6 +48,16 @@ pub fn run(mtm: MainThreadMarker, cid: ConnectionId, inbox: Arc<Inbox>) -> ! {
     let reported = Rc::new(RefCell::new(Reported::default()));
     let _tokens = observe(mtm, cid, &workspace, &inbox, &reported);
 
+    // Before macOS moves windows for a display coming or going, so the core holds
+    // the layout from the start of the change.
+    let i = inbox.clone();
+    if !display::on_reconfiguration(move |begins| {
+        if begins {
+            i.displays_changing();
+        }
+    }) {
+        eprintln!("meguriwm: display changes are not watched before they happen");
+    }
     inbox.event(Event::DisplaysChanged(displays(mtm, cid)));
     for running in workspace.runningApplications() {
         report_launch(&running, true, &inbox, &reported);
@@ -224,7 +236,7 @@ fn displays(mtm: MainThreadMarker, cid: ConnectionId) -> Vec<Display> {
     let screens = NSScreen::screens(mtm);
     let primary_height = screens.firstObject().map_or(0.0, |s| s.frame().size.height);
     let key = ns_string!("NSScreenNumber");
-    let visible: Vec<(u32, NSRect, f64)> = screens
+    let visible: Vec<(u32, NSRect, f64, String)> = screens
         .iter()
         .filter_map(|screen| {
             let number = screen.deviceDescription().objectForKey(key)?;
@@ -233,6 +245,7 @@ fn displays(mtm: MainThreadMarker, cid: ConnectionId) -> Vec<Display> {
                 number.unsignedIntValue(),
                 screen.visibleFrame(),
                 screen.backingScaleFactor(),
+                screen.localizedName().to_string(),
             ))
         })
         .collect();
@@ -245,8 +258,8 @@ fn displays(mtm: MainThreadMarker, cid: ConnectionId) -> Vec<Display> {
                 d.bounds.size.width,
                 d.bounds.size.height,
             );
-            let screen = visible.iter().find(|(id, _, _)| *id == d.id);
-            let visible = screen.map_or(bounds, |(_, f, _)| {
+            let screen = visible.iter().find(|(id, ..)| *id == d.id);
+            let visible = screen.map_or(bounds, |(_, f, ..)| {
                 Rect::new(
                     f.origin.x,
                     primary_height - (f.origin.y + f.size.height),
@@ -256,10 +269,13 @@ fn displays(mtm: MainThreadMarker, cid: ConnectionId) -> Vec<Display> {
             });
             Display {
                 id: DisplayId(d.id),
+                // Without a UUID (never seen), the id stands in for it.
+                monitor: Monitor::named(&d.uuid.unwrap_or_else(|| format!("id:{}", d.id))),
+                name: screen.map(|(.., name)| name.clone()).unwrap_or_default(),
                 bounds,
                 visible,
                 current_space: d.current_space.map(SpaceId),
-                scale: screen.map_or(1.0, |(_, _, scale)| *scale),
+                scale: screen.map_or(1.0, |(_, _, scale, _)| *scale),
             }
         })
         .collect()

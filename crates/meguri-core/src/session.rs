@@ -1,6 +1,7 @@
 //! What `run` saves of its workspaces when it stops, and takes up again when it
-//! starts: the workspace each Space shows and the special one open on it, the
-//! workspace of every window in scope,
+//! starts: the workspace each display shows and the special one open on it, the
+//! display each workspace is on (and the one it goes back to, and what a display
+//! that went away showed), the workspace of every window in scope,
 //! the shape of every tree (where each tile is, and the ratio of each split), where
 //! floating windows of hidden workspaces go back to, the size each window floats at,
 //! the windows the user floated or tiled, and the pinned ones
@@ -8,46 +9,57 @@
 //!
 //! Windows are known by their window number and the process that owns it: both stay
 //! while the app runs, so a session carries over a restart of MeguriWM, not of the
-//! app, nor a logout (Space ids change too). The platform layer notes when the
+//! app, nor a logout. Displays are known by their UUID. The platform layer notes when the
 //! system started ([`Session::boot`]), so a session of an earlier boot, whose numbers
 //! could happen to match other windows, is not taken up.
 //!
 //! It is saved as lines of text ([`Session::write`], [`Session::parse`]):
 //!
 //! ```text
-//! meguriwm-session 1
+//! meguriwm-session 2
 //! boot <id>
-//! shown <space> <number>
-//! special <space> <name>
-//! window <id> <pid> <space> <workspace> [floated|tiled] [pinned] [restore <x> <y> <w> <h>]
+//! shown <display> <number>
+//! special <display> <name>
+//! remembered <display> <number>
+//! home <workspace> <display>
+//! return <workspace> <display>
+//! window <id> <pid> <workspace> [floated|tiled] [pinned] [restore <x> <y> <w> <h>]
 //!     [float <w> <h>]
-//! recent <space> <workspace> <id>
-//! tree <space> <workspace> <shape>
+//! recent <workspace> <id>
+//! tree <workspace> <shape>
 //! ```
 //!
-//! A workspace is its number, or `special:<name>` for a special one. A name has its
-//! whitespace, `%` and control characters written as `%XX` (their UTF-8 bytes), so
-//! it stays one word. A shape is written root first: `s<ratio>` for a split,
+//! A display is its UUID. A workspace is its number, or `special:<name>` for a
+//! special one. A name (and a display) has its whitespace, `%` and control
+//! characters written as `%XX` (their UTF-8 bytes), so it stays one word. A restore
+//! frame is from the origin of the display of the window's workspace. A shape is
+//! written root first: `s<ratio>` for a split,
 //! followed by its two parts, and `w<id>` for a window.
 
-use crate::event::{Pid, SpaceId, WindowId};
+use crate::event::{Monitor, Pid, WindowId};
 use crate::geometry::{Rect, Size};
 use crate::layout::Shape;
-use crate::tiling::{Workspace, WorkspaceId};
+use crate::tiling::Workspace;
 use crate::workspace::{COUNT, Special};
 use std::fmt::Write as _;
 
-const HEADER: &str = "meguriwm-session 1";
+const HEADER: &str = "meguriwm-session 2";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
     /// When the system started, as the platform layer counts it; 0 when unknown.
     /// [`crate::tiling::Tiling::session`] leaves it at 0.
     pub boot: u64,
-    /// The workspace each Space showed.
-    pub shown: Vec<(SpaceId, u8)>,
-    /// The special workspace open on a Space.
-    pub special: Vec<(SpaceId, Special)>,
+    /// The workspace each display showed.
+    pub shown: Vec<(Monitor, u8)>,
+    /// The special workspace open on a display.
+    pub special: Vec<(Monitor, Special)>,
+    /// What each display that went away showed then.
+    pub remembered: Vec<(Monitor, u8)>,
+    /// The display each workspace was on.
+    pub homes: Vec<(Workspace, Monitor)>,
+    /// Workspaces moved off a display that went away, and that display.
+    pub returns: Vec<(Workspace, Monitor)>,
     pub windows: Vec<SavedWindow>,
     /// Per workspace, its window focused or moved there last.
     pub recent: Vec<(Workspace, WindowId)>,
@@ -62,7 +74,8 @@ pub struct SavedWindow {
     pub workspace: Workspace,
     /// The user floated a tileable window, or tiled a floating one.
     pub choice: Option<Choice>,
-    /// Where a floating window of a hidden workspace goes back to when it is shown.
+    /// Where a floating window of a hidden workspace goes back to when it is shown,
+    /// from the origin of the display of its workspace.
     pub restore: Option<Rect>,
     /// It is pinned ([`crate::tiling::Command::Pin`]).
     pub pinned: bool,
@@ -84,11 +97,24 @@ impl Session {
         if self.boot != 0 {
             let _ = writeln!(out, "boot {}", self.boot);
         }
-        for (space, number) in &self.shown {
-            let _ = writeln!(out, "shown {} {number}", space.0);
+        for (m, number) in &self.shown {
+            let _ = writeln!(out, "shown {} {number}", encoded(&m.uuid()));
         }
-        for (space, special) in &self.special {
-            let _ = writeln!(out, "special {} {}", space.0, encoded(&special.name()));
+        for (m, special) in &self.special {
+            let _ = writeln!(
+                out,
+                "special {} {}",
+                encoded(&m.uuid()),
+                encoded(&special.name())
+            );
+        }
+        for (m, number) in &self.remembered {
+            let _ = writeln!(out, "remembered {} {number}", encoded(&m.uuid()));
+        }
+        for (kind, list) in [("home", &self.homes), ("return", &self.returns)] {
+            for (ws, m) in list {
+                let _ = writeln!(out, "{kind} {} {}", written(*ws), encoded(&m.uuid()));
+            }
         }
         for w in &self.windows {
             let _ = write!(
@@ -147,15 +173,28 @@ impl Session {
             };
             match kind {
                 "boot" => session.boot = parse(words.next()).ok_or_else(bad)?,
-                "shown" => {
-                    let space = SpaceId(parse(words.next()).ok_or_else(bad)?);
+                "shown" | "remembered" => {
+                    let m = monitor(words.next()).ok_or_else(bad)?;
                     let number = number(words.next()).ok_or_else(bad)?;
-                    session.shown.push((space, number));
+                    if kind == "shown" {
+                        session.shown.push((m, number));
+                    } else {
+                        session.remembered.push((m, number));
+                    }
                 }
                 "special" => {
-                    let space = SpaceId(parse(words.next()).ok_or_else(bad)?);
+                    let m = monitor(words.next()).ok_or_else(bad)?;
                     let special = special_name(words.next()).ok_or_else(bad)?;
-                    session.special.push((space, special));
+                    session.special.push((m, special));
+                }
+                "home" | "return" => {
+                    let ws = workspace(&mut words).ok_or_else(bad)?;
+                    let m = monitor(words.next()).ok_or_else(bad)?;
+                    if kind == "home" {
+                        session.homes.push((ws, m));
+                    } else {
+                        session.returns.push((ws, m));
+                    }
                 }
                 "window" => {
                     let id = WindowId(parse(words.next()).ok_or_else(bad)?);
@@ -232,21 +271,26 @@ fn number(word: Option<&str>) -> Option<u8> {
     parse(word).filter(|n| (1..=COUNT).contains(n))
 }
 
-/// `<space> <workspace>`.
+/// A display: its UUID, not empty.
+fn monitor(word: Option<&str>) -> Option<Monitor> {
+    let uuid = decoded(word?)?;
+    (!uuid.is_empty()).then(|| Monitor::named(&uuid))
+}
+
+/// `<workspace>`.
 fn written(ws: Workspace) -> String {
-    match ws.id {
-        WorkspaceId::Number(n) => format!("{} {n}", ws.space.0),
-        WorkspaceId::Special(s) => format!("{} special:{}", ws.space.0, encoded(&s.name())),
+    match ws {
+        Workspace::Number(n) => format!("{n}"),
+        Workspace::Special(s) => format!("special:{}", encoded(&s.name())),
     }
 }
 
 fn workspace<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Workspace> {
-    let space = SpaceId(parse(words.next())?);
     let word = words.next()?;
     if let Some(name) = word.strip_prefix("special:") {
-        return Some(Workspace::special(space, special_name(Some(name))?));
+        return Some(Workspace::special(special_name(Some(name))?));
     }
-    Some(Workspace::numbered(space, number(Some(word))?))
+    Some(Workspace::numbered(number(Some(word))?))
 }
 
 /// The name of a special workspace: not empty, as Hyprland's `special:` alone is
@@ -333,24 +377,28 @@ fn read_shape<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Shape> {
 mod tests {
     use super::*;
 
-    fn ws(space: u64, number: u8) -> Workspace {
-        Workspace::numbered(SpaceId(space), number)
+    fn ws(number: u8) -> Workspace {
+        Workspace::numbered(number)
     }
 
-    fn special(space: u64, name: &str) -> Workspace {
-        Workspace::special(SpaceId(space), Special::named(name))
+    fn special(name: &str) -> Workspace {
+        Workspace::special(Special::named(name))
     }
 
     fn sample() -> Session {
+        let (a, b) = (Monitor::named("AAAA-1"), Monitor::named("BBBB-2"));
         Session {
             boot: 1_763_190_000_123_456,
-            shown: vec![(SpaceId(7), 2), (SpaceId(9), 1)],
-            special: vec![(SpaceId(7), Special::named("magic"))],
+            shown: vec![(a, 2), (b, 1)],
+            special: vec![(a, Special::named("magic"))],
+            remembered: vec![(Monitor::named("CCCC-3"), 4)],
+            homes: vec![(ws(2), a), (ws(1), b), (special("magic"), a)],
+            returns: vec![(ws(4), Monitor::named("CCCC-3"))],
             windows: vec![
                 SavedWindow {
                     id: WindowId(11),
                     pid: Pid(10),
-                    workspace: ws(7, 2),
+                    workspace: ws(2),
                     choice: None,
                     restore: None,
                     pinned: false,
@@ -359,7 +407,7 @@ mod tests {
                 SavedWindow {
                     id: WindowId(12),
                     pid: Pid(10),
-                    workspace: ws(7, 1),
+                    workspace: ws(1),
                     choice: Some(Choice::Floated),
                     restore: Some(Rect::new(-3.5, 40.0, 300.0, 200.25)),
                     pinned: true,
@@ -371,7 +419,7 @@ mod tests {
                 SavedWindow {
                     id: WindowId(13),
                     pid: Pid(20),
-                    workspace: ws(7, 2),
+                    workspace: ws(2),
                     choice: Some(Choice::Tiled),
                     restore: None,
                     pinned: false,
@@ -380,7 +428,7 @@ mod tests {
                 SavedWindow {
                     id: WindowId(15),
                     pid: Pid(20),
-                    workspace: special(7, "magic"),
+                    workspace: special("magic"),
                     choice: None,
                     restore: None,
                     pinned: false,
@@ -389,21 +437,18 @@ mod tests {
                 SavedWindow {
                     id: WindowId(16),
                     pid: Pid(20),
-                    workspace: special(9, "my 100% term"),
+                    workspace: special("my 100% term"),
                     choice: None,
                     restore: Some(Rect::new(10.0, 40.0, 300.0, 200.0)),
                     pinned: false,
                     float: None,
                 },
             ],
-            recent: vec![
-                (ws(7, 2), WindowId(13)),
-                (special(7, "magic"), WindowId(15)),
-            ],
+            recent: vec![(ws(2), WindowId(13)), (special("magic"), WindowId(15))],
             trees: vec![
-                (special(7, "magic"), Shape::Window(WindowId(15))),
+                (special("magic"), Shape::Window(WindowId(15))),
                 (
-                    ws(7, 2),
+                    ws(2),
                     Shape::Split {
                         ratio: 0.3333333333333333,
                         parts: Box::new([
@@ -426,14 +471,18 @@ mod tests {
     fn a_session_reads_back_as_written() {
         let session = sample();
         let text = session.write();
-        assert!(text.contains("tree 7 2 s0.3333333333333333 w11 s0.5 w13 w14\n"));
+        assert!(text.contains("tree 2 s0.3333333333333333 w11 s0.5 w13 w14\n"));
         assert!(text.contains(
-            "window 12 10 7 1 floated pinned restore -3.5 40 300 200.25 float 640 480.5\n"
+            "window 12 10 1 floated pinned restore -3.5 40 300 200.25 float 640 480.5\n"
         ));
-        assert!(text.contains("special 7 magic\n"));
-        assert!(text.contains("window 15 20 7 special:magic\n"));
-        assert!(text.contains("window 16 20 9 special:my%20100%25%20term restore"));
-        assert!(text.contains("tree 7 special:magic w15\n"));
+        assert!(text.contains("shown AAAA-1 2\n"));
+        assert!(text.contains("special AAAA-1 magic\n"));
+        assert!(text.contains("remembered CCCC-3 4\n"));
+        assert!(text.contains("home special:magic AAAA-1\n"));
+        assert!(text.contains("return 4 CCCC-3\n"));
+        assert!(text.contains("window 15 20 special:magic\n"));
+        assert!(text.contains("window 16 20 special:my%20100%25%20term restore"));
+        assert!(text.contains("tree special:magic w15\n"));
         assert_eq!(Session::parse(&text), Ok(session));
     }
 
@@ -442,29 +491,34 @@ mod tests {
         let good = sample().write();
         for bad in [
             String::new(),
-            "meguriwm-session 2\n".into(),
-            format!("{good}shown 7 11\n"),
-            format!("{good}shown 7 0\n"),
-            format!("{good}shown 7 1 extra\n"),
-            format!("{good}special 7\n"),
-            format!("{good}special 7 a b\n"),
-            format!("{good}window 1 2 7 special:\n"),
-            format!("{good}window 1 2 7 special:%2\n"),
-            format!("{good}window 1 2 7 special:%+1\n"),
-            format!("{good}window 1 2 7 special:%FF\n"),
-            format!("{good}recent 7 special 1\n"),
-            format!("{good}window 1 2 7 1 restore 0 0 nan 5\n"),
-            format!("{good}window 1 2 7 1 restore 0 0 5\n"),
-            format!("{good}window 1 2 7 1 sideways\n"),
-            format!("{good}window 1 2 7 1 float 300\n"),
-            format!("{good}window 1 2 7 1 float 0 200\n"),
-            format!("{good}tree 7 1 s0.5 w1\n"),
-            format!("{good}tree 7 1 w1 w2\n"),
-            format!("{good}tree 7 1 sinf w1 w2\n"),
+            "meguriwm-session 1\n".into(),
+            "meguriwm-session 3\n".into(),
+            format!("{good}shown A 11\n"),
+            format!("{good}shown A 0\n"),
+            format!("{good}shown A 1 extra\n"),
+            format!("{good}shown 1\n"),
+            format!("{good}special A\n"),
+            format!("{good}special A a b\n"),
+            format!("{good}home 1\n"),
+            format!("{good}home 11 A\n"),
+            format!("{good}return special: A\n"),
+            format!("{good}window 1 2 special:\n"),
+            format!("{good}window 1 2 special:%2\n"),
+            format!("{good}window 1 2 special:%+1\n"),
+            format!("{good}window 1 2 special:%FF\n"),
+            format!("{good}recent special 1\n"),
+            format!("{good}window 1 2 1 restore 0 0 nan 5\n"),
+            format!("{good}window 1 2 1 restore 0 0 5\n"),
+            format!("{good}window 1 2 1 sideways\n"),
+            format!("{good}window 1 2 1 float 300\n"),
+            format!("{good}window 1 2 1 float 0 200\n"),
+            format!("{good}tree 1 s0.5 w1\n"),
+            format!("{good}tree 1 w1 w2\n"),
+            format!("{good}tree 1 sinf w1 w2\n"),
             format!("{good}what 1\n"),
-            format!("{good}tree 7 1 s0.5 w1 w1\n"),
+            format!("{good}tree 1 s0.5 w1 w1\n"),
             format!("{good}boot x\n"),
-            format!("{HEADER}\ntree 7 1 {}w1\n", "s0.5 ".repeat(600)),
+            format!("{HEADER}\ntree 1 {}w1\n", "s0.5 ".repeat(600)),
         ] {
             assert!(Session::parse(&bad).is_err(), "{bad:?}");
         }

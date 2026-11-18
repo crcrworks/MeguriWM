@@ -10,7 +10,7 @@
 //! ([`Filter::names_monitor`]).
 
 use crate::layout::{Gaps, Sides};
-use crate::tiling::WorkspaceId;
+use crate::tiling::Workspace as WorkspaceId;
 use crate::workspace::Special;
 
 /// Hyprland's workspace filter: the workspaces a rule applies to.

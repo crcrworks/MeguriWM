@@ -182,7 +182,7 @@ fn is_blank(c: char) -> bool {
 mod tests {
     use super::*;
     use crate::rule::Filter;
-    use crate::tiling::WorkspaceId;
+    use crate::tiling::Workspace as WorkspaceId;
     use std::time::Duration;
 
     const SIZE: Size = Size {

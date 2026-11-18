@@ -14,7 +14,8 @@ use super::{
     value::{self, Store},
 };
 use meguri_core::{
-    Bezier, Command, Direction, Filter, Grab, Special, Toggle, WindowRule, WorkspaceRef,
+    Bezier, Command, Direction, Filter, Grab, MonitorRef, Special, Toggle, WindowRule,
+    WorkspaceRef,
     window_rule::{Pattern, Prop, Static, Vec2},
     workspace::COUNT,
 };
@@ -145,6 +146,10 @@ pub struct WorkspaceRuleEntry {
     pub gaps_out: Option<[i64; 4]>,
     /// The style of the `workspaces` animations switching to its workspaces.
     pub animation: Option<String>,
+    /// The display its workspace is bound to, as written.
+    pub monitor: Option<String>,
+    /// Whether its workspace is the one its display shows first.
+    pub default: Option<bool>,
 }
 
 /// A rule made by `hl.window_rule`.
@@ -710,9 +715,9 @@ const FACTORIES: [(&str, Option<Factory>); 53] = [
     ("window.resize", Some(window_resize)),
     ("workspace.rename", None),
     ("workspace.change_id", None),
-    ("workspace.move", None),
+    ("workspace.move", Some(workspace_move)),
     ("workspace.show", None),
-    ("workspace.swap_monitors", None),
+    ("workspace.swap_monitors", Some(workspace_swap_monitors)),
     ("workspace.toggle_special", Some(workspace_toggle_special)),
     ("group.toggle", None),
     ("group.next", None),
@@ -776,6 +781,18 @@ fn toggle(t: Option<&Table>) -> Toggle {
     }
 }
 
+/// A monitor selector, as Hyprland's ([`MonitorRef::parse`]): a string, or a
+/// number for an index.
+fn monitor(v: &Value) -> Result<MonitorRef, String> {
+    match v {
+        Value::Integer(i) => u8::try_from(*i).ok().map(MonitorRef::Index),
+        Value::Number(n) if *n >= 0.0 => u8::try_from(n.trunc() as i64).ok().map(MonitorRef::Index),
+        Value::String(s) => MonitorRef::parse(&s.to_string_lossy()),
+        _ => None,
+    }
+    .ok_or_else(|| "invalid monitor selector".to_owned())
+}
+
 /// A workspace selector: a number from 1 to [`COUNT`], `+N` / `-N` from the one
 /// shown, or `special` / `special:<name>`. `Ok(None)` for one MeguriWM does not
 /// have.
@@ -801,6 +818,9 @@ fn workspace(v: &Value) -> Result<Option<WorkspaceRef>, String> {
                 }
                 return Ok(Some(WorkspaceRef::Special(Special::named(name))));
             }
+            if let Some(on) = WorkspaceRef::on_monitor(s) {
+                return Ok(Some(on));
+            }
             if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-'))
                 && let Ok(n) = rest.parse::<u32>()
             {
@@ -820,8 +840,8 @@ fn workspace(v: &Value) -> Result<Option<WorkspaceRef>, String> {
     }
 }
 
-const WORKSPACES: &str =
-    "hl.dsp workspace selectors other than 1 to 10, +N, -N, special and special:<name>";
+const WORKSPACES: &str = "hl.dsp workspace selectors other than 1 to 10, +N, -N, r+N, r-N, r~N, \
+     special and special:<name>";
 const WINDOW_SELECTORS: &str = "window selectors in hl.dsp (only the focused window)";
 
 fn exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
@@ -885,16 +905,25 @@ fn focus(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
             }
         };
     }
-    if has("monitor") {
-        return unsupported(lua, "hl.dsp.focus({ monitor })", "focus");
+    if let Some(t) = &t
+        && has("monitor")
+    {
+        return match monitor(&field(t, "monitor")) {
+            Ok(m) => dispatcher(lua, Dsp::Command(Command::FocusMonitor(m)), "focus"),
+            Err(e) => {
+                error(lua, format!("hl.focus: {e}"));
+                Ok(Value::Nil)
+            }
+        };
     }
     if let Some(t) = &t
         && has("workspace")
     {
-        if truthy(&field(t, "on_current_monitor")) {
-            notice(lua, NO_EFFECT, "on_current_monitor of hl.dsp.focus");
-        }
+        let here = truthy(&field(t, "on_current_monitor"));
         return match workspace(&field(t, "workspace")) {
+            Ok(Some(to)) if here => {
+                dispatcher(lua, Dsp::Command(Command::WorkspaceHere(to)), "focus")
+            }
             Ok(Some(to)) => dispatcher(lua, Dsp::Command(Command::Workspace(to)), "focus"),
             Ok(None) => unsupported(lua, WORKSPACES, "focus"),
             Err(e) => {
@@ -975,7 +1004,16 @@ fn window_move(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         return unsupported(lua, WINDOW_SELECTORS, "move");
     }
     if has("direction") {
-        return unsupported(lua, "hl.dsp.window.move({ direction })", "move");
+        if truthy(&field(&t, "group_aware")) {
+            notice(lua, NO_EFFECT, "group_aware of hl.dsp.window.move");
+        }
+        return match direction(&field(&t, "direction")) {
+            Some(d) => dispatcher(lua, Dsp::Command(Command::Move(d)), "move"),
+            None => {
+                error(lua, "hl.window.move: invalid direction");
+                Ok(Value::Nil)
+            }
+        };
     }
     if has("x") && has("y") {
         return unsupported(lua, "hl.dsp.window.move({ x, y })", "move");
@@ -999,7 +1037,21 @@ fn window_move(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         };
     }
     if has("monitor") {
-        return unsupported(lua, "hl.dsp.window.move({ monitor })", "move");
+        let follow = match field(&t, "follow") {
+            Value::Nil => true,
+            v => truthy(&v),
+        };
+        return match monitor(&field(&t, "monitor")) {
+            Ok(to) => dispatcher(
+                lua,
+                Dsp::Command(Command::MoveToMonitor { to, follow }),
+                "move",
+            ),
+            Err(e) => {
+                error(lua, format!("hl.window.move: {e}"));
+                Ok(Value::Nil)
+            }
+        };
     }
     if has("into_group") || has("into_or_create_group") || has("out_of_group") {
         return unsupported(lua, "groups", "move");
@@ -1009,6 +1061,86 @@ fn window_move(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         "hl.window.move: unrecognized arguments. Expected one of: direction, x+y(+relative), workspace, into_group, out_of_group",
     );
     Ok(Value::Nil)
+}
+
+/// `hl.dsp.workspace.move({ workspace?, monitor })`: moves a workspace (the one
+/// shown on the focused display without one) to a display, as Hyprland's
+/// `moveworkspacetomonitor`.
+fn workspace_move(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.workspace.move", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let Some(t) = table_arg(&args) else {
+        error(
+            lua,
+            "hl.workspace.move: expected a table, e.g. { monitor = \"DP-1\" }",
+        );
+        return Ok(Value::Nil);
+    };
+    let to = match field(&t, "monitor") {
+        Value::Nil => {
+            error(lua, "hl.workspace.move: 'monitor' is required");
+            return Ok(Value::Nil);
+        }
+        v => match monitor(&v) {
+            Ok(to) => to,
+            Err(e) => {
+                error(lua, format!("hl.workspace.move: {e}"));
+                return Ok(Value::Nil);
+            }
+        },
+    };
+    let workspace = match field(&t, "workspace") {
+        Value::Nil => None,
+        v => match workspace(&v) {
+            Ok(Some(ws)) => Some(ws),
+            Ok(None) => return unsupported(lua, WORKSPACES, "move"),
+            Err(e) => {
+                error(lua, format!("hl.workspace.move: {e}"));
+                return Ok(Value::Nil);
+            }
+        },
+    };
+    dispatcher(
+        lua,
+        Dsp::Command(Command::MoveWorkspace { workspace, to }),
+        "move",
+    )
+}
+
+/// `hl.dsp.workspace.swap_monitors({ monitor1, monitor2 })`: trades the workspaces
+/// two displays show, as Hyprland's `swapactiveworkspaces`.
+fn workspace_swap_monitors(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.workspace.swap_monitors", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let Some(t) = table_arg(&args) else {
+        error(
+            lua,
+            "hl.workspace.swap_monitors: expected a table { monitor1, monitor2 }",
+        );
+        return Ok(Value::Nil);
+    };
+    let pick = |name: &str| match field(&t, name) {
+        Value::Nil => {
+            error(
+                lua,
+                format!("hl.workspace.swap_monitors: '{name}' is required"),
+            );
+            None
+        }
+        v => monitor(&v)
+            .map_err(|e| error(lua, format!("hl.workspace.swap_monitors: {e}")))
+            .ok(),
+    };
+    let (Some(a), Some(b)) = (pick("monitor1"), pick("monitor2")) else {
+        return Ok(Value::Nil);
+    };
+    dispatcher(
+        lua,
+        Dsp::Command(Command::SwapMonitors(a, b)),
+        "swap_monitors",
+    )
 }
 
 fn window_swap(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
@@ -1770,8 +1902,8 @@ fn hl_env(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
 }
 
 /// The fields of `hl.workspace_rule` other than `workspace`, `enabled` and
-/// `layout_opts`, with their kinds (`WORKSPACE_RULE_FIELDS`). Only the gaps do
-/// anything in MeguriWM.
+/// `layout_opts`, with their kinds (`WORKSPACE_RULE_FIELDS`). Only the gaps, the
+/// animation style, `monitor` and `default` do anything in MeguriWM.
 const WORKSPACE_RULE_FIELDS: [(&str, value::Kind); 15] = {
     use value::Kind;
     const STR: Kind = Kind::Str { choices: &[] };
@@ -1803,8 +1935,8 @@ const WORKSPACE_RULE_FIELDS: [(&str, value::Kind); 15] = {
 
 /// `hl.workspace_rule(spec)`, as Hyprland's `hlWorkspaceRule`: a rule for the
 /// workspaces its filter matches. One with the same filter as an enabled rule
-/// merges into it, and its handle is returned. MeguriWM acts on its gaps and its
-/// animation style only.
+/// merges into it, and its handle is returned. MeguriWM acts on its gaps, its
+/// animation style, and the display it binds its workspace to.
 fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
     let Some(Value::Table(t)) = args.front() else {
         error(lua, "hl.workspace_rule: argument must be a table");
@@ -1829,6 +1961,7 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         }
     }
     let (mut gaps_in, mut gaps_out, mut animation) = (None, None, None);
+    let (mut monitor, mut default) = (None, None);
     for (key, v) in pairs {
         match key.as_str() {
             "workspace" | "enabled" => {}
@@ -1876,6 +2009,8 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                     Ok(value::Value::Gap(g)) if name == "gaps_in" => gaps_in = Some(g),
                     Ok(value::Value::Gap(g)) if name == "gaps_out" => gaps_out = Some(g),
                     Ok(value::Value::Str(style)) if name == "animation" => animation = Some(style),
+                    Ok(value::Value::Str(m)) if name == "monitor" => monitor = Some(m),
+                    Ok(value::Value::Bool(b)) if name == "default" => default = Some(b),
                     Ok(_) => {
                         if name == "on_created_empty" {
                             st(lua)
@@ -1899,15 +2034,21 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
             // The fields set win; the merge does not change whether it is enabled.
             Some(i) => {
                 let r = &mut s.workspace_rules[i];
-                let changed = gaps_in.is_some() || gaps_out.is_some() || animation.is_some();
+                let changed = gaps_in.is_some()
+                    || gaps_out.is_some()
+                    || animation.is_some()
+                    || monitor.is_some()
+                    || default.is_some();
                 r.gaps_in = gaps_in.or(r.gaps_in);
                 r.gaps_out = gaps_out.or(r.gaps_out);
                 r.animation = animation.or(r.animation.take());
+                r.monitor = monitor.or(r.monitor.take());
+                r.default = default.or(r.default);
                 (i, changed && !loading)
             }
             None => {
                 let filter = Filter::parse(&workspace);
-                let monitor = filter.as_ref().is_ok_and(Filter::names_monitor);
+                let names_monitor = filter.as_ref().is_ok_and(Filter::names_monitor);
                 let failed = filter.as_ref().err().cloned();
                 s.workspace_rules.push(WorkspaceRuleEntry {
                     workspace: workspace.clone(),
@@ -1916,6 +2057,8 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                     gaps_in,
                     gaps_out,
                     animation,
+                    monitor,
+                    default,
                 });
                 drop(s);
                 // Hyprland logs a bad filter each time it matches the rule.
@@ -1925,7 +2068,7 @@ fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
                         format!("hl.workspace_rule: invalid workspace filter '{workspace}': {e}"),
                     );
                 }
-                if monitor {
+                if names_monitor {
                     notice(
                         lua,
                         NO_EFFECT,
@@ -3075,11 +3218,12 @@ mod tests {
             assert_eq!(rules[0].gaps_out, Some([300; 4]));
             assert_eq!(rules[0].gaps_in, Some([0; 4]));
             assert_eq!(rules[4].animation.as_deref(), Some("slidevert"));
+            assert_eq!(rules[0].monitor.as_deref(), Some("DP-1"));
             assert!(!rules[0].enabled);
         });
         let notices = config.notices(&super::super::USED);
         let none = &notices[NO_EFFECT];
-        assert!(none.contains("monitor of hl.workspace_rule"), "{none:?}");
+        assert!(!none.contains("monitor of hl.workspace_rule"), "{none:?}");
         assert!(
             none.contains("layout_opts of hl.workspace_rule"),
             "{none:?}"
@@ -3402,6 +3546,81 @@ mod tests {
                     to: WorkspaceRef::Special(term),
                     follow: false
                 }),
+            ]
+        );
+    }
+
+    #[test]
+    fn displays_are_focused_and_windows_and_workspaces_moved_to_them() {
+        let (config, _) = load(
+            r#"
+            hl.bind("SUPER + A", hl.dsp.focus({ monitor = "r" }))
+            hl.bind("SUPER + B", hl.dsp.focus({ monitor = 1 }))
+            hl.bind("SUPER + C", hl.dsp.focus({ workspace = 3, on_current_monitor = true }))
+            hl.bind("SUPER + D", hl.dsp.window.move({ direction = "d" }))
+            hl.bind("SUPER + E", hl.dsp.window.move({ monitor = "+1" }))
+            hl.bind("SUPER + F", hl.dsp.window.move({ monitor = "desc:DELL", follow = false }))
+            hl.bind("SUPER + G", hl.dsp.workspace.move({ monitor = "l" }))
+            hl.bind("SUPER + H", hl.dsp.workspace.move({ workspace = 4, monitor = "current" }))
+            hl.bind("SUPER + I", hl.dsp.workspace.swap_monitors({ monitor1 = "current", monitor2 = "u" }))
+            hl.bind("SUPER + J", hl.dsp.workspace.move({ workspace = 4 }))
+            hl.bind("SUPER + K", hl.dsp.focus({ monitor = "" }))
+            hl.bind("SUPER + L", hl.dsp.focus({ workspace = "r~3" }))
+            hl.bind("SUPER + M", hl.dsp.window.move({ workspace = "r-1", follow = false }))
+            hl.bind("SUPER + N", hl.dsp.focus({ workspace = "r+2", on_current_monitor = true }))
+            hl.bind("SUPER + O", hl.dsp.focus({ workspace = "r5" }))
+            "#,
+        );
+        assert_eq!(
+            config.errors(),
+            [
+                "default config:11: hl.workspace.move: 'monitor' is required",
+                "default config:11: hl.bind: expected a dispatcher (e.g. hl.dsp.window.close()) \
+                 or a lua function",
+                "default config:12: hl.focus: invalid monitor selector",
+                "default config:12: hl.bind: expected a dispatcher (e.g. hl.dsp.window.close()) \
+                 or a lua function",
+            ]
+        );
+        let keymap = config.keymap(1, Modifiers::OPTION);
+        let actions: Vec<_> = keymap.binds.iter().map(|b| b.action.clone()).collect();
+        let command = |c| Action::Dsp(Dsp::Command(c));
+        let m = |s| MonitorRef::parse(s).unwrap();
+        assert_eq!(
+            actions,
+            [
+                command(Command::FocusMonitor(MonitorRef::Direction(
+                    Direction::Right
+                ))),
+                command(Command::FocusMonitor(MonitorRef::Index(1))),
+                command(Command::WorkspaceHere(WorkspaceRef::Number(3))),
+                command(Command::Move(Direction::Down)),
+                command(Command::MoveToMonitor {
+                    to: MonitorRef::Relative(1),
+                    follow: true
+                }),
+                command(Command::MoveToMonitor {
+                    to: m("desc:DELL"),
+                    follow: false
+                }),
+                command(Command::MoveWorkspace {
+                    workspace: None,
+                    to: MonitorRef::Direction(Direction::Left)
+                }),
+                command(Command::MoveWorkspace {
+                    workspace: Some(WorkspaceRef::Number(4)),
+                    to: MonitorRef::Current
+                }),
+                command(Command::SwapMonitors(
+                    MonitorRef::Current,
+                    MonitorRef::Direction(Direction::Up)
+                )),
+                command(Command::Workspace(WorkspaceRef::OnMonitorAt(3))),
+                command(Command::MoveToWorkspace {
+                    to: WorkspaceRef::OnMonitor(-1),
+                    follow: false
+                }),
+                command(Command::WorkspaceHere(WorkspaceRef::OnMonitor(2))),
             ]
         );
     }

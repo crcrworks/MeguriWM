@@ -220,7 +220,7 @@ def main():
         check(f"{case}: {n} goes to special workspace magic, shown",
               out.wait_for(rf"command movetoworkspace-special:magic {wid[n]} -> switched",
                            1, mark)
-              and out.wait_for(r"^\s+workspace special:magic space=\d+$", 1, mark))
+              and out.wait_for(r"^\s+workspace special:magic monitor=\S+$", 1, mark))
 
     try:
         if not out.wait_for(r"^synced after", 15):
@@ -284,7 +284,7 @@ def main():
         mark = len(out.lines)
         command("togglespecialworkspace magic")
         check("closing a window on a hidden special workspace: the special workspace closes",
-              out.wait_for(r"^\s+workspace special:magic space=\d+ closed$", 1, mark))
+              out.wait_for(r"^\s+workspace special:magic monitor=\S+ closed$", 1, mark))
         settle()
         check("closing a window on a hidden special workspace: its border is off the screen",
               border["G"] not in listed(True))

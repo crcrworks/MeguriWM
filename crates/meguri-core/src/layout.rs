@@ -611,8 +611,8 @@ impl Dwindle {
     }
 }
 
-/// `area` less the outer gap.
-fn inset(area: Rect, gaps: Gaps) -> Rect {
+/// `area` less the outer gap: where the tiles on its edges reach.
+pub fn inset(area: Rect, gaps: Gaps) -> Rect {
     let o = gaps.outer;
     Rect::new(
         area.origin.x + o.left,

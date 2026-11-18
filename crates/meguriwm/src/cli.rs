@@ -78,11 +78,14 @@ and a floating window, unless input.float_switch_override_focus = 0 too).
 A new window splits the focused tile, or the tile nearest the pointer, and takes the half
 of it on the pointer's side (Hyprland's dwindle).
 
-Every Space has 10 workspaces; the windows of the hidden ones are parked in a corner
-of their display, one point left on it, and put back when `run` stops.
-`run` saves the workspaces as they change and when it stops: what each Space shows, the
-workspace and place in its tree of every window, and where floating windows of hidden
-workspaces go back to. Started again, it puts the windows still open back (a window is
+There are 10 workspaces in all, as Hyprland's: each display shows one, and switching to
+one shown on another display focuses that display. The windows of the hidden ones are
+parked in a corner of their display, one point left on it, and put back when `run`
+stops. A display unplugged hands its workspaces to the first one left, and takes them
+back (showing what it showed) when it comes again; displays are told apart by UUID.
+`run` saves the workspaces as they change and when it stops: what each display shows,
+the workspace and place in its tree of every window, and where floating windows of
+hidden workspaces go back to. Started again, it puts the windows still open back (a window is
 known by its number and its process, so not after its app quits or a logout).";
 
 const SERVICE_ABOUT: &str = "\
@@ -124,7 +127,8 @@ pub struct RunArgs {
     /// Lay out in this rectangle (global points) instead of the display's visible frame.
     #[arg(long, value_name = "X,Y,W,H", value_parser = area, allow_hyphen_values = true)]
     pub area: Option<Rect>,
-    /// Insert new windows as if the pointer were here, for tests.
+    /// Insert new windows as if the pointer were here, and never move the real
+    /// pointer, for tests.
     #[arg(long, value_name = "X,Y", value_parser = point, allow_hyphen_values = true)]
     pub pointer: Option<Point>,
     /// Turn the key and mouse bindings off, and focus following the pointer.
@@ -133,9 +137,12 @@ pub struct RunArgs {
     /// Read commands from standard input, one per line.
     ///
     /// The commands are `focus|swap <left|right|up|down> [window]`, `float [toggle|on|off] [window]`, `workspace
-    /// <1-10|+N|-N> [window]`, `movetoworkspace|movetoworkspacesilent <1-10|+N|-N>
-    /// [window]`, `resize <x> <y> [window]` and `drag <left|right> <press|move|release>
-    /// <x> <y>`.
+    /// <1-10|+N|-N|r+N|r-N|r~N> [window]`, `movetoworkspace|movetoworkspacesilent
+    /// <1-10|+N|-N|r+N|r-N|r~N> [window]`, `resize <x> <y> [window]` and `drag <left|right> <press|move|release>
+    /// <x> <y>`; for displays, `focusmonitor <mon>`, `movewindow
+    /// <left|right|up|down|mon:<mon>> [window]`, `movewindowsilent mon:<mon> [window]`,
+    /// `focusworkspaceoncurrentmonitor <ws>`, `moveworkspacetomonitor <ws> <mon>`,
+    /// `movecurrentworkspacetomonitor <mon>` and `swapactiveworkspaces <mon> <mon>`.
     #[arg(long)]
     pub commands_stdin: bool,
     /// Place windows at once, whatever the config says.

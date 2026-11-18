@@ -1,5 +1,5 @@
-//! Virtual workspaces: every Space has [`COUNT`] of them and shows one at a time
-//! ([`crate::tiling`]). The windows of the others are parked: moved into a corner of
+//! Virtual workspaces: [`COUNT`] numbered ones in all, each on one display, which
+//! shows one of its own at a time ([`crate::tiling`]). The windows of the others are parked: moved into a corner of
 //! their display with [`REVEAL`] points still on it, at their own size. A window
 //! moved entirely off the screens is put back on one by the system, so a point stays
 //! (as rift parks them, `hidden_window_placement.rs`). The point is the window's
@@ -9,15 +9,15 @@
 //! would otherwise leave a strip as wide as itself on the screen, beside it. Where a
 //! window parks and whether it is [`hidden`] are both measured on the bounds.
 //!
-//! Besides the numbered workspaces, a Space has special workspaces, as Hyprland's
+//! Besides the numbered workspaces, there are special workspaces, as Hyprland's
 //! scratchpads: any number of them, each by its name ([`Special`]). One at a time
-//! can be open on a Space, over the numbered workspace it shows.
+//! can be open on a display, over the numbered workspace it shows.
 
 use crate::event::Display;
 use crate::geometry::{Rect, Size};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Workspaces per Space, numbered from 1.
+/// Numbered workspaces, from 1, on all displays together.
 pub const COUNT: u8 = 10;
 
 /// A special workspace, by its name: Hyprland's `special:<name>` (`special` alone is
@@ -67,6 +67,61 @@ impl std::fmt::Debug for Special {
         std::fmt::Display::fmt(self, f)
     }
 }
+/// A piece of text a key binding names a display by (a selector's name), interned as
+/// [`Special`] names are, so that a command carrying one stays `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Label(u32);
+
+static LABELS: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
+
+impl Label {
+    pub fn new(text: &str) -> Self {
+        let mut labels = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
+        let i = match labels.iter().position(|n| &**n == text) {
+            Some(i) => i,
+            None => {
+                labels.push(text.into());
+                labels.len() - 1
+            }
+        };
+        Self(u32::try_from(i).expect("fewer than 2^32 labels"))
+    }
+
+    pub fn text(self) -> Arc<str> {
+        let labels = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
+        labels[self.0 as usize].clone()
+    }
+}
+
+impl std::fmt::Display for Label {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+impl std::fmt::Debug for Label {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", &*self.text())
+    }
+}
+
+/// The display a window at `frame` is on: the one containing its centre, else the
+/// one it overlaps most. A window on no display has none.
+pub fn display_at(displays: &[Display], frame: Rect) -> Option<&Display> {
+    let center = frame.center();
+    displays
+        .iter()
+        .find(|d| d.bounds.contains(center))
+        .or_else(|| {
+            displays
+                .iter()
+                .map(|d| (d, d.bounds.intersection(&frame).area()))
+                .filter(|(_, overlap)| *overlap > 0.0)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(d, _)| d)
+        })
+}
+
 /// Points of a parked window left on its display, across and down.
 pub const REVEAL: f64 = 1.0;
 /// A window showing at most this many points across or down on every display is
@@ -115,7 +170,7 @@ pub fn hidden(frame: Rect, displays: &[Display]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{DisplayId, SpaceId};
+    use crate::event::{DisplayId, Monitor, SpaceId};
 
     const SIZE: Size = Size {
         width: 200.0,
@@ -126,6 +181,8 @@ mod tests {
     fn display(bounds: Rect, visible: Rect) -> Display {
         Display {
             id: DisplayId(1),
+            monitor: Monitor::named(&format!("{}", 1)),
+            name: String::new(),
             bounds,
             visible,
             current_space: Some(SpaceId(1)),

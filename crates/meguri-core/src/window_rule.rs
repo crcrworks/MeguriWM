@@ -722,7 +722,7 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tiling::WorkspaceId;
+    use crate::tiling::Workspace as WorkspaceId;
 
     fn scene() -> Scene {
         Scene {

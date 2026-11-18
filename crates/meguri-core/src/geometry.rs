@@ -72,6 +72,16 @@ impl Rect {
         Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
     }
 
+    /// Moved by `dx` across and `dy` down.
+    pub fn offset(&self, dx: f64, dy: f64) -> Rect {
+        Rect::new(
+            self.origin.x + dx,
+            self.origin.y + dy,
+            self.size.width,
+            self.size.height,
+        )
+    }
+
     pub fn area(&self) -> f64 {
         self.size.width * self.size.height
     }

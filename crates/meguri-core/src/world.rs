@@ -771,6 +771,8 @@ mod tests {
     fn display(space: u64) -> Display {
         Display {
             id: crate::event::DisplayId(1),
+            monitor: crate::event::Monitor::named(&format!("{}", 1)),
+            name: String::new(),
             bounds: Rect::new(0.0, 0.0, 100.0, 100.0),
             visible: Rect::new(0.0, 0.0, 100.0, 100.0),
             current_space: Some(crate::event::SpaceId(space)),

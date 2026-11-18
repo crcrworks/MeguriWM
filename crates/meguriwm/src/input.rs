@@ -17,7 +17,9 @@ use crate::{
     },
     core::{Drag, Inbox},
 };
-use meguri_core::{Command, Direction, Grab, Point, Special, Toggle, WindowId, WorkspaceRef};
+use meguri_core::{
+    Command, Direction, Grab, MonitorRef, Point, Special, Toggle, WindowId, WorkspaceRef,
+};
 use meguri_sys::{
     input::{self, Button, KeyPress, Modifiers, MouseDrag},
     thread::{Qos, set_current_qos},
@@ -165,8 +167,15 @@ pub enum Line {
 /// (as Hyprland's `resize({ x, y, relative = true })`: positive values move the
 /// split to the right and down), or `drag <left|right> <press|move|release> <x> <y>`
 /// (as a binding of that mouse button does at that point: the left one moves, the
-/// right one resizes). Without a window id the command acts on the focused window (a
-/// workspace is shown on its Space).
+/// right one resizes). Without a window id the command acts on the focused window.
+///
+/// For displays, as Hyprland's dispatchers: `focusmonitor <mon>`, `movewindow
+/// <left|right|up|down|mon:<mon>> [window]` (`movewindowsilent mon:<mon>` leaves the
+/// focus), `focusworkspaceoncurrentmonitor <ws>`, `moveworkspacetomonitor <ws>
+/// <mon>`, `movecurrentworkspacetomonitor <mon>` and `swapactiveworkspaces <mon>
+/// <mon>`, where `<mon>` is a monitor selector without spaces
+/// ([`MonitorRef::parse`]: `current`, `l`, `r`, `u`, `d`, `+N`, `-N`, an index, a
+/// UUID, or `desc:<start of the name>`).
 pub fn parse(line: &str) -> Result<Line, String> {
     let mut words = line.split_whitespace().peekable();
     let verb = words.next().ok_or("empty command")?;
@@ -223,6 +232,9 @@ pub fn parse(line: &str) -> Result<Line, String> {
                 name => Ok(WorkspaceRef::Special(Special::named(name))),
             };
         }
+        if let Some(on) = WorkspaceRef::on_monitor(w) {
+            return Ok(on);
+        }
         if w.starts_with(['+', '-']) {
             return w
                 .parse::<i8>()
@@ -234,6 +246,10 @@ pub fn parse(line: &str) -> Result<Line, String> {
             .filter(|n| (1..=count).contains(n))
             .map(WorkspaceRef::Number)
             .ok_or_else(bad)
+    };
+    let monitor = |word: Option<&str>| {
+        word.and_then(MonitorRef::parse)
+            .ok_or_else(|| format!("expected a monitor selector, got {word:?}"))
     };
     let points = |word: Option<&str>| {
         word.and_then(|w| w.parse::<i32>().ok())
@@ -260,6 +276,27 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
         }
         "workspace" => Command::Workspace(workspace(words.next())?),
+        "focusworkspaceoncurrentmonitor" => Command::WorkspaceHere(workspace(words.next())?),
+        "focusmonitor" => Command::FocusMonitor(monitor(words.next())?),
+        "movewindow" | "movewindowsilent" => match words.next() {
+            Some(w) if w.starts_with("mon:") => Command::MoveToMonitor {
+                to: monitor(w.strip_prefix("mon:"))?,
+                follow: verb == "movewindow",
+            },
+            w if verb == "movewindow" => Command::Move(direction(w)?),
+            w => return Err(format!("expected mon:<monitor>, got {w:?}")),
+        },
+        "moveworkspacetomonitor" => Command::MoveWorkspace {
+            workspace: Some(workspace(words.next())?),
+            to: monitor(words.next())?,
+        },
+        "movecurrentworkspacetomonitor" => Command::MoveWorkspace {
+            workspace: None,
+            to: monitor(words.next())?,
+        },
+        "swapactiveworkspaces" => {
+            Command::SwapMonitors(monitor(words.next())?, monitor(words.next())?)
+        }
         // The first word is the name; a window comes after it.
         "togglespecialworkspace" => {
             Command::ToggleSpecial(Special::named(words.next().unwrap_or(Special::DEFAULT)))
@@ -275,8 +312,10 @@ pub fn parse(line: &str) -> Result<Line, String> {
         other => {
             return Err(format!(
                 "unknown command {other:?}; use focus, swap, float, pin, workspace, \
-                 togglespecialworkspace, movetoworkspace, movetoworkspacesilent, resize or \
-                 drag"
+                 togglespecialworkspace, movetoworkspace, movetoworkspacesilent, resize, \
+                 focusmonitor, movewindow, movewindowsilent, focusworkspaceoncurrentmonitor, \
+                 moveworkspacetomonitor, movecurrentworkspacetomonitor, swapactiveworkspaces \
+                 or drag"
             ));
         }
     };
@@ -316,6 +355,65 @@ pub fn spawn_stdin(inbox: Arc<Inbox>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_commands_take_hyprland_s_names() {
+        let command = |c, w: Option<u32>| Ok(Line::Command(c, w.map(WindowId)));
+        assert_eq!(
+            parse("focusmonitor r"),
+            command(
+                Command::FocusMonitor(MonitorRef::Direction(Direction::Right)),
+                None
+            )
+        );
+        assert_eq!(
+            parse("movewindow down 4"),
+            command(Command::Move(Direction::Down), Some(4))
+        );
+        assert_eq!(
+            parse("movewindowsilent mon:+1"),
+            command(
+                Command::MoveToMonitor {
+                    to: MonitorRef::Relative(1),
+                    follow: false
+                },
+                None
+            )
+        );
+        assert!(parse("movewindowsilent down").is_err());
+        assert_eq!(
+            parse("focusworkspaceoncurrentmonitor 3"),
+            command(Command::WorkspaceHere(WorkspaceRef::Number(3)), None)
+        );
+        assert_eq!(
+            parse("moveworkspacetomonitor 2 1"),
+            command(
+                Command::MoveWorkspace {
+                    workspace: Some(WorkspaceRef::Number(2)),
+                    to: MonitorRef::Index(1)
+                },
+                None
+            )
+        );
+        assert_eq!(
+            parse("movecurrentworkspacetomonitor l"),
+            command(
+                Command::MoveWorkspace {
+                    workspace: None,
+                    to: MonitorRef::Direction(Direction::Left)
+                },
+                None
+            )
+        );
+        assert_eq!(
+            parse("swapactiveworkspaces current u"),
+            command(
+                Command::SwapMonitors(MonitorRef::Current, MonitorRef::Direction(Direction::Up)),
+                None
+            )
+        );
+        assert!(parse("focusmonitor").is_err());
+    }
 
     #[test]
     fn command_lines_parse_with_and_without_a_window() {
@@ -365,6 +463,23 @@ mod tests {
             Ok(Line::Command(
                 Command::Workspace(WorkspaceRef::Relative(-1)),
                 None
+            ))
+        );
+        assert_eq!(
+            parse("workspace r~3"),
+            Ok(Line::Command(
+                Command::Workspace(WorkspaceRef::OnMonitorAt(3)),
+                None
+            ))
+        );
+        assert_eq!(
+            parse("movetoworkspacesilent r-2 42"),
+            Ok(Line::Command(
+                Command::MoveToWorkspace {
+                    to: WorkspaceRef::OnMonitor(-2),
+                    follow: false
+                },
+                Some(WindowId(42))
             ))
         );
         assert_eq!(

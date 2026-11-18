@@ -3,6 +3,7 @@
 
 use crate::geometry::Rect;
 use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// CoreGraphics / SkyLight window number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -14,6 +15,51 @@ pub struct Pid(pub i32);
 /// CoreGraphics display id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DisplayId(pub u32);
+
+/// A display as MeguriWM knows it across reconnections: its UUID
+/// (`CGDisplayCreateUUIDFromDisplayID`), which SkyLight's Space calls and
+/// WindowServer's saved arrangement key displays by. A [`DisplayId`] can be given to
+/// another display while one is reconnected (a stand-in display took the id of the
+/// one unplugged), so it is only for calls made now. UUIDs are interned for the life
+/// of the process, so that a monitor stays `Copy`; the order is the order they were
+/// first seen in, which only keeps maps in a stable order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Monitor(u32);
+
+static MONITORS: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
+
+impl Monitor {
+    /// The monitor whose UUID is `uuid`.
+    pub fn named(uuid: &str) -> Self {
+        let mut names = MONITORS.lock().unwrap_or_else(PoisonError::into_inner);
+        let i = match names.iter().position(|n| &**n == uuid) {
+            Some(i) => i,
+            None => {
+                names.push(uuid.into());
+                names.len() - 1
+            }
+        };
+        Self(u32::try_from(i).expect("fewer than 2^32 displays"))
+    }
+
+    /// Its UUID.
+    pub fn uuid(self) -> Arc<str> {
+        let names = MONITORS.lock().unwrap_or_else(PoisonError::into_inner);
+        names[self.0 as usize].clone()
+    }
+}
+
+impl fmt::Display for Monitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.uuid())
+    }
+}
+
+impl fmt::Debug for Monitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Monitor({})", self.uuid())
+    }
+}
 
 /// SkyLight managed space id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -105,6 +151,10 @@ pub struct ServerWindow {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
     pub id: DisplayId,
+    /// The display by its UUID: what MeguriWM keeps its workspaces on.
+    pub monitor: Monitor,
+    /// Its name as the system shows it (`NSScreen.localizedName`), for selectors.
+    pub name: String,
     /// Full display bounds.
     pub bounds: Rect,
     /// Bounds minus menu bar and Dock.

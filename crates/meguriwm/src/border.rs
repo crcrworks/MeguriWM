@@ -786,6 +786,8 @@ mod tests {
         let mut world = World::new();
         world.apply(Event::DisplaysChanged(vec![Display {
             id: DisplayId(1),
+            monitor: meguri_core::Monitor::named("1"),
+            name: String::new(),
             bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
             visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
             current_space: Some(SpaceId(3)),
@@ -1162,6 +1164,8 @@ mod tests {
         });
         world.apply(Event::DisplaysChanged(vec![Display {
             id: DisplayId(1),
+            monitor: meguri_core::Monitor::named("1"),
+            name: String::new(),
             bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
             visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
             current_space: Some(SpaceId(3)),
@@ -1193,6 +1197,8 @@ mod tests {
         pass(&mut b, &rx, &world, false);
         world.apply(Event::DisplaysChanged(vec![Display {
             id: DisplayId(1),
+            monitor: meguri_core::Monitor::named("1"),
+            name: String::new(),
             bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
             visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
             current_space: Some(SpaceId(3)),

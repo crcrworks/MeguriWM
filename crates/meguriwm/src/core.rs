@@ -101,6 +101,8 @@ enum Input {
     Focused {
         id: WindowId,
     },
+    /// A display is about to change ([`Inbox::displays_changing`]).
+    DisplaysChanging,
     /// Stop: put the parked windows back, then exit with `code`.
     Quit {
         code: i32,
@@ -133,6 +135,15 @@ impl Inbox {
     /// Sends a fact from a platform-wide source (workspace, WindowServer, timers).
     pub fn event(&self, event: Event) {
         self.push(Source::Platform, event);
+    }
+
+    /// A display is about to change: nothing is laid out until the displays settle.
+    pub fn displays_changing(&self) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source: Source::Platform,
+            input: Input::DisplaysChanging,
+        });
     }
 
     /// Sends a fact from the app observer with the given generation.
@@ -332,6 +343,15 @@ pub enum Action {
         reason: String,
     },
     Placed(Placed),
+    /// The pointer was moved here, as the focus went to another display or window
+    /// by a command.
+    Warped(Point),
+    /// The pointer went onto this display, which is focused now.
+    MonitorFocused(meguri_core::Monitor),
+    /// The set of displays changed: nothing is laid out until it settles.
+    DisplaysSettling,
+    /// The displays settled, and are taken in.
+    DisplaysSettled,
 }
 
 impl BatchStats {
@@ -357,6 +377,8 @@ pub struct Tiler {
     pub keys_active: Arc<AtomicBool>,
     /// Commands that came before the initial sync; they run right after it.
     early: Vec<(Command, Option<WindowId>)>,
+    /// Drags that came while the displays settled, to run once they have.
+    early_drags: Vec<Drag>,
     /// Where the pointer of the drag in progress went, until it is laid out.
     drag_to: Option<Point>,
     /// When a drag was last laid out.
@@ -391,6 +413,12 @@ pub struct Tiler {
     pub follows: Arc<AtomicBool>,
     /// Saves the workspaces as they change, and when stopping; `None` saves nothing.
     pub saver: Option<Saver>,
+    /// Whether the pointer is really moved where the layout puts it
+    /// ([`Tiling::take_warp`]): not while the layout reads a pointer of its own, as
+    /// tests give it, so that a test leaves the mouse where it is.
+    pub warps: bool,
+    /// Whether there is more than one display, so the pointer can focus another.
+    several: bool,
     /// How workspace switches animate.
     switching: meguri_core::switch::Settings,
 }
@@ -410,6 +438,7 @@ impl Tiler {
             placer,
             keys_active,
             early: Vec::new(),
+            early_drags: Vec::new(),
             drag_to: None,
             dragged_at: None,
             show_drag: false,
@@ -424,6 +453,8 @@ impl Tiler {
             raise_in_app: Vec::new(),
             follows: Arc::new(AtomicBool::new(false)),
             saver: None,
+            warps: true,
+            several: false,
             switching: meguri_core::switch::Settings::default(),
         }
     }
@@ -435,7 +466,7 @@ impl Tiler {
 
     /// Has the placer slide the windows of a switch, as Hyprland's `workspaces`
     /// animations move the workspaces: the one shown before goes out, the one shown
-    /// now comes in, on the display of their Space.
+    /// now comes in, on their display.
     fn slide(&mut self, world: &World, shift: meguri_core::Shift) {
         let Some(to) = shift.to.number() else {
             return;
@@ -443,12 +474,7 @@ impl Tiler {
         if !self.placer.animates() {
             return;
         }
-        let space = shift.to.space;
-        let Some(display) = world
-            .displays()
-            .iter()
-            .find(|d| d.current_space == Some(space))
-        else {
+        let Some(display) = world.displays().iter().find(|d| d.monitor == shift.monitor) else {
             return;
         };
         let (incoming, outgoing) = self.switching.slides(
@@ -456,9 +482,9 @@ impl Tiler {
             to,
             display.bounds.size,
             &self.tiling.facts(shift.to),
-            self.tiling.existing(space),
+            self.tiling.existing(shift.monitor),
         );
-        let from = meguri_core::Workspace::numbered(space, shift.from);
+        let from = meguri_core::Workspace::numbered(shift.from);
         for (ws, slide) in [(from, outgoing), (shift.to, incoming)] {
             if let Some(slide) = slide {
                 for id in self.tiling.windows_of(ws) {
@@ -471,8 +497,29 @@ impl Tiler {
     /// Focuses the window under the pointer as `settings` say.
     pub fn set_follow(&mut self, settings: FollowSettings) {
         self.hover.set_settings(settings);
-        self.follows
-            .store(settings.wants_moves(), Ordering::Relaxed);
+        self.report_moves();
+    }
+
+    /// Has workspaces and the focus behave across displays as `settings` say.
+    pub fn set_monitors(&mut self, settings: meguri_core::MonitorSettings) {
+        self.tiling.set_monitors(settings);
+        self.report_moves();
+    }
+
+    /// Has the pointer's moves reported when they can focus a window or a display
+    /// (only with another display to go to).
+    fn report_moves(&self) {
+        let wanted = self.hover.settings().wants_moves()
+            || (self.several && self.tiling.monitor_settings().mouse_focuses);
+        self.follows.store(wanted, Ordering::Relaxed);
+    }
+
+    /// There are `count` displays.
+    fn displays_seen(&mut self, count: usize) {
+        if self.several != (count > 1) {
+            self.several = count > 1;
+            self.report_moves();
+        }
     }
 
     /// The pointer went through `moves` (when, where, over which window); the last
@@ -494,7 +541,16 @@ impl Tiler {
         let Some(&(_, at, under)) = moves.last() else {
             return;
         };
-        if !moved || self.tiling.dragging().is_some() || self.stopping.is_some() {
+        if self.stopping.is_some() {
+            return;
+        }
+        // The display under the pointer is focused, even while a drag goes on.
+        if self.tiling.pointer_moved(world, at)
+            && let Some(m) = self.tiling.focused_monitor()
+        {
+            actions.push(Action::MonitorFocused(m));
+        }
+        if !moved || !self.hover.settings().wants_moves() || self.tiling.dragging().is_some() {
             return;
         }
         // A launcher, Control Center or an authentication dialog in front keeps
@@ -905,7 +961,80 @@ struct Core {
     covers: Option<Covers>,
     /// Runs while windows animate or borders fade.
     clock: Option<Clock>,
+    /// Display changes held back while the set of displays settles.
+    settling: Settling,
     output: Box<dyn Output>,
+}
+
+/// How long the set of displays has to stay the same before a change of it is
+/// taken in. Unplugging a display, macOS shows a stand-in display for about 1.6
+/// seconds, almost 2 seconds after.
+const SETTLE: Duration = Duration::from_secs(3);
+
+/// Display lists held back while the set of displays (their UUIDs) changes, so
+/// workspaces never go to a display only there for a moment. A list with the same
+/// set as the world's goes in at once (another Space, another arrangement), unless
+/// a change began ([`Settling::begin`]): then everything waits until the displays
+/// stay the same for [`SETTLE`].
+#[derive(Default)]
+struct Settling {
+    /// When the wait ends, and the displays to take in then (`None` while none
+    /// came since the change began).
+    held: Option<(Instant, Option<Vec<meguri_core::Display>>)>,
+    /// Whether the first displays have gone in. Not whether any are there: after
+    /// every display went away, the next ones wait as any change does.
+    seen: bool,
+}
+
+impl Settling {
+    /// A display is about to change: holds everything for [`SETTLE`] from now.
+    /// Returns whether nothing was held before.
+    fn begin(&mut self, now: Instant) -> bool {
+        let fresh = self.held.is_none();
+        let displays = self.held.take().and_then(|(_, d)| d);
+        self.held = Some((now + SETTLE, displays));
+        fresh
+    }
+
+    /// Takes in the displays now: returns them if they go in at once.
+    fn offer(
+        &mut self,
+        now: Instant,
+        current: &[meguri_core::Display],
+        displays: Vec<meguri_core::Display>,
+    ) -> Option<Vec<meguri_core::Display>> {
+        let set = |ds: &[meguri_core::Display]| {
+            let mut set: Vec<_> = ds.iter().map(|d| d.monitor).collect();
+            set.sort_unstable();
+            set
+        };
+        let now_set = set(&displays);
+        // The first displays seen go in at once.
+        if !self.seen || (self.held.is_none() && set(current) == now_set) {
+            self.seen = true;
+            self.held = None;
+            return Some(displays);
+        }
+        let due = match &self.held {
+            Some((due, held)) if set(held.as_deref().unwrap_or(current)) == now_set => *due,
+            _ => now + SETTLE,
+        };
+        self.held = Some((due, Some(displays)));
+        None
+    }
+
+    /// Once the displays have stayed the same long enough: `Some` with the ones
+    /// held, if any came.
+    fn due(&mut self, now: Instant) -> Option<Option<Vec<meguri_core::Display>>> {
+        if self.held.as_ref().is_some_and(|(due, _)| *due <= now) {
+            return self.held.take().map(|(_, d)| d);
+        }
+        None
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.held.as_ref().map(|(due, _)| *due)
+    }
 }
 
 /// Starts the core thread and returns its inbox. Without a tiler the core only
@@ -945,6 +1074,7 @@ fn run(
         subscription: Subscription::default(),
         spaces_warned: false,
         tiler,
+        settling: Settling::default(),
         borders: None,
         covers: None,
         clock: None,
@@ -1063,8 +1193,9 @@ impl Core {
                 .collect();
             self.inputs = inputs;
             let mut actions = Vec::new();
+            let live = self.live();
             if let Some(tiler) = self.tiler.as_mut()
-                && self.world.is_synced()
+                && live
             {
                 tiler.follow_mouse(&self.world, &moves, &mut actions);
             }
@@ -1117,9 +1248,25 @@ impl Core {
                     {
                         restack.push(id);
                     }
-                    changes.extend(self.world.apply(event));
+                    match event {
+                        Event::DisplaysChanged(displays) => {
+                            let held = self.settling.held.is_some();
+                            match self.settling.offer(begin, self.world.displays(), displays) {
+                                Some(displays) => changes
+                                    .extend(self.world.apply(Event::DisplaysChanged(displays))),
+                                None if !held => actions.push(Action::DisplaysSettling),
+                                None => {}
+                            }
+                        }
+                        event => changes.extend(self.world.apply(event)),
+                    }
                 }
                 Input::Command { command, subject } => commands.push((command, subject)),
+                Input::DisplaysChanging => {
+                    if self.settling.begin(begin) {
+                        actions.push(Action::DisplaysSettling);
+                    }
+                }
                 Input::Drag(drag) => drags.push(drag),
                 Input::Pointer { at, under } => moves.push((stamp, at, under)),
                 Input::Resized { id, frame } => {
@@ -1183,6 +1330,19 @@ impl Core {
             }
         }
         self.inputs = inputs;
+        if let Some(displays) = self.settling.due(begin) {
+            if let Some(displays) = displays {
+                changes.extend(self.world.apply(Event::DisplaysChanged(displays)));
+            }
+            actions.push(Action::DisplaysSettled);
+            // What macOS moved meanwhile is laid out again.
+            if let Some(tiler) = &mut self.tiler {
+                tiler.reconfigured = true;
+            }
+        }
+        if let Some(tiler) = &mut self.tiler {
+            tiler.displays_seen(self.world.displays().len());
+        }
         let listing = self.list(begin, &mut changes);
         let reads = if self.query.ready(begin) {
             self.world.take_reads()
@@ -1214,7 +1374,7 @@ impl Core {
             let second = self.read_server(again, begin, &mut changes);
             query = query.map(|q| q.and(second)).or(second);
         }
-        let layout = self.tile(&changes, commands, &drags, &mut actions);
+        let layout = self.tile(&changes, commands, drags, &mut actions);
         if layout.is_some()
             && quit.is_none()
             && let Some(tiler) = self.tiler.as_mut()
@@ -1222,8 +1382,9 @@ impl Core {
         {
             saver.update(&tiler.tiling, &self.world);
         }
+        let live = self.live();
         if let Some(tiler) = self.tiler.as_mut()
-            && self.world.is_synced()
+            && live
         {
             tiler.follow_mouse(&self.world, &moves, &mut actions);
         }
@@ -1282,6 +1443,8 @@ impl Core {
         tiler.tiling.set_special(settings.special);
         tiler.tiling.set_window_rules(settings.window_rules);
         tiler.set_follow(settings.follow);
+        tiler.set_monitors(settings.monitors);
+        tiler.tiling.set_bindings(settings.bindings);
         tiler.set_switching(settings.workspaces);
         tiler.reconfigured = true;
         // Turned off, windows move as without animations, though frames still come.
@@ -1345,7 +1508,7 @@ impl Core {
         &mut self,
         changes: &[Change],
         mut commands: Vec<(Command, Option<WindowId>)>,
-        drags: &[Drag],
+        mut drags: Vec<Drag>,
         actions: &mut Vec<Action>,
     ) -> Option<Duration> {
         let cid = self.cid;
@@ -1354,8 +1517,24 @@ impl Core {
             tiler.early.append(&mut commands);
             return None;
         }
+        // Nor while the displays settle: what is on them is about to change. The
+        // drags wait too, so a button let go meanwhile still ends its drag; of the
+        // moves in a row, only the last.
+        if self.settling.held.is_some() {
+            tiler.early.append(&mut commands);
+            for drag in drags {
+                match (tiler.early_drags.last_mut(), drag) {
+                    (Some(last @ Drag::Move(_)), Drag::Move(_)) => *last = drag,
+                    _ => tiler.early_drags.push(drag),
+                }
+            }
+            return None;
+        }
         if !tiler.early.is_empty() {
             commands.splice(0..0, tiler.early.drain(..));
+        }
+        if !tiler.early_drags.is_empty() {
+            drags.splice(0..0, tiler.early_drags.drain(..));
         }
         let begin = Instant::now();
         let due = tiler.placer.due(begin);
@@ -1418,7 +1597,7 @@ impl Core {
                 commanded_focus = true;
             }
         }
-        for &drag in drags {
+        for &drag in &drags {
             if stale {
                 tiler.tiling.update(&self.world);
                 stale = false;
@@ -1485,7 +1664,7 @@ impl Core {
         // before its windows come back from their corner, so they show over it at
         // once (and the pinned windows over them).
         for switch in &switches {
-            if let Switch::Shown(ws) = switch
+            if let Switch::Shown(_, ws) = switch
                 && ws.as_special().is_some()
             {
                 let raise: Vec<_> = tiler
@@ -1498,6 +1677,11 @@ impl Core {
             }
         }
         actions.extend(switches.into_iter().map(Action::Workspace));
+        if let Some(at) = tiler.tiling.take_warp(&self.world)
+            && (!tiler.warps || display::warp_pointer(CGPoint::new(at.x, at.y)))
+        {
+            actions.push(Action::Warped(at));
+        }
         let (follow, dropped) = follow(tiler.tiling.dragging(), tiler.tiling.carrying(), released);
         let targets = tiler.tiling.targets();
         let mut placed = Vec::new();
@@ -1523,17 +1707,24 @@ impl Core {
     fn drag_wake(&self, now: Instant) -> Option<Instant> {
         self.tiler
             .as_ref()
-            .filter(|_| self.world.is_synced())
+            .filter(|_| self.live())
             .and_then(|t| t.drag_wake(now))
     }
 
     fn placement_due(&self, now: Instant) -> bool {
-        self.world.is_synced() && self.tiler.as_ref().is_some_and(|t| t.placer.due(now))
+        self.live() && self.tiler.as_ref().is_some_and(|t| t.placer.due(now))
+    }
+
+    /// Whether the world is synced and its displays settled: only then is anything
+    /// laid out, placed or focused.
+    fn live(&self) -> bool {
+        self.world.is_synced() && self.settling.held.is_none()
     }
 
     fn has_pending_work(&self) -> bool {
         let now = Instant::now();
-        self.world.wants_listing()
+        self.settling.deadline().is_some_and(|at| at <= now)
+            || self.world.wants_listing()
             || self.world.has_pending_reads()
             || self.subscription.failed
             || self.placement_due(now)
@@ -1658,12 +1849,13 @@ impl Core {
                 pinned.iter().any(|p| p.intersects(&frame))
             }
         };
-        // With a special workspace open on its Space, any window may come in front
-        // of it.
+        // With a special workspace open on its display, any window may come in
+        // front of it.
         let under_open = |id: WindowId| {
             tiling
                 .workspace_of(id)
-                .is_some_and(|ws| tiling.open_special(ws.space).is_some())
+                .and_then(|ws| tiling.monitor_of(ws))
+                .is_some_and(|m| tiling.open_special(m).is_some())
         };
         let below = |id: WindowId| tiling.is_tiled(id) || near_pinned(id) || under_open(id);
         let looked_at = restack.iter().any(|&id| below(id))
@@ -1771,10 +1963,11 @@ impl Core {
         let placement = self
             .tiler
             .as_ref()
-            .filter(|_| self.world.is_synced())
+            .filter(|_| self.live())
             .and_then(|t| t.placer.next_wake(now))
             .into_iter()
             .chain(self.drag_wake(now))
+            .chain(self.settling.deadline())
             .min()
             .map(|at| at.saturating_duration_since(now));
         let frames = self
@@ -2165,6 +2358,8 @@ mod tests {
         let mut world = World::new();
         world.apply(Event::DisplaysChanged(vec![Display {
             id: DisplayId(1),
+            monitor: meguri_core::Monitor::named("1"),
+            name: String::new(),
             bounds: Rect::new(0.0, 0.0, 1000.0, 630.0),
             visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
             current_space: Some(SpaceId(7)),
@@ -2397,7 +2592,71 @@ mod tests {
             mode: meguri_core::FollowMouse::Separate,
             ..FollowSettings::default()
         });
+        // With one display, moves focus nothing; with two, the display under the
+        // pointer.
         assert!(!tiler.follows.load(Ordering::Relaxed));
+        tiler.displays_seen(2);
+        assert!(tiler.follows.load(Ordering::Relaxed));
+        tiler.set_monitors(meguri_core::MonitorSettings {
+            mouse_focuses: false,
+            ..meguri_core::MonitorSettings::default()
+        });
+        assert!(!tiler.follows.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_change_of_the_set_of_displays_waits_until_it_settles() {
+        let display = |uuid: &str| meguri_core::Display {
+            id: meguri_core::DisplayId(1),
+            monitor: meguri_core::Monitor::named(uuid),
+            name: String::new(),
+            bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+            visible: Rect::new(0.0, 0.0, 800.0, 600.0),
+            current_space: None,
+            scale: 1.0,
+        };
+        let t = Instant::now();
+        let mut settling = Settling::default();
+        let both = vec![display("A"), display("B")];
+        // The first displays go in at once, and so do those of the same set.
+        assert!(settling.offer(t, &[], both.clone()).is_some());
+        assert!(settling.offer(t, &both, both.clone()).is_some());
+        // Unplugged: held, until the set stays the same for long enough.
+        let one = vec![display("A")];
+        assert!(settling.offer(t, &both, one.clone()).is_none());
+        let later = t + Duration::from_secs(1);
+        assert!(settling.offer(later, &both, one.clone()).is_none());
+        assert_eq!(settling.deadline(), Some(t + SETTLE));
+        // A stand-in display comes and goes: the wait starts again.
+        let stand_in = vec![display("A"), display("X")];
+        assert!(settling.offer(later, &both, stand_in).is_none());
+        let again = later + Duration::from_secs(1);
+        assert!(settling.offer(again, &both, one.clone()).is_none());
+        assert!(
+            settling
+                .due(again + SETTLE - Duration::from_millis(1))
+                .is_none()
+        );
+        assert_eq!(settling.due(again + SETTLE), Some(Some(one)));
+        assert_eq!(settling.deadline(), None);
+        // Plugged back in before it settled: it settles all the same.
+        assert!(settling.offer(t, &both, vec![display("A")]).is_none());
+        assert!(settling.offer(t, &both, both.clone()).is_none());
+        assert_eq!(settling.due(t + SETTLE), Some(Some(both.clone())));
+        // A change about to happen holds even the same set, from when it began.
+        assert!(settling.begin(t));
+        assert!(!settling.begin(later));
+        assert!(settling.offer(later, &both, both.clone()).is_none());
+        assert_eq!(settling.deadline(), Some(later + SETTLE));
+        assert_eq!(settling.due(later + SETTLE), Some(Some(both.clone())));
+        // With no displays coming, it only ends the wait.
+        settling.begin(t);
+        assert_eq!(settling.due(t + SETTLE), Some(None));
+        // After every display went away, the next ones wait too.
+        assert!(settling.offer(t, &both, Vec::new()).is_none());
+        assert_eq!(settling.due(t + SETTLE), Some(Some(Vec::new())));
+        assert!(settling.offer(t, &[], vec![display("A")]).is_none());
+        assert_eq!(settling.due(t + SETTLE), Some(Some(vec![display("A")])));
     }
 
     /// A popup key (a child window, not tracked) counts as the focus of the window it

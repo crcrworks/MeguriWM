@@ -8,7 +8,7 @@ use crate::{
 };
 use meguri_core::{
     App, Change, Command, Direction, Display, Effect, FloatReason, Grab, IgnoreReason, Manage,
-    Observation, Pid, Rect, Switch, Toggle, Window, WindowId, WorkspaceRef, World,
+    MonitorRef, Observation, Pid, Rect, Switch, Toggle, Window, WindowId, WorkspaceRef, World,
 };
 use meguri_dock::MoveStatus;
 use meguri_dock::{Error, Result};
@@ -365,13 +365,15 @@ fn action_line(out: &mut String, action: &Action) {
                 Effect::Switched(Some(id)) => format!("switched, focus {id}"),
             }
         ),
-        Action::Workspace(Switch::Shown(ws)) => {
-            write!(out, "workspace {} space={}", ws.id, ws.space.0)
-        }
-        Action::Workspace(Switch::Closed(ws)) => {
-            write!(out, "workspace {} space={} closed", ws.id, ws.space.0)
+        Action::Workspace(Switch::Shown(m, ws)) => write!(out, "workspace {ws} monitor={m}"),
+        Action::Workspace(Switch::Closed(m, ws)) => {
+            write!(out, "workspace {ws} monitor={m} closed")
         }
         Action::FollowedMouse(id) => write!(out, "follow-mouse focus {id}"),
+        Action::MonitorFocused(m) => write!(out, "follow-mouse monitor {m}"),
+        Action::DisplaysSettling => write!(out, "displays settling"),
+        Action::DisplaysSettled => write!(out, "displays settled"),
+        Action::Warped(at) => write!(out, "warp {:.0},{:.0}", at.x, at.y),
         Action::FocusFailed { id, reason } => write!(out, "focus! {id}: {reason}"),
         Action::DragBegan(grab, Some(id)) => write!(out, "drag {} begin {id}", grab_name(*grab)),
         Action::DragBegan(grab, None) => write!(out, "drag {} begin none", grab_name(*grab)),
@@ -423,6 +425,8 @@ fn action_line(out: &mut String, action: &Action) {
 pub fn command_label(command: Command) -> String {
     match command {
         Command::Focus(d) => format!("focus-{}", direction_label(d)),
+        Command::FocusMonitor(m) => format!("focusmonitor-{}", monitor_label(m)),
+        Command::Move(d) => format!("movewindow-{}", direction_label(d)),
         Command::Swap(d) => format!("swap-{}", direction_label(d)),
         Command::Float(Toggle::Toggle) => "toggle-float".to_owned(),
         Command::Float(Toggle::On) => "float".to_owned(),
@@ -431,6 +435,9 @@ pub fn command_label(command: Command) -> String {
         Command::Pin(Toggle::On) => "pin".to_owned(),
         Command::Pin(Toggle::Off) => "unpin".to_owned(),
         Command::Workspace(to) => format!("workspace-{}", workspace_label(to)),
+        Command::WorkspaceHere(to) => {
+            format!("focusworkspaceoncurrentmonitor-{}", workspace_label(to))
+        }
         Command::ToggleSpecial(s) => format!("togglespecialworkspace-{}", s.name()),
         Command::MoveToWorkspace { to, follow: true } => {
             format!("movetoworkspace-{}", workspace_label(to))
@@ -438,7 +445,36 @@ pub fn command_label(command: Command) -> String {
         Command::MoveToWorkspace { to, follow: false } => {
             format!("movetoworkspacesilent-{}", workspace_label(to))
         }
+        Command::MoveToMonitor { to, follow: true } => {
+            format!("movewindow-mon-{}", monitor_label(to))
+        }
+        Command::MoveToMonitor { to, follow: false } => {
+            format!("movewindowsilent-mon-{}", monitor_label(to))
+        }
+        Command::MoveWorkspace { workspace, to } => format!(
+            "moveworkspacetomonitor-{}-{}",
+            workspace.map_or_else(|| "current".to_owned(), workspace_label),
+            monitor_label(to)
+        ),
+        Command::SwapMonitors(a, b) => {
+            format!(
+                "swapactiveworkspaces-{}-{}",
+                monitor_label(a),
+                monitor_label(b)
+            )
+        }
         Command::Resize { x, y } => format!("resize{x:+}{y:+}"),
+    }
+}
+
+fn monitor_label(m: MonitorRef) -> String {
+    match m {
+        MonitorRef::Direction(d) => direction_label(d).to_owned(),
+        MonitorRef::Relative(n) => format!("{n:+}"),
+        MonitorRef::Index(n) => n.to_string(),
+        MonitorRef::Named(l) => l.text().to_string(),
+        MonitorRef::Desc(l) => format!("desc:{}", l.text()),
+        MonitorRef::Current => "current".to_owned(),
     }
 }
 
@@ -446,6 +482,8 @@ fn workspace_label(to: WorkspaceRef) -> String {
     match to {
         WorkspaceRef::Number(n) => n.to_string(),
         WorkspaceRef::Relative(n) => format!("{n:+}"),
+        WorkspaceRef::OnMonitor(n) => format!("r{n:+}"),
+        WorkspaceRef::OnMonitorAt(n) => format!("r~{n}"),
         WorkspaceRef::Special(s) => s.to_string(),
     }
 }
@@ -462,12 +500,14 @@ fn direction_label(d: Direction) -> &'static str {
 fn display_line(out: &mut String, d: &Display) {
     let _ = writeln!(
         out,
-        "  {} bounds {} visible {} space {}",
+        "  {} bounds {} visible {} space {} monitor {} {:?}",
         d.id.0,
         d.bounds,
         d.visible,
         d.current_space
-            .map_or_else(|| "?".to_owned(), |s| s.0.to_string())
+            .map_or_else(|| "?".to_owned(), |s| s.0.to_string()),
+        d.monitor,
+        d.name,
     );
 }
 

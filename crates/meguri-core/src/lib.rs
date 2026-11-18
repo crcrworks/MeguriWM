@@ -22,8 +22,8 @@ pub mod world;
 pub use animation::{Animation, Bezier, Motion};
 pub use border::{Color, Fade, Style};
 pub use event::{
-    ActivationPolicy, AppInfo, Display, DisplayId, Event, Pid, ServerNotice, ServerWindow, SpaceId,
-    WindowId, WindowTags,
+    ActivationPolicy, AppInfo, Display, DisplayId, Event, Monitor, Pid, ServerNotice, ServerWindow,
+    SpaceId, WindowId, WindowTags,
 };
 pub use geometry::{Point, Rect, Size};
 pub use hover::{FollowMouse, FollowSettings, Hover, Hovered};
@@ -32,11 +32,12 @@ pub use rule::{Facts, Filter, GapRule, StyleRule};
 pub use stacking::{Layer, Stacked, floats_to_raise, in_front_at};
 pub use switch::Slide;
 pub use tiling::{
-    Command, Effect, Grab, PointerSource, Scope, Settings, Shift, SpecialSettings, Switch, Target,
-    Tiling, Toggle, Workspace, WorkspaceId, WorkspaceRef,
+    Binding, Command, Effect, Grab, MonitorRef, MonitorSettings, PointerSource, Scope, Settings,
+    Shift, SpecialSettings, Switch, Target, Tiling, Toggle, Workspace, WorkspaceRef,
+    monitor_toward,
 };
 pub use window_rule::WindowRule;
-pub use workspace::Special;
+pub use workspace::{Label, Special};
 pub use world::{
     App, Change, Child, FloatReason, IgnoreReason, Manage, Observation, Reads, Window, World,
 };

@@ -19,8 +19,9 @@ use crate::{core::Inbox, run::warn};
 use keymap::{Keymap, Tap};
 use lua::{Config, Host, Notices, Source};
 use meguri_core::{
-    Animation, Color, Command, FollowMouse, FollowSettings, GapRule, Gaps, Sides, SpecialSettings,
-    Style, StyleRule, WindowRule, switch,
+    Animation, Binding, Color, Command, Filter, FollowMouse, FollowSettings, GapRule, Gaps,
+    MonitorRef, MonitorSettings, Sides, SpecialSettings, Style, StyleRule, WindowRule, Workspace,
+    switch, workspace,
 };
 use meguri_sys::input::Modifiers;
 use std::{
@@ -37,7 +38,7 @@ use std::{
 pub const DEFAULT: &str = include_str!("default.lua");
 
 /// The keys of `hl.config` MeguriWM acts on.
-pub const USED: [&str; 19] = [
+pub const USED: [&str; 26] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -57,6 +58,13 @@ pub const USED: [&str; 19] = [
     "misc.close_special_on_empty",
     "binds.hide_special_on_workspace_change",
     "input.special_fallthrough",
+    "misc.mouse_move_focuses_monitor",
+    "binds.window_direction_monitor_fallback",
+    "general.no_focus_fallback",
+    "binds.workspace_center_on",
+    "cursor.no_warps",
+    "cursor.warp_on_change_workspace",
+    "cursor.warp_on_monitor_change",
 ];
 
 /// What MeguriWM takes from a config.
@@ -82,6 +90,10 @@ pub struct Settings {
     pub follow: FollowSettings,
     /// How special workspaces behave.
     pub special: SpecialSettings,
+    /// How workspaces and the focus behave across displays.
+    pub monitors: MonitorSettings,
+    /// The workspaces rules bind to displays (`monitor` of `hl.workspace_rule`).
+    pub bindings: Vec<Binding>,
 }
 
 /// Command-line options that override the config.
@@ -127,6 +139,44 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             })
             .collect()
     });
+    let mut unbound = Vec::new();
+    let bindings: Vec<Binding> = config.workspace_rules(|rules| {
+        let mut bindings = Vec::new();
+        for r in rules.iter().filter(|r| r.enabled) {
+            let Some(monitor) = &r.monitor else {
+                if r.default == Some(true) {
+                    unbound.push("default of hl.workspace_rule without a monitor".to_owned());
+                }
+                continue;
+            };
+            let workspace = match &r.filter {
+                Ok(Filter::Number(n)) => u8::try_from(*n)
+                    .ok()
+                    .filter(|n| (1..=workspace::COUNT).contains(n))
+                    .map(Workspace::numbered),
+                Ok(Filter::Special(s)) => Some(Workspace::special(*s)),
+                _ => None,
+            };
+            let (Some(workspace), Some(monitor)) = (workspace, MonitorRef::parse(monitor)) else {
+                unbound.push(format!(
+                    "monitor of hl.workspace_rule for \"{}\" (only a workspace from 1 to {} \
+                     or special:<name> is bound)",
+                    r.workspace,
+                    workspace::COUNT
+                ));
+                continue;
+            };
+            bindings.push(Binding {
+                workspace,
+                monitor,
+                default: r.default == Some(true),
+            });
+        }
+        bindings
+    });
+    for what in unbound {
+        notices.entry(lua::NO_EFFECT).or_default().insert(what);
+    }
     let window_rules: Vec<WindowRule> = config.window_rules(|rules| {
         rules
             .iter()
@@ -233,6 +283,18 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 hide_on_workspace_change: store.bool("binds.hide_special_on_workspace_change"),
                 fallthrough: store.bool("input.special_fallthrough"),
             },
+            monitors: MonitorSettings {
+                mouse_focuses: store.bool("misc.mouse_move_focuses_monitor"),
+                direction_fallback: store.bool("binds.window_direction_monitor_fallback"),
+                no_focus_fallback: store.bool("general.no_focus_fallback"),
+                center_on_window: store.int("binds.workspace_center_on") == 1,
+                no_warps: store.bool("cursor.no_warps"),
+                warp_on_change_workspace: store.int("cursor.warp_on_change_workspace").clamp(0, 2)
+                    as u8,
+                warp_on_monitor_change: store.int("cursor.warp_on_monitor_change").clamp(-1, 2)
+                    as i8,
+            },
+            bindings,
         }
     })
 }
@@ -810,7 +872,70 @@ mod tests {
                 sup: Modifiers::OPTION,
                 follow: FollowSettings::default(),
                 special: SpecialSettings::default(),
+                monitors: MonitorSettings::default(),
+                bindings: Vec::new(),
             }
+        );
+    }
+
+    #[test]
+    fn displays_take_hyprland_s_keys_and_workspace_rules_bind_to_them() {
+        let (s, notices) = settings_of(
+            r#"
+            hl.config({
+                misc = { mouse_move_focuses_monitor = false },
+                binds = { window_direction_monitor_fallback = false, workspace_center_on = 0 },
+                general = { no_focus_fallback = true },
+                cursor = { no_warps = true, warp_on_change_workspace = 1, warp_on_monitor_change = 2 },
+            })
+            hl.workspace_rule({ workspace = "3", monitor = "desc:DELL", default = true })
+            hl.workspace_rule({ workspace = "4", monitor = "Built-in Retina Display" })
+            hl.workspace_rule({ workspace = "special:magic", monitor = "1" })
+            hl.workspace_rule({ workspace = "r[5-6]", monitor = "1" })
+            hl.workspace_rule({ workspace = "7", default = true })
+            "#,
+            Overrides::default(),
+        );
+        assert_eq!(
+            s.monitors,
+            MonitorSettings {
+                mouse_focuses: false,
+                direction_fallback: false,
+                no_focus_fallback: true,
+                center_on_window: false,
+                no_warps: true,
+                warp_on_change_workspace: 1,
+                warp_on_monitor_change: 2,
+            }
+        );
+        assert_eq!(
+            s.bindings,
+            [
+                Binding {
+                    workspace: Workspace::numbered(3),
+                    monitor: MonitorRef::parse("desc:DELL").unwrap(),
+                    default: true,
+                },
+                Binding {
+                    workspace: Workspace::numbered(4),
+                    monitor: MonitorRef::parse("Built-in Retina Display").unwrap(),
+                    default: false,
+                },
+                Binding {
+                    workspace: Workspace::special(meguri_core::Special::named("magic")),
+                    monitor: MonitorRef::Index(1),
+                    default: false,
+                },
+            ]
+        );
+        let ignored = &notices[lua::NO_EFFECT];
+        assert!(
+            ignored.iter().any(|n| n.contains("\"r[5-6]\"")),
+            "{ignored:?}"
+        );
+        assert!(
+            ignored.iter().any(|n| n.starts_with("default of")),
+            "{ignored:?}"
         );
     }
 

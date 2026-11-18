@@ -89,6 +89,12 @@ M1.5 で、ウィンドウの発見・状態・種別・タイトルを AX か�
 - 購読できるのは 1024 枚まで。超えた場合は tile / float の対象を優先し、警告を 1 回出す。
 - 追跡しなかったウィンドウは、もう一度 Space に加わる（1325）か、次の列挙で候補になるまで読み直さない。
 
+## ディスプレイ
+
+- main は、起動時と `NSApplicationDidChangeScreenParametersNotification` のたびに、アクティブなディスプレイの一覧（`display::active_displays`。メインが最初）から各ディスプレイの `CGDirectDisplayID`、bounds、現在の Space、UUID（`CGDisplayCreateUUIDFromDisplayID`）を、同じ id の `NSScreen` から可視領域、scale、名前（`localizedName`）を読み、`DisplaysChanged` としてコアへ送る。UUID が読めなければ `id:<番号>` にする。ほかのディスプレイをミラーリングしているディスプレイ（`CGDisplayMirrorsDisplay` が 0 でないもの）は除く。
+- 最初の `DisplaysChanged` より前に、`CGDisplayRegisterReconfigurationCallback` を登録する。変わる前の知らせ（`kCGDisplayBeginConfigurationFlag`）を受けると、コアへ `DisplaysChanging` を送る。macOS は、NSScreen の知らせより先にウィンドウを動かすので、その前に配置を止めるためである。コールバックは main の run loop で呼ばれ、ほかには何もしない。
+- コアは、ディスプレイの組（UUID の集まり）が変わったとき、または `DisplaysChanging` を受けたとき、3 秒（`SETTLE`）取り込みを待つ。組が変わるたびに数え直す。その間もウィンドウの変化は `World` に入れるが、配置とコマンドは待ち終えてから行う（[workspace.md](workspace.md#抜き差し)）。組が同じ変化は、待っていなければすぐに取り込む。待たずに取り込むのは最初の一覧だけで、ディスプレイが 1 台もなくなった後の一覧も待つ。
+
 ## デバッグコマンド
 
 ```sh

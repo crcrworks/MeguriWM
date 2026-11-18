@@ -73,7 +73,8 @@ pub struct Options {
     pub exclude: Vec<String>,
     pub area: Option<Rect>,
     /// Where new windows are inserted as if the pointer were, instead of the real
-    /// pointer. For tests, so the layout does not depend on the mouse.
+    /// pointer, which is then never moved. For tests, so the layout does not depend
+    /// on the mouse, nor moves it.
     pub pointer: Option<Point>,
     pub keys: bool,
     pub commands_stdin: bool,
@@ -165,6 +166,7 @@ pub fn run(options: Options) -> Result<()> {
     );
     tiling.set_special(settings.special);
     tiling.set_window_rules(settings.window_rules.clone());
+    tiling.set_bindings(settings.bindings.clone());
     let state = session::locate(options.state.clone());
     if state.is_none() {
         eprintln!("meguriwm: no home to keep the session in; it is not saved");
@@ -194,7 +196,9 @@ pub fn run(options: Options) -> Result<()> {
         screen,
         border,
     );
+    tiler.warps = options.pointer.is_none();
     tiler.set_follow(settings.follow);
+    tiler.set_monitors(settings.monitors);
     tiler.set_switching(settings.workspaces.clone());
     if let Some(path) = state {
         match Saver::spawn(path) {
