@@ -111,7 +111,7 @@ Hyprland の `specialWorkspace` アニメーション（`src/output/Monitor.cpp`
 - style の読み方、ずらす量（`gaps_workspaces` を含む）、フェード、ボーダーの扱いは、番号のワークスペースの切り替えと同じである（コアの `meguri_core::switch::Settings::special`）。
 - 動くのは、隅から戻るウィンドウと、隅へ置かれるウィンドウだけである。スペシャルワークスペースを別のディスプレイへ移すときは、ふつうの配置と同じく動く。
 - 葉を無効にすると、その向きはすぐに置く。`--no-animations` か `animations.enabled = false` では動かない。
-- `windowsMove` を無効にしても、ワークスペースの葉が有効なら、切り替えだけが動く。ほかの配置とドラッグは、アニメーションなしと同じく、すぐに行う。`--no-animations` か `animations.enabled = false` では動かない。
+- `windowsMove` を無効にしても、ワークスペースの葉が有効なら、切り替えだけが動く。ほかの配置は、アニメーションなしと同じく、すぐに行う（ドラッグ中は見た目だけを transform で動かす）。`--no-animations` か `animations.enabled = false` では動かない。
 
 ### フォーカス
 

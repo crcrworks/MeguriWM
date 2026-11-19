@@ -88,7 +88,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `decoration.active_opacity`、`decoration.inactive_opacity` | フォーカスしているウィンドウと、それ以外のウィンドウの不透明度（0〜1、既定 1）。対象は、範囲内のアプリのタイルと浮動のウィンドウ。フォーカスは、ポインタと同じくトップレベルのもので見るので、ポップアップを開いても元のウィンドウは変わらない。Dock のブリッジが、ウィンドウの system alpha として設定する（[dock-injection.md](dock-injection.md)。アプリ自身が設定する alpha とは別の値で、掛け合わされる）。値が変わったウィンドウだけを送る。フォーカスが移って値が変わるときは、`fadeSwitch` のアニメーションでフェードする（[animation.md](animation.md#不透明度のフェード)）。ワークスペースの切り替えのフェードは、この値まで変える。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは 1 に戻す。ボーダーは変えない。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは値を保ち、戻ったときもその値で現れる。リサイズのドラッグの後の代役（[animation.md](animation.md#代役)）は、alpha 1 のまま出す。代役の画像（`SLSHWCaptureWindowList`）に、ウィンドウの system alpha がもう入っている（`tools/fixture/opacity_e2e.py` で確かめた）。値が数でない（`0/0`）ときは 1 を使い、通知する。ブリッジにつなぎ直したときは、Dock が再起動して前の値が残っている場合に備えて、すべてのウィンドウへ一度ずつ送り直す。ブリッジが system alpha を変えられない（capabilities bit 3 がない）ときは効果なし。`decoration.fullscreen_opacity` とウィンドウルールの `opacity` は、まだ効果なし |
 | `decoration.shadow.enabled` | false で、すべてのウィンドウの影を消す。対象は、範囲内のアプリのタイルと浮動のウィンドウ（`decoration.active_opacity` と同じ）。true でも、ウィンドウルールとワークスペースルールの `no_shadow` で、ウィンドウごとに消せる（[ウィンドウルール](#ウィンドウルール)、[ワークスペースルール](#ワークスペースルール)）。Dock のブリッジが、ウィンドウの tags の bit 3 を立てて消す（[dock-injection.md](dock-injection.md)。PoC 1 の 1-6 で、影と縁の白い線が消えることを目で確かめた）。macOS は影の形や色を、ほかのアプリのウィンドウに対しては変えさせないので、`decoration.shadow` のほかのキー（`range`、`color` など）は効果なし。影が変わるウィンドウだけを送る。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは影を戻す。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは、そのままにする。アプリがもともと影なしで描いているウィンドウ（bit 3 が立っているもの）には触らない。ブリッジが影を変えられない（capabilities bit 6 がない）ときは効果なし |
 | `general.layout` | `dwindle` 以外は効果なし（通知が出る） |
-| `animations.enabled` | false でアニメーションなし |
+| `animations.enabled` | false でアニメーションなし。ドラッグ中は、それでも見た目だけを transform で動かす（[animation.md](animation.md#アニメーションを切ったとき)） |
 | `animations.workspace_wraparound` | true で、存在するワークスペースのうち最小と最大の番号の間の切り替えを、逆向きに動かす |
 | `misc.disable_autoreload` | true で自動リロードしない |
 | `input.follow_mouse`、`input.follow_mouse_threshold`、`input.mouse_refocus`、`input.follow_mouse_shrink`、`input.float_switch_override_focus` | ポインタの下のウィンドウへのフォーカス（[tiling.md](tiling.md#マウスに従うフォーカス)）。`follow_mouse = 3` は、クリックでフォーカスが移るのを止められないので、通知が出る |
@@ -175,7 +175,7 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
   - `specialWorkspaceIn`、`specialWorkspaceOut`: スペシャルワークスペースを開く・閉じるときの動き（[workspace.md](workspace.md#スペシャルワークスペースのアニメーション)）。親の `specialWorkspace`、`workspaces` の設定も効く。`style` も使う。
   - `fadeSwitch`: フォーカスが移ったときの不透明度（`decoration.active_opacity` / `inactive_opacity`）の変化（[animation.md](animation.md#不透明度のフェード)）。親の `fade` の設定も効く。
 - `workspaces` の葉の `style` は、Hyprland と同じく、`slide`、`slidevert`、`fade` と、`slide` で始まるもの（`%` があれば、最後の空白の後の語から最後の 1 文字を除いたものが整数で始まること）だけを受け付ける。
-- `windowsMove` を無効にしても、ワークスペースの葉が有効なら、切り替えだけが動く（ほかの配置とドラッグは、アニメーションなしと同じく、すぐに行う）。
+- `windowsMove` を無効にしても、ワークスペースの葉が有効なら、切り替えだけが動く（ほかの配置は、アニメーションなしと同じく、すぐに行う。ドラッグ中は見た目だけを transform で動かす）。
 - そのほかの葉（`fadeIn`、`windowsIn`、`layers` など）に既定と違う設定をすると、効果なしの通知になる。`fade` は `fadeSwitch` が受け継ぐので通知しない（ほかの `fade*` の葉には効かない）。
 - spring の曲線は、hyprutils と同じく、`speed` を使わず、ばねが落ち着くまで動く（[animation.md](animation.md#spring)）。
 
@@ -336,7 +336,7 @@ end)
 - 自動リロード: 主設定ファイルと、`require` で読み込んだファイルを kqueue で監視する（`EVFILT_VNODE`）。変更が 100ms 続けてなければ、1 回だけ読み直す。エディタの保存（書き込み、置き換え）でリロードが何度も走らないようにするためである。置き換えられたファイルは、読み直すときに開き直す。消えたファイルは、そのディレクトリを監視し、作り直されたら読み直す。`misc.disable_autoreload = true` なら監視しない。設定ファイルがなく、組み込みの設定で動いているときは監視しない。壊れた設定の代わりに組み込みの設定で動いているときは、壊れた設定のファイル（`require` したものを含む）を監視する。
 - 手動: `hl.dsp.reload_config()` のバインドか、`hl.dispatch`。
 - 新しい設定に構文エラーがあるか、読めないときは、前の設定をそのまま残す（Hyprland と同じ）。監視するファイルも、残した設定のまま（`misc.disable_autoreload` も残した設定に従う）。エラーがあってバインドが 1 つもないときは、組み込みの設定にする（[設定ファイル](#設定ファイル)）。
-- リロードで当たり直すのは、隙間（タイルをすぐ配置し直す）、ボーダーの色とフェードの時間、ウィンドウの動きの時間と曲線と有無（`windowsMove`）、ワークスペースとスペシャルワークスペースの切り替えのアニメーション（時間、曲線、style、有無、`gaps_workspaces`、`workspace_wraparound`、ルールの `animation`）、不透明度のフェード（`fadeSwitch`）、`SUPER` の意味、バインドである。アニメーションを切る（`animations.enabled = false` や、使う葉をすべて無効にする）と、すぐにアニメーションなしと同じく置く。ボーダーの幅は、再起動まで変わらない（警告が出る）。アニメーションなしで始めたら、リロードでアニメーションを入れても動かない（警告が出る）。表示のフレームを受け取る仕組みを、起動のときにしか用意しないためである。
+- リロードで当たり直すのは、隙間（タイルをすぐ配置し直す）、ボーダーの色とフェードの時間、ウィンドウの動きの時間と曲線と有無（`windowsMove`）、ワークスペースとスペシャルワークスペースの切り替えのアニメーション（時間、曲線、style、有無、`gaps_workspaces`、`workspace_wraparound`、ルールの `animation`）、不透明度のフェード（`fadeSwitch`）、`SUPER` の意味、バインドである。アニメーションを切る（`animations.enabled = false` や、使う葉をすべて無効にする）と、すぐにアニメーションなしと同じく置く（ドラッグ中は transform で見せる）。ボーダーの幅は、再起動まで変わらない（警告が出る）。設定でアニメーションを切って始めても、表示のフレームを受け取る仕組みは用意するので、リロードでアニメーションを入れれば動く。`--no-animations` で始めたときは、設定によらず、終わるまでアニメーションなしである。
 - 新しい設定が入り終わるまで、コアは前の設定のまま動く（値が既定に戻った瞬間の配置は起きない）。起動の途中（Dock への注入を待つ間など）にリロードした設定は、コアが動き始めたときに当てる。
 - 押しているキーの間にバインドが変わったとき: リロードなら、そのキーのリピートと離したことは飲み込むだけで、何も実行しない。設定の実行中の再登録（`hl.bind`、`remove`、`set_enabled`）なら、押したときに当たったバインドのうち、残っているものだけを実行する。
 

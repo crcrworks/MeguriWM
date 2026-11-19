@@ -1323,8 +1323,8 @@ fn run(
                     }
                 }
             }
-            // The placer makes stand-ins for drags only while windows move with
-            // motions; a reload may turn those on.
+            // The placer makes stand-ins for drags whenever it shows them by
+            // transforms, with or without motions.
             if tiler.placer.animates() {
                 if overlay::capture_allowed() {
                     match Covers::spawn(cid, inbox.clone()) {

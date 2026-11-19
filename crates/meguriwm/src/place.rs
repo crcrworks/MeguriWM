@@ -55,16 +55,22 @@
 //! frames, so neither the apps nor the borders have to keep up with the pointer.
 //! When it ends ([`Follow::Release`]), they go to their targets as above, but are
 //! shown at them meanwhile instead of moving there, until they get there (or
-//! [`HOLD`] passes). Without animations they follow the drag with their frames.
+//! [`HOLD`] passes). That goes even when windows do not move with motions (an
+//! animation without a duration); only without transforms (`--no-animations`) do
+//! they follow the drag with their frames.
 //!
 //! A window carried by a move drag ([`Follow::Move`]) is not sent either: it is only
 //! shown at its target, which follows the pointer at the window's own size, so only
-//! its look moves. The other windows are placed as without a drag, and the press of
-//! the drag holds nothing back (the caller gives none). When it is let go (the
-//! pass's `dropped`, whatever drag the same pass starts), it moves from where it is
-//! shown to its new target as any window does, or, let go where it floats, stays
-//! shown there until it gets there.
-//! Without animations, it follows the pointer with its frame. When it is picked up,
+//! its look moves. The other windows are held as for a resize drag: those whose
+//! targets change (the tiles closing up where it was) are only shown there, and
+//! their apps resize them once it is let go of. The press of the drag holds
+//! nothing back of its own (the caller gives none). When it is let go (the pass's
+//! `dropped`, whatever drag the same pass starts), it moves from where it is shown
+//! to its new target as any window does, or, let go where it floats or without
+//! motions, stays shown there until it gets there; the others held move on from
+//! where they are shown if their targets change again (with motions), or go there
+//! at once.
+//! Without transforms, it follows the pointer with its frame. When it is picked up,
 //! it comes to the front with its companion right above it ([`Placer::raise`]).
 //!
 //! The app's resize then shows with the old scale until the reset: a frame too
@@ -219,7 +225,7 @@ pub enum Follow {
     /// shown there until they get there.
     Release,
     /// A move drag carries this window: it is only shown at its target, and the
-    /// others are placed as without a drag.
+    /// others whose targets change are only shown at theirs, as during a resize.
     Move(WindowId),
 }
 
@@ -974,8 +980,9 @@ impl Placer {
         self.animation.is_some()
     }
 
-    /// Whether windows move with motions of their own: not when only workspace
-    /// switches animate (`windowsMove` disabled, an animation without a duration).
+    /// Whether windows move with motions of their own: not with an animation without
+    /// a duration (animations turned off, or `windowsMove` disabled), which only
+    /// shows drags and workspace switches.
     fn moves(&self) -> bool {
         self.animation.is_some_and(|a| !a.duration.is_zero())
     }
@@ -1578,10 +1585,12 @@ impl Placer {
         press: Option<Point>,
         out: &mut Vec<Placed>,
     ) {
-        // Without motions, a drag goes as without animations: windows move at once.
-        let moves = self.moves();
-        self.follow = if moves { follow } else { Follow::No };
-        self.dropped = dropped.filter(|_| moves);
+        // Without transforms, a drag moves windows' frames at once. Windows that do
+        // not move with motions still follow it by transforms: sending a frame (and
+        // a resize) at every move of the pointer is what makes a drag heavy.
+        let shows = self.animation.is_some();
+        self.follow = if shows { follow } else { Follow::No };
+        self.dropped = dropped.filter(|_| shows);
         self.apply_at(world, targets, pids, apps, now, press, out);
         self.follow = Follow::No;
         self.dropped = None;
@@ -1615,15 +1624,18 @@ impl Placer {
         }
         let mut sends = std::mem::take(&mut self.sends);
         sends.clear();
-        // A resize drag shown by transforms holds every send back until it ends; a
-        // move drag only the window it carries, while there is room to show it.
-        // Without motions, `follow` is `Follow::No`.
-        let shows_drag = self.follow == Follow::Drag;
         // The carried window is shown with its companion.
         let carried = self
             .follow
             .carried()
             .filter(|id| self.held.contains_key(id) || self.room_for(2));
+        // A drag shown by transforms holds every send back until it ends: a resize
+        // drag, and a move drag while there is room to show the window it carries
+        // (the others close up where it was by their look alone). A window let go
+        // of as another is picked up, in the same pass, is sent: the others go as
+        // without a drag then. Without transforms, `follow` is `Follow::No`.
+        let shows_drag =
+            self.follow == Follow::Drag || (carried.is_some() && self.dropped.is_none());
         self.schedule.plan(
             targets,
             world.displays(),
@@ -1641,7 +1653,7 @@ impl Placer {
                         world.window(id).map(|w| w.frame)
                     });
                 }
-                self.hold(world, targets, carried, now);
+                self.hold(world, targets, carried, shows_drag, now);
                 self.steer(targets, &sends, &animation, now, |id| {
                     world.window(id).map(|w| w.frame)
                 });
@@ -1731,10 +1743,20 @@ impl Placer {
     /// the targets are shown at their own frames again.
     ///
     /// The window a move drag carries (`carried`) is held at its target too, once
-    /// that leaves its frame, and the others are let go of. Let go itself, it moves
-    /// from where it is shown to its target, or, shown there already, is let go of
-    /// as a resized window is.
-    fn hold(&mut self, world: &World, targets: &[Target], carried: Option<WindowId>, now: Instant) {
+    /// that leaves its frame, and the others are held as for a resize drag
+    /// (`dragging`): they close up where it was by their look, and their apps resize
+    /// them once it is let go of. Let go itself, it moves from where it is shown to
+    /// its target, or, shown there already (or without motions), is let go of as a
+    /// resized window is; the others held move on from where they are shown, if
+    /// their targets change once more.
+    fn hold(
+        &mut self,
+        world: &World,
+        targets: &[Target],
+        carried: Option<WindowId>,
+        dragging: bool,
+        now: Instant,
+    ) {
         let resets = &mut self.resets;
         self.held.retain(|id, _| {
             let kept = targets.iter().any(|t| t.id == *id);
@@ -1763,6 +1785,17 @@ impl Placer {
         }
         if let Some(id) = self.dropped
             && let Some(t) = targets.iter().find(|t| t.id == id)
+            && !self.moves()
+            && let Some(h) = self.held.get_mut(&id).filter(|h| h.released.is_none())
+            && showable(t.frame)
+        {
+            // Without motions, it goes there at once, as the end of a resize drag
+            // takes windows: shown at its target until it gets there.
+            h.rect = t.frame;
+            h.released = Some(now);
+        }
+        if let Some(id) = self.dropped
+            && let Some(t) = targets.iter().find(|t| t.id == id)
             && let Some(h) = self.held.get(&id).filter(|h| h.released.is_none())
             && !h.rect.approx_eq(&t.frame, EPSILON)
             && showable(t.frame)
@@ -1780,7 +1813,34 @@ impl Placer {
             self.began.get_or_insert(now);
             self.last_frame = now;
         }
-        if self.follow != Follow::Drag {
+        // The others the move drag held, once their targets change again (the
+        // window let go of splits one): on from where they are shown.
+        if self.dropped.is_some() && self.moves() {
+            for t in targets {
+                let Some(h) = self.held.get(&t.id).filter(|h| h.released.is_none()) else {
+                    continue;
+                };
+                if Some(t.id) == carried
+                    || h.rect.approx_eq(&t.frame, EPSILON)
+                    || !showable(t.frame)
+                {
+                    continue;
+                }
+                let (from, faded) = (h.rect, h.faded);
+                self.held.remove(&t.id);
+                self.motions.insert(
+                    t.id,
+                    Moving {
+                        faded,
+                        ..Moving::new(Motion::new(from, t.frame, now))
+                    },
+                );
+                self.stats.started += 1;
+                self.began.get_or_insert(now);
+                self.last_frame = now;
+            }
+        }
+        if !dragging {
             for (id, h) in &mut self.held {
                 if carried != Some(*id) {
                     h.released.get_or_insert(now);
@@ -3561,35 +3621,55 @@ mod tests {
     }
 
     #[test]
-    fn without_motions_a_drag_moves_windows_at_once() {
-        // Only workspace switches animate: the moves have no duration.
+    fn without_motions_a_drag_is_still_shown_by_transforms_and_its_end_goes_at_once() {
+        // Animations turned off: windows move without motions, but have a clock.
         let (mut p, rx) = animated();
         p.animation = Some(Animation {
             duration: Duration::ZERO,
             ..Animation::default()
         });
         let w = world(&[(A, LEFT), (B, FULL)]);
+        let frames = |id| w.window(id).map(|x| x.frame);
         let t0 = Instant::now();
-        // A resize drag sends at once, without showing anything elsewhere.
+        // A resize drag sends nothing: A is only shown at its target.
         pass(&mut p, &w, &[target(A, RIGHT)], Follow::Drag, t0);
-        let (_, updates, verify) = update(&rx);
+        assert!(rx.try_recv().is_err(), "nothing is sent while dragging");
+        assert!(p.shown_elsewhere(A));
+        p.frame(t0, None, frames, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(shows(&updates), [(A.0, show_at(RIGHT))]);
+        answer(&mut p, batch, updates, moved(1), t0);
+        // It ends: A moves there, still shown there, without a motion.
+        pass(&mut p, &w, &[target(A, RIGHT)], Follow::Release, t0);
+        let (batch, updates, verify) = update(&rx);
         assert!(verify);
         assert_eq!(
             updates,
             [WindowUpdate {
                 window: A.0,
                 move_to: Some((RIGHT.origin.x, RIGHT.origin.y)),
-                show: Show::Keep,
+                show: show_at(RIGHT),
                 sublevel: None,
             }]
         );
-        assert!(!p.shown_elsewhere(A) && !p.animating());
-        // So does a move drag, with the window it carries.
+        answer(&mut p, batch, updates, moved(1), t0);
+        assert!(p.motions.is_empty(), "no motion");
+
+        // A move drag only shows the window it carries, and sends it nothing.
+        let t1 = t0 + ms(7);
         let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
-        pass(&mut p, &w, &[target(B, carried)], Follow::Move(B), t0);
-        let (_, updates, _) = update(&rx);
-        assert_eq!(shows(&updates), [(B.0, Show::Keep)]);
-        assert!(!p.shown_elsewhere(B) && p.held.is_empty());
+        pass(&mut p, &w, &[target(B, carried)], Follow::Move(B), t1);
+        assert!(rx.try_recv().is_err());
+        assert!(p.shown_elsewhere(B));
+        // Let go of: it goes to its tile at once, shown there until it gets there.
+        pass_dropping(&mut p, &w, &[target(B, RIGHT)], Follow::No, Some(B), t1);
+        let (batch, updates, _) = update(&rx);
+        let b = updates.iter().find(|u| u.window == B.0).unwrap();
+        assert_eq!(b.move_to, Some((RIGHT.origin.x, RIGHT.origin.y)));
+        assert_eq!(shown(b), RIGHT);
+        answer(&mut p, batch, updates, moved(1), t1);
+        assert!(!p.motions.contains_key(&B), "no motion");
+        assert!(p.held.get(&B).is_some_and(|h| h.released.is_some()));
     }
 
     #[test]
@@ -3770,24 +3850,23 @@ mod tests {
         let w = world(&[(A, LEFT), (B, RIGHT)]);
         let frames = |id| w.window(id).map(|x| x.frame);
         let t0 = Instant::now();
-        // B is picked up: A takes the area as any window goes there; B is only shown
-        // where the pointer has it.
+        // B is picked up: nothing is sent. B is only shown where the pointer has it,
+        // and A, which takes the area, only shown there.
         let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
         let targets = [target(A, FULL), target(B, carried)];
         pass(&mut p, &w, &targets, Follow::Move(B), t0);
-        let (batch, updates, verify) = update(&rx);
-        assert!(verify);
-        assert_eq!(shows(&updates), [(A.0, show_at(LEFT))]);
-        answer(&mut p, batch, updates, moved(1), t0);
-        assert!(p.motions.contains_key(&A) && !p.motions.contains_key(&B));
-        assert!(p.shown_elsewhere(B));
+        assert!(rx.try_recv().is_err(), "nothing is sent while carrying");
+        assert!(p.motions.is_empty());
+        assert!(p.shown_elsewhere(A) && p.shown_elsewhere(B));
         p.frame(t0, None, frames, &mut ());
         let (batch, updates, _) = update(&rx);
-        assert!(shows(&updates).contains(&(B.0, show_at(carried))));
+        let seen = shows(&updates);
+        assert!(seen.contains(&(B.0, show_at(carried))), "{seen:?}");
+        assert!(seen.contains(&(A.0, show_at(FULL))), "{seen:?}");
         assert!(updates.iter().all(|u| u.move_to.is_none()));
         answer(&mut p, batch, updates, moved(2), t0);
 
-        // It follows the pointer; nothing is sent to it.
+        // It follows the pointer; nothing is sent to either.
         let t1 = t0 + ms(7);
         let further = Rect::new(200.0, 60.0, 500.0, 400.0);
         pass(
@@ -3803,7 +3882,8 @@ mod tests {
         assert!(shows(&updates).contains(&(B.0, show_at(further))));
         answer(&mut p, batch, updates, moved(2), t1);
 
-        // Let go of over the left of A: it goes into its tile from where it is shown.
+        // Let go of over the left of A: it goes into its tile from where it is shown,
+        // and A to the right from where it was shown.
         pass_dropping(
             &mut p,
             &w,
@@ -3816,8 +3896,12 @@ mod tests {
         let b = updates.iter().find(|u| u.window == B.0).unwrap();
         assert_eq!(b.move_to, Some((LEFT.origin.x, LEFT.origin.y)));
         assert_eq!(shown(b), further);
+        let a = updates.iter().find(|u| u.window == A.0).unwrap();
+        assert_eq!(a.move_to, Some((RIGHT.origin.x, RIGHT.origin.y)));
+        assert_eq!(shown(a), FULL);
         answer(&mut p, batch, updates, moved(2), t1);
         assert!(p.motions.contains_key(&B) && !p.held.contains_key(&B));
+        assert!(p.motions.contains_key(&A) && !p.held.contains_key(&A));
         p.frame(t1 + ms(400), None, frames, &mut ());
         let (_, updates, _) = update(&rx);
         let mid = shown(updates.iter().find(|u| u.window == B.0).unwrap());
@@ -3825,6 +3909,44 @@ mod tests {
             mid.origin.x > 0.0 && mid.origin.x < further.origin.x,
             "{mid}"
         );
+    }
+
+    #[test]
+    fn without_motions_the_windows_a_move_drag_held_go_to_their_targets_at_once() {
+        let (mut p, rx) = animated();
+        p.animation = Some(Animation {
+            duration: Duration::ZERO,
+            ..Animation::default()
+        });
+        let w = world(&[(A, LEFT), (B, RIGHT)]);
+        let t0 = Instant::now();
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        pass(
+            &mut p,
+            &w,
+            &[target(A, FULL), target(B, carried)],
+            Follow::Move(B),
+            t0,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "A is not resized while B is carried"
+        );
+        assert!(p.shown_elsewhere(A));
+        pass_dropping(
+            &mut p,
+            &w,
+            &[target(A, RIGHT), target(B, LEFT)],
+            Follow::No,
+            Some(B),
+            t0,
+        );
+        let (_, updates, _) = update(&rx);
+        let a = updates.iter().find(|u| u.window == A.0).unwrap();
+        assert_eq!(a.move_to, Some((RIGHT.origin.x, RIGHT.origin.y)));
+        assert_eq!(shown(a), RIGHT);
+        assert!(p.motions.is_empty(), "no motion");
+        assert!(p.held.values().all(|h| h.released.is_some()));
     }
 
     #[test]

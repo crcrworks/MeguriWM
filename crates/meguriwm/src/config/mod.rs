@@ -81,8 +81,10 @@ pub struct Settings {
     pub window_rules: Vec<WindowRule>,
     /// `None` for no borders (`border_size = 0`).
     pub border: Option<Style>,
-    /// How windows move (the `windowsMove` animation); `None` to place them at once.
-    /// Without a duration when only workspace switches animate.
+    /// How windows move (the `windowsMove` animation); `None` to place them at once
+    /// and follow drags with their frames (`--no-animations`). Without a duration when
+    /// windows do not move with motions (animations turned off, or `windowsMove`
+    /// disabled): drags are still shown by transforms, and switches may animate.
     pub animation: Option<Animation>,
     /// How workspace switches animate (`workspacesIn` and `workspacesOut`).
     pub workspaces: switch::Settings,
@@ -286,11 +288,6 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             switch::Settings::default()
         };
         let switch_fade = leaf("fadeSwitch").filter(|a| animate && !a.duration.is_zero());
-        let switches = workspaces.incoming.is_some()
-            || workspaces.outgoing.is_some()
-            || workspaces.special_in.is_some()
-            || workspaces.special_out.is_some()
-            || switch_fade.is_some();
         let width = store.int("general.border_size") as f64;
         // A number that is not one (0/0 passes Hyprland's range check) is 1.
         let mut opacity = |key: &str| {
@@ -326,16 +323,15 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                     ..Animation::default()
                 }),
             }),
-            // The placer animates for the switches and fades alone if windows do not
-            // move.
-            animation: moves
-                .or_else(|| {
-                    switches.then_some(Animation {
-                        duration: Duration::ZERO,
-                        ..Animation::default()
-                    })
+            // Windows that do not move with motions still follow drags by transforms
+            // (the app resizes once, as the drag ends), and the switches and fades
+            // animate alone. Only `--no-animations` places without transforms.
+            animation: (!overrides.no_animations).then(|| {
+                moves.filter(|_| animate).unwrap_or(Animation {
+                    duration: Duration::ZERO,
+                    ..Animation::default()
                 })
-                .filter(|_| animate),
+            }),
             workspaces,
             switch_fade,
             autoreload: !store.bool("misc.disable_autoreload"),
@@ -1265,11 +1261,17 @@ mod tests {
         );
         assert_eq!(s.animation, None);
         assert_eq!(s.border.unwrap().fade.duration, Duration::ZERO);
+        // Turned off, windows move at once, but drags are still shown by transforms.
         let (s, _) = settings_of(
             "hl.config({ animations = { enabled = false } })",
             Overrides::default(),
         );
-        assert_eq!(s.animation, None);
+        assert_eq!(s.animation.unwrap().duration, Duration::ZERO);
+        let (s, _) = settings_of(
+            r#"hl.animation({ leaf = "windows", enabled = false })"#,
+            Overrides::default(),
+        );
+        assert_eq!(s.animation.unwrap().duration, Duration::ZERO);
     }
 
     #[test]

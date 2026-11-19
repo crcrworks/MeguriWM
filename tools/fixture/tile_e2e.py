@@ -11,7 +11,9 @@ button sends them). Windows animate (their look moves through their
 WindowServer transform); while dragged, only their look follows the pointer, and the
 release takes them there at once. Once each step's animations end, every fixture
 window must be shown at its own frame again, which this reads with
-SLSGetWindowTransform. --no-animations runs without them. Only the fixture's windows
+SLSGetWindowTransform. --no-animations runs without them. --animations-off turns them
+off in the config instead: windows move at once, but drags still only move their
+look, and the release takes them there at once. Only the fixture's windows
 move, which it checks on its own: the frames of every other window (read through
 `debug windows`, kept in memory, never printed) must be the same before and after.
 No window is focused unless --focus is given (focusing activates the fixture, which
@@ -53,8 +55,8 @@ windows must be gone. Other windows are read for their ids and owners only.
 --no-borders runs without borders (and checks there are none).
 
 Needs the Dock bridge of this build: `meguriwm dock inject`.
-Usage: tools/fixture/tile_e2e.py [--step-ms N] [--no-animations] [--no-borders] [--focus]
-                                 [--spring] [--log PATH]
+Usage: tools/fixture/tile_e2e.py [--step-ms N] [--no-animations | --animations-off]
+                                 [--no-borders] [--focus] [--spring] [--log PATH]
 --spring moves windows and switches workspaces along Hyprland's example spring.
 Build first: cargo build && tools/fixture/build.sh
 """
@@ -86,6 +88,10 @@ SPRING = """
 hl.curve("easy", { type = "spring", mass = 1, stiffness = 238.1191, damping = 24.21279333 })
 hl.animation({ leaf = "windowsMove", enabled = true, speed = 4, spring = "easy" })
 hl.animation({ leaf = "workspaces", enabled = true, speed = 4, spring = "easy" })
+"""
+# --animations-off: no animations, but drags are still shown by transforms.
+ANIMATIONS_OFF = """
+hl.config({ animations = { enabled = false } })
 """
 # The session is saved here rather than in yours, and not taken up: a run starts afresh
 # and leaves your saved workspaces alone.
@@ -480,12 +486,19 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--step-ms", type=int, default=1500)
     parser.add_argument("--no-animations", action="store_true", help="run meguriwm without them")
+    parser.add_argument("--animations-off", action="store_true",
+                        help="turn animations off in the config (drags keep transforms)")
     parser.add_argument("--no-borders", action="store_true", help="run meguriwm without them")
     parser.add_argument("--focus", action="store_true", help="also check focus commands")
     parser.add_argument("--spring", action="store_true",
                         help="move windows and switch workspaces along a spring")
     parser.add_argument("--log", type=Path)
     args = parser.parse_args()
+    if args.no_animations and args.animations_off:
+        sys.exit("--no-animations and --animations-off do not go together")
+    # Windows move with motions; drags are shown by transforms.
+    motions = not args.no_animations and not args.animations_off
+    transforms = not args.no_animations
     for path in (MEGURIWM, FIXTURE):
         if not path.exists():
             sys.exit(f"missing {path}; run `cargo build` and tools/fixture/build.sh")
@@ -512,9 +525,10 @@ def main():
         for r in (inset, left, right, top_right, bottom_right, narrow_left, wide_right))
 
     config = CONFIG
-    if args.spring:
-        config = STATE.parent / "spring.lua"
-        config.write_text(CONFIG.read_text() + SPRING)
+    if args.spring or args.animations_off:
+        extra = (SPRING if args.spring else "") + (ANIMATIONS_OFF if args.animations_off else "")
+        config = STATE.parent / ("spring.lua" if args.spring else "animations-off.lua")
+        config.write_text(CONFIG.read_text() + extra)
         # meguriwm names it as resolved (/private/var, not /var).
         config = config.resolve()
     wm = subprocess.Popen(
@@ -572,6 +586,8 @@ def main():
     # Steps that move a tile, and the steps where a window was seen shown away from
     # its bounds (on its way).
     moving, away = [], []
+    # Steps that drag windows: with animations off, only these show windows away.
+    dragged = set()
     # Every border window of meguriwm seen.
     overlays = set()
     # Per step and moving window: samples of its border while it was shown elsewhere,
@@ -685,7 +701,7 @@ def main():
         if moves:
             moving.append(name)
         end = time.monotonic() + SETTLE_S
-        sample = not args.no_borders and not args.no_animations
+        sample = not args.no_borders and transforms
         astray = []
         while time.monotonic() < end:
             if held:
@@ -751,7 +767,7 @@ def main():
     try:
         if not out.wait_for(r"^synced after", 15):
             sys.exit("run did not sync within 15 s: " + " | ".join(err.lines))
-        stand_ins = not args.no_animations and not err.wait_for(r"no Screen Recording|no stand-ins", 0.3)
+        stand_ins = transforms and not err.wait_for(r"no Screen Recording|no stand-ins", 0.3)
         fx = Fixture(args.step_ms)
         step_timeout = args.step_ms / 1000 + 3
 
@@ -806,7 +822,7 @@ def main():
         time.sleep(0.2)
         command(f"swap left {fx.wid['B']}")
         layout("swapping back half way ends where it started", {"B": left, "A": right})
-        if not args.no_animations:
+        if motions:
             m = out.wait_for(r"^\s+anim motions=\d+ retargets=(\d+) .*", 2, mark)
             check("swapping back half way turns the motions around",
                   m and int(m[1]) >= 2 and not m[0].endswith(" cut"), m[0].strip() if m else "no anim")
@@ -833,6 +849,7 @@ def main():
             """Drags fixture window `n` from a point in its `corner` quadrant
             ((-1 or 1, -1 or 1): left or right, top or bottom) by `by` points, in
             three moves (none for (0, 0), a click). The point keeps clear of F."""
+            dragged.add(name)
             frames = fx.frames()
             x, y, w, h = frames[n]
             f = frames.get("F")
@@ -936,9 +953,11 @@ def main():
 
         def carry(name, n, to, tile, others, expected):
             """Presses fixture window `n`, moves the pointer to `to` in three moves and
-            lets it go there. While `n` is carried, the windows in `others` get to their
-            frames there, and `n` is held where the pointer has it: at its centre if
-            it is a `tile`, else where it was pressed."""
+            lets it go there. While `n` is carried, the windows in `others` are shown at
+            their frames there (without transforms, they get there), and `n` is held
+            where the pointer has it: at its centre if it is a `tile`, else where it was
+            pressed."""
+            dragged.add(name)
             wid = fx.wid[n]
             pressed = exposed(n)
             if not check(f"{name}: a point of {n} is uncovered", pressed,
@@ -954,13 +973,24 @@ def main():
             for i in (1, 2, 3):
                 command(f"drag left move {px + (to[0] - px) * i / 3} {py + (to[1] - py) * i / 3}")
                 time.sleep(0.03)
+            others_before = {m: bounds(fx.wid[m]) for m in others}
             deadline = time.monotonic() + SETTLE_S + LOOK_S
-            while (not all(same(bounds(fx.wid[m]), f) for m, f in others.items())
+            if transforms:
+                # Only their look closes up: their apps resize them once it is let go.
+                seen = lambda m: (look(fx.wid[m]) or (bounds(fx.wid[m]),))[0]
+            else:
+                seen = lambda m: bounds(fx.wid[m])
+            while (not all(same(seen(m), f) for m, f in others.items())
                    and time.monotonic() < deadline):
                 time.sleep(0.02)
-            got = {m: bounds(fx.wid[m]) for m in others}
-            check(f"{name}: the others are placed while it is carried",
+            got = {m: seen(m) for m in others}
+            check(f"{name}: the others are shown at their places while it is carried",
                   all(same(got[m], others[m]) for m in others), f"{got} != {others}")
+            if transforms:
+                kept = {m: bounds(fx.wid[m]) for m in others}
+                check(f"{name}: and keep their frames until it is let go",
+                      all(same(kept[m], others_before[m]) for m in others),
+                      f"{kept} != {others_before}")
             names = {w: m for m, w in fx.wid.items()}
             front = [names[o] for o in on_screen() if o in names]
             check(f"{name}: it is in front of the fixture's other windows",
@@ -1397,6 +1427,10 @@ def main():
     if args.no_animations:
         check("nothing animated", not anims)
         check("no window was ever shown away from its bounds", not away, ", ".join(away))
+    elif args.animations_off:
+        check("nothing animated", not anims)
+        still = [n for n in away if n not in dragged]
+        check("only drags showed windows away from their bounds", not still, ", ".join(still))
     else:
         check("windows animated", anims, f"{len(anims)} animations")
         unseen = [n for n in moving if n not in away]
