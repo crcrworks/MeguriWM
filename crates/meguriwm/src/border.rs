@@ -52,8 +52,12 @@
 //! 1.2 to 1.6 ms without, `examples/border.rs`), once for everything sent together.
 //!
 //! A change of focus fades the colours; an overlay is redrawn only when a component
-//! changes by a step of 8 bits. Large overlays are recoloured, and their corners
-//! redrawn, by redrawing only the band of the ring.
+//! changes by a step of 8 bits. Overlays are recoloured, and their corners redrawn,
+//! by drawing the band of the ring apart and copying it over the old one
+//! ([`Overlay::redraw`]): WindowServer composites an overlay from its pixels as they
+//! are, and a frame composited between clearing the ring and stroking it again showed
+//! no border. Fades are drawn as they are when the display shows the frame, and a
+//! pass of observations in between draws none from an earlier time.
 
 use crate::{
     core::Inbox,
@@ -80,9 +84,6 @@ use std::{
 const FALLBACK_RADIUS: f64 = 9.0;
 /// Fractional frames from WindowServer count as the same within this.
 const EPSILON: f64 = 0.5;
-/// Overlays with more pixels than this are recoloured by their band only, which
-/// is cheaper there (a full redraw costs less below; `examples/border.rs`).
-const RECOLOR_PIXELS: f64 = 2.0e6;
 /// How long fades may stop before the core ticks them itself (the display link
 /// stops while its display sleeps).
 const TICK_SLACK: Duration = Duration::from_millis(50);
@@ -169,7 +170,9 @@ pub struct Borders {
     /// Windows whose overlay could not be made; tried again once they come back.
     failed: HashSet<WindowId>,
     warned: bool,
-    /// When fades were last drawn.
+    /// The time fades were last drawn for: the display frame's, which is ahead of
+    /// the passes of observations in between. Fades are never drawn for a time before
+    /// it ([`Borders::at`]).
     last_tick: Instant,
     /// Borders whose overlay is made and not yet in its window's ordering group.
     ungrouped: Vec<WindowId>,
@@ -279,7 +282,8 @@ impl Borders {
     /// workspaces, whose border is ordered out; `restack` the windows that were
     /// reordered, shown again or moved to another Space, whose border is put back
     /// above them; `sublevel` the sublevel each window was given, which its border
-    /// takes too.
+    /// takes too. Fades start, and are drawn, at `now`, or at the time they were last
+    /// drawn for if that is later ([`Borders::at`]).
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -291,6 +295,7 @@ impl Borders {
         restack: &[WindowId],
         now: Instant,
     ) {
+        let now = self.at(now);
         let ops = &mut self.ops;
         self.borders.retain(|&id, _| {
             let alive = world.window(id).is_some();
@@ -403,8 +408,10 @@ impl Borders {
         self.tick(now);
     }
 
-    /// Recolours the fades at `now`, and sends what this pass asked for.
+    /// Recolours the fades at `now` (when the display shows the frame, for a display
+    /// frame), and sends what this pass asked for.
     pub fn tick(&mut self, now: Instant) {
+        let now = self.at(now);
         for (&id, b) in &mut self.borders {
             let color = b.fade.at(&self.style.fade, now);
             let q = color.quantized();
@@ -415,6 +422,16 @@ impl Borders {
         }
         self.last_tick = now;
         self.flush();
+    }
+
+    /// The time to draw fades for at `now`: not before the one they were last drawn
+    /// for. A display frame draws them as they are when the display shows it, ahead
+    /// of `Instant::now()`, and a pass of observations in between would otherwise draw
+    /// them from earlier, taking each colour back a step until the next frame: with a
+    /// frame and a pass every frame, a border fading in went 182, 164, 195, 182, 205
+    /// (`meguriwm run` on a 60 Hz display).
+    fn at(&self, now: Instant) -> Instant {
+        now.max(self.last_tick)
     }
 
     fn flush(&mut self) {
@@ -519,12 +536,13 @@ impl Companions for Borders {
     }
 
     fn settle(&mut self, id: WindowId, frame: Rect) -> bool {
+        let now = self.at(Instant::now());
         let Some(b) = self.borders.get_mut(&id) else {
             return false;
         };
         b.around = frame;
         b.curved = frame.size;
-        let color = b.fade.at(&self.style.fade, Instant::now());
+        let color = b.fade.at(&self.style.fade, now);
         b.sent = color.quantized();
         self.ops.push(Op::Place {
             id,
@@ -564,7 +582,6 @@ struct Painted {
     /// The window size its corners are drawn for.
     curved: Size,
     radius: f64,
-    scale: f64,
     /// The colour drawn.
     color: Color,
 }
@@ -661,7 +678,6 @@ impl Painter {
                         around: frame,
                         curved: frame.size,
                         radius: skylight::corner_radius(self.cid, id.0).unwrap_or(FALLBACK_RADIUS),
-                        scale,
                         color,
                     });
                 let reply = match made {
@@ -757,12 +773,9 @@ impl Painted {
         self.color = color;
         self.curved = window;
         let ring = self.ring(width);
-        let size = self.overlay.frame().size;
-        if size.width * size.height * self.scale * self.scale > RECOLOR_PIXELS {
-            self.overlay.redraw(ring, last);
-        } else {
-            self.overlay.draw(ring);
-        }
+        // On screen or not: a full draw would show no ring for a frame composited
+        // between its clear and its stroke.
+        self.overlay.redraw(ring, last);
     }
 }
 
@@ -1320,5 +1333,49 @@ mod tests {
             .map(|(_, op)| *op)
             .collect();
         assert_eq!(kept, [ops[3]]);
+    }
+
+    /// A display frame draws a fade as it is when the display shows the frame, ahead
+    /// of the pass of observations that comes before the next frame: that pass draws
+    /// none from its own, earlier time, so the colour never goes back.
+    #[test]
+    fn a_pass_between_frames_does_not_take_a_fade_back() {
+        let world = world();
+        let (mut b, rx) = borders();
+        let style = Style::default();
+        b.set_colors(style.active, style.inactive, style.fade);
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let update = |b: &mut Borders, now| {
+            b.update(&world, |_| true, |_| false, |_| false, |_| 0, &[], now);
+        };
+        let alphas = |ops: Vec<Op>| -> Vec<u8> {
+            ops.iter()
+                .filter_map(|op| match op {
+                    Op::Make { color, .. } | Op::Recolor { color, .. } => {
+                        Some(color.quantized()[3])
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // It fades in from transparent as it is made.
+        update(&mut b, t0);
+        assert_eq!(alphas(rx.try_iter().flatten().collect()), [0]);
+        b.tick(t0 + ms(100));
+        let frame = alphas(rx.try_iter().flatten().collect());
+        assert_eq!(frame.len(), 1);
+        update(&mut b, t0 + ms(50));
+        assert_eq!(
+            alphas(rx.try_iter().flatten().collect()),
+            [],
+            "the pass drew the fade from before the frame"
+        );
+        b.tick(t0 + ms(116));
+        let next = alphas(rx.try_iter().flatten().collect());
+        assert!(
+            next.iter().all(|&a| a >= frame[0]),
+            "{frame:?} then {next:?}"
+        );
     }
 }

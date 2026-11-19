@@ -14,7 +14,10 @@ use objc2_core_foundation::{
     CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGPoint,
     CGRect, CGSize,
 };
-use objc2_core_graphics::{CGContext, CGImage, CGPath, CGPreflightScreenCaptureAccess};
+use objc2_core_graphics::{
+    CGBlendMode, CGContext, CGImage, CGInterpolationQuality, CGLayer, CGPath,
+    CGPreflightScreenCaptureAccess,
+};
 use std::{ffi::c_void, mem::ManuallyDrop, ptr::NonNull};
 
 /// Window tags (`SLSSetWindowTags`), as JankyBorders sets them: bit 1 floats it above
@@ -319,39 +322,73 @@ impl Overlay {
         }
     }
 
-    /// Clears the overlay and draws `ring`.
+    /// Clears the overlay and draws `ring`. A frame composited between the clear and
+    /// the stroke would show no ring ([`Overlay::redraw`]), so this is for an overlay
+    /// ordered out, or one [`Overlay::reshape`] just froze (JankyBorders draws so
+    /// after a reshape too). Whether the freeze holds such a frame back there was not
+    /// measured; on an overlay not reshaped, it did not.
     pub fn draw(&self, ring: Ring) {
-        let all = CGRect::new(CGPoint::ZERO, self.frame.size);
-        self.paint(ring, &[all], None);
+        let c = Some(&**self.context);
+        CGContext::save_g_state(c);
+        CGContext::clear_rect(c, CGRect::new(CGPoint::ZERO, self.frame.size));
+        stroke(c, ring);
+        CGContext::flush(c);
+        CGContext::restore_g_state(c);
+        self.flush(None);
     }
 
     /// Draws `ring` over `last`, the ring drawn last, from which it differs only in
-    /// colour and corners: clears and flushes only the band the two cover, which
-    /// costs far less than [`Overlay::draw`] on a large overlay.
+    /// colour and corners, in an overlay that may be on screen. Only the band the two
+    /// cover changes, and its pixels go straight from the old ring to the new one.
+    ///
+    /// WindowServer composites an overlay from its pixels as they are, also while
+    /// they are being drawn: clearing the band and then stroking the ring in the
+    /// overlay had a frame now and then show no ring at all, a border gone for a frame
+    /// in a focus fade (3 frames in 60 focus changes with 800 ms fades,
+    /// `meguriwm run` on a 60 Hz display, macOS 26.2). Freezing the overlay around
+    /// that (`SLSWindowFreezeWithOptions`) did not stop it. So each strip of the band
+    /// is drawn apart, in a layer of its own, and copied over the overlay's pixels in
+    /// one go: a frame composited meanwhile shows the old colour in some strips and
+    /// the new one in others, never none.
     pub fn redraw(&self, ring: Ring, last: Ring) {
-        let band = band(ring, ring.radius.height.max(last.radius.height));
-        let region = Region::of(&band);
-        self.paint(ring, &band, region.as_ref());
+        let c = Some(&**self.context);
+        let strips =
+            band(ring, ring.radius.height.max(last.radius.height)).map(|r| on_pixels(c, r));
+        for r in strips {
+            if r.size.width <= 0.0 || r.size.height <= 0.0 {
+                continue;
+            }
+            // SAFETY: no auxiliary info. A layer of the overlay's context has its
+            // resolution, its colour space and, as checked, its orientation.
+            let layer = unsafe { CGLayer::with_context(c, r.size, None) };
+            let Some(lc) = layer.as_deref().and_then(|l| CGLayer::context(Some(l))) else {
+                // No layer: in place, as it was before.
+                CGContext::save_g_state(c);
+                CGContext::clip_to_rect(c, r);
+                CGContext::clear_rect(c, r);
+                stroke(c, ring);
+                CGContext::restore_g_state(c);
+                continue;
+            };
+            let lc = Some(&*lc);
+            // The strip is on whole pixels, so the layer's pixels are the overlay's.
+            CGContext::clear_rect(lc, CGRect::new(CGPoint::ZERO, r.size));
+            CGContext::translate_ctm(lc, -r.origin.x, -r.origin.y);
+            stroke(lc, ring);
+            CGContext::save_g_state(c);
+            CGContext::set_blend_mode(c, CGBlendMode::Copy);
+            CGContext::set_interpolation_quality(c, CGInterpolationQuality::None);
+            CGContext::draw_layer_in_rect(c, r, layer.as_deref());
+            CGContext::restore_g_state(c);
+        }
+        CGContext::flush(c);
+        let region = Region::of(&strips);
+        self.flush(region.as_ref());
     }
 
-    fn paint(&self, ring: Ring, clear: &[CGRect], dirty: Option<&Region>) {
-        let c = Some(&**self.context);
-        CGContext::save_g_state(c);
-        for r in clear {
-            CGContext::clear_rect(c, *r);
-        }
-        let [r, g, b, a] = ring.color;
-        CGContext::set_rgb_stroke_color(c, r, g, b, a);
-        CGContext::set_line_width(c, ring.width);
-        let size = ring.rect.size;
-        let rx = ring.radius.width.clamp(0.0, size.width / 2.0);
-        let ry = ring.radius.height.clamp(0.0, size.height / 2.0);
-        // SAFETY: a valid rectangle and radii within half its sides.
-        let path = unsafe { CGPath::with_rounded_rect(ring.rect, rx, ry, std::ptr::null()) };
-        CGContext::add_path(c, Some(&path));
-        CGContext::stroke_path(c);
-        CGContext::flush(c);
-        CGContext::restore_g_state(c);
+    /// Has WindowServer show what was drawn in `dirty` (all of the overlay if none),
+    /// and thaws the overlay.
+    fn flush(&self, dirty: Option<&Region>) {
         let dirty = dirty.map_or(std::ptr::null(), |d| d.0);
         // SAFETY: our own window; NULL flushes all of it. Thawing a window that is not
         // frozen does nothing.
@@ -360,6 +397,34 @@ impl Overlay {
             SLSWindowThaw(self.cid, self.wid);
         }
     }
+}
+
+/// Strokes `ring` in `c`.
+fn stroke(c: Option<&CGContext>, ring: Ring) {
+    let [r, g, b, a] = ring.color;
+    CGContext::set_rgb_stroke_color(c, r, g, b, a);
+    CGContext::set_line_width(c, ring.width);
+    let size = ring.rect.size;
+    let rx = ring.radius.width.clamp(0.0, size.width / 2.0);
+    let ry = ring.radius.height.clamp(0.0, size.height / 2.0);
+    // SAFETY: a valid rectangle and radii within half its sides.
+    let path = unsafe { CGPath::with_rounded_rect(ring.rect, rx, ry, std::ptr::null()) };
+    CGContext::add_path(c, Some(&path));
+    CGContext::stroke_path(c);
+}
+
+/// `r` grown to the whole pixels of `c` it touches.
+fn on_pixels(c: Option<&CGContext>, r: CGRect) -> CGRect {
+    let d = CGContext::convert_rect_to_device_space(c, r);
+    let (x0, y0) = (d.origin.x.floor(), d.origin.y.floor());
+    let (x1, y1) = (
+        (d.origin.x + d.size.width).ceil(),
+        (d.origin.y + d.size.height).ceil(),
+    );
+    CGContext::convert_rect_to_user_space(
+        c,
+        CGRect::new(CGPoint::new(x0, y0), CGSize::new(x1 - x0, y1 - y0)),
+    )
 }
 
 /// Four rectangles that cover every pixel `ring` touches, and those of a ring like it
