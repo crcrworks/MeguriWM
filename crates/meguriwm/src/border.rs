@@ -64,7 +64,7 @@ use meguri_core::{
     border::{outset, ring},
 };
 use meguri_sys::{
-    overlay::{Order, Overlay, Overlays, Ring},
+    overlay::{Order, Overlay, Overlays, Ring, Transaction},
     skylight::{self, ConnectionId},
     thread::{Qos, set_current_qos},
 };
@@ -569,6 +569,40 @@ struct Painted {
     color: Color,
 }
 
+/// What the painter does to everything sent together, once it has drawn it all.
+///
+/// The first draw into an overlay after it was reshaped (or ordered and moved)
+/// waits, holding its drawing lock (`SLSDeviceLock`, through
+/// `CGSWindowUpdateBackingStoreData` and `SLSConnectionSynchronizeSLSCATransaction`),
+/// until WindowServer has applied what this connection committed before. Right
+/// after a commit, while apps resized their windows, that took 500 ms, and the apps'
+/// resizes and the core's reads waited as long: in `tools/fixture/tile_e2e.py`, the
+/// second of two overlays placed one after the other (each committing its own
+/// transaction) waited 500 ms in 12 of 40 batches that reshaped two, the first
+/// never. So the painter draws everything first and commits once. A draw right
+/// after the commit of the previous batch can still wait (1 run of 39).
+/// Committing synchronously (`SLSTransactionCommit` with 1) instead made commits
+/// take up to 50 ms and did not stop the 500 ms waits.
+#[derive(Default)]
+struct Burst {
+    /// The placements and orderings, committed after the draws; made when first
+    /// needed (a recolour alone needs none).
+    tx: Option<Transaction>,
+    /// Borders to answer [`Reply::Settled`] for once placed.
+    settled: Vec<WindowId>,
+    /// Overlays released after the commit, which may still name them.
+    released: Vec<Painted>,
+}
+
+impl Burst {
+    fn tx(&mut self, overlays: &Overlays) -> Option<&Transaction> {
+        if self.tx.is_none() {
+            self.tx = overlays.transaction();
+        }
+        self.tx.as_ref()
+    }
+}
+
 impl Painter {
     fn run(mut self, rx: mpsc::Receiver<Vec<Op>>) {
         // Borders move along with the windows the core animates.
@@ -590,16 +624,27 @@ impl Painter {
                     .is_some_and(|p| !p.around.size.approx_eq(&frame.size, EPSILON)),
                 _ => false,
             });
-            let _hold = reshapes_shown.then(|| self.overlays.hold_updates());
+            let hold = reshapes_shown.then(|| self.overlays.hold_updates());
+            // Every draw comes before the one transaction of everything sent together
+            // (see `Burst`).
+            let mut burst = Burst::default();
             for (i, op) in ops.iter().enumerate() {
                 if !superseded(op, &ops[i + 1..]) {
-                    self.apply(*op);
+                    self.apply(*op, &mut burst);
                 }
+            }
+            if let Some(tx) = burst.tx {
+                tx.commit();
+            }
+            drop(hold);
+            drop(burst.released);
+            for id in burst.settled {
+                self.inbox.border(Reply::Settled { id });
             }
         }
     }
 
-    fn apply(&mut self, op: Op) {
+    fn apply(&mut self, op: Op, burst: &mut Burst) {
         match op {
             Op::Make {
                 id,
@@ -643,23 +688,21 @@ impl Painter {
                 if space && let Some(&s) = skylight::window_spaces(self.cid, id.0).first() {
                     self.overlays.move_to_space(p.overlay.id(), s);
                 }
-                if let Some(tx) = self.overlays.transaction() {
+                if let Some(tx) = burst.tx(&self.overlays) {
                     tx.set_level(p.overlay.id(), level);
                     tx.set_sublevel(p.overlay.id(), sublevel);
                     tx.order(p.overlay.id(), Order::Above, id.0);
                     if show {
                         tx.set_alpha(p.overlay.id(), 1.0);
                     }
-                    tx.commit();
                 }
             }
             Op::Hide { id } => {
                 if let Some(p) = self.painted.get(&id)
-                    && let Some(tx) = self.overlays.transaction()
+                    && let Some(tx) = burst.tx(&self.overlays)
                 {
                     tx.set_alpha(p.overlay.id(), 0.0);
                     tx.order(p.overlay.id(), Order::Out, 0);
-                    tx.commit();
                 }
             }
             Op::Place {
@@ -669,10 +712,10 @@ impl Painter {
                 settle,
             } => {
                 if let Some(p) = self.painted.get_mut(&id) {
-                    place(&self.overlays, p, self.width, frame, color);
+                    place(burst.tx(&self.overlays), p, self.width, frame, color);
                 }
                 if settle {
-                    self.inbox.border(Reply::Settled { id });
+                    burst.settled.push(id);
                 }
             }
             Op::Recolor { id, color } => {
@@ -686,7 +729,7 @@ impl Painter {
                 }
             }
             Op::Release { id } => {
-                self.painted.remove(&id);
+                burst.released.extend(self.painted.remove(&id));
             }
         }
     }
@@ -740,7 +783,7 @@ fn superseded(op: &Op, later: &[Op]) -> bool {
 
 /// Puts the overlay around `frame`, reshaped and redrawn if the size changed, and
 /// shown at its own frame.
-fn place(overlays: &Overlays, p: &mut Painted, width: f64, frame: Rect, color: Color) {
+fn place(tx: Option<&Transaction>, p: &mut Painted, width: f64, frame: Rect, color: Color) {
     let to = cg(outset(frame, width));
     if !p.around.size.approx_eq(&frame.size, EPSILON) {
         if !p.overlay.reshape(to) {
@@ -754,10 +797,9 @@ fn place(overlays: &Overlays, p: &mut Painted, width: f64, frame: Rect, color: C
         p.around = frame;
         p.redraw(width, color, frame.size);
     }
-    if let Some(tx) = overlays.transaction() {
+    if let Some(tx) = tx {
         tx.move_to(p.overlay.id(), to.origin);
         tx.reset_transform(p.overlay.id(), to);
-        tx.commit();
     }
 }
 
