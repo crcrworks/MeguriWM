@@ -83,6 +83,53 @@ static CGVirtualDisplay *create_display(unsigned int width, unsigned int height)
     return display;
 }
 
+// macOS may put a new display into a mirror set, either as a copy of an
+// existing screen or as the source others copy. Tests need it as its own
+// extended desktop, so pull every member of that set apart.
+static BOOL is_mirrored(CGDirectDisplayID display_id) {
+    if (CGDisplayMirrorsDisplay(display_id) != kCGNullDirectDisplay) {
+        return YES;
+    }
+    CGDirectDisplayID ids[32];
+    uint32_t count;
+    if (CGGetOnlineDisplayList(32, ids, &count) != kCGErrorSuccess) {
+        return NO;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        if (ids[i] != display_id && CGDisplayMirrorsDisplay(ids[i]) == display_id) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL extend_display(CGDirectDisplayID display_id) {
+    CGDirectDisplayID ids[32];
+    uint32_t count;
+    if (CGGetOnlineDisplayList(32, ids, &count) != kCGErrorSuccess) {
+        return NO;
+    }
+    CGDisplayConfigRef config;
+    if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) {
+        return NO;
+    }
+    CGError error = kCGErrorSuccess;
+    if (CGDisplayMirrorsDisplay(display_id) != kCGNullDirectDisplay) {
+        error = CGConfigureDisplayMirrorOfDisplay(config, display_id, kCGNullDirectDisplay);
+    }
+    for (uint32_t i = 0; i < count && error == kCGErrorSuccess; i++) {
+        if (ids[i] != display_id && CGDisplayMirrorsDisplay(ids[i]) == display_id) {
+            error = CGConfigureDisplayMirrorOfDisplay(config, ids[i], kCGNullDirectDisplay);
+        }
+    }
+    if (error != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(config);
+        return NO;
+    }
+    // App-only: the change ends with this helper, as the display itself does.
+    return CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) == kCGErrorSuccess;
+}
+
 int main(int argc, char **argv) {
     // Verify removal against the online list from a fresh process.
     if (argc == 2) {
@@ -128,23 +175,45 @@ int main(int argc, char **argv) {
 
         double deadline = NSProcessInfo.processInfo.systemUptime + 10;
         BOOL ready = NO;
+        double next_extend = 0, settled_since = -1;
         while (!done) {
             @autoreleasepool {
+                // macOS can put the display into a mirror set some time after it
+                // first looks right, so keep pulling it out for as long as it lives.
+                BOOL mirrored = is_mirrored(display_id);
+                double now = NSProcessInfo.processInfo.systemUptime;
+                if (mirrored && now >= next_extend) {
+                    if (ready) {
+                        fputs("the virtual display was mirrored during the test; extending it\n",
+                              stderr);
+                    }
+                    if (!extend_display(display_id)) {
+                        fputs("could not take the virtual display out of mirroring\n", stderr);
+                    }
+                    next_extend = now + 0.5;
+                }
                 if (!ready) {
                     CGRect bounds = CGDisplayBounds(display_id);
-                    if (CGDisplayIsActive(display_id) && !CGDisplayMirrorsDisplay(display_id) &&
-                        bounds.size.width == width && bounds.size.height == height) {
+                    BOOL settled = CGDisplayIsActive(display_id) && !mirrored &&
+                                   bounds.size.width == width && bounds.size.height == height;
+                    if (!settled) {
+                        settled_since = -1;
+                    } else if (settled_since < 0) {
+                        settled_since = now;
+                    }
+                    // Report only once it has stayed so for a while.
+                    if (settled_since >= 0 && now - settled_since >= 0.5) {
                         ready = YES;
                         printf("%u\n", display_id);
                         fflush(stdout);
-                    }
-                    if (!ready && NSProcessInfo.processInfo.systemUptime >= deadline) {
-                        fputs("CGVirtualDisplay did not become an active 1920x1080 screen\n",
+                    } else if (now >= deadline) {
+                        fputs("CGVirtualDisplay did not become an active, extended 1920x1080 "
+                              "screen\n",
                               stderr);
                         break;
                     }
                 }
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, ready ? 1.0 : 0.05, false);
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, ready ? 0.2 : 0.05, false);
             }
         }
         dispatch_source_cancel(input);

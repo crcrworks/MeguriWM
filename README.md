@@ -63,7 +63,7 @@ tools/fixture/with_virtual_display.py -- tools/fixture/e2e.py --scenario kinds
 tools/fixture/with_virtual_display.py -- tools/fixture/tile_e2e.py
 ```
 
-ランナーはテスト中だけ `CGVirtualDisplay` で 1920×1080 の仮想ディスプレイを作り、`MEGURIWM_TEST_DISPLAY_ID` で対象画面を渡す。fixture のウィンドウとタイル配置の検証範囲は、その ID の画面を使う。`close_e2e.py`、`shadow_e2e.py`、`opacity_e2e.py` も同じランナーで実行できる。既に別のウィンドウマネージャーが稼働している場合は、fixture を操作しない状態にしてから実行する。Dock ブリッジやアクセス権限は各 E2E の手順を参照。
+ランナーはテスト中だけ `CGVirtualDisplay` で 1920×1080 の仮想ディスプレイを作り、macOS がミラーリングにした場合は解除して拡張ディスプレイにしてから、`MEGURIWM_TEST_DISPLAY_ID` で対象画面を渡す。fixture のウィンドウとタイル配置の検証範囲は、その ID の画面を使う。`close_e2e.py`、`shadow_e2e.py`、`opacity_e2e.py` も同じランナーで実行できる。普段使いの meguriwm（launchd エージェント）が動いていれば、仮想ディスプレイを作る前に `service stop` で止め、仮想ディスプレイを外した後にエージェントのバイナリで `service start` して戻す。ほかのウィンドウマネージャーが稼働している場合は、fixture を操作しない状態にしてから実行する。Dock ブリッジやアクセス権限は各 E2E の手順を参照。
 
 - [プラットフォーム方針（SIP 無効前提・SkyLight 優先）](docs/design/platform-policy.md)
 - [観測パイプラインの構成・検証結果](docs/development/observation.md)
