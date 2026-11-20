@@ -4,7 +4,7 @@
 use crate::{
     core::{self, Action, BatchStats, Call, Outcome, Output},
     observe::{server, workspace},
-    place::{Carried, Placed},
+    place::{Carried, Paints, Placed},
 };
 use meguri_core::{
     App, Change, Command, Direction, Display, Effect, FloatReason, Grab, IgnoreReason, Manage,
@@ -411,7 +411,7 @@ fn action_line(out: &mut String, action: &Action) {
         Action::Placed(Placed::Animated(a)) => write!(
             out,
             "anim motions={} retargets={} frames={} skipped={} slowest={} took={} \
-             moving={} ticks={} gap={} idle={}(held={} covers={} leaving={}){}",
+             moving={} ticks={} gap={} idle={}(held={} covers={} leaving={}){}{}",
             a.started,
             a.retargeted,
             a.frames,
@@ -425,6 +425,7 @@ fn action_line(out: &mut String, action: &Action) {
             a.idle.held,
             a.idle.covers,
             a.idle.leaving,
+            paints(&a.paints),
             if a.cut { " cut" } else { "" }
         ),
         Action::Placed(Placed::Slow(s)) => write!(
@@ -604,6 +605,23 @@ fn uptime() -> Duration {
         safe fn clock_gettime_nsec_np(clock: u32) -> u64;
     }
     Duration::from_nanos(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
+}
+
+/// The checks of windows under their stand-ins, if any: by what they found, the
+/// windows shown without being found drawn, and the longest wait.
+fn paints(p: &Paints) -> String {
+    if *p == Paints::default() {
+        return String::new();
+    }
+    format!(
+        " paint=new:{},old:{},blank:{},unsure:{} unpainted={} waited={}",
+        p.new,
+        p.old,
+        p.blank,
+        p.unsure,
+        p.unpainted,
+        ms(p.waited)
+    )
 }
 
 fn ms(d: Duration) -> String {

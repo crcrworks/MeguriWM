@@ -1327,7 +1327,7 @@ fn run(
             // transforms, with or without motions.
             if tiler.placer.animates() {
                 if overlay::capture_allowed() {
-                    match Covers::spawn(cid, inbox.clone()) {
+                    match Covers::spawn(inbox.clone()) {
                         Ok(covers) => {
                             tiler.placer.enable_covers();
                             (*core).covers = Some(covers);
@@ -1341,7 +1341,7 @@ fn run(
                 }
             }
             if let Some(style) = tiler.border {
-                match Borders::spawn(cid, style, inbox.clone()) {
+                match Borders::spawn(style, inbox.clone()) {
                     Ok(mut borders) => {
                         // Without frames, colours change at once.
                         if (*core).clock.is_none() {
@@ -1503,14 +1503,22 @@ impl Core {
                 Input::Cover(reply) => {
                     if let Some(tiler) = self.tiler.as_mut() {
                         match reply {
-                            cover::Reply::Made { id, ask, stand_in } => {
-                                tiler.placer.cover_made(id, ask, stand_in);
+                            cover::Reply::Made {
+                                id,
+                                ask,
+                                stand_in,
+                                checks,
+                            } => {
+                                tiler.placer.cover_made(id, ask, stand_in, checks);
                             }
                             cover::Reply::Failed { id, ask } => {
                                 if let Some(covers) = &mut self.covers {
                                     covers.failed();
                                 }
                                 tiler.placer.cover_failed(id, ask);
+                            }
+                            cover::Reply::Checked { id, ask, paint } => {
+                                tiler.placer.cover_checked(id, ask, paint);
                             }
                         }
                     }
@@ -1923,6 +1931,7 @@ impl Core {
             targets,
             &pids,
             &self.apps,
+            &self.borders,
             Instant::now(),
             follow,
             dropped,
@@ -2574,6 +2583,7 @@ fn update_borders(
                 tiler.placer.keeps_border_out(id, parked)
             },
             |id| tiler.placer.sublevel(id),
+            tiler.placer.layers(),
             restack,
             now,
         );

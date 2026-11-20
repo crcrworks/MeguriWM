@@ -1,6 +1,6 @@
 //! Windows of this process, drawn with CoreGraphics and placed through SkyLight:
 //! the borders around managed windows, and stand-ins that show a picture of a
-//! window over it ([`capture`]).
+//! window over it ([`capture`], whose pixels [`Pixels`] reads).
 //!
 //! They live on a SkyLight connection of their own ([`Overlays`]), so that holding
 //! back its screen updates while a window is reshaped and redrawn
@@ -11,14 +11,28 @@
 
 use crate::skylight::ConnectionId;
 use objc2_core_foundation::{
-    CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGPoint,
-    CGRect, CGSize,
+    CFArray, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform,
+    CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBlendMode, CGContext, CGImage, CGInterpolationQuality, CGLayer, CGPath,
+    CGBlendMode, CGContext, CGDataProvider, CGImage, CGInterpolationQuality, CGLayer, CGPath,
     CGPreflightScreenCaptureAccess,
 };
-use std::{ffi::c_void, mem::ManuallyDrop, ptr::NonNull};
+use std::{
+    ffi::c_void,
+    mem::ManuallyDrop,
+    ptr::NonNull,
+    sync::{Mutex, MutexGuard},
+};
+
+/// Serializes SkyLight overlay window creation, drawing and transaction commits
+/// across threads in this process so concurrent `SLSDeviceLock` / `SLSTransaction`
+/// calls do not stall for 500 ms in `_SLSTransactionWaitSource`.
+static OVERLAY_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn lock_overlays() -> MutexGuard<'static, ()> {
+    OVERLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Window tags (`SLSSetWindowTags`), as JankyBorders sets them: bit 1 floats it above
 /// normal windows' handling, bit 9 lets events through. Bit 3 must stay clear: with
@@ -98,9 +112,11 @@ pub fn capture_allowed() -> bool {
     CGPreflightScreenCaptureAccess()
 }
 
-/// A picture of window `wid` (any process's) as its buffer holds it: its own size
-/// at its display's scale, untouched by its transform, with its rounded corners
-/// transparent. About 8 ms for a 300 x 232 pt window (macOS 26.2).
+/// A picture of window `wid` (any process's) at its display's scale, with its
+/// rounded corners transparent, and as large as its transform shows it: 1 x 2 px for
+/// one shown at a 1 pt point (macOS 26.2). About 8 ms for a 300 x 232 pt window, and
+/// 8 to 25 ms for a 2107 x 1386 pt one; one of VS Code taken right after it resized
+/// its window took 107 ms.
 pub fn capture(cid: ConnectionId, wid: u32) -> Option<CFRetained<CGImage>> {
     // SAFETY: one valid window id; the result is owned (+1).
     let images = unsafe { SLSHWCaptureWindowList(cid, &wid, 1, CAPTURE_OPTIONS) }?;
@@ -117,6 +133,53 @@ pub fn picture_size(image: &CGImage, scale: f64) -> Option<CGSize> {
     let w = CGImage::width(Some(image)) as f64 / scale;
     let h = CGImage::height(Some(image)) as f64 / scale;
     (w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()).then(|| CGSize::new(w, h))
+}
+
+/// The pixels of a picture of 32 bits each, 8 a component, row by row from the top,
+/// in the order of components the picture has: fit to compare pictures [`capture`]
+/// took, not to read colours from. About 1 ms to read for a 2107 x 1386 px window,
+/// after the 8 ms of its capture (macOS 26.2).
+pub struct Pixels {
+    data: CFRetained<CFData>,
+    width: usize,
+    height: usize,
+    row: usize,
+}
+
+impl Pixels {
+    /// `None` for pixels of another size.
+    pub fn of(image: &CGImage) -> Option<Self> {
+        let image = Some(image);
+        if CGImage::bits_per_pixel(image) != 32 || CGImage::bits_per_component(image) != 8 {
+            return None;
+        }
+        let data = CGDataProvider::data(CGImage::data_provider(image).as_deref())?;
+        let (width, height) = (CGImage::width(image), CGImage::height(image));
+        let row = CGImage::bytes_per_row(image);
+        (row >= width * 4 && data.len() >= row * height).then_some(Self {
+            data,
+            width,
+            height,
+            row,
+        })
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    /// The pixel at `x`, `y` from the top left, which must be in the picture.
+    pub fn at(&self, x: usize, y: usize) -> u32 {
+        debug_assert!(x < self.width && y < self.height);
+        // SAFETY: a copy of the pixels of our own, which nothing changes.
+        let bytes = unsafe { self.data.as_bytes_unchecked() };
+        let i = y * self.row + x * 4;
+        u32::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+    }
 }
 
 /// The shadow properties of a window without a shadow.

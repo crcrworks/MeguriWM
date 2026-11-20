@@ -203,7 +203,7 @@ struct Border {
 impl Borders {
     /// Starts the painter, which answers through `inbox`. Fails if the thread or
     /// its WindowServer connection cannot be had.
-    pub fn spawn(cid: ConnectionId, style: Style, inbox: Arc<Inbox>) -> std::io::Result<Self> {
+    pub fn spawn(style: Style, inbox: Arc<Inbox>) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let width = style.width;
@@ -216,6 +216,7 @@ impl Borders {
                     return;
                 };
                 let _ = ready_tx.send(true);
+                let cid = overlays.connection();
                 Painter {
                     overlays,
                     cid,
@@ -292,6 +293,7 @@ impl Borders {
         away: impl Fn(WindowId) -> bool,
         parked: impl Fn(WindowId) -> bool,
         sublevel: impl Fn(WindowId) -> i32,
+        dock_layered: bool,
         restack: &[WindowId],
         now: Instant,
     ) {
@@ -390,7 +392,12 @@ impl Borders {
             }
             let restacked = restack.contains(&id);
             let sublevel = sublevel(id);
-            if !b.shown || b.level != w.level || b.sublevel != sublevel || restacked {
+            // When the bridge layers shown companions with their windows
+            // (`Placer::layer`), a sublevel change alone already moved this border
+            // in that transaction; raising it from here too would race with it.
+            let sublevel_from_here = b.sublevel != sublevel
+                && !(dock_layered && b.shown && b.window.is_some());
+            if !b.shown || b.level != w.level || sublevel_from_here || restacked {
                 // A new overlay is on the current Space, which need not be the
                 // window's; a window can also change Spaces.
                 self.ops.push(Op::Raise {
@@ -402,6 +409,8 @@ impl Borders {
                 });
                 b.shown = true;
                 b.level = w.level;
+                b.sublevel = sublevel;
+            } else {
                 b.sublevel = sublevel;
             }
         }
@@ -605,6 +614,8 @@ struct Burst {
     /// The placements and orderings, committed after the draws; made when first
     /// needed (a recolour alone needs none).
     tx: Option<Transaction>,
+    /// Creation replies sent once any accompanying raise has committed.
+    made: Vec<Reply>,
     /// Borders to answer [`Reply::Settled`] for once placed.
     settled: Vec<WindowId>,
     /// Overlays released after the commit, which may still name them.
@@ -641,6 +652,7 @@ impl Painter {
                     .is_some_and(|p| !p.around.size.approx_eq(&frame.size, EPSILON)),
                 _ => false,
             });
+            let _guard = meguri_sys::overlay::lock_overlays();
             let hold = reshapes_shown.then(|| self.overlays.hold_updates());
             // Every draw comes before the one transaction of everything sent together
             // (see `Burst`).
@@ -655,6 +667,10 @@ impl Painter {
             }
             drop(hold);
             drop(burst.released);
+            drop(_guard);
+            for reply in burst.made {
+                self.inbox.border(reply);
+            }
             for id in burst.settled {
                 self.inbox.border(Reply::Settled { id });
             }
@@ -689,7 +705,7 @@ impl Painter {
                     }
                     None => Reply::Failed { id, make },
                 };
-                self.inbox.border(reply);
+                burst.made.push(reply);
             }
             Op::Raise {
                 id,
@@ -893,6 +909,7 @@ mod tests {
             |_| away,
             |_| false,
             |_| 0,
+            false,
             &[],
             Instant::now(),
         );
@@ -942,6 +959,7 @@ mod tests {
                 |_| false,
                 |_| yes,
                 |_| 0,
+                false,
                 &[],
                 Instant::now(),
             );
@@ -1005,6 +1023,7 @@ mod tests {
                 |_| false,
                 |_| yes,
                 |_| 0,
+                false,
                 &[],
                 Instant::now(),
             );
@@ -1050,6 +1069,7 @@ mod tests {
             |_| false,
             |_| false,
             |_| 0,
+            false,
             &[ID],
             Instant::now(),
         );
@@ -1079,6 +1099,7 @@ mod tests {
                 |_| false,
                 |_| false,
                 |_| sublevel,
+                false,
                 &[],
                 Instant::now(),
             );
@@ -1094,6 +1115,48 @@ mod tests {
         assert_eq!(layered(&mut b, -20), []);
         // Shown already: only ordered.
         assert_eq!(layered(&mut b, 0), [(0, false)]);
+    }
+
+    /// When the bridge already updates shown companions' sublevels with their
+    /// windows, a sublevel change alone does not send a duplicate `Op::Raise` from
+    /// the painter, while hidden/unmade/restacked borders still do.
+    #[test]
+    fn a_border_layered_by_the_bridge_is_not_raised_again_from_here() {
+        let (mut b, rx) = borders();
+        let world = world();
+        let update = |b: &mut Borders, sublevel: i32, restack: &[WindowId]| {
+            b.update(
+                &world,
+                |_| true,
+                |_| false,
+                |_| false,
+                |_| sublevel,
+                true,
+                restack,
+                Instant::now(),
+            );
+            rx.try_iter()
+                .flatten()
+                .filter_map(|op| match op {
+                    Op::Raise { sublevel, show, .. } => Some((sublevel, show)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // First time (not shown yet): raised by painter.
+        assert_eq!(update(&mut b, -20, &[]), [(-20, true)]);
+        // Still unmade (bridge could not layer it yet): sublevel change still raises.
+        assert_eq!(update(&mut b, 0, &[]), [(0, false)]);
+        b.answer(Reply::Made {
+            id: ID,
+            make: 0,
+            window: 100,
+        });
+        // Shown and made: bridge layers it, so no duplicate raise from painter.
+        assert_eq!(update(&mut b, -20, &[]), []);
+        assert_eq!(update(&mut b, 1, &[]), []);
+        // Restacked: still raised with its latest tracked sublevel.
+        assert_eq!(update(&mut b, 1, &[ID]), [(1, false)]);
     }
 
     #[test]
@@ -1172,6 +1235,7 @@ mod tests {
                     |_| away,
                     |_| parked,
                     |_| 0,
+                    false,
                     &[],
                     Instant::now(),
                 );
@@ -1184,6 +1248,7 @@ mod tests {
                 |_| false,
                 |_| false,
                 |_| 0,
+                false,
                 &[],
                 Instant::now(),
             );
@@ -1347,7 +1412,7 @@ mod tests {
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let update = |b: &mut Borders, now| {
-            b.update(&world, |_| true, |_| false, |_| false, |_| 0, &[], now);
+            b.update(&world, |_| true, |_| false, |_| false, |_| 0, false, &[], now);
         };
         let alphas = |ops: Vec<Op>| -> Vec<u8> {
             ops.iter()

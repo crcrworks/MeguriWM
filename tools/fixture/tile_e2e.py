@@ -13,7 +13,8 @@ release takes them there at once. Once each step's animations end, every fixture
 window must be shown at its own frame again, which this reads with
 SLSGetWindowTransform. --no-animations runs without them. --animations-off turns them
 off in the config instead: windows move at once, but drags still only move their
-look, and the release takes them there at once. Only the fixture's windows
+look, and the release takes them there at once; a window resized is shown at its
+target at once too, as after a drag, until it gets there. Only the fixture's windows
 move, which it checks on its own: the frames of every other window (read through
 `debug windows`, kept in memory, never printed) must be the same before and after.
 No window is focused unless --focus is given (focusing activates the fixture, which
@@ -290,21 +291,34 @@ def shrink(rect, by=BORDER):
 
 def look(wid):
     """Where `wid` is shown and the size of its buffer: its bounds mapped through
-    its transform, as (x, y, w, h) and (w, h); or None."""
-    b, t = bounds(wid), transform(wid)
-    if b is None or t is None or t[0] <= 0 or t[3] <= 0:
+    its transform, as (x, y, w, h) and (w, h); or None. Reads bounds on both sides
+    of the transform so a move or resize in between does not mix two states."""
+    before, t, after = bounds(wid), transform(wid), bounds(wid)
+    if before is None or t is None or before != after or t[0] <= 0 or t[3] <= 0:
         return None
     a, _, _, d, tx, ty = t
-    return (-tx / a, -ty / d, b[2] / a, b[3] / d), (b[2], b[3])
+    return (-tx / a, -ty / d, before[2] / a, before[3] / d), (before[2], before[3])
+
+
+def look_elsewhere(wid):
+    """`look(wid)` while `wid` is shown away from its own bounds, from one consistent
+    bounds/transform read; else None."""
+    before, t, after = bounds(wid), transform(wid), bounds(wid)
+    if (before is None or t is None or before != after
+            or natural(t, before) or t[0] <= 0 or t[3] <= 0):
+        return None
+    a, _, _, d, tx, ty = t
+    return (-tx / a, -ty / d, before[2] / a, before[3] / d), (before[2], before[3])
 
 
 def at_point_in(rect, frame):
     """Whether `rect` is a point at the centre of `frame`, where meguriwm hides a window
-    under its stand-in."""
+    under its stand-in (scaled by new/old size once the app resizes it)."""
     x, y, w, h = rect
     fx, fy, fw, fh = frame
-    return (w <= 1.5 and h <= 1.5 and abs(x + w / 2 - fx - fw / 2) <= 1
-            and abs(y + h / 2 - fy - fh / 2) <= 1)
+    return (w <= 10 and h <= 10
+            and abs(x - (fx + fw / 2 - 0.5)) <= 1
+            and abs(y - (fy + fh / 2 - 0.5)) <= 1)
 
 
 def natural(t, frame):
@@ -604,7 +618,9 @@ def main():
         a border window of meguriwm must be shown around its look. Counts the samples
         where the window's buffer had another size than the border was drawn for: the
         app resized it on the way, and meguriwm draws the ring's corners for that size
-        (which only the eye can check). Reads only."""
+        (which only the eye can check). A window its app resizes on its way is hidden
+        at a point under a stand-in of meguriwm, shown right above it where the window
+        would be (`covered`); the border must be around that. Reads only."""
         wid = fx.wid[n]
         # A move landing between the reads (a window parked, or its app moving it)
         # would compare a transform with other bounds: no sample.
@@ -614,6 +630,13 @@ def main():
         if seen is None or frame is None or natural(t, frame) or bounds(wid) != frame:
             return False
         (sx, sy, sw, sh), size = seen
+        hidden = sw <= 10 and sh <= 10
+        if hidden:
+            cover = stand_in_of(wid, (sx, sy, sw, sh))
+            if cover:
+                sx, sy, sw, sh = cover
+            else:
+                hidden = None
         found = None
         for refresh in (False, True):
             if refresh:
@@ -635,9 +658,12 @@ def main():
         # A frame landing between the reads compares two frames: skip the sample.
         if transform(wid) != t:
             return True
-        kind = ("missing" if found is None
+        kind = ("hidden without a stand-in" if hidden is None
+                else "missing" if found is None
                 else "around" if max(abs(found[0] - size[0]), abs(found[1] - size[1])) <= 0.5
                 else "around, resized")
+        if hidden:
+            covered[name] = covered.get(name, 0) + 1
         counts = following.setdefault((name, n), {})
         counts[kind] = counts.get(kind, 0) + 1
         return True
@@ -674,16 +700,24 @@ def main():
             time.sleep(0.02)
         check(f"{name}: borders", not problems, "; ".join(problems))
 
+    def stand_in_of(wid, point):
+        """Where the stand-in of `wid`, shown at `point`, is shown: the smaller of the
+        windows of meguriwm right above it (its border and its stand-in, in either
+        order) with `point` at its centre; or None."""
+        order = on_screen()
+        i = order.index(wid) if wid in order else 0
+        shown = [g[0] for o in order[max(0, i - 2):i]
+                 if owner(o) == wm.pid and (g := look(o)) and at_point_in(point, g[0])]
+        return min(shown, key=lambda r: r[2] * r[3], default=None)
+
     def stand_in_over(wid, point, frame):
         """Whether a window of meguriwm is shown at `frame` right above `wid`, which is
         shown at `point`. A sample where `wid` was shown again meanwhile counts."""
-        order = on_screen()
-        if look(wid) is None or look(wid)[0] != point:
+        seen = stand_in_of(wid, point)
+        now = look(wid)
+        if now is None or now[0] != point:
             return True
-        i = order.index(wid) if wid in order else 0
-        above = order[i - 1] if i > 0 else None
-        seen = above and owner(above) == wm.pid and look(above)
-        return bool(seen and same(seen[0], frame))
+        return bool(seen and same(seen, frame))
 
     def layout(name, expected, moves=True, held=False):
         """After SETTLE_S, every named window is at its expected frame (None: any,
@@ -697,7 +731,9 @@ def main():
         their apps resize them (`covered`). Without stand-ins (no Screen Recording
         access), a sample right after the app resized a window to its target, before
         meguriwm showed it at its own frame, scales the new size as the old one; those
-        are counted apart (`rescaled`)."""
+        are counted apart (`rescaled`). With animations off, every step is `held`: a
+        window resized there is shown at its target at once, until it gets there."""
+        held = held or args.animations_off
         if moves:
             moving.append(name)
         end = time.monotonic() + SETTLE_S
@@ -706,7 +742,9 @@ def main():
         while time.monotonic() < end:
             if held:
                 for n in expected:
-                    seen = look(fx.wid[n]) if shown_elsewhere(fx.wid[n]) else None
+                    if expected[n] is None:
+                        continue
+                    seen = look_elsewhere(fx.wid[n])
                     if seen and at_point_in(seen[0], expected[n]):
                         if not stand_in_over(fx.wid[n], seen[0], expected[n]):
                             astray.append(f"{n} hidden without a stand-in over it")
@@ -1377,7 +1415,8 @@ def main():
         check("border windows were seen", overlays)
     if following:
         # The bridge shows a border with its window in the same transaction.
-        worst = {k: c for k, c in following.items() if c.get("missing", 0) > 2}
+        worst = {k: c for k, c in following.items()
+                 if c.get("missing", 0) > 2 or c.get("hidden without a stand-in")}
         check("moving borders stay around their windows",
               not worst, "; ".join(f"{s} {n}: {c}" for (s, n), c in worst.items()))
 
@@ -1487,7 +1526,7 @@ def main():
         print("border samples while moving: "
               + ", ".join(f"{k} {v}" for k, v in sorted(totals.items())))
         for (step, n), c in following.items():
-            if c.get("missing"):
+            if c.get("missing") or c.get("hidden without a stand-in"):
                 print(f"  {step} {n}: {c}")
     if layouts and max(layouts) > FRAME_BUDGET_MS:
         print(f"note: a layout pass exceeded the {FRAME_BUDGET_MS:.2f} ms frame budget")

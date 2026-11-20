@@ -17,9 +17,10 @@
 //! window is then shown at its own frame, which by then is the target unless the app
 //! is still resizing. Frames never touch AX or the app, and the bridge reads the
 //! windows' current sizes itself, so a resize landing mid-way only changes the
-//! scale. Only the look is ever animated, so the frames the core sees, the targets
-//! and the retries below are the same as without animations; a retry itself starts
-//! no motion, and is placed as without them.
+//! scale, though a frame late at times (hence the stand-ins below). Only the look
+//! is ever animated, so the frames the core sees, the targets and the retries below
+//! are the same as without animations; a retry itself starts no motion, and is
+//! placed as without them.
 //!
 //! A window can have a companion: a window of this process drawn around it (its
 //! border, [`crate::border`]). Every frame shows the companion with its window, in
@@ -76,12 +77,34 @@
 //! The app's resize then shows with the old scale until the reset: a frame too
 //! large or too small. With a stand-in thread ([`crate::cover`]), a picture of each
 //! window the drag holds is taken, and every frame from then on shows it over the
-//! window, at the same rectangle. Once the drag has ended and the window's resize is
-//! due, a frame shows the window at a point under its stand-in, and only then is the
-//! resize handed to the app. The frame that shows the window at its own frame again
-//! takes the stand-in away. A window just brought on screen shows some frames late,
-//! so the window is hidden only once its stand-in has been over it for
-//! [`COVER_SETTLE`].
+//! window, at the same rectangle. The picture is of the window as a transform shows
+//! it, so the windows the drag holds stay as they are shown until every picture of
+//! theirs is taken (or [`PICTURE_PATIENCE`]), and then go to their targets in one
+//! frame. A window shown elsewhere already (on its way) holds none back: its
+//! picture shows it so anyway, and is not kept to check it by. Once the drag has
+//! ended and the window's resize is due, a frame shows the window at a point under
+//! its stand-in, and only then is the resize handed to the app. A window just brought on screen shows some frames
+//! late, so the window is hidden only once its stand-in has been over it for
+//! [`COVER_SETTLE`]. Once the app has resized it, it is shown at its own frame under
+//! its stand-in, and the stand-in thread compares pictures of it with the one taken
+//! before ([`cover::Paint`]): an app can draw the window some frames after it took
+//! its new size. The frame after one finds it drawn, or [`PAINT_PATIENCE`] after
+//! the first check, shows the window at its own frame again and takes the stand-in
+//! away; without a picture to check it by, the window is shown so once it gets
+//! there. A window held again before then keeps the stand-in and the picture of the
+//! first drag: what its app drew since is not known.
+//!
+//! A window its app resizes on its way has a stand-in too, which goes along with it:
+//! the scale its frames show it with fits its old size or its new one, not both. The
+//! motion starts at once, without waiting for the picture, so that is mostly of the
+//! window as a transform shows it. Its resize waits until the window is hidden under
+//! the stand-in as above, and once the motion ends, it is held at its target as after
+//! a drag. Sent on before it is shown again, it goes on from there with its
+//! stand-in. Without motions (an animation without a duration), a resized window is
+//! shown at its target at once, held there, and resized under a stand-in the same
+//! way: WindowServer moves it at once, but its app resizes it some frames later.
+//! A resize waits for its stand-in to be made for [`PICTURE_PATIENCE`] at most, and
+//! a window given another sublevel (another layer) takes its stand-in along.
 
 use crate::{
     bridge::{self, Reply, Request, Timing},
@@ -127,6 +150,17 @@ const HOLD: Duration = SETTLE;
 /// it: a window just ordered in shows a few frames later, and hiding the window
 /// before would leave a hole (`docs/development/animation.md`).
 const COVER_SETTLE: Duration = Duration::from_millis(50);
+/// How long the windows a drag holds wait for the pictures of their stand-ins before
+/// they are shown at their targets anyway: a picture must be of the window as it is,
+/// not as a transform shows it ([`cover::Op::Make`]). Also how long a resize waits
+/// for its stand-in to be made before it goes out without one: the stand-in thread
+/// was seen to take 500 ms at times, as WindowServer does with other calls then.
+const PICTURE_PATIENCE: Duration = Duration::from_millis(100);
+/// How long a window that got to its target under its stand-in stays there from its
+/// first check while its app has not drawn it ([`cover::Paint`]): then it is shown
+/// anyway, as an app that keeps the window looking as before is not told from one
+/// slow to draw it.
+const PAINT_PATIENCE: Duration = Duration::from_millis(200);
 /// A request with the bridge slower than this, from sending it until its reply is
 /// taken, is reported ([`Placed::Slow`]): beyond a frame at 144 Hz, with room.
 const SLOW: Duration = Duration::from_millis(10);
@@ -254,12 +288,179 @@ struct Held {
     faded: bool,
 }
 
+impl Held {
+    /// Where it is shown: where the last frame showed it, or at its own frame `own`
+    /// if none has yet (it waits for pictures of stand-ins). One shown at a point
+    /// under its stand-in is shown where that is.
+    fn at(&self, own: Option<Rect>) -> Rect {
+        match self.shown {
+            Some((r, ..)) if r == point_in(self.rect) => self.rect,
+            Some((r, ..)) => r,
+            None => own.unwrap_or(self.rect),
+        }
+    }
+}
+
 /// The stand-in of a held window ([`crate::cover`]).
 #[derive(Clone, Copy, Debug)]
 struct Cover {
     stand: Stand,
+    /// When it was asked for.
+    asked: Instant,
+    /// Whether the held windows wait for its picture: its window was shown as it is.
+    waits: bool,
+    /// Whether its picture tells whether its window is drawn: it is of the window as
+    /// it was ([`cover::Reply::Made`]).
+    checks: bool,
     /// Where the last frame showed the stand-in. Unchanged, nothing is sent.
     shown: Option<Rect>,
+    /// The sublevel it has: its window's when it was asked for, then the one its
+    /// window was given since, once a frame brought it right above the window again.
+    sublevel: i32,
+    /// Whether its app drew the window, there under it.
+    look: Look,
+}
+
+impl Cover {
+    fn new(stand: Stand, asked: Instant, waits: bool, sublevel: i32) -> Self {
+        Self {
+            stand,
+            asked,
+            waits,
+            checks: false,
+            shown: None,
+            sublevel,
+            look: Look::Unchecked,
+        }
+    }
+
+    /// Whether its window `id` is shown at a point under it at `at`: once it has
+    /// been over the window for [`COVER_SETTLE`] while a resize `waits` for that,
+    /// and from then on.
+    fn hides(&self, waits: bool, at: Instant) -> bool {
+        match self.stand {
+            Stand::Over(_, since) => waits && at >= since + COVER_SETTLE,
+            stand => stand.hides(),
+        }
+    }
+
+    /// The update that shows it at `rect` over its window `id`: brought right above
+    /// it once made, then along with it. `None` if not made, or shown there already.
+    /// A window given another `sublevel` meanwhile (another layer: floated, tiled,
+    /// moved to or from a special workspace) has it brought right above it again at
+    /// that one, which would otherwise order it among the windows of its old layer.
+    fn follow(&mut self, id: WindowId, rect: Rect, sublevel: i32) -> Option<WindowUpdate> {
+        let w = self.stand.stand_in()?;
+        let relayered = self.sublevel != sublevel;
+        if self.shown == Some(rect) && !relayered {
+            return None;
+        }
+        self.shown = Some(rect);
+        self.sublevel = sublevel;
+        let first = matches!(self.stand, Stand::Made(_));
+        let show = if relayered || first {
+            Show::Above {
+                x: rect.origin.x,
+                y: rect.origin.y,
+                width: rect.size.width.max(1.0),
+                height: rect.size.height.max(1.0),
+                window: id.0,
+            }
+        } else {
+            show_at(rect)
+        };
+        Some(WindowUpdate {
+            window: w,
+            move_to: None,
+            show,
+            sublevel: (relayered || (first && sublevel != 0)).then_some(sublevel),
+        })
+    }
+
+    /// Whether the frame that shows it, its window hidden as `hide` says, moves it
+    /// on: brings it over the window, or hides the window under it.
+    fn advances(&self, hide: bool) -> bool {
+        matches!(self.stand, Stand::Made(_)) || hide && !self.stand.hides()
+    }
+
+    /// Whether the held windows wait for its picture at `at`.
+    fn pictures(&self, at: Instant) -> bool {
+        self.waits && matches!(self.stand, Stand::Asked(_)) && at < self.asked + PICTURE_PATIENCE
+    }
+
+    /// Whether its window `id`, there under it, may be shown again: its app drew it,
+    /// as far as the stand-in thread tells, or it waited [`PAINT_PATIENCE`], or its
+    /// picture tells nothing. Otherwise, once `seen` at its own frame of that size
+    /// under it (so that a picture of it is of all of it), it is checked once more
+    /// unless a check is on its way (`asks` and `ops` as the placer's).
+    fn drawn(
+        &mut self,
+        id: WindowId,
+        seen: Option<Size>,
+        at: Instant,
+        ops: &mut Vec<cover::Op>,
+        asks: &mut u64,
+        stats: &mut Paints,
+    ) -> bool {
+        // Not under it, or nothing to check it by: nothing to wait for.
+        let Stand::Hidden(stand_in) = self.stand else {
+            return true;
+        };
+        if !self.checks {
+            return true;
+        }
+        let Some(size) = seen else {
+            return false;
+        };
+        let (since, blank) = match self.look {
+            Look::Drawn { since } => {
+                stats.waited = stats.waited.max(at.saturating_duration_since(since));
+                return true;
+            }
+            Look::Unchecked => (at, false),
+            Look::Checking { since, blank, .. } | Look::Undrawn { since, blank } => (since, blank),
+        };
+        if at >= since + PAINT_PATIENCE {
+            stats.unpainted += 1;
+            stats.waited = stats.waited.max(at.saturating_duration_since(since));
+            return true;
+        }
+        if !matches!(self.look, Look::Checking { .. }) {
+            *asks += 1;
+            ops.push(cover::Op::Check {
+                id,
+                stand_in,
+                size: (size.width, size.height),
+                ask: *asks,
+            });
+            self.look = Look::Checking {
+                ask: *asks,
+                since,
+                blank,
+            };
+        }
+        false
+    }
+}
+
+/// How far a window under its stand-in, there, is from being drawn. `since` is when it
+/// was first checked, once a frame showed it there at its own frame; `blank`, whether
+/// a check found it empty since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// Not there, or not checked since it got there.
+    Unchecked,
+    /// The `ask`th check of the stand-in thread is on its way.
+    Checking {
+        ask: u64,
+        since: Instant,
+        blank: bool,
+    },
+    /// A check found it not drawn yet, or could not tell: the next frame checks it
+    /// again.
+    Undrawn { since: Instant, blank: bool },
+    /// A check found it drawn: the next frame shows it.
+    Drawn { since: Instant },
 }
 
 /// How far a stand-in is. The frames bring it over its window, show it with the
@@ -480,6 +681,23 @@ pub struct Animations {
     pub moving: Duration,
     /// A press on a moving window or the bridge going down ended a motion early.
     pub cut: bool,
+    pub paints: Paints,
+}
+
+/// Checks of windows under their stand-ins, whether their apps drew them
+/// ([`cover::Paint`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Paints {
+    /// Checks answered, by what they found.
+    pub new: u32,
+    pub old: u32,
+    pub blank: u32,
+    pub unsure: u32,
+    /// Windows shown without being found drawn: after [`PAINT_PATIENCE`], or
+    /// [`HOLD`] after the drag.
+    pub unpainted: u32,
+    /// The longest a window waited there, under its stand-in, to be shown.
+    pub waited: Duration,
 }
 
 /// A send decided by [`Schedule::plan`]: what to do to one window.
@@ -846,8 +1064,8 @@ pub struct Placer {
     leaving: Vec<(u32, Leave)>,
     /// What the stand-in thread is to do ([`Placer::take_cover_ops`]).
     cover_ops: Vec<cover::Op>,
-    /// Stand-ins asked of the thread so far: an answer to an older ask is not the
-    /// one a window waits for.
+    /// Stand-ins and checks asked of the thread so far: an answer to an older ask is
+    /// not the one a window waits for.
     asks: u64,
     /// Resizes handed to the apps, for the tests.
     #[cfg(test)]
@@ -1526,7 +1744,8 @@ impl Placer {
     }
 
     /// Brings `windows` to the front in that order (the last ends up in front), each
-    /// with its companion right above it, in one transaction ([`Placer::raise`]).
+    /// with its companion right above it, and its stand-in if it has one on screen,
+    /// in one transaction ([`Placer::raise`]).
     pub fn raise_all(&mut self, windows: &[(WindowId, Option<Companion>)]) {
         if !self.up || !self.raises || windows.is_empty() {
             return;
@@ -1543,6 +1762,18 @@ impl Placer {
             if let Some(c) = companion {
                 updates.push(WindowUpdate {
                     window: c.window,
+                    move_to: None,
+                    show: Show::Over { window: id.0 },
+                    sublevel: None,
+                });
+            }
+            // A stand-in on screen stays over it.
+            if let Some(c) = self.covers.get(&id)
+                && !matches!(c.stand, Stand::Asked(_) | Stand::Made(_))
+                && let Some(w) = c.stand.stand_in()
+            {
+                updates.push(WindowUpdate {
+                    window: w,
                     move_to: None,
                     show: Show::Over { window: id.0 },
                     sublevel: None,
@@ -1579,6 +1810,7 @@ impl Placer {
         targets: &[Target],
         pids: &[i32],
         apps: &HashMap<Pid, AppHandle>,
+        companions: &impl Companions,
         now: Instant,
         follow: Follow,
         dropped: Option<WindowId>,
@@ -1591,12 +1823,12 @@ impl Placer {
         let shows = self.animation.is_some();
         self.follow = if shows { follow } else { Follow::No };
         self.dropped = dropped.filter(|_| shows);
-        self.apply_at(world, targets, pids, apps, now, press, out);
+        self.apply_with(world, targets, pids, apps, companions, now, press, out);
         self.follow = Follow::No;
         self.dropped = None;
     }
 
-    /// [`Placer::apply`] with `self.follow` and `self.dropped` set.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn apply_at(
         &mut self,
@@ -1604,6 +1836,22 @@ impl Placer {
         targets: &[Target],
         pids: &[i32],
         apps: &HashMap<Pid, AppHandle>,
+        now: Instant,
+        press: Option<Point>,
+        out: &mut Vec<Placed>,
+    ) {
+        self.apply_with(world, targets, pids, apps, &(), now, press, out);
+    }
+
+    /// [`Placer::apply`] with `self.follow` and `self.dropped` set.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_with(
+        &mut self,
+        world: &World,
+        targets: &[Target],
+        pids: &[i32],
+        apps: &HashMap<Pid, AppHandle>,
+        companions: &impl Companions,
         now: Instant,
         press: Option<Point>,
         out: &mut Vec<Placed>,
@@ -1657,7 +1905,7 @@ impl Placer {
                 self.steer(targets, &sends, &animation, now, |id| {
                     world.window(id).map(|w| w.frame)
                 });
-                self.animate(world, &sends, &animation, apps, now, out);
+                self.animate(world, &sends, &animation, apps, companions, now, out);
             }
             None => self.place(&sends, apps, now, out),
         }
@@ -1800,18 +2048,8 @@ impl Placer {
             && !h.rect.approx_eq(&t.frame, EPSILON)
             && showable(t.frame)
         {
-            let (from, faded) = (h.rect, h.faded);
-            self.held.remove(&id);
-            self.motions.insert(
-                id,
-                Moving {
-                    faded,
-                    ..Moving::new(Motion::new(from, t.frame, now))
-                },
-            );
-            self.stats.started += 1;
-            self.began.get_or_insert(now);
-            self.last_frame = now;
+            let from = h.at(world.window(id).map(|w| w.frame));
+            self.release_held(id, from, t.frame, now);
         }
         // The others the move drag held, once their targets change again (the
         // window let go of splits one): on from where they are shown.
@@ -1826,18 +2064,8 @@ impl Placer {
                 {
                     continue;
                 }
-                let (from, faded) = (h.rect, h.faded);
-                self.held.remove(&t.id);
-                self.motions.insert(
-                    t.id,
-                    Moving {
-                        faded,
-                        ..Moving::new(Motion::new(from, t.frame, now))
-                    },
-                );
-                self.stats.started += 1;
-                self.began.get_or_insert(now);
-                self.last_frame = now;
+                let from = h.at(world.window(t.id).map(|w| w.frame));
+                self.release_held(t.id, from, t.frame, now);
             }
         }
         if !dragging {
@@ -1858,6 +2086,9 @@ impl Placer {
                     h.rect = t.frame;
                     h.released = None;
                     self.waiting.remove(&t.id);
+                    if let Some(c) = self.covers.get_mut(&t.id) {
+                        c.look = Look::Unchecked;
+                    }
                 }
                 continue;
             }
@@ -1877,26 +2108,37 @@ impl Placer {
             {
                 continue;
             }
+            // Shown elsewhere, it is pictured so.
+            let waits = !self.motions.contains_key(&t.id) && !self.resets.contains(&t.id);
             self.show_held(t.id, t.frame, None);
-            if self.covering && !self.covers.contains_key(&t.id) {
-                self.covers.insert(
-                    t.id,
-                    Cover {
-                        stand: Stand::Asked(self.asks + 1),
-                        shown: None,
-                    },
-                );
-                self.asks += 1;
-                self.cover_ops.push(cover::Op::Make {
-                    id: t.id,
-                    ask: self.asks,
-                    origin: (frame.origin.x, frame.origin.y),
-                    scale: crate::border::scale_at(world, frame),
-                    level: w.level,
-                    sublevel: self.sublevels.get(&t.id).copied().unwrap_or(0),
-                });
-            }
+            self.ask_cover(world, t.id, waits, now);
         }
+    }
+
+    /// Asks the stand-in thread for a stand-in of `id`, which the held windows wait
+    /// for if it `waits`, unless it has one or there are no stand-ins.
+    fn ask_cover(&mut self, world: &World, id: WindowId, waits: bool, now: Instant) {
+        let Some(w) = world.window(id) else {
+            return;
+        };
+        if !self.covering || self.covers.contains_key(&id) {
+            return;
+        }
+        let frame = w.frame;
+        let sublevel = self.sublevel(id);
+        self.asks += 1;
+        self.covers.insert(
+            id,
+            Cover::new(Stand::Asked(self.asks), now, waits, sublevel),
+        );
+        self.cover_ops.push(cover::Op::Make {
+            id,
+            ask: self.asks,
+            origin: (frame.origin.x, frame.origin.y),
+            size: (frame.size.width, frame.size.height),
+            scale: crate::border::scale_at(world, frame),
+            level: w.level,
+        });
     }
 
     /// The window is no longer to be covered: its stand-in goes (with the next
@@ -1952,11 +2194,37 @@ impl Placer {
         }
     }
 
+    /// Whether `id` may have a stand-in: held, or on its way (not with a workspace).
+    fn covered(&self, id: WindowId) -> bool {
+        self.held.contains_key(&id) || self.motions.get(&id).is_some_and(|m| m.slide.is_none())
+    }
+
+    /// Moves `id`, held, on from `from` to `to`: its stand-in goes along, and its
+    /// app's drawing is checked anew once it gets there.
+    fn release_held(&mut self, id: WindowId, from: Rect, to: Rect, now: Instant) {
+        let faded = self.held.remove(&id).is_some_and(|h| h.faded);
+        if let Some(c) = self.covers.get_mut(&id) {
+            c.look = Look::Unchecked;
+        }
+        self.motions.insert(
+            id,
+            Moving {
+                faded,
+                ..Moving::new(Motion::new(from, to, now))
+            },
+        );
+        self.stats.started += 1;
+        self.began.get_or_insert(now);
+        self.last_frame = now;
+    }
+
     /// Hands the resize of `s` to the app, or keeps it until the window is hidden
-    /// under its stand-in ([`Placer::frame`]).
+    /// under its stand-in ([`Placer::frame`]): once a drag let go of it, or on its
+    /// way.
     fn resize_or_wait(&mut self, s: &Order, apps: &HashMap<Pid, AppHandle>, now: Instant) {
         let waits = s.resized
-            && self.held.get(&s.id).is_some_and(|h| h.released.is_some())
+            && (self.held.get(&s.id).is_some_and(|h| h.released.is_some())
+                || self.motions.get(&s.id).is_some_and(|m| m.slide.is_none()))
             && self
                 .covers
                 .get(&s.id)
@@ -1968,16 +2236,54 @@ impl Placer {
         }
     }
 
-    /// The stand-in thread made the stand-in of `id` it was asked for as `ask`.
-    pub fn cover_made(&mut self, id: WindowId, ask: u64, stand_in: u32) {
+    /// The stand-in thread made the stand-in of `id` it was asked for as `ask`, and
+    /// kept its picture to check the window by if it `checks`.
+    pub fn cover_made(&mut self, id: WindowId, ask: u64, stand_in: u32, checks: bool) {
         match self.covers.get_mut(&id) {
-            Some(c) if c.stand == Stand::Asked(ask) => c.stand = Stand::Made(stand_in),
+            Some(c) if c.stand == Stand::Asked(ask) => {
+                c.stand = Stand::Made(stand_in);
+                c.checks = checks;
+            }
             // No longer wanted.
             _ => self.cover_ops.push(cover::Op::Drop {
                 stand_in,
                 order_out: false,
             }),
         }
+    }
+
+    /// The stand-in thread checked `id`, as its `ask`th ask, and found it looking
+    /// as `paint` says next to its stand-in: drawn, it is shown again with the next
+    /// frame. One found empty before and now as before was drawn since. Not told,
+    /// it is checked again.
+    pub fn cover_checked(&mut self, id: WindowId, ask: u64, paint: cover::Paint) {
+        let Some(c) = self.covers.get_mut(&id) else {
+            return;
+        };
+        let Look::Checking {
+            ask: asked,
+            since,
+            blank,
+        } = c.look
+        else {
+            return;
+        };
+        if asked != ask {
+            return;
+        }
+        let stats = &mut self.stats.paints;
+        match paint {
+            cover::Paint::New => stats.new += 1,
+            cover::Paint::Old => stats.old += 1,
+            cover::Paint::Blank => stats.blank += 1,
+            cover::Paint::Unsure => stats.unsure += 1,
+        }
+        c.look = match paint {
+            cover::Paint::New => Look::Drawn { since },
+            cover::Paint::Old if blank => Look::Drawn { since },
+            cover::Paint::Old | cover::Paint::Unsure => Look::Undrawn { since, blank },
+            cover::Paint::Blank => Look::Undrawn { since, blank: true },
+        };
     }
 
     /// The stand-in of `id` asked for as `ask` could not be made: the window goes
@@ -2087,12 +2393,14 @@ impl Placer {
     /// new motion, so a correction is not animated once more, and the window is
     /// placed as without animations. So are the windows past [`MAX_SHOWN`] animated
     /// ones.
+    #[allow(clippy::too_many_arguments)]
     fn animate(
         &mut self,
         world: &World,
         sends: &[Order],
         animation: &Animation,
         apps: &HashMap<Pid, AppHandle>,
+        companions: &impl Companions,
         now: Instant,
         out: &mut Vec<Placed>,
     ) {
@@ -2101,6 +2409,9 @@ impl Placer {
         }
         let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
         let mut orders = self.spare_orders.pop().unwrap_or_default();
+        // Companion and on-screen stand-in updates for unmoving held sends: appended
+        // after `orders`'s entries so `placed()` still indexes `statuses` 1-to-1.
+        let mut along = Vec::new();
         updates.clear();
         orders.clear();
         let displays = world.displays();
@@ -2167,35 +2478,112 @@ impl Placer {
                 }
             }
             // The end of a drag takes the windows there at once, as Hyprland does:
-            // each is shown at its target until it gets there.
-            if !jump && self.follow == Follow::Release && room && showable(s.frame) {
+            // each is shown at its target until it gets there. So does a resize
+            // without motions (animations turned off): WindowServer moves the window
+            // at once, but its app resizes it some frames later, so it would show at
+            // its new origin with its old size meanwhile, its border with it. And as
+            // after a drag, its app resizes it under a stand-in: the scale it is shown
+            // with fits its old size or its new one, not both, and the reset that
+            // follows its new size comes a frame late at times. The stand-in is not
+            // waited for (the window goes there at once), so its picture is mostly of
+            // the window as shown there already: one of another size than its own
+            // does not tell when its app drew it ([`cover::Reply::Made`]).
+            let unmoving =
+                !self.moves() && s.resized && s.attempt == 1 && !self.motions.contains_key(&s.id);
+            // Held at its target after a drag or a motion, and sent on: it moves on
+            // from where it is shown, its stand-in with it.
+            if !jump
+                && room
+                && self.moves()
+                && self.follow == Follow::No
+                && s.attempt == 1
+                && showable(s.frame)
+                && let Some(h) = self.held.get(&s.id)
+                && h.released.is_some()
+                && !h.rect.approx_eq(&s.frame, EPSILON)
+            {
+                let from = h.at(world.window(s.id).map(|w| w.frame));
+                self.release_held(s.id, from, s.frame, now);
+            }
+            if !jump && (self.follow == Follow::Release || unmoving) && room && showable(s.frame) {
                 if let Some(h) = self.held.get_mut(&s.id) {
                     h.rect = s.frame;
+                    // Shown there until it gets there, from this send on.
+                    if unmoving {
+                        h.released = Some(now);
+                    }
                 } else {
                     self.show_held(s.id, s.frame, Some(now));
+                    if unmoving && self.room_for(2) {
+                        self.ask_cover(world, s.id, false, now);
+                    }
                 }
             }
             let rest = self.opacity(s.id);
             if let Some(h) = self.held.get_mut(&s.id) {
                 // Shown at the target already: the move changes nothing on screen.
+                // One resized without motions is shown there with its companion and
+                // stand-in in the same transaction.
+                let shown = h.at(world.window(s.id).map(|w| w.frame));
+                let changed = unmoving
+                    && h.shown
+                        .is_none_or(|(r, ..)| r != s.frame && r != point_in(s.frame));
                 h.rect = s.frame;
-                let alpha = h.faded.then_some(rest);
+                let faded = h.faded;
+                let alpha = faded.then_some(rest);
                 self.cover_send(s);
-                if !s.moved {
+                if !s.moved && !changed {
                     out.push(s.placed());
                     self.resize_or_wait(s, apps, now);
                     continue;
                 }
-                let hidden = self.covers.get(&s.id).is_some_and(|c| c.stand.hides());
+                // Where frames show it: at a point under its stand-in, where it is
+                // while pictures are taken, or at its target.
+                let rect = match self.covers.get(&s.id) {
+                    Some(c) if c.stand.hides() => point_in(s.frame),
+                    Some(_) if self.covers.values().any(|c| c.pictures(now)) => shown,
+                    _ => s.frame,
+                };
                 updates.push(WindowUpdate {
                     window: s.id.0,
-                    move_to: Some((s.frame.origin.x, s.frame.origin.y)),
-                    show: show_with(if hidden { point_in(s.frame) } else { s.frame }, alpha),
+                    move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
+                    show: show_with(rect, alpha),
                     sublevel: None,
                 });
                 orders.push(*s);
+                if changed {
+                    let c = companions
+                        .companion(s.id)
+                        .filter(|_| {
+                            (self.companions.contains_key(&s.id) || self.room())
+                                && updates.len() + along.len() < MAX_MOVES
+                        });
+                    if let Some(c) = c {
+                        along.push(WindowUpdate {
+                            window: c.window,
+                            move_to: None,
+                            show: show_with(
+                                border::around(s.frame, c.drawn, c.by),
+                                faded.then_some(1.0),
+                            ),
+                            sublevel: None,
+                        });
+                        self.companions.insert(s.id, c.window);
+                    }
+                    if let Some(h) = self.held.get_mut(&s.id) {
+                        h.shown = Some((rect, world.window(s.id).map(|w| w.frame.size), c));
+                    }
+                    let sublevel = self.sublevel(s.id);
+                    if updates.len() + along.len() < MAX_MOVES
+                        && let Some(cover) = self.covers.get_mut(&s.id)
+                        && !matches!(cover.stand, Stand::Asked(_) | Stand::Made(_))
+                    {
+                        along.extend(cover.follow(s.id, s.frame, sublevel));
+                    }
+                }
                 continue;
             }
+            let fresh = !self.motions.contains_key(&s.id);
             let from = match self.motions.get_mut(&s.id) {
                 _ if jump => None,
                 // Out of its corner again (its app moved it): it goes on from its look
@@ -2236,6 +2624,13 @@ impl Placer {
                 self.resets.retain(|id| *id != s.id);
                 self.reset_failures.remove(&s.id);
             }
+            // Its app resizes it under a stand-in, which goes along: the scale its
+            // frames show it with fits its old size or its new one, not both, and
+            // the frame after its new size shows comes too late at times. The motion
+            // does not wait for the stand-in.
+            if fresh && from.is_some() && s.resized && self.room_for(2) {
+                self.ask_cover(world, s.id, false, now);
+            }
             if !s.moved && from.is_none() {
                 out.push(s.placed());
                 self.resize(s, apps, now);
@@ -2246,14 +2641,19 @@ impl Placer {
                 s.id,
                 self.motions.get(&s.id).and_then(|m| m.alpha(now)),
             );
+            // Hidden under its stand-in, it stays so.
+            let hidden = self.covers.get(&s.id).is_some_and(|c| c.stand.hides());
             updates.push(WindowUpdate {
                 window: s.id.0,
                 move_to: s.moved.then_some((s.frame.origin.x, s.frame.origin.y)),
-                show: from.map_or(Show::Keep, |r| show_with(r, alpha)),
+                show: from.map_or(Show::Keep, |r| {
+                    show_with(if hidden { point_in(r) } else { r }, alpha)
+                }),
                 sublevel: None,
             });
             orders.push(*s);
         }
+        updates.extend(along);
         if updates.is_empty() {
             self.spare_updates.push((updates, statuses));
             self.spare_orders.push(orders);
@@ -2396,6 +2796,14 @@ impl Placer {
         {
             self.stats.moving = now.saturating_duration_since(began);
         }
+        // A resize waiting for a stand-in still not made goes out without it.
+        while let Some(&id) = self.waiting.keys().find(|id| {
+            self.covers.get(id).is_some_and(|c| {
+                matches!(c.stand, Stand::Asked(_)) && at >= c.asked + PICTURE_PATIENCE
+            })
+        }) {
+            self.uncover(id);
+        }
         if self.frame.is_some() {
             self.stats.skipped += 1;
             return;
@@ -2406,27 +2814,63 @@ impl Placer {
         let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
         updates.clear();
         let (resets, shown) = (&mut self.resets, &mut self.companions);
-        let (covers, waiting) = (&mut self.covers, &self.waiting);
+        let (covers, waiting, sublevels) = (&mut self.covers, &self.waiting, &self.sublevels);
+        let sublevel = |id: &WindowId| sublevels.get(id).copied().unwrap_or(0);
+        let (cover_ops, asks, paints) =
+            (&mut self.cover_ops, &mut self.asks, &mut self.stats.paints);
+        let picturing = covers.values().any(|c| c.pictures(at));
         let mut advanced = None;
         // Held windows: shown where they are held, until they get there once the drag
-        // has let go of them, with their stand-ins over them. A window whose resize
-        // waits is shown at a point under its stand-in once that has been there
-        // for a while. A window, companion or stand-in shown as before at the same
-        // scale needs nothing sent.
+        // has let go of them and their apps drew them, with their stand-ins over
+        // them. A window whose resize waits is shown at a point under its stand-in
+        // once that has been there for a while. A window, companion or stand-in shown
+        // as before at the same scale needs nothing sent.
         let opacities = &self.opacities;
         self.held.retain(|id, h| {
             let now_frame = frame(*id);
             let there = now_frame.is_some_and(|f| f.approx_eq(&h.rect, EPSILON));
-            if h.released.is_some_and(|r| there || at >= r + HOLD) {
-                resets.push(*id);
-                return false;
+            // Shown at its own frame and size by the last frame, which was answered.
+            let seen = there
+                && h.shown
+                    .is_some_and(|(r, size, _)| r == h.rect && size == now_frame.map(|f| f.size));
+            let mut cover = covers.get_mut(id);
+            if let Some(released) = h.released {
+                let late = at >= released + HOLD;
+                let seen = now_frame.map(|f| f.size).filter(|_| seen);
+                let shown = late
+                    || there
+                        && cover
+                            .as_mut()
+                            .is_none_or(|c| c.drawn(*id, seen, at, cover_ops, asks, paints));
+                if shown {
+                    if late
+                        && cover.as_ref().is_some_and(|c| {
+                            c.checks
+                                && matches!(c.stand, Stand::Hidden(_))
+                                && !matches!(c.look, Look::Drawn { .. })
+                        })
+                    {
+                        paints.unpainted += 1;
+                    }
+                    resets.push(*id);
+                    return false;
+                }
+            }
+            if !there && let Some(c) = &mut cover {
+                c.look = Look::Unchecked;
+            }
+            // The windows with stand-ins go elsewhere only once those have their
+            // pictures, for a while, and together, as neighbours do.
+            if picturing && cover.is_some() {
+                return true;
             }
             let c = companions.companion(*id);
-            let mut cover = covers.get_mut(id);
-            let hide = cover.as_ref().is_some_and(|c| match c.stand {
-                Stand::Over(_, since) => waiting.contains_key(id) && at >= since + COVER_SETTLE,
-                stand => stand.hides(),
-            });
+            // Once there, it is shown at its frame under its stand-in until it is
+            // drawn: a picture of a window shown at a point is not of the window.
+            let hide = !(there && h.released.is_some())
+                && cover
+                    .as_ref()
+                    .is_some_and(|c| c.hides(waiting.contains_key(id), at));
             let rect = if hide { point_in(h.rect) } else { h.rect };
             let look = (rect, now_frame.map(|f| f.size), c);
             if h.shown != Some(look) {
@@ -2450,48 +2894,47 @@ impl Placer {
                 }
             }
             // The stand-in comes over the window, then goes along with it.
-            if let Some(c) = &mut cover
-                && let Some(w) = c.stand.stand_in()
-                && c.shown != Some(h.rect)
-            {
-                let show = match c.stand {
-                    Stand::Made(_) => Show::Above {
-                        x: h.rect.origin.x,
-                        y: h.rect.origin.y,
-                        width: h.rect.size.width.max(1.0),
-                        height: h.rect.size.height.max(1.0),
-                        window: id.0,
-                    },
-                    _ => show_at(h.rect),
-                };
-                updates.push(WindowUpdate {
-                    window: w,
-                    move_to: None,
-                    show,
-                    sublevel: None,
-                });
-                c.shown = Some(h.rect);
-            }
-            if let Some(c) = cover
-                && (matches!(c.stand, Stand::Made(_)) || hide && !c.stand.hides())
-            {
-                advanced.get_or_insert_with(Vec::new).push(*id);
+            if let Some(c) = &mut cover {
+                updates.extend(c.follow(*id, h.rect, sublevel(id)));
+                if c.advances(hide) {
+                    advanced.get_or_insert_with(Vec::new).push(*id);
+                }
             }
             true
         });
+        // Windows on their way, a stand-in over each that its app resizes, which
+        // goes along until it gets there and is then held there as after a drag.
+        let mut arrived = Vec::new();
         self.motions.retain(|id, motion| {
+            let mut cover = covers.get_mut(id).filter(|_| motion.slide.is_none());
             if motion.done(&animation, at) {
-                resets.push(*id);
+                if cover.is_some() {
+                    arrived.push((*id, motion.motion.target(), motion.faded));
+                } else {
+                    resets.push(*id);
+                }
                 return false;
             }
             let r = motion.at(&animation, at);
             let alpha = motion.alpha(at);
+            let hide = cover
+                .as_ref()
+                .is_some_and(|c| c.hides(waiting.contains_key(id), at));
             updates.push(WindowUpdate {
                 window: id.0,
                 move_to: None,
-                show: show_with(r, Self::faded(opacities, *id, alpha)),
+                show: show_with(
+                    if hide { point_in(r) } else { r },
+                    Self::faded(opacities, *id, alpha),
+                ),
                 sublevel: None,
             });
+            if let Some(c) = &mut cover {
+                updates.extend(c.follow(*id, r, sublevel(id)));
+                if c.advances(hide) {
+                    advanced.get_or_insert_with(Vec::new).push(*id);
+                }
+            }
             let c = if motion.slide.is_some() {
                 companions.any_companion(*id)
             } else {
@@ -2508,8 +2951,20 @@ impl Placer {
             }
             true
         });
-        // Stand-ins of windows no longer held go as those are shown again.
-        while let Some(&id) = self.covers.keys().find(|id| !self.held.contains_key(id)) {
+        for (id, rect, faded) in arrived {
+            self.held.insert(
+                id,
+                Held {
+                    rect,
+                    released: Some(at),
+                    shown: None,
+                    faded,
+                },
+            );
+        }
+        // Stand-ins of windows neither held nor on their way go as those are shown
+        // again.
+        while let Some(&id) = self.covers.keys().find(|id| !self.covered(**id)) {
             self.uncover(id);
         }
         for (w, leave) in &self.leaving {
@@ -2939,9 +3394,11 @@ impl Placer {
         }
         let mut stats = std::mem::take(&mut self.stats);
         self.last_tick = None;
-        // Frames that only showed held windows started no motion: no animation.
-        if let Some(began) = self.began.take() {
-            stats.took = now.saturating_duration_since(began);
+        // Frames that only showed held windows started no motion: no animation,
+        // unless windows waited under their stand-ins for their apps to draw them.
+        let began = self.began.take();
+        if began.is_some() || stats.paints != Paints::default() {
+            stats.took = began.map_or(Duration::ZERO, |b| now.saturating_duration_since(b));
             out.push(Placed::Animated(stats));
         }
     }
@@ -3608,6 +4065,7 @@ mod tests {
             targets,
             &[10],
             &HashMap::new(),
+            &(),
             at,
             follow,
             dropped,
@@ -3670,6 +4128,295 @@ mod tests {
         answer(&mut p, batch, updates, moved(1), t1);
         assert!(!p.motions.contains_key(&B), "no motion");
         assert!(p.held.get(&B).is_some_and(|h| h.released.is_some()));
+    }
+
+    #[test]
+    fn without_motions_resized_windows_go_there_at_once_and_are_resized_under_stand_ins() {
+        let (mut p, rx) = animated();
+        p.animation = Some(Animation {
+            duration: Duration::ZERO,
+            ..Animation::default()
+        });
+        p.enable_covers();
+        let w = world(&[(A, LEFT), (B, RIGHT)]);
+        let t0 = Instant::now();
+        let narrow = Rect::new(0.0, 0.0, 300.0, 400.0);
+        let wide = Rect::new(308.0, 0.0, 700.0, 400.0);
+        pass(
+            &mut p,
+            &w,
+            &[target(A, narrow), target(B, wide)],
+            Follow::No,
+            t0,
+        );
+        // Both are shown at their targets in the update that moves B: not B at its
+        // new origin with its old size until its app resizes it.
+        let (batch, updates, _) = update(&rx);
+        let a = updates.iter().find(|u| u.window == A.0).unwrap();
+        assert_eq!((a.move_to, shown(a)), (None, narrow));
+        let b = updates.iter().find(|u| u.window == B.0).unwrap();
+        assert_eq!((b.move_to, shown(b)), (Some((308.0, 0.0)), wide));
+        let ops = p.take_cover_ops();
+        let asks: Vec<(WindowId, u64)> = ops
+            .iter()
+            .map(|op| match *op {
+                cover::Op::Make { id, ask, .. } => (id, ask),
+                _ => panic!("{ops:?}"),
+            })
+            .collect();
+        assert_eq!(asks.len(), 2, "stand-ins, not waited for");
+        answer(&mut p, batch, updates, moved(2), t0);
+        // Their apps resize them once they are hidden under their stand-ins.
+        assert!(p.resizes.is_empty());
+        for (i, &(id, ask)) in asks.iter().enumerate() {
+            p.cover_made(id, ask, STAND_IN + i as u32, false);
+        }
+        let stand_in = |id| STAND_IN + asks.iter().position(|(w, _)| *w == id).unwrap() as u32;
+        let frames = |id| w.window(id).map(|x| x.frame);
+        let seen = tick(&mut p, &rx, t0 + ms(7), frames);
+        assert!(seen.contains(&(stand_in(A), above(narrow, A))), "{seen:?}");
+        assert!(seen.contains(&(stand_in(B), above(wide, B))), "{seen:?}");
+        let mut seen = tick(&mut p, &rx, t0 + ms(7) + COVER_SETTLE, frames);
+        seen.sort_by_key(|(w, _)| *w);
+        assert_eq!(
+            seen,
+            [
+                (A.0, show_at(point_in(narrow))),
+                (B.0, show_at(point_in(wide)))
+            ]
+        );
+        let mut resizes = p.resizes.clone();
+        resizes.sort_by_key(|(id, _)| id.0);
+        assert_eq!(resizes, [(A, narrow), (B, wide)]);
+        // There: shown again as the stand-ins go, without a check (their pictures
+        // are of the windows as shown at their targets).
+        let at = |id| Some(if id == A { narrow } else { wide });
+        let seen = tick(&mut p, &rx, t0 + ms(14) + COVER_SETTLE, at);
+        assert!(seen.contains(&(A.0, Show::Reset)) && seen.contains(&(B.0, Show::Reset)));
+        assert!(!p.animating());
+    }
+
+    #[test]
+    fn windows_resized_on_their_way_are_resized_under_stand_ins_that_go_along() {
+        let (mut p, rx) = animated();
+        p.enable_covers();
+        let animation = Animation::default();
+        let w = world(&[(A, LEFT), (B, RIGHT)]);
+        let t0 = Instant::now();
+        let narrow = Rect::new(0.0, 0.0, 300.0, 400.0);
+        let wide = Rect::new(308.0, 0.0, 700.0, 400.0);
+        pass(
+            &mut p,
+            &w,
+            &[target(A, narrow), target(B, wide)],
+            Follow::No,
+            t0,
+        );
+        // The motions start at once, without waiting for the stand-ins.
+        let asks: Vec<(WindowId, u64)> = p
+            .take_cover_ops()
+            .iter()
+            .map(|op| match *op {
+                cover::Op::Make { id, ask, .. } => (id, ask),
+                ref op => panic!("{op:?}"),
+            })
+            .collect();
+        assert_eq!(asks.len(), 2);
+        let (batch, updates, _) = update(&rx);
+        let a = updates.iter().find(|u| u.window == A.0).unwrap();
+        assert_eq!((a.move_to, shown(a)), (None, LEFT));
+        let b = updates.iter().find(|u| u.window == B.0).unwrap();
+        assert_eq!((b.move_to, shown(b)), (Some((308.0, 0.0)), RIGHT));
+        answer(&mut p, batch, updates, moved(2), t0);
+        // Their resizes wait for the windows to be hidden under them.
+        assert!(p.resizes.is_empty());
+        assert_eq!(p.waiting.len(), 2);
+        for (i, &(id, ask)) in asks.iter().enumerate() {
+            p.cover_made(id, ask, STAND_IN + i as u32, false);
+        }
+        let stand_in = |id| STAND_IN + asks.iter().position(|(w, _)| *w == id).unwrap() as u32;
+        let frames = |id| w.window(id).map(|x| x.frame);
+        let on_way = |p: &Placer, id, at| p.motions[&id].at(&animation, at);
+
+        // Made: each comes over its window where the motion has it.
+        let t1 = t0 + ms(7);
+        let (a, b) = (on_way(&p, A, t1), on_way(&p, B, t1));
+        let seen = tick(&mut p, &rx, t1, frames);
+        assert!(seen.contains(&(A.0, show_at(a))), "{seen:?}");
+        assert!(seen.contains(&(stand_in(A), above(a, A))), "{seen:?}");
+        assert!(seen.contains(&(stand_in(B), above(b, B))), "{seen:?}");
+        // Over them for a while: the windows go to points under them, and their
+        // apps resize them; the stand-ins go along.
+        for t in [t1 + COVER_SETTLE, t1 + COVER_SETTLE + ms(7)] {
+            let (a, b) = (on_way(&p, A, t), on_way(&p, B, t));
+            let mut seen = tick(&mut p, &rx, t, frames);
+            seen.sort_by_key(|(w, _)| *w);
+            let mut want = vec![
+                (A.0, show_at(point_in(a))),
+                (B.0, show_at(point_in(b))),
+                (stand_in(A), show_at(a)),
+                (stand_in(B), show_at(b)),
+            ];
+            want.sort_by_key(|(w, _)| *w);
+            assert_eq!(seen, want);
+        }
+        let mut resizes = p.resizes.clone();
+        resizes.sort_by_key(|(id, _)| id.0);
+        assert_eq!(resizes, [(A, narrow), (B, wide)]);
+
+        // There: held under its stand-in as after a drag, and shown again as that
+        // goes once its app resized it (its picture is of another size: no check).
+        let end = t0 + animation.duration;
+        p.frame(end, None, frames, &mut ());
+        assert!(rx.try_recv().is_err(), "nothing changes on screen");
+        assert!(p.motions.is_empty() && p.held.len() == 2);
+        let old_b = Rect::new(308.0, 0.0, 500.0, 400.0);
+        let a_drawn = |id| Some(if id == A { narrow } else { old_b });
+        let seen = tick(&mut p, &rx, end + ms(7), a_drawn);
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen.contains(&(A.0, Show::Reset)), "{seen:?}");
+        assert!(seen.contains(&(stand_in(A), Show::Away)), "{seen:?}");
+        assert!(seen.contains(&(B.0, show_at(point_in(wide)))), "{seen:?}");
+        assert!(seen.contains(&(stand_in(B), show_at(wide))), "{seen:?}");
+        let both = |id| Some(if id == A { narrow } else { wide });
+        let seen = tick(&mut p, &rx, end + ms(14), both);
+        assert!(seen.contains(&(B.0, Show::Reset)), "{seen:?}");
+        assert!(seen.contains(&(stand_in(B), Show::Away)), "{seen:?}");
+        assert!(p.covers.is_empty());
+    }
+
+    #[test]
+    fn a_window_sent_on_under_its_stand_in_goes_on_from_its_target_with_it() {
+        let (mut p, rx) = animated();
+        p.enable_covers();
+        let animation = Animation::default();
+        let w = world(&[(A, LEFT)]);
+        let t0 = Instant::now();
+        let wide = Rect::new(308.0, 0.0, 700.0, 400.0);
+        pass(&mut p, &w, &[target(A, wide)], Follow::No, t0);
+        let [cover::Op::Make { id: A, ask, .. }] = p.take_cover_ops()[..] else {
+            panic!("no stand-in asked for");
+        };
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0);
+        p.cover_made(A, ask, STAND_IN, false);
+        // Its app has not drawn it at its new size yet.
+        let old = |_| Some(Rect::new(308.0, 0.0, 500.0, 400.0));
+        tick(&mut p, &rx, t0 + ms(7), old);
+        tick(&mut p, &rx, t0 + ms(7) + COVER_SETTLE, old);
+        assert_eq!(p.covers[&A].stand, Stand::Hidden(STAND_IN));
+        let end = t0 + animation.duration;
+        p.frame(end, None, old, &mut ());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            tick(&mut p, &rx, end + ms(7), old),
+            [(A.0, show_at(point_in(wide))), (STAND_IN, show_at(wide))]
+        );
+
+        // Sent on: it goes on from its target, still hidden, its stand-in with it,
+        // and its app resizes it at once.
+        let t1 = end + ms(14);
+        let further = Rect::new(100.0, 0.0, 600.0, 400.0);
+        pass(&mut p, &w, &[target(A, further)], Follow::No, t1);
+        assert!(p.motions.contains_key(&A) && !p.held.contains_key(&A));
+        assert!(p.take_cover_ops().is_empty(), "the same stand-in");
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(
+            updates,
+            [WindowUpdate {
+                window: A.0,
+                move_to: Some((100.0, 0.0)),
+                show: show_at(point_in(wide)),
+                sublevel: None,
+            }]
+        );
+        answer(&mut p, batch, updates, moved(1), t1);
+        assert_eq!(p.resizes.last(), Some(&(A, further)));
+        let t2 = t1 + ms(7);
+        let r = p.motions[&A].at(&animation, t2);
+        assert_eq!(
+            tick(&mut p, &rx, t2, old),
+            [(A.0, show_at(point_in(r))), (STAND_IN, show_at(r))]
+        );
+    }
+
+    #[test]
+    fn a_resize_does_not_wait_for_a_stand_in_slow_to_be_made() {
+        let (mut p, rx) = animated();
+        p.enable_covers();
+        let w = world(&[(A, LEFT)]);
+        let t0 = Instant::now();
+        let wide = Rect::new(308.0, 0.0, 700.0, 400.0);
+        pass(&mut p, &w, &[target(A, wide)], Follow::No, t0);
+        let [cover::Op::Make { id: A, ask, .. }] = p.take_cover_ops()[..] else {
+            panic!("no stand-in asked for");
+        };
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0);
+        let frames = |id| w.window(id).map(|x| x.frame);
+        tick(&mut p, &rx, t0 + PICTURE_PATIENCE - ms(1), frames);
+        assert!(p.resizes.is_empty() && p.waiting.contains_key(&A));
+        // Not made in time: its app resizes it without one, which the window goes on
+        // without.
+        tick(&mut p, &rx, t0 + PICTURE_PATIENCE, frames);
+        assert_eq!(p.resizes, [(A, wide)]);
+        assert!(p.waiting.is_empty() && p.covers.is_empty());
+        p.cover_made(A, ask, STAND_IN, false);
+        assert!(matches!(
+            p.take_cover_ops()[..],
+            [cover::Op::Drop {
+                stand_in: STAND_IN,
+                order_out: false
+            }]
+        ));
+        assert!(p.motions.contains_key(&A));
+    }
+
+    #[test]
+    fn a_stand_in_goes_to_the_layer_and_the_front_its_window_goes_to() {
+        let (mut p, rx) = animated();
+        p.enable_covers();
+        let animation = Animation::default();
+        let w = world(&[(A, LEFT)]);
+        let t0 = Instant::now();
+        let wide = Rect::new(308.0, 0.0, 700.0, 400.0);
+        pass(&mut p, &w, &[target(A, wide)], Follow::No, t0);
+        let [cover::Op::Make { id: A, ask, .. }] = p.take_cover_ops()[..] else {
+            panic!("no stand-in asked for");
+        };
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0);
+        p.cover_made(A, ask, STAND_IN, false);
+        let frames = |id| w.window(id).map(|x| x.frame);
+        tick(&mut p, &rx, t0 + ms(7), frames);
+        let stand_in = |updates: &[WindowUpdate]| {
+            let u = updates.iter().find(|u| u.window == STAND_IN).unwrap();
+            (u.show, u.sublevel)
+        };
+
+        // Floated on its way: the next frame brings its stand-in right above it at
+        // its new sublevel, which would otherwise order it among the tiles.
+        p.layer([A], |_| Want::Layer(3), &());
+        update(&rx);
+        let t1 = t0 + ms(14);
+        let r = p.motions[&A].at(&animation, t1);
+        p.frame(t1, None, frames, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(stand_in(&updates), (above(r, A), Some(3)));
+        answer(&mut p, batch, updates, moved(2), t1);
+        let t2 = t1 + ms(7);
+        let r = p.motions[&A].at(&animation, t2);
+        p.frame(t2, None, frames, &mut ());
+        let (batch, updates, _) = update(&rx);
+        assert_eq!(stand_in(&updates), (show_at(r), None));
+        answer(&mut p, batch, updates, moved(2), t2);
+
+        // Brought to the front, it has its stand-in right above it.
+        p.raise(A, None);
+        assert_eq!(
+            shows(&update(&rx).1),
+            [(A.0, Show::Raise), (STAND_IN, Show::Over { window: A.0 })]
+        );
     }
 
     #[test]
@@ -5612,15 +6359,64 @@ mod tests {
         seen
     }
 
+    /// Has a frame at `at` find A at `frame`, its target, under its stand-in, which
+    /// asks the stand-in thread to check it, and answers that it looks as `paint`
+    /// says.
+    fn checked(
+        p: &mut Placer,
+        rx: &mpsc::Receiver<Request>,
+        at: Instant,
+        frame: Rect,
+        paint: cover::Paint,
+    ) {
+        p.frame(at, None, |_| Some(frame), &mut ());
+        // The first frame to find it there shows it at its own frame under its
+        // stand-in, and once that is answered, the next one has it checked.
+        if let Ok(request) = rx.try_recv() {
+            let Request::Update { batch, updates, .. } = request else {
+                panic!("not an update");
+            };
+            assert_eq!(
+                shows(&updates),
+                [(A.0, show_at(frame))],
+                "not shown before it is checked"
+            );
+            assert!(p.take_cover_ops().is_empty(), "not checked before");
+            let n = updates.len();
+            answer(p, batch, updates, moved(n), at);
+            p.frame(at, None, |_| Some(frame), &mut ());
+            assert!(rx.try_recv().is_err());
+        }
+        let ops = p.take_cover_ops();
+        let [
+            cover::Op::Check {
+                id: A,
+                stand_in: STAND_IN,
+                size,
+                ask,
+            },
+        ] = ops[..]
+        else {
+            panic!("{ops:?}");
+        };
+        assert_eq!(size, (frame.size.width, frame.size.height));
+        p.cover_checked(A, ask, paint);
+    }
+
     /// A placer with stand-ins and A, dragged from FULL to LEFT and let go of at the
     /// time returned, hidden under its stand-in with its resize handed out.
     fn covered() -> (Placer, mpsc::Receiver<Request>, World, Instant) {
+        covered_checking(true)
+    }
+
+    /// [`covered`], with a stand-in whose picture `checks` the window.
+    fn covered_checking(checks: bool) -> (Placer, mpsc::Receiver<Request>, World, Instant) {
         let (mut p, rx) = animated();
         p.enable_covers();
         let w = world(&[(A, FULL)]);
         let t0 = Instant::now();
         pass(&mut p, &w, &[target(A, LEFT)], Follow::Drag, t0);
-        p.cover_made(A, 1, STAND_IN);
+        p.cover_made(A, 1, STAND_IN, checks);
         tick(&mut p, &rx, t0, |_| Some(FULL));
         pass(&mut p, &w, &[target(A, LEFT)], Follow::Release, t0);
         tick(&mut p, &rx, t0 + COVER_SETTLE, |_| Some(FULL));
@@ -5643,17 +6439,23 @@ mod tests {
             [cover::Op::Make {
                 id: A,
                 origin: (0.0, 0.0),
+                size: (1008.0, 400.0),
                 level: 0,
                 ..
             }]
         ));
-        assert_eq!(tick(&mut p, &rx, t0, at_full), [(A.0, show_at(LEFT))]);
+        // Its picture is of the window as it is: until it is taken, the window stays.
+        p.frame(t0, None, at_full, &mut ());
+        assert!(rx.try_recv().is_err());
 
-        // Made: the next frame brings it over the window, at the same rectangle, and
-        // from then on it goes along.
-        p.cover_made(A, 1, STAND_IN);
+        // Made: the next frame shows the window at its target with the stand-in
+        // over it, at the same rectangle, and from then on it goes along.
+        p.cover_made(A, 1, STAND_IN, true);
         let t1 = t0 + ms(7);
-        assert_eq!(tick(&mut p, &rx, t1, at_full), [(STAND_IN, above(LEFT, A))]);
+        assert_eq!(
+            tick(&mut p, &rx, t1, at_full),
+            [(A.0, show_at(LEFT)), (STAND_IN, above(LEFT, A))]
+        );
         pass(&mut p, &w, &[target(A, NARROW)], Follow::Drag, t1);
         assert_eq!(
             tick(&mut p, &rx, t1, at_full),
@@ -5676,10 +6478,12 @@ mod tests {
         answer(&mut p, batch, updates, moved(1), t2);
         assert_eq!(p.resizes, [(A, NARROW)]);
 
-        // The app resized it: it is shown at its own frame as the stand-in goes, in
-        // one transaction, and the stand-in is destroyed once that is answered.
+        // The app resized it: once the stand-in thread finds it drawn, it is shown at
+        // its own frame as the stand-in goes, in one transaction, and the stand-in is
+        // destroyed once that is answered.
+        checked(&mut p, &rx, t2, NARROW, cover::Paint::New);
         assert_eq!(
-            tick(&mut p, &rx, t2, |_| Some(NARROW)),
+            tick(&mut p, &rx, t2 + ms(7), |_| Some(NARROW)),
             [(STAND_IN, Show::Away), (A.0, Show::Reset)]
         );
         assert_eq!(
@@ -5690,6 +6494,133 @@ mod tests {
             }]
         );
         assert!(!p.animating());
+    }
+
+    #[test]
+    fn a_window_whose_stand_in_takes_long_is_shown_at_its_target_without_it() {
+        let (mut p, rx) = animated();
+        p.enable_covers();
+        let w = world(&[(A, FULL)]);
+        let t0 = Instant::now();
+        pass(&mut p, &w, &[target(A, LEFT)], Follow::Drag, t0);
+        p.frame(t0 + PICTURE_PATIENCE - ms(1), None, |_| Some(FULL), &mut ());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            tick(&mut p, &rx, t0 + PICTURE_PATIENCE, |_| Some(FULL)),
+            [(A.0, show_at(LEFT))]
+        );
+        // Then it comes over the window as any other.
+        p.cover_made(A, 1, STAND_IN, true);
+        assert_eq!(
+            tick(&mut p, &rx, t0 + PICTURE_PATIENCE + ms(7), |_| Some(FULL)),
+            [(STAND_IN, above(LEFT, A))]
+        );
+    }
+
+    #[test]
+    fn the_windows_a_drag_holds_go_to_their_targets_together_once_pictured() {
+        let (mut p, rx) = animated();
+        p.enable_covers();
+        let w = world(&[(A, LEFT), (B, RIGHT)]);
+        let frames = |id| w.window(id).map(|x| x.frame);
+        let t0 = Instant::now();
+        let narrow = Rect::new(0.0, 0.0, 300.0, 400.0);
+        let wide = Rect::new(308.0, 0.0, 700.0, 400.0);
+        let targets = [target(A, narrow), target(B, wide)];
+        pass(&mut p, &w, &targets, Follow::Drag, t0);
+        assert_eq!(p.take_cover_ops().len(), 2);
+        // B shown at its target over A, or A at its own next to B, would show
+        // neither layout: both wait for the other's picture.
+        p.cover_made(A, 1, STAND_IN, true);
+        p.frame(t0 + ms(7), None, frames, &mut ());
+        assert!(rx.try_recv().is_err(), "A waits for B's picture");
+        p.cover_made(B, 2, STAND_IN + 1, true);
+        let mut seen = tick(&mut p, &rx, t0 + ms(14), frames);
+        seen.sort_by_key(|(w, _)| *w);
+        assert_eq!(
+            seen,
+            [
+                (A.0, show_at(narrow)),
+                (B.0, show_at(wide)),
+                (STAND_IN, above(narrow, A)),
+                (STAND_IN + 1, above(wide, B)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_window_let_go_of_before_the_pictures_stays_where_it_is_shown() {
+        let (mut p, rx) = animated();
+        p.enable_covers();
+        let w = world(&[(A, LEFT), (B, RIGHT)]);
+        let t0 = Instant::now();
+        let narrow = Rect::new(0.0, 0.0, 300.0, 400.0);
+        let wide = Rect::new(308.0, 0.0, 700.0, 400.0);
+        let targets = [target(A, narrow), target(B, wide)];
+        pass(&mut p, &w, &targets, Follow::Drag, t0);
+        p.take_cover_ops();
+        // Let go at once: B moves to its target's origin, but is shown where it was
+        // until the pictures are taken, as A is.
+        pass(&mut p, &w, &targets, Follow::Release, t0 + ms(7));
+        let (_, updates, _) = update(&rx);
+        let b = updates.iter().find(|u| u.window == B.0).unwrap();
+        assert_eq!(b.move_to, Some((wide.origin.x, wide.origin.y)));
+        assert_eq!(shown(b), RIGHT);
+        assert!(updates.iter().all(|u| u.window != A.0), "A only resizes");
+    }
+
+    #[test]
+    fn a_window_on_its_way_holds_no_window_back_for_its_picture() {
+        let (mut p, rx) = animated();
+        p.enable_covers();
+        let w = world(&[(A, FULL)]);
+        let t0 = Instant::now();
+        pass(&mut p, &w, &[target(A, LEFT)], Follow::No, t0);
+        let (batch, updates, _) = update(&rx);
+        answer(&mut p, batch, updates, moved(1), t0);
+        assert!(p.motions.contains_key(&A));
+        // Its picture shows it as its motion does, and is not kept: the drag shows
+        // it at its target at once.
+        let t1 = t0 + ms(100);
+        pass(&mut p, &w, &[target(A, NARROW)], Follow::Drag, t1);
+        assert!(p.covers.get(&A).is_some_and(|c| !c.waits));
+        assert_eq!(
+            tick(&mut p, &rx, t1, |_| Some(LEFT)),
+            [(A.0, show_at(NARROW))]
+        );
+    }
+
+    #[test]
+    fn the_windows_a_move_drag_let_go_of_before_their_pictures_go_on_from_their_frames() {
+        let (mut p, rx) = animated();
+        p.enable_covers();
+        let w = world(&[(A, LEFT), (B, RIGHT)]);
+        let frames = |id| w.window(id).map(|x| x.frame);
+        let t0 = Instant::now();
+        // B is picked up: it follows the pointer, and A waits for its picture.
+        let carried = Rect::new(300.0, 50.0, 500.0, 400.0);
+        pass(
+            &mut p,
+            &w,
+            &[target(A, FULL), target(B, carried)],
+            Follow::Move(B),
+            t0,
+        );
+        assert_eq!(tick(&mut p, &rx, t0, frames), [(B.0, show_at(carried))]);
+        // Let go of at once: A goes to its tile from where it is, never shown FULL.
+        pass_dropping(
+            &mut p,
+            &w,
+            &[target(A, RIGHT), target(B, LEFT)],
+            Follow::No,
+            Some(B),
+            t0 + ms(7),
+        );
+        let (_, updates, _) = update(&rx);
+        let a = updates.iter().find(|u| u.window == A.0).unwrap();
+        assert_eq!(shown(a), LEFT);
+        let b = updates.iter().find(|u| u.window == B.0).unwrap();
+        assert_eq!(shown(b), carried);
     }
 
     #[test]
@@ -5714,7 +6645,7 @@ mod tests {
             [(A.0, show_at(LEFT))]
         );
         // Made after all: destroyed at once.
-        p.cover_made(A, 1, STAND_IN);
+        p.cover_made(A, 1, STAND_IN, true);
         assert_eq!(
             p.take_cover_ops(),
             [cover::Op::Drop {
@@ -5732,7 +6663,7 @@ mod tests {
         let t0 = Instant::now();
         pass(&mut p, &w, &[target(A, LEFT)], Follow::Drag, t0);
         p.take_cover_ops();
-        p.cover_made(A, 1, STAND_IN);
+        p.cover_made(A, 1, STAND_IN, true);
         p.frame(t0, None, |_| Some(FULL), &mut ());
         let (batch, updates, _) = update(&rx);
         assert_eq!(
@@ -5778,18 +6709,152 @@ mod tests {
         let (mut p, rx, _, t0) = covered();
         p.frame(t0 + HOLD - ms(1), None, |_| Some(FULL), &mut ());
         assert!(rx.try_recv().is_err());
+        p.frame(t0 + HOLD, None, |_| Some(FULL), &mut ());
+        assert_eq!(p.stats.paints.unpainted, 1, "not found drawn");
+        let (batch, updates, _) = update(&rx);
         assert_eq!(
-            tick(&mut p, &rx, t0 + HOLD, |_| Some(FULL)),
+            shows(&updates),
             [(STAND_IN, Show::Away), (A.0, Show::Reset)]
         );
+        answer(&mut p, batch, updates, moved(2), t0 + HOLD);
         assert!(!p.animating());
+    }
+
+    #[test]
+    fn a_window_without_a_picture_to_check_it_by_is_shown_once_there() {
+        let (mut p, rx, _, t0) = covered_checking(false);
+        assert_eq!(
+            tick(&mut p, &rx, t0 + COVER_SETTLE + ms(7), |_| Some(LEFT)),
+            [(STAND_IN, Show::Away), (A.0, Show::Reset)]
+        );
+        assert!(
+            p.take_cover_ops()
+                .iter()
+                .all(|op| !matches!(op, cover::Op::Check { .. }))
+        );
+    }
+
+    #[test]
+    fn a_window_a_check_cannot_tell_of_is_checked_again() {
+        let (mut p, rx, _, t0) = covered();
+        let t1 = t0 + COVER_SETTLE + ms(7);
+        checked(&mut p, &rx, t1, LEFT, cover::Paint::Blank);
+        // Found empty, and then as before: drawn since, whatever check came between.
+        checked(&mut p, &rx, t1 + ms(7), LEFT, cover::Paint::Unsure);
+        p.frame(t1 + ms(14), None, |_| Some(LEFT), &mut ());
+        assert!(rx.try_recv().is_err(), "not shown yet");
+        let ops = p.take_cover_ops();
+        let [cover::Op::Check { ask, .. }] = ops[..] else {
+            panic!("{ops:?}");
+        };
+        p.cover_checked(A, ask, cover::Paint::Old);
+        let paints = p.stats.paints;
+        assert_eq!((paints.blank, paints.unsure, paints.old), (1, 1, 1));
+        assert_eq!(
+            tick(&mut p, &rx, t1 + ms(21), |_| Some(LEFT)),
+            [(STAND_IN, Show::Away), (A.0, Show::Reset)]
+        );
+    }
+
+    #[test]
+    fn a_window_its_app_has_yet_to_draw_stays_under_its_stand_in() {
+        let (mut p, rx, _, t0) = covered();
+        let t1 = t0 + COVER_SETTLE + ms(7);
+        checked(&mut p, &rx, t1, LEFT, cover::Paint::Old);
+        // Checked again with each frame, one check at a time.
+        p.frame(t1 + ms(7), None, |_| Some(LEFT), &mut ());
+        assert!(rx.try_recv().is_err());
+        let ops = p.take_cover_ops();
+        let [cover::Op::Check { ask, .. }] = ops[..] else {
+            panic!("{ops:?}");
+        };
+        p.frame(t1 + ms(14), None, |_| Some(LEFT), &mut ());
+        assert!(p.take_cover_ops().is_empty(), "one on its way");
+        // An answer to an older ask is not the one it waits for.
+        p.cover_checked(A, ask - 1, cover::Paint::New);
+        p.frame(t1 + ms(21), None, |_| Some(LEFT), &mut ());
+        assert!(rx.try_recv().is_err());
+        p.cover_checked(A, ask, cover::Paint::New);
+        p.frame(t1 + ms(28), None, |_| Some(LEFT), &mut ());
+        let (_, updates, _) = update(&rx);
+        assert_eq!(
+            shows(&updates),
+            [(STAND_IN, Show::Away), (A.0, Show::Reset)]
+        );
+        let paints = p.stats.paints;
+        assert_eq!((paints.new, paints.old, paints.unpainted), (1, 1, 0));
+        assert_eq!(paints.waited, ms(28));
+    }
+
+    #[test]
+    fn a_window_found_empty_and_then_as_before_was_drawn_since() {
+        let (mut p, rx, _, t0) = covered();
+        let t1 = t0 + COVER_SETTLE + ms(7);
+        checked(&mut p, &rx, t1, LEFT, cover::Paint::Blank);
+        checked(&mut p, &rx, t1 + ms(7), LEFT, cover::Paint::Old);
+        assert_eq!(
+            tick(&mut p, &rx, t1 + ms(14), |_| Some(LEFT)),
+            [(STAND_IN, Show::Away), (A.0, Show::Reset)]
+        );
+    }
+
+    #[test]
+    fn a_window_its_app_does_not_draw_anew_is_shown_after_a_while() {
+        let (mut p, rx, _, t0) = covered();
+        let t1 = t0 + COVER_SETTLE + ms(7);
+        checked(&mut p, &rx, t1, LEFT, cover::Paint::Old);
+        checked(
+            &mut p,
+            &rx,
+            t1 + PAINT_PATIENCE - ms(1),
+            LEFT,
+            cover::Paint::Old,
+        );
+        p.frame(t1 + PAINT_PATIENCE, None, |_| Some(LEFT), &mut ());
+        let (_, updates, _) = update(&rx);
+        assert_eq!(
+            shows(&updates),
+            [(STAND_IN, Show::Away), (A.0, Show::Reset)]
+        );
+        assert_eq!(p.stats.paints.unpainted, 1);
+        assert_eq!(p.stats.paints.waited, PAINT_PATIENCE);
+    }
+
+    #[test]
+    fn a_window_that_leaves_its_target_is_checked_anew_when_back() {
+        let (mut p, rx, _, t0) = covered();
+        let t1 = t0 + COVER_SETTLE + ms(7);
+        assert_eq!(
+            tick(&mut p, &rx, t1, |_| Some(LEFT)),
+            [(A.0, show_at(LEFT))]
+        );
+        p.frame(t1, None, |_| Some(LEFT), &mut ());
+        let ops = p.take_cover_ops();
+        let [cover::Op::Check { ask, .. }] = ops[..] else {
+            panic!("{ops:?}");
+        };
+        // Its app moved it on: what the check finds no longer counts, and the wait
+        // starts over once it is back.
+        assert_eq!(
+            tick(&mut p, &rx, t1 + ms(7), |_| Some(NARROW)),
+            [(A.0, show_at(point_in(LEFT)))]
+        );
+        p.cover_checked(A, ask, cover::Paint::New);
+        checked(&mut p, &rx, t1 + ms(14), LEFT, cover::Paint::Old);
+        p.frame(
+            t1 + ms(14) + PAINT_PATIENCE - ms(1),
+            None,
+            |_| Some(LEFT),
+            &mut (),
+        );
+        assert!(rx.try_recv().is_err(), "the wait started over");
     }
 
     #[test]
     fn the_bridge_going_down_takes_the_stand_ins_away_from_here() {
         let (mut p, rx, _, t0) = covered();
         drop(rx);
-        p.frame(t0 + COVER_SETTLE, None, |_| Some(LEFT), &mut ());
+        p.frame(t0 + HOLD, None, |_| Some(LEFT), &mut ());
         assert_eq!(
             p.take_cover_ops(),
             [cover::Op::Drop {
@@ -5835,8 +6900,9 @@ mod tests {
         let t1 = t0 + COVER_SETTLE + ms(7);
         pass(&mut p, &w, &[target(A, LEFT)], Follow::Drag, t1);
         assert!(p.held[&A].released.is_some());
+        checked(&mut p, &rx, t1, LEFT, cover::Paint::New);
         assert_eq!(
-            tick(&mut p, &rx, t1, |_| Some(LEFT)),
+            tick(&mut p, &rx, t1 + ms(7), |_| Some(LEFT)),
             [(STAND_IN, Show::Away), (A.0, Show::Reset)]
         );
 
@@ -5846,7 +6912,7 @@ mod tests {
         p.enable_covers();
         let w = world(&[(A, FULL)]);
         pass(&mut p, &w, &[target(A, LEFT)], Follow::Drag, t0);
-        p.cover_made(A, 1, STAND_IN);
+        p.cover_made(A, 1, STAND_IN, true);
         tick(&mut p, &rx, t0, |_| Some(FULL));
         pass(&mut p, &w, &[target(A, LEFT)], Follow::Release, t0);
         assert!(p.waiting.contains_key(&A));
@@ -5880,6 +6946,10 @@ mod tests {
         );
         while rx.try_recv().is_ok() {}
         assert!(p.motions.contains_key(&B));
+        assert!(
+            matches!(p.take_cover_ops()[..], [cover::Op::Make { id: B, .. }]),
+            "B is resized under a stand-in on its way"
+        );
         // A drag that moves only A holds only A.
         pass(
             &mut p,
@@ -5918,7 +6988,7 @@ mod tests {
             ] | [cover::Op::Make { id: A, ask: 2, .. }]
         ));
         p.cover_failed(A, 1);
-        p.cover_made(A, 1, STAND_IN);
+        p.cover_made(A, 1, STAND_IN, true);
         assert_eq!(
             p.take_cover_ops(),
             [cover::Op::Drop {
@@ -5926,7 +6996,85 @@ mod tests {
                 order_out: false
             }]
         );
-        p.cover_made(A, 2, STAND_IN + 1);
+        p.cover_made(A, 2, STAND_IN + 1, true);
         assert_eq!(p.covers[&A].stand, Stand::Made(STAND_IN + 1));
+    }
+
+    #[test]
+    fn without_motions_a_resize_shows_the_companion_and_stand_in_in_the_same_update() {
+        let (mut p, rx) = animated();
+        p.set_animation(Animation {
+            duration: Duration::ZERO,
+            ..Animation::default()
+        });
+        p.enable_covers();
+        let mut rings = Rings::default();
+        let w = world(&[(A, FULL)]);
+        let t0 = Instant::now();
+        // Give A a non-zero sublevel so the initial stand-in Above carries it.
+        p.layer([A], |_| Want::Layer(-20), &rings);
+        update(&rx);
+
+        // First resize: window and its companion move to LEFT in one UPDATE.
+        let mut out = Vec::new();
+        p.apply_with(
+            &w,
+            &[target(A, LEFT)],
+            &[],
+            &HashMap::new(),
+            &rings,
+            t0,
+            None,
+            &mut out,
+        );
+        assert!(matches!(rx.try_recv(), Ok(Request::Manage(_))));
+        let (batch, updates, verify) = update(&rx);
+        assert!(verify);
+        assert_eq!(
+            shows(&updates),
+            [
+                (A.0, show_at(LEFT)),
+                (RING, show_at(border::around(LEFT, FULL.size, 2.0))),
+            ]
+        );
+        answer(&mut p, batch, updates, moved(2), t0);
+
+        // Stand-in arrives: brought above A with A's sublevel.
+        let [cover::Op::Make { id: A, ask, .. }] = p.take_cover_ops()[..] else {
+            panic!("no stand-in asked for");
+        };
+        p.cover_made(A, ask, STAND_IN, false);
+        p.frame(t0 + ms(7), None, |_| Some(FULL), &mut rings);
+        let (batch, updates, _) = update(&rx);
+        let stand_in = updates.iter().find(|u| u.window == STAND_IN).unwrap();
+        assert_eq!(
+            (stand_in.show, stand_in.sublevel),
+            (above(LEFT, A), Some(-20))
+        );
+        let n = updates.len();
+        answer(&mut p, batch, updates, moved(n), t0 + ms(7));
+
+        // Consecutive resize while stand-in is on screen: window, companion and
+        // stand-in all jump to NARROW in one UPDATE.
+        p.apply_with(
+            &w,
+            &[target(A, NARROW)],
+            &[],
+            &HashMap::new(),
+            &rings,
+            t0 + ms(14),
+            None,
+            &mut out,
+        );
+        let (_, updates, verify) = update(&rx);
+        assert!(verify);
+        assert_eq!(
+            shows(&updates),
+            [
+                (A.0, show_at(NARROW)),
+                (RING, show_at(border::around(NARROW, FULL.size, 2.0))),
+                (STAND_IN, show_at(NARROW)),
+            ]
+        );
     }
 }
