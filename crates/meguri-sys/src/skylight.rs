@@ -1,5 +1,4 @@
-//! Private SkyLight (WindowServer client) functions used in-process, without the Dock
-//! bridge. Signatures were cross-checked on macOS 26.2 against public counterparts
+//! Signatures were cross-checked on macOS 26.2 against public counterparts
 //! (`CGWindowListCopyWindowInfo`): see `docs/research/probes`.
 
 use objc2_core_foundation::{
@@ -9,8 +8,8 @@ use std::{ffi::c_void, ptr::NonNull};
 
 pub type ConnectionId = i32;
 
-/// Callback for [`register_notify`]. Runs on the run loop of the thread that owns the
-/// connection's notification port (the main thread for the main connection).
+/// Runs on the run loop of the thread that owns the connection's notification port
+/// (the main thread for the main connection).
 pub type NotifyProc = unsafe extern "C" fn(
     event: u32,
     data: *mut c_void,
@@ -19,8 +18,7 @@ pub type NotifyProc = unsafe extern "C" fn(
     cid: ConnectionId,
 );
 
-/// Connection notification kinds, as observed on macOS 26.2 with the fixture
-/// (docs/research/skylight-observation.md).
+/// As observed on macOS 26.2 with the fixture (docs/research/skylight-observation.md).
 pub mod notice {
     // Payload: `u32` window id. Delivered only for windows passed to
     // `request_window_notifications`.
@@ -42,8 +40,6 @@ pub mod notice {
     pub const SPACE_WINDOW_REMOVED: u32 = 1326;
 }
 
-/// The window id in a notification payload, or `None` if the payload is too short.
-///
 /// # Safety
 /// `data` must point to `len` readable bytes (as SkyLight passes them).
 pub unsafe fn notice_window(event: u32, data: *const c_void, len: usize) -> Option<u32> {
@@ -69,7 +65,6 @@ unsafe extern "C" {
     ) -> i32;
     fn SLSRequestNotificationsForWindows(cid: ConnectionId, windows: *const u32, count: i32)
     -> i32;
-    /// The third argument is a flags word, not a count (see [`query_windows`]).
     fn SLSWindowQueryWindows(
         cid: ConnectionId,
         windows: &CFArray,
@@ -87,8 +82,7 @@ unsafe extern "C" {
     fn SLSWindowIteratorGetTags(iterator: &CFType) -> u64;
     fn SLSWindowIteratorGetAttributes(iterator: &CFType) -> u64;
     fn SLSWindowIteratorCopyTitle(iterator: &CFType) -> Option<NonNull<CFString>>;
-    /// `spaces` must not be NULL (it crashes on macOS 26.2); an empty array lists
-    /// windows of every Space and of none.
+    /// `spaces` must not be NULL (it crashes on macOS 26.2).
     fn SLSCopyWindowsWithOptionsAndTags(
         cid: ConnectionId,
         owner: u32,
@@ -124,10 +118,8 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
 }
 
-/// `RTLD_DEFAULT`: every image loaded.
 const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
-/// An iterator getter that returns a new CFArray (+1) or NULL.
 type IteratorArray = unsafe extern "C" fn(iterator: &CFType) -> Option<NonNull<CFArray>>;
 
 /// SkyLight refuses window lists longer than this (glide 98d73b3).
@@ -137,9 +129,8 @@ pub fn main_connection() -> ConnectionId {
     SLSMainConnectionID()
 }
 
-/// A window's transform: the map from screen points to the window's own points. A
-/// window shown at its bounds has `translate(-x, -y)`; WindowServer adds a move's
-/// offset to it. Unlike `SLSGetWindowBounds`, it reads the same on every connection,
+/// Maps screen points to the window's own: `translate(-x, -y)` at its bounds, plus a
+/// move's offset. Unlike `SLSGetWindowBounds`, it reads the same on every connection,
 /// also one that set it (2026-11-15, macOS 26.2).
 pub fn window_transform(cid: ConnectionId, wid: u32) -> Option<CGAffineTransform> {
     let mut t = CGAffineTransform {
@@ -154,8 +145,6 @@ pub fn window_transform(cid: ConnectionId, wid: u32) -> Option<CGAffineTransform
     (unsafe { SLSGetWindowTransform(cid, wid, &mut t) } == 0).then_some(t)
 }
 
-/// Registers `callback` for one notification kind.
-///
 /// # Safety
 /// `context` must stay valid for as long as the process runs; there is no unregister
 /// path used by MeguriWM.
@@ -169,16 +158,14 @@ pub unsafe fn register_notify(
     unsafe { SLSRegisterConnectionNotifyProc(cid, callback, event, context) }
 }
 
-/// Replaces the set of windows for which the per-window notifications (804 to 816 in
-/// [`notice`]) are delivered. Lists are truncated to [`MAX_NOTIFICATION_WINDOWS`];
-/// callers that may exceed it should order the list by priority first.
+/// Replaces the set of windows that get the per-window notices (804 to 816 in
+/// [`notice`]). Past [`MAX_NOTIFICATION_WINDOWS`] the tail is dropped: order by priority.
 pub fn request_window_notifications(cid: ConnectionId, windows: &[u32]) -> i32 {
     let n = windows.len().min(MAX_NOTIFICATION_WINDOWS);
     // SAFETY: the pointer/count pair describes a live slice.
     unsafe { SLSRequestNotificationsForWindows(cid, windows.as_ptr(), n as i32) }
 }
 
-/// One window as WindowServer reports it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowRecord {
     pub id: u32,
@@ -193,9 +180,8 @@ pub struct WindowRecord {
     pub tags: u64,
     /// `SLSWindowIteratorGetAttributes`; see [`ATTRIBUTE_ON_SCREEN`].
     pub attributes: u64,
-    /// Only with [`QUERY_TITLES`], and only while the process has screen-recording
-    /// access: without it WindowServer returns no title for other apps' windows
-    /// (macOS 26.2, like `kCGWindowName`).
+    /// Only with [`QUERY_TITLES`] and screen-recording access, without which other
+    /// apps' windows have none (macOS 26.2, like `kCGWindowName`).
     pub title: Option<String>,
 }
 
@@ -204,14 +190,11 @@ pub struct WindowRecord {
 /// it when its opening animation ends, though it stays on screen (macOS 26.2).
 pub const ATTRIBUTE_ON_SCREEN: u64 = 1 << 1;
 
-/// `SLSWindowQueryWindows` flag: also fetch titles (`SLSWindowIteratorCopyTitle`).
-///
-/// The third argument is a flags word. yabai and glide pass the window count there,
-/// which sets this bit for odd counts. Verified on macOS 26.2 (2026-11-14): with
-/// 0 or 2 every queried window is returned without titles, with 1 or 3 with titles.
+/// `SLSWindowQueryWindows` flag: also fetch titles. Its third argument is flags, not
+/// the count yabai and glide pass there: on macOS 26.2 (2026-11-14), 0 or 2 returned
+/// every window without titles, 1 or 3 with them.
 pub const QUERY_TITLES: u32 = 1;
 
-/// Result of [`query_windows`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Query {
     pub records: Vec<WindowRecord>,
@@ -221,11 +204,9 @@ pub struct Query {
     pub complete: bool,
 }
 
-/// Reads many windows in one WindowServer round trip. Unlike per-window getters,
-/// this stays sub-millisecond under rendering load (PoC 1b: 20 windows, p95 0.09 ms).
-///
-/// `None` means the read itself failed and says nothing about which windows exist.
-/// `flags` is 0 or [`QUERY_TITLES`].
+/// One WindowServer round trip: unlike per-window getters, it stays sub-millisecond
+/// under rendering load (PoC 1b: 20 windows, p95 0.09 ms). `None`: the read failed,
+/// which says nothing about which windows exist.
 pub fn query_windows(cid: ConnectionId, ids: &[u32], flags: u32) -> Option<Query> {
     if ids.is_empty() {
         return Some(Query {
@@ -277,8 +258,7 @@ pub fn query_windows(cid: ConnectionId, ids: &[u32], flags: u32) -> Option<Query
 const LIST_INCLUDING_HIDDEN: u32 = 0x7;
 
 /// Ids of the windows on `spaces`, of every owner (WindowServer's own included),
-/// front to back. Background tabs are on no Space and are not listed. `None` means
-/// the call failed.
+/// front to back. Background tabs are on no Space and are not listed.
 pub fn list_windows(cid: ConnectionId, spaces: &[u64]) -> Option<Vec<u32>> {
     // An empty array would mean "every Space and none" rather than nothing.
     if spaces.is_empty() {
@@ -347,21 +327,16 @@ pub fn window_at(cid: ConnectionId, point: CGPoint, skip: i32) -> Option<u32> {
     None
 }
 
-/// Whether WindowServer gives this process the titles of other apps' windows: it
-/// needs screen-recording access. Checked with `CGPreflightScreenCaptureAccess`,
-/// which never prompts.
+/// For [`WindowRecord::title`]; `CGPreflightScreenCaptureAccess` never prompts.
 pub fn titles_available() -> bool {
     objc2_core_graphics::CGPreflightScreenCaptureAccess()
 }
 
-/// The radius of `wid`'s corners in points, as WindowServer rounds them (16 for a
-/// standard window on macOS 26.2). `None` if it cannot be read.
+/// In points, as WindowServer rounds them (16 for a standard window on macOS 26.2).
 ///
-/// `SLSWindowIteratorGetResolvedCornerRadii` and `…GetCornerRadii` are exported by
-/// SkyLight but missing from the SDK's link stub, so they are looked up at run time
-/// (JankyBorders reads them this way). Each call returns a new array of the four
-/// corners, which the caller releases (macOS 26.2: a second call returns another
-/// array, each with one reference).
+/// The getters are exported by SkyLight but missing from the SDK's link stub, so they
+/// are looked up at run time (as JankyBorders). Each call returns a new +1 array of
+/// the four corners (macOS 26.2: a second call returns another).
 pub fn corner_radius(cid: ConnectionId, wid: u32) -> Option<f64> {
     static GETTERS: std::sync::OnceLock<[Option<IteratorArray>; 2]> = std::sync::OnceLock::new();
     let getters = GETTERS.get_or_init(|| {
@@ -417,7 +392,6 @@ pub fn window_spaces(cid: ConnectionId, wid: u32) -> Vec<u64> {
         .collect()
 }
 
-/// The current managed space of the display with the given UUID string.
 pub fn current_space(cid: ConnectionId, display_uuid: &CFString) -> Option<u64> {
     // SAFETY: plain C call on a live CFString.
     let id = unsafe { SLSManagedDisplayGetCurrentSpace(cid, display_uuid) };
@@ -457,8 +431,6 @@ mod tests {
         assert_eq!(list_windows(cid, &[]), Some(Vec::new()));
     }
 
-    /// A released window is left out of the result and of its count, also next to
-    /// live ones, so the query stays complete (macOS 26.2).
     #[test]
     fn released_windows_drop_out_of_a_complete_query() {
         let cid = main_connection();

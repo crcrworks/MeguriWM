@@ -1,19 +1,12 @@
-//! M2 probe: is a WindowServer-side move (Dock bridge) followed by an AX resize safe?
+//! Is a WindowServer-side move (Dock bridge) followed by an AX resize safe?
 //!
 //! The resize is processed by the app, which keeps the top-left corner of the frame
 //! *it* knows and keeps the frame on screen. If the app had not yet learnt of the
-//! move, it would fit the new size below the *old* origin. This applies the orders to
-//! the fixture's one window, idle and with its main thread stalled, and compares the
-//! final frame in WindowServer and in AppKit (as the fixture reports it) with the
-//! target. `near` targets fit on screen from either origin; `tall` ones only from the
-//! new origin, which exposes the app's view of the origin.
+//! move, it would fit the new size below the *old* origin. `near` targets fit on
+//! screen from either origin; `tall` ones only from the new origin.
 //!
-//! Every move is verified by the bridge (`verified`: it read the window back at the
-//! new origin). The probe also reads WindowServer itself right after each move
-//! returns (`at once`), from its own connection; the two must agree.
-//!
-//! Only the fixture's window is touched. Needs the Dock bridge of this build
-//! (`meguriwm dock inject`) and Accessibility access for the terminal.
+//! Needs the Dock bridge of this build (`meguriwm dock inject`) and Accessibility
+//! access for the terminal.
 //!
 //! usage: cargo run --example move_resize -- <MeguriFixture binary> [trials]
 
@@ -101,7 +94,6 @@ impl Probe {
         self.window.set_size(size).expect("AX size");
     }
 
-    /// Puts the window at `r` the slow, certain way: AX for both, then waits.
     fn reset(&mut self, r: CGRect) {
         let _ = self.window.set_position(r.origin);
         self.size(r.size);
@@ -209,9 +201,6 @@ fn main() {
     let start = server_frame(cid, fixture.wid);
     // The fixture opens its window 40 points above the bottom of the visible frame.
     let bottom = start.origin.y + start.size.height + 40.0;
-    // Near: two frames close to where the fixture opened, both fitting below either
-    // origin. Tall: from the bottom edge to a frame higher up that reaches near the
-    // bottom; below the old origin it would not fit.
     let near = (
         rect(start.origin.x, start.origin.y - 120.0, 300.0, 200.0),
         rect(start.origin.x - 90.0, start.origin.y - 200.0, 380.0, 260.0),
@@ -251,7 +240,6 @@ fn main() {
     ] {
         let mut results = Vec::new();
         for i in 0..trials {
-            // Alternate directions: grow-and-move-up, then shrink back down.
             let (from, to) = if i % 2 == 0 { (a, b) } else { (b, a) };
             results.push(probe.trial(from, to, order, direct, stall));
         }

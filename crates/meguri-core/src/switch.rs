@@ -1,38 +1,16 @@
-//! How a workspace switch animates, as Hyprland's `workspaces` animations do
-//! (`src/animation/WorkspaceAnimationController.cpp`, `startAnimation`, and
-//! `CMonitor::changeWorkspace` in `src/output/Monitor.cpp`): the workspace shown
-//! before slides out and the one shown now slides in, each over its own animation
-//! (`workspacesOut` and `workspacesIn`). Hyprland moves a whole workspace by an offset
-//! and fades it with an alpha; MeguriWM gives each of its windows that offset and
-//! alpha ([`Slide`]).
-//!
-//! The style is the workspace rule's `animation` of the workspace shown, else each
-//! leaf's own style. The empty style, Hyprland's default, slides across:
-//!
-//! | style | what moves |
-//! |---|---|
-//! | `slide`, and any other | across, by the display's width plus `general:gaps_workspaces` |
-//! | `slidevert` | up or down, by its height plus the gap |
-//! | `fade` | nothing: the alpha only |
-//! | `slidefade`, `slidefadevert` | across, or up or down, by the display's size alone, and the alpha |
-//!
-//! A style may end in a percentage of that distance (`slide 20%`), and a second word
-//! may set the direction (`slide top`, `bottom`, `left`, `right`).
-//!
-//! Nothing here touches a window.
+//! Hyprland moves a whole workspace by an offset and fades it with an alpha; MeguriWM gives
+//! each of its windows that offset and alpha ([`Slide`]).
 
 use crate::animation::Animation;
 use crate::geometry::{Point, Size};
 use crate::rule::{self, Facts, StyleRule};
 
-/// One leaf of the tree (`workspacesIn` or `workspacesOut`) as it is set.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Leaf {
     pub animation: Animation,
     pub style: String,
 }
 
-/// What animates a switch.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     /// `None` for a leaf disabled: its windows are placed at once.
@@ -42,11 +20,8 @@ pub struct Settings {
     /// `specialWorkspaceOut`).
     pub special_in: Option<Leaf>,
     pub special_out: Option<Leaf>,
-    /// `general:gaps_workspaces`.
     pub gap: f64,
-    /// `animations:workspace_wraparound`.
     pub wraparound: bool,
-    /// The enabled workspace rules that set an `animation` style, in order.
     pub rules: Vec<StyleRule>,
 }
 
@@ -62,17 +37,14 @@ pub struct Slide {
 }
 
 impl Slide {
-    /// Whether it changes anything on screen.
     pub fn shows(&self) -> bool {
         self.fade || self.offset.x != 0.0 || self.offset.y != 0.0
     }
 }
 
 impl Settings {
-    /// The slides of a switch from workspace `from` to `to` on a display of `size`:
-    /// for the windows coming in, and for those going out. `to` is described by
-    /// `facts` (for the rules), and `existing` are the numbers of the workspaces of
-    /// its Space that exist: shown, or with windows.
+    /// `existing` are the numbers of the workspaces of the Space of `to` that exist:
+    /// shown, or with windows.
     pub fn slides(
         &self,
         from: u8,
@@ -99,12 +71,9 @@ impl Settings {
         (slide(&self.incoming, true), slide(&self.outgoing, false))
     }
 
-    /// The slide of the windows of a special workspace that opens (`incoming`) or
-    /// closes on a display of `size`, as Hyprland's `setSpecialWorkspace` starts it:
-    /// one opening moves left (it comes in from the right, across by default), one
-    /// closing moves right, and the numbered workspace under it stays. The style is
-    /// that of the rules for `facts`, else the leaf's: for a special workspace closed
-    /// for another, Hyprland gives the one opening, so `facts` describe that one.
+    /// One opening comes in from the right, one closing goes out to it, and the numbered
+    /// workspace under it stays. Closed for another, Hyprland gives the opening one's style,
+    /// so `facts` describe that one.
     pub fn special(&self, incoming: bool, size: Size, facts: &Facts) -> Option<Slide> {
         let leaf = if incoming {
             &self.special_in
@@ -209,7 +178,7 @@ fn is_blank(c: char) -> bool {
 mod tests {
     use super::*;
     use crate::rule::Filter;
-    use crate::tiling::Workspace as WorkspaceId;
+    use crate::workspace::Workspace as WorkspaceId;
     use std::time::Duration;
 
     const SIZE: Size = Size {
@@ -223,13 +192,11 @@ mod tests {
 
     #[test]
     fn the_default_slides_the_new_workspace_in_from_the_side_of_higher_numbers() {
-        // To a higher number: the new one comes from the right, the old goes left.
         assert_eq!(offset("", true, true, SIZE, 0.0), (at(3440.0, 0.0), false));
         assert_eq!(
             offset("", false, true, SIZE, 0.0),
             (at(-3440.0, 0.0), false)
         );
-        // Back down: the other way.
         assert_eq!(
             offset("", true, false, SIZE, 0.0),
             (at(-3440.0, 0.0), false)
@@ -238,7 +205,6 @@ mod tests {
             offset("slide", false, false, SIZE, 0.0),
             (at(3440.0, 0.0), false)
         );
-        // The gap between workspaces adds to the distance.
         assert_eq!(
             offset("slide", true, true, SIZE, 20.0),
             (at(3460.0, 0.0), false)
@@ -264,7 +230,6 @@ mod tests {
             offset("slide x%", true, true, SIZE, 0.0),
             (at(3440.0, 0.0), false)
         );
-        // A direction overrides the order of the numbers.
         assert_eq!(
             offset("slide top", true, true, SIZE, 0.0),
             (at(0.0, -1440.0), false)
@@ -301,7 +266,6 @@ mod tests {
             (at(3440.0, 0.0), false)
         );
         assert_eq!(offset("fade", true, true, SIZE, 0.0), (at(0.0, 0.0), true));
-        // A fading slide goes by the display's size alone, without the gap.
         assert_eq!(
             offset("slidefade 20%", true, true, SIZE, 50.0),
             (at(688.0, 0.0), true)
@@ -327,7 +291,6 @@ mod tests {
     fn wraparound_turns_the_slide_between_the_lowest_and_the_highest() {
         assert!(toward_left(1, 2, false, []));
         assert!(!toward_left(3, 1, false, [1, 2, 3]));
-        // 1 and 5 are the ends of the existing workspaces.
         assert!(!toward_left(1, 5, true, [1, 3, 5]));
         assert!(toward_left(5, 1, true, [1, 3, 5]));
         assert!(toward_left(1, 3, true, [1, 3, 5]));
@@ -413,7 +376,6 @@ mod tests {
         let closes = settings.special(false, SIZE, &facts).unwrap();
         assert_eq!((opens.offset, opens.incoming), (at(3450.0, 0.0), true));
         assert_eq!((closes.offset, closes.incoming), (at(3450.0, 0.0), false));
-        // slidevert: from below, and back down.
         settings.special_in = leaf("slidevert");
         settings.special_out = leaf("slidefadevert");
         assert_eq!(
@@ -422,7 +384,6 @@ mod tests {
         );
         let closes = settings.special(false, SIZE, &facts).unwrap();
         assert_eq!((closes.offset, closes.fade), (at(0.0, 1440.0), true));
-        // A rule's style goes for both.
         settings.rules = vec![StyleRule {
             filter: Filter::parse("special:term").unwrap(),
             style: "fade".into(),

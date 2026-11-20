@@ -93,16 +93,14 @@ impl Preflight {
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub enum SudoMode {
-    /// sudo asks for the password on the terminal.
     #[default]
     Interactive,
-    /// sudo reads the password from standard input.
     Stdin,
     /// sudo never asks (`-n`): it runs the helper only when no password is needed,
     /// as under launchd, which gives no terminal to ask on.
     NonInteractive,
 }
-/// A concrete, reviewable helper invocation. Preparation does not inject.
+/// Preparation does not inject.
 #[derive(Debug)]
 pub struct PreparedInjection {
     pub dock: DockIdentity,

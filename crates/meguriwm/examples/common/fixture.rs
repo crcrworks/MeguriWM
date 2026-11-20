@@ -1,5 +1,4 @@
 //! The fixture app with its one window, for the examples (included with `#[path]`).
-// Each example uses part of it.
 #![allow(dead_code)]
 
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -68,7 +67,6 @@ impl Fixture {
         assert!(ok, "signal fixture");
     }
 
-    /// The frame AppKit has for the window.
     pub fn appkit_frame(&self) -> CGRect {
         while self.lines.try_recv().is_ok() {}
         self.signal("-USR1");

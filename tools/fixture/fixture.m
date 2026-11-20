@@ -56,7 +56,6 @@ static const NSWindowStyleMask STANDARD = NSWindowStyleMaskTitled | NSWindowStyl
                                           NSWindowStyleMaskResizable |
                                           NSWindowStyleMaskMiniaturizable;
 
-// Records `w` under `name` without showing it.
 static NSWindow *record(NSString *name, NSWindow *w) {
     w.title = [NSString stringWithFormat:@"Meguri Fixture %@", name];
     w.releasedWhenClosed = NO;
@@ -140,7 +139,6 @@ static void destroy_window(NSString *name) {
     say(@"destroy %@", name);
 }
 
-// The script e2e.py checks: one of each change the observation pipeline reports.
 static NSArray<void (^)(void)> *basic_script(CGFloat x, CGFloat y) {
     return @[
         ^{
@@ -329,8 +327,6 @@ static NSArray<void (^)(void)> *kinds_script(CGFloat x, CGFloat y) {
     ];
 }
 
-// Windows to lay out: three resizable ones, then a fixed-size one that floats; one
-// leaves and comes back, one is destroyed.
 static NSArray<void (^)(void)> *tile_script(CGFloat x, CGFloat y) {
     return @[
         ^{
@@ -368,7 +364,6 @@ static NSArray<void (^)(void)> *probe_script(CGFloat x, CGFloat y) {
     ];
 }
 
-// Runs one line of the commands scenario.
 static void run_command(NSString *line, CGFloat x, CGFloat y) {
     NSArray<NSString *> *words = [line componentsSeparatedByString:@" "];
     NSString *name = words.count == 2 ? words[1] : nil;
@@ -398,7 +393,6 @@ static void run_command(NSString *line, CGFloat x, CGFloat y) {
     }
 }
 
-// Calls `handler` on the main queue with each line read from stdin, until it ends.
 static dispatch_source_t on_lines(void (^handler)(NSString *line)) {
     NSMutableData *pending = [NSMutableData data];
     dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, STDIN_FILENO, 0,
@@ -498,7 +492,6 @@ int main(int argc, char **argv) {
         }
         say(@"pid=%d", getpid());
 
-        // Bottom-right corner of the selected screen, clear of the Dock.
         NSRect area = screen.visibleFrame;
         CGFloat offset = test_screen ? 800 : 700;
         CGFloat x = NSMaxX(area) - offset, y = NSMinY(area) + 40;

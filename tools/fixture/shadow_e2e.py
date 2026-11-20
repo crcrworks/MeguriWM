@@ -1,20 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end check of taking windows' shadows away.
+"""End-to-end check of taking windows' shadows away, once with shadows disabled and
+once with `no_shadow` rules.
 
-Runs `meguriwm run --manage dev.meguri.fixture` confined to a rectangle in the
-bottom-right corner of the test display, as tile_e2e.py does, twice, with the
-built-in config plus:
-- `decoration.shadow.enabled = false`: every fixture window goes without its shadow,
-  also once focused, moved by a switch and back, and resized;
-- a window rule `no_shadow` for the focused window (`match = { focus = true }`) and
-  a workspace rule `no_shadow` for workspace 2: the focused window goes without its
-  shadow and the other on workspace 1 has it, the two swap when the focus moves,
-  and the window on workspace 2 goes without it.
-The fixture's `commands` scenario opens its windows: A and B on workspace 1, C on
-workspace 2. A window without its shadow has tag bit 3 (docs/research/poc-results.md,
-1-6), read with `SLSGetWindowTags`. Once meguriwm stops (SIGTERM), every fixture
-window has its shadow back. Focusing activates the fixture, which takes focus from
-the app you are using.
+A window without its shadow has tag bit 3 (docs/research/poc-results.md, 1-6), read
+with `SLSGetWindowTags`. Focusing activates the fixture, which takes focus from the app
+you are using.
 
 Needs the Dock bridge of this build (`meguriwm dock inject`).
 Usage: tools/fixture/shadow_e2e.py [--log PATH]
@@ -30,9 +20,9 @@ import time
 from pathlib import Path
 
 from display import test_display
-from tile_e2e import (AREA_H, AREA_W, BUNDLE, CONFIG, FIXTURE, LOOK_S, MARGIN, MEGURIWM,
-                      SETTLE_S, SKY, STATE, Lines, bounds, debug_windows, natural,
-                      transform)
+from tiling import (AREA_H, AREA_W, BUNDLE, CONFIG, FIXTURE, LOOK_S, MARGIN, MEGURIWM,
+                   SETTLE_S, SKY, STATE, Lines, bounds, debug_windows, natural,
+                   transform)
 
 NO_SHADOW = 1 << 3
 SKY.SLSGetWindowTags.argtypes = [ctypes.c_int, ctypes.c_uint32,

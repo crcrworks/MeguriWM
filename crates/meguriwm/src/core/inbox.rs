@@ -1,0 +1,233 @@
+//! What reaches the core thread, and what it reports back of each batch.
+
+use crate::{
+    border, bridge, config, cover, observe::runloop::Mailbox, place::Placed, query::Snapshot,
+};
+use meguri_core::{
+    Change, Command, Effect, Event, Grab, Pid, Point, Rect, Switch, WindowId, World,
+};
+use std::{
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+/// Who produced an event. App observers tag theirs with the generation of the
+/// observer, so events from a replaced or stopped observer are dropped (late events
+/// after termination, pid reuse).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Source {
+    Platform,
+    App { pid: Pid, generation: u64 },
+}
+
+pub(super) enum Input {
+    Event(Event),
+    /// `None` is the focused window.
+    Command {
+        command: Command,
+        subject: Option<WindowId>,
+    },
+    Drag(Drag),
+    Pointer {
+        at: Point,
+        under: Option<WindowId>,
+    },
+    Resized {
+        id: WindowId,
+        frame: Rect,
+    },
+    Bridge(bridge::Reply),
+    Border(border::Reply),
+    Cover(cover::Reply),
+    FocusFailed {
+        id: WindowId,
+        reason: String,
+    },
+    Focused {
+        id: WindowId,
+    },
+    DisplaysChanging,
+    Quit {
+        code: i32,
+    },
+    Configure(Box<config::Settings>),
+    /// Answered at the end of the batch, after the commands sent before it.
+    Query(mpsc::Sender<Arc<Snapshot>>),
+}
+
+/// Points are global top-left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Drag {
+    Press(Grab, Point),
+    Move(Point),
+    Release(Point),
+}
+
+/// A pointer move: when, where to, and the window WindowServer has under it.
+pub(super) type Move = (Instant, Point, Option<WindowId>);
+
+pub(super) struct Stamped {
+    pub(super) at: Instant,
+    pub(super) source: Source,
+    pub(super) input: Input,
+}
+
+/// Commands, drags, pointer moves and settings do nothing unless tiling is on.
+pub struct Inbox(pub(super) Mailbox<Stamped>);
+
+impl Inbox {
+    pub fn event(&self, event: Event) {
+        self.platform(Input::Event(event));
+    }
+
+    pub fn displays_changing(&self) {
+        self.platform(Input::DisplaysChanging);
+    }
+
+    pub fn app_event(&self, pid: Pid, generation: u64, event: Event) {
+        self.send(Source::App { pid, generation }, Input::Event(event));
+    }
+
+    pub fn command(&self, command: Command, subject: Option<WindowId>) {
+        self.platform(Input::Command { command, subject });
+    }
+
+    pub fn drag(&self, drag: Drag) {
+        self.platform(Input::Drag(drag));
+    }
+
+    pub fn pointer(&self, at: Point, under: u32) {
+        let under = (under != 0).then_some(WindowId(under));
+        self.platform(Input::Pointer { at, under });
+    }
+
+    pub fn resized(&self, pid: Pid, generation: u64, id: WindowId, frame: Rect) {
+        self.send(
+            Source::App { pid, generation },
+            Input::Resized { id, frame },
+        );
+    }
+
+    pub fn bridge(&self, reply: bridge::Reply) {
+        self.platform(Input::Bridge(reply));
+    }
+
+    pub fn border(&self, reply: border::Reply) {
+        self.platform(Input::Border(reply));
+    }
+
+    pub fn cover(&self, reply: cover::Reply) {
+        self.platform(Input::Cover(reply));
+    }
+
+    pub fn focused(&self, id: WindowId) {
+        self.platform(Input::Focused { id });
+    }
+
+    pub fn focus_failed(&self, id: WindowId, reason: String) {
+        self.platform(Input::FocusFailed { id, reason });
+    }
+
+    pub fn configure(&self, settings: config::Settings) {
+        self.platform(Input::Configure(Box::new(settings)));
+    }
+
+    /// `reply` gets a [`Snapshot`] once the inputs sent before this one (the
+    /// commands of the config among them) have been handled.
+    pub fn query(&self, reply: mpsc::Sender<Arc<Snapshot>>) {
+        self.platform(Input::Query(reply));
+    }
+
+    pub fn quit(&self, code: i32) {
+        self.platform(Input::Quit { code });
+    }
+
+    fn platform(&self, input: Input) {
+        self.send(Source::Platform, input);
+    }
+
+    fn send(&self, source: Source, input: Input) {
+        self.0.send(Stamped {
+            at: Instant::now(),
+            source,
+            input,
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Call {
+    pub windows: usize,
+    pub took: Duration,
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Outcome {
+    Ok,
+    /// A query returned fewer windows than it counted.
+    Incomplete,
+    Failed,
+}
+
+impl Call {
+    pub(super) fn and(self, other: Option<Call>) -> Call {
+        let Some(other) = other else {
+            return self;
+        };
+        Call {
+            windows: self.windows + other.windows,
+            took: self.took + other.took,
+            outcome: self.outcome.max(other.outcome),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BatchStats {
+    pub inputs: usize,
+    pub stale: usize,
+    pub queue_delay: Duration,
+    pub listing: Option<Call>,
+    pub query: Option<Call>,
+    /// Without the work of the Dock bridge and AX threads.
+    pub layout: Option<Duration>,
+    pub processing: Duration,
+}
+
+impl BatchStats {
+    pub fn failed(&self) -> bool {
+        [self.listing, self.query]
+            .iter()
+            .any(|call| call.is_some_and(|c| c.outcome != Outcome::Ok))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Command {
+        command: Command,
+        subject: Option<WindowId>,
+        effect: Effect,
+    },
+    Workspace(Switch),
+    Unparked(usize),
+    /// `None`: no window to move or resize under the press.
+    DragBegan(Grab, Option<WindowId>),
+    DragEnded(WindowId, Grab),
+    FollowedMouse(WindowId),
+    FocusFailed {
+        id: WindowId,
+        reason: String,
+    },
+    Placed(Placed),
+    Warped(Point),
+    MonitorFocused(meguri_core::Monitor),
+    DisplaysSettling,
+    DisplaysSettled,
+}
+
+/// Runs on the core thread.
+pub trait Output: Send + 'static {
+    fn batch(&mut self, world: &World, changes: &[Change], actions: &[Action], stats: &BatchStats);
+}

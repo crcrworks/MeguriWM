@@ -1,8 +1,4 @@
-//! What the config reads of the state with Hyprland's `hl.get_*`: a [`Snapshot`]
-//! the core makes when the config thread asks for one
-//! ([`crate::core::Inbox::query`]), and the [`History`] of the focus behind
-//! `hl.get_last_window` and `hl.get_last_workspace`. The core makes nothing until
-//! it is asked.
+//! The core makes a [`Snapshot`] only when the config thread asks for one.
 
 use meguri_core::{
     Display, Monitor, Pid, Rect, Special, Tiling, WindowId, Workspace, World, class_of,
@@ -10,59 +6,44 @@ use meguri_core::{
 };
 use std::collections::HashMap;
 
-/// A window in scope, as `HL.Window` shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowInfo {
     pub id: WindowId,
     pub pid: Pid,
-    /// Its app's bundle id, else the app's name (what window rules match).
     pub class: String,
     pub title: String,
     /// Where the layout has it: a tile where it is laid out, a window of a hidden
     /// workspace where it goes back to when it is shown, else where it is.
     pub frame: Rect,
-    /// Its workspace, also while it is away from it.
     pub workspace: Option<Workspace>,
     pub monitor: Option<Monitor>,
     pub floating: bool,
     pub pinned: bool,
     /// Not away from its workspace (minimized, its app hidden, on another Space).
     pub mapped: bool,
-    /// In macOS's own full screen.
     pub fullscreen: bool,
 }
 
-/// A workspace that exists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkspaceInfo {
     pub workspace: Workspace,
     pub monitor: Monitor,
-    /// Its window focused or moved there last.
     pub last_window: Option<WindowId>,
 }
 
-/// A display laid out on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonitorInfo {
     pub display: Display,
-    /// The numbered workspace it shows.
     pub shown: Option<u8>,
-    /// The special workspace open on it.
     pub special: Option<Special>,
-    /// The numbers it can show, for the `r` workspace selectors
-    /// ([`Tiling::numbers_for`]).
     pub numbers: Vec<u8>,
 }
 
-/// The state as the config reads it, at one moment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
-    /// In the order they were opened (window ids grow), as Hyprland's list is in the
-    /// order of creation.
+    /// In the order of creation, as Hyprland's list is.
     pub windows: Vec<WindowInfo>,
-    /// Numbered ones by number, then the special ones.
     pub workspaces: Vec<WorkspaceInfo>,
-    /// In the order of the displays, the main one first.
     pub monitors: Vec<MonitorInfo>,
     pub focused_window: Option<WindowId>,
     pub focused_monitor: Option<Monitor>,
@@ -77,14 +58,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// The state now.
     pub fn new(world: &World, tiling: &Tiling, history: &History) -> Self {
         let displays = world.displays();
         let laid_out: Vec<&Display> = tiling
             .monitors()
             .filter_map(|m| displays.iter().find(|d| d.monitor == m))
             .collect();
-        // Where the windows of hidden workspaces go back to; made only when asked.
         let unparked: HashMap<WindowId, Rect> = tiling
             .unparked(world)
             .into_iter()
@@ -166,7 +145,6 @@ impl Snapshot {
         }
     }
 
-    /// Only the displays, when nothing is tiled.
     pub fn displays(world: &World) -> Self {
         Self {
             monitors: world
@@ -195,17 +173,15 @@ impl Snapshot {
         self.monitors.iter().find(|i| i.display.monitor == m)
     }
 
-    /// The place of `m` in the order of the displays: Hyprland's monitor id.
+    /// Hyprland's monitor id.
     pub fn monitor_index(&self, m: Monitor) -> Option<usize> {
         self.monitors.iter().position(|i| i.display.monitor == m)
     }
 
-    /// The displays, in their order.
     pub fn displays_in_order(&self) -> Vec<&Display> {
         self.monitors.iter().map(|m| &m.display).collect()
     }
 
-    /// Whether `ws` is on screen.
     pub fn is_shown(&self, ws: Workspace) -> bool {
         self.workspace(ws)
             .and_then(|w| self.monitor(w.monitor))
@@ -216,23 +192,17 @@ impl Snapshot {
     }
 }
 
-/// How long the histories get.
 const HISTORY: usize = 64;
 
-/// What had the focus, in order: windows and workspaces. Kept by the core after
-/// each batch, a few lookups when nothing changed.
 #[derive(Debug, Default)]
 pub struct History {
-    /// The latest last.
     focus: Vec<WindowId>,
-    /// The latest last, each with the display it was shown on.
     workspaces: Vec<(Workspace, Monitor)>,
     seen_window: Option<WindowId>,
     seen_workspace: Option<(Workspace, Monitor)>,
 }
 
 impl History {
-    /// Takes in what has the focus now.
     pub fn observe(&mut self, world: &World, tiling: &Tiling) {
         let window = tiling
             .focused_window(world)
@@ -330,13 +300,12 @@ mod tests {
         let mut world = world();
         let mut tiling = Tiling::new(
             Scope::bundles(["dev.meguri.fixture".to_owned()]),
-            Settings {
-                gaps: Gaps::even(5.0, 0.0),
-                rules: Vec::new(),
-                area: None,
-                border: 0.0,
-            },
+            Settings::default(),
         );
+        tiling.configure(meguri_core::TilingConfig {
+            gaps: Gaps::even(5.0, 0.0),
+            ..meguri_core::TilingConfig::default()
+        });
         let mut history = History::default();
         open(&mut world, 1, STANDARD);
         open(&mut world, 2, WindowTags::DOCUMENT); // fixed size: floats
@@ -367,7 +336,6 @@ mod tests {
             [(Workspace::numbered(1), Monitor::named("QUERY-1"))]
         );
 
-        // Another workspace: the tile is parked, and still reads where it goes back.
         tiling.command(&world, Command::Workspace(WorkspaceRef::Number(2)), None);
         tiling.update(&world);
         history.observe(&world, &tiling);

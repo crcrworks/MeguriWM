@@ -1,6 +1,3 @@
-//! WindowServer connection notifications. The callbacks run on the main thread's run
-//! loop and only forward a window id; the core re-reads the windows in batches.
-
 use crate::core::Inbox;
 use meguri_core::{Event, ServerNotice, WindowId};
 use meguri_sys::skylight::{self, ConnectionId, notice};
@@ -25,7 +22,7 @@ const NOTICES: [u32; 8] = [
     notice::SPACE_WINDOW_REMOVED,
 ];
 
-/// Registers the window notifications on `cid`. Call once, on the main thread.
+/// Call once, on the main thread.
 pub fn register(cid: ConnectionId, inbox: Arc<Inbox>) -> Result<(), String> {
     INBOX
         .set(inbox)

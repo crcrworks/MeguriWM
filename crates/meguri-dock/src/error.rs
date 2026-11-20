@@ -14,8 +14,6 @@ pub enum Error {
         expected: &'static str,
     },
     HelperFailed(std::process::ExitStatus),
-    /// sudo, asked not to prompt ([`crate::SudoMode::NonInteractive`]), needed a
-    /// password to run the helper.
     PasswordRequired,
     Timeout(&'static str),
 }

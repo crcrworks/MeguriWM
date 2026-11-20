@@ -1,45 +1,11 @@
-//! What `run` saves of its workspaces when it stops, and takes up again when it
-//! starts: the workspace each display shows and the special one open on it, the
-//! display each workspace is on (and the one it goes back to, and what a display
-//! that went away showed), the workspace of every window in scope,
-//! the shape of every tree (where each tile is, and the ratio of each split), where
-//! floating windows of hidden workspaces go back to, the size each window floats at,
-//! the windows the user floated or tiled, and the pinned ones
-//! ([`crate::tiling::Tiling::session`], [`crate::tiling::Tiling::resume`]).
-//!
-//! Windows are known by their window number and the process that owns it: both stay
-//! while the app runs, so a session carries over a restart of MeguriWM, not of the
-//! app, nor a logout. Displays are known by their UUID. The platform layer notes when the
-//! system started ([`Session::boot`]), so a session of an earlier boot, whose numbers
-//! could happen to match other windows, is not taken up.
-//!
-//! It is saved as lines of text ([`Session::write`], [`Session::parse`]):
-//!
-//! ```text
-//! meguriwm-session 2
-//! boot <id>
-//! shown <display> <number>
-//! special <display> <name>
-//! remembered <display> <number>
-//! home <workspace> <display>
-//! return <workspace> <display>
-//! window <id> <pid> <workspace> [floated|tiled] [pinned] [restore <x> <y> <w> <h>]
-//!     [float <w> <h>]
-//! recent <workspace> <id>
-//! tree <workspace> <shape>
-//! ```
-//!
-//! A display is its UUID. A workspace is its number, or `special:<name>` for a
-//! special one. A name (and a display) has its whitespace, `%` and control
-//! characters written as `%XX` (their UTF-8 bytes), so it stays one word. A restore
-//! frame is from the origin of the display of the window's workspace. A shape is
-//! written root first: `s<ratio>` for a split,
-//! followed by its two parts, and `w<id>` for a window.
+//! Windows are known by window number and owning process, which last only while the app
+//! runs, so a session survives a restart of MeguriWM but not of the app. [`Session::boot`]
+//! keeps one of an earlier boot, whose numbers could match other windows, from being taken up.
 
 use crate::event::{Monitor, Pid, WindowId};
 use crate::geometry::{Rect, Size};
 use crate::layout::Shape;
-use crate::tiling::Workspace;
+use crate::workspace::Workspace;
 use crate::workspace::{COUNT, Special};
 use std::fmt::Write as _;
 
@@ -47,16 +13,12 @@ const HEADER: &str = "meguriwm-session 2";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
-    /// When the system started, as the platform layer counts it; 0 when unknown.
-    /// [`crate::tiling::Tiling::session`] leaves it at 0.
+    /// 0 when unknown, as [`crate::tiling::Tiling::session`] leaves it.
     pub boot: u64,
-    /// The workspace each display showed.
     pub shown: Vec<(Monitor, u8)>,
-    /// The special workspace open on a display.
     pub special: Vec<(Monitor, Special)>,
     /// What each display that went away showed then.
     pub remembered: Vec<(Monitor, u8)>,
-    /// The display each workspace was on.
     pub homes: Vec<(Workspace, Monitor)>,
     /// Workspaces moved off a display that went away, and that display.
     pub returns: Vec<(Workspace, Monitor)>,
@@ -66,7 +28,6 @@ pub struct Session {
     pub trees: Vec<(Workspace, Shape)>,
 }
 
-/// A window in scope and its workspace.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SavedWindow {
     pub id: WindowId,
@@ -77,9 +38,7 @@ pub struct SavedWindow {
     /// Where a floating window of a hidden workspace goes back to when it is shown,
     /// from the origin of the display of its workspace.
     pub restore: Option<Rect>,
-    /// It is pinned ([`crate::tiling::Command::Pin`]).
     pub pinned: bool,
-    /// The size it floats at when it is next floated.
     pub float: Option<Size>,
 }
 
@@ -271,13 +230,11 @@ fn number(word: Option<&str>) -> Option<u8> {
     parse(word).filter(|n| (1..=COUNT).contains(n))
 }
 
-/// A display: its UUID, not empty.
 fn monitor(word: Option<&str>) -> Option<Monitor> {
     let uuid = decoded(word?)?;
     (!uuid.is_empty()).then(|| Monitor::named(&uuid))
 }
 
-/// `<workspace>`.
 fn written(ws: Workspace) -> String {
     match ws {
         Workspace::Number(n) => format!("{n}"),
@@ -300,7 +257,6 @@ fn special_name(word: Option<&str>) -> Option<Special> {
     (!name.is_empty()).then(|| Special::named(&name))
 }
 
-/// `name` as one word: its whitespace, `%` and control characters as `%XX`.
 fn encoded(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
@@ -316,7 +272,6 @@ fn encoded(name: &str) -> String {
     out
 }
 
-/// What [`encoded`] wrote; `None` for a bad escape, or bytes that are not UTF-8.
 fn decoded(word: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(word.len());
     let mut rest = word.as_bytes();
@@ -348,8 +303,8 @@ fn write_shape(shape: &Shape, out: &mut String) {
     }
 }
 
-/// Reads one shape from `words`, root first. Deeper than any tree of windows could
-/// be is an error, so a corrupt file cannot overflow the stack.
+/// Deeper than any tree of windows could be is an error, so a corrupt file cannot
+/// overflow the stack.
 fn read_shape<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Shape> {
     fn read<'a>(words: &mut impl Iterator<Item = &'a str>, depth: usize) -> Option<Shape> {
         if depth > 512 {

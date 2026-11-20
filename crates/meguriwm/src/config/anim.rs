@@ -1,9 +1,5 @@
-//! `hl.curve` and `hl.animation`: named curves and Hyprland's tree of animations,
-//! where a leaf not set takes its parent's settings
-//! (`docs/research/hyprland-lua-config/options.md` §4). MeguriWM animates the
-//! `windowsMove` leaf (windows moving and resizing), the `border` leaf (border
-//! colours), and the `workspacesIn` and `workspacesOut` leaves (workspace switches,
-//! [`meguri_core::switch`]).
+//! Hyprland's tree of animations, where a leaf not set takes its parent's settings
+//! (`docs/research/hyprland-lua-config/options.md` §4).
 
 use meguri_core::{Animation, Bezier, Spring};
 use std::{collections::HashMap, time::Duration};
@@ -62,7 +58,6 @@ pub const USED: [&str; 10] = [
     "specialWorkspaceOut",
 ];
 
-/// What a node of the tree is set to.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Node {
     pub enabled: bool,
@@ -73,13 +68,10 @@ pub struct Node {
     pub style: String,
 }
 
-/// The curves and the tree of one load of the config.
 #[derive(Debug)]
 pub struct Animations {
     beziers: HashMap<String, Bezier>,
-    /// Stiffness, damping and mass.
     springs: HashMap<String, [f64; 3]>,
-    /// The nodes set, by `hl.animation` or from the start.
     set: HashMap<&'static str, Node>,
 }
 
@@ -110,7 +102,6 @@ impl Default for Animations {
     }
 }
 
-/// The parsed fields of `hl.animation`.
 pub struct Spec {
     pub leaf: String,
     pub enabled: bool,
@@ -183,7 +174,6 @@ impl Animations {
         Ok(())
     }
 
-    /// What `leaf` is set to: its own node, or the closest parent's.
     pub fn node(&self, leaf: &str) -> Option<&Node> {
         let mut at = leaf;
         loop {
@@ -194,7 +184,6 @@ impl Animations {
         }
     }
 
-    /// The leaves set by the config that MeguriWM does not animate.
     pub fn unused(&self) -> Vec<&'static str> {
         let defaults = Animations::default();
         let mut leaves: Vec<_> = self
@@ -211,13 +200,12 @@ impl Animations {
         leaves
     }
 
-    /// The style `leaf` takes: its own node's, or the closest parent's.
     pub fn style(&self, leaf: &str) -> String {
         self.node(leaf).map(|n| n.style.clone()).unwrap_or_default()
     }
 
-    /// How `leaf` animates in MeguriWM: `None` when it is disabled. Along a spring,
-    /// the speed does not count, as in hyprutils: it lasts until the spring settles.
+    /// `None` when it is disabled. Along a spring, the speed does not count, as in
+    /// hyprutils: it lasts until the spring settles.
     pub fn animation(&self, leaf: &str) -> Option<Animation> {
         let node = self.node(leaf)?;
         if !node.enabled {

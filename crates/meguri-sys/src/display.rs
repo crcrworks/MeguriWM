@@ -1,5 +1,3 @@
-//! Display enumeration through public CoreGraphics plus the SkyLight current-space query.
-
 use crate::skylight::{self, ConnectionId};
 use objc2_core_foundation::{CFRetained, CFUUID, CGPoint, CGRect};
 use objc2_core_graphics::{CGDisplayBounds, CGGetActiveDisplayList};
@@ -41,9 +39,9 @@ pub fn on_reconfiguration(f: impl Fn(bool) + 'static) -> bool {
     unsafe { CGDisplayRegisterReconfigurationCallback(call, Box::into_raw(f).cast()) == 0 }
 }
 
-/// Moves the pointer to `at` (global top-left points) without posting an event.
-/// The mouse is associated with the pointer again at once: after a warp, macOS
-/// otherwise holds the pointer still for a moment.
+/// `at` is in global top-left points; no event is posted. The mouse is associated
+/// with the pointer again at once: after a warp, macOS otherwise holds the pointer
+/// still for a moment.
 pub fn warp_pointer(at: CGPoint) -> bool {
     // SAFETY: plain calls with values.
     unsafe { CGWarpMouseCursorPosition(at) == 0 && CGAssociateMouseAndMouseCursorPosition(1) == 0 }
@@ -58,7 +56,7 @@ pub struct DisplayRecord {
     pub current_space: Option<u64>,
 }
 
-/// The active displays, the main one first, but those that mirror another.
+/// The main display comes first.
 pub fn active_displays(cid: ConnectionId) -> Vec<DisplayRecord> {
     let mut ids = [0u32; 32];
     let mut count = 0u32;
@@ -90,15 +88,13 @@ pub fn active_displays(cid: ConnectionId) -> Vec<DisplayRecord> {
         .collect()
 }
 
-/// What CoreGraphics says of a display's hardware and mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Hardware {
-    /// The mode's size in pixels.
     pub pixel_width: usize,
     pub pixel_height: usize,
     /// Hz; 0 when the display does not say (some built-in panels).
     pub refresh_rate: f64,
-    /// The size of the panel in millimetres; 0 when unknown.
+    /// 0 when unknown.
     pub width_mm: f64,
     pub height_mm: f64,
     pub serial: u32,
@@ -107,8 +103,7 @@ pub struct Hardware {
     pub built_in: bool,
 }
 
-/// The hardware of display `id`. Reads CoreGraphics' own copy of the mode, so it
-/// costs no round trip to WindowServer.
+/// Reads CoreGraphics' own copy of the mode, so it costs no round trip to WindowServer.
 pub fn hardware(id: u32) -> Hardware {
     use objc2_core_graphics::{
         CGDisplayCopyDisplayMode, CGDisplayIsBuiltin, CGDisplayMode, CGDisplayRotation,

@@ -1,32 +1,17 @@
 #!/usr/bin/env python3
 """End-to-end check of the opacity of focused and other windows.
 
-Runs `meguriwm run --manage dev.meguri.fixture` confined to a rectangle in the
-bottom-right corner of the test display, as tile_e2e.py does, with the built-in
-config plus `decoration.active_opacity = ACTIVE`, `decoration.inactive_opacity =
-INACTIVE`, and workspace switches that fade (`style = "fade"`). The fixture's
-`commands` scenario opens its windows: A and B on workspace 1, C on workspace 2.
-
 No getter returns a window's system alpha (`SLSGetWindowAlpha` reads the one its app
 sets, 1 here), but a picture of the window (`SLSHWCaptureWindowList`, as the
 stand-ins take one) has it in: the fixture's windows are opaque, so the alpha of the
-pixel in the middle of the picture is the system alpha. A picture takes a few
-milliseconds. A window parked in its corner (mostly off the display) reads about 0.63
-of its alpha in a picture (also at alpha 1), so only windows on screen are checked
-at rest. Checks:
-- windows opened while another app is in front rest at INACTIVE;
-- focusing A (which activates the fixture) takes it to ACTIVE, the others stay; the
-  change fades (`fadeSwitch`, 800 ms by default): sampled meanwhile, A only grows
-  more opaque and shows alphas between the two, and B only ever fades;
-- fading switches back and forth (--switches), where the focus moves to the window
-  coming in while it fades in: sampled as fast as pictures go, the window coming in
-  only ever grows more opaque and never past ACTIVE (an alpha set at once while it
-  fades would show until the next frame), the one going out only ever fades until it
-  is gone, and once a switch is over, the focused window rests at ACTIVE and the
-  other on screen at INACTIVE;
-- once meguriwm stops (SIGTERM), every fixture window is back at 1.
+pixel in the middle of the picture is the system alpha. A window parked in its corner
+(mostly off the display) reads about 0.63 of its alpha in a picture (also at alpha 1),
+so only windows on screen are checked at rest. Switches are sampled as fast as
+pictures go: an alpha set at once while a window fades would show until the next
+frame.
+
 Focusing activates the fixture, which takes focus from the app you are using. Other
-windows are not read. Prints the alphas sampled during the first switch.
+windows are not read.
 
 Needs the Dock bridge of this build (`meguriwm dock inject`), and Screen Recording
 access for the terminal (for the pictures).
@@ -44,9 +29,9 @@ import time
 from pathlib import Path
 
 from display import test_display
-from tile_e2e import (AREA_H, AREA_W, BUNDLE, CF, CONFIG, FIXTURE, LOOK_S, MARGIN, MEGURIWM,
-                      SETTLE_S, SKY, STATE, Lines, bounds, debug_windows, natural,
-                      transform)
+from tiling import (AREA_H, AREA_W, BUNDLE, CF, CONFIG, FIXTURE, LOOK_S, MARGIN, MEGURIWM,
+                   SETTLE_S, SKY, STATE, Lines, bounds, debug_windows, natural,
+                   transform)
 
 ACTIVE, INACTIVE = 0.9, 0.6
 # How far a sample may be off: alphas are read back as bytes.
@@ -113,7 +98,6 @@ def alpha(wid):
 
 
 def monotonic(values, rising):
-    """Whether `values` never go the wrong way by more than EPS."""
     return all((b >= a - EPS) if rising else (b <= a + EPS) for a, b in zip(values, values[1:]))
 
 
@@ -177,7 +161,6 @@ def main():
             time.sleep(0.02)
 
     def alphas_become(name, want, timeout=1.0):
-        """Within `timeout`, the alphas of the windows named are `want`."""
         deadline = time.monotonic() + timeout
         while True:
             have = {n: alpha(wid[n]) for n in want}
@@ -228,7 +211,6 @@ def main():
         if not fx_out.wait_for(r"pid=(\d+)", 5):
             sys.exit("the fixture did not start")
 
-        # Opened while another app is in front: none is focused.
         for n in "ABC":
             open_window(n)
         settle()
@@ -237,7 +219,6 @@ def main():
         alphas_become("windows opened behind another app rest at the inactive opacity",
                       {"A": INACTIVE, "B": INACTIVE})
 
-        # Focusing A activates the fixture; its alpha fades there.
         samples = {"A": [], "B": []}
         stop = threading.Event()
 
@@ -264,7 +245,6 @@ def main():
         alphas_become("the focused window goes to the active opacity, the other stays",
                       {"A": ACTIVE, "B": INACTIVE})
 
-        # Fading switches: the window coming in is focused as it fades in.
         first = None
         for n in range(args.switches):
             if n % 2 == 0:
@@ -281,7 +261,6 @@ def main():
             print(f"C during the first switch ({len(first)} samples): "
                   + " ".join(f"{a:.2f}" for a in first[::step]))
 
-        # Stopping gives every window 1 back, the parked ones too.
         wm.terminate()
         wm.wait(timeout=5)
         check("meguriwm exits with the signal's status", wm.returncode == 128 + signal.SIGTERM,

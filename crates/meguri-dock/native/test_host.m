@@ -5,7 +5,6 @@
 #include <signal.h>
 #include <stdio.h>
 #include <unistd.h>
-// Test-only arm64e host: no windows and no Dock privileges.
 int main(int argc, char **argv) {
     @autoreleasepool {
         @try {

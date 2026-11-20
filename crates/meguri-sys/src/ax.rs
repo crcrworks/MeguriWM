@@ -1,12 +1,9 @@
-//! Thin, typed wrapper around the Accessibility client API.
-//!
 //! Every call is a synchronous IPC to the target app, so elements are kept on the
 //! app's own observer thread and never touched from the frame loop.
 
 use objc2_application_services::{
     AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrustedWithOptions, AXValue, AXValueType,
 };
-/// Re-exported for [`ObserverCallback`] implementations.
 pub use objc2_application_services::{AXObserver, AXUIElement};
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFRetained, CFRunLoop, CFString, CFType, CGPoint, CGSize,
@@ -21,11 +18,9 @@ use std::{
 };
 
 unsafe extern "C" {
-    /// Private: maps an AX window element to its CoreGraphics window number.
     fn _AXUIElementGetWindow(element: &AXUIElement, window: *mut u32) -> AXError;
 }
 
-/// A process-wide constant CFString.
 pub struct StaticCfString(CFRetained<CFString>);
 
 // SAFETY: these strings are created once and never mutated; immutable CF objects may
@@ -46,7 +41,7 @@ macro_rules! cf_strings {
     };
 }
 
-/// Attribute names (`kAX…Attribute` are C macros, so they are not in the bindings).
+/// `kAX…Attribute` are C macros, so they are not in the bindings.
 pub mod attr {
     use super::*;
     cf_strings! {
@@ -64,7 +59,6 @@ pub mod attr {
     }
 }
 
-/// Action names.
 pub mod action {
     use super::*;
     cf_strings! {
@@ -72,7 +66,6 @@ pub mod action {
     }
 }
 
-/// Notification names.
 pub mod notification {
     use super::*;
     cf_strings! {
@@ -142,7 +135,7 @@ impl std::error::Error for AxError {}
 
 pub type Result<T> = std::result::Result<T, AxError>;
 
-/// Whether this process may use the Accessibility API. Never prompts.
+/// Never prompts.
 pub fn is_trusted() -> bool {
     // SAFETY: `None` options are allowed.
     unsafe { AXIsProcessTrustedWithOptions(None) }
@@ -177,8 +170,6 @@ impl Element {
         Self(unsafe { AXUIElement::new_application(pid) })
     }
 
-    /// Takes a +1 reference to an element handed out by a callback.
-    ///
     /// # Safety
     /// `element` must point to a live `AXUIElement`.
     pub unsafe fn retain(element: NonNull<AXUIElement>) -> Self {
@@ -197,7 +188,6 @@ impl Element {
         AxError::check(unsafe { self.0.set_messaging_timeout(seconds) })
     }
 
-    /// `Ok(None)` when the attribute has no value or is unsupported.
     pub fn copy(&self, name: &CFString) -> Result<Option<CFRetained<CFType>>> {
         let mut value: *const CFType = std::ptr::null();
         // SAFETY: `value` is a valid out-pointer; a returned value is +1.
@@ -236,8 +226,7 @@ impl Element {
         Ok(items.iter().filter_map(value_element).collect())
     }
 
-    /// Reads several attributes in one IPC. A missing or failing attribute yields `None`
-    /// in its slot instead of failing the whole call.
+    /// One IPC for all of `names`.
     pub fn copy_multiple(&self, names: &[&CFString]) -> Result<Vec<Option<CFRetained<CFType>>>> {
         let array = CFArray::from_objects(names);
         let mut values: *const CFArray = std::ptr::null();
@@ -285,14 +274,12 @@ impl Element {
         self.set(name, CFBoolean::new(value))
     }
 
-    /// Performs an action (`action::raise`, ...).
     pub fn perform(&self, action: &CFString) -> Result<()> {
         // SAFETY: plain call on live objects.
         AxError::check(unsafe { self.0.perform_action(action) })
     }
 
-    /// Sets the window size. The app re-lays out and keeps the top-left corner of
-    /// the frame as it knows it.
+    /// The app re-lays out and keeps the top-left corner of the frame as it knows it.
     pub fn set_size(&self, size: CGSize) -> Result<()> {
         let mut size = size;
         // SAFETY: the pointer matches the CGSize type; AXValueCreate copies it.
@@ -301,8 +288,8 @@ impl Element {
         self.set(attr::size(), &value)
     }
 
-    /// Sets the window position. Windows are moved by WindowServer; this tells the
-    /// app where its window already is, before a resize.
+    /// Windows are moved by WindowServer; this tells the app where its window already
+    /// is, before a resize.
     pub fn set_position(&self, origin: CGPoint) -> Result<()> {
         let mut origin = origin;
         // SAFETY: as for `set_size`.
@@ -312,7 +299,6 @@ impl Element {
         self.set(attr::position(), &value)
     }
 
-    /// The CoreGraphics window number, if this element is a window that has one.
     pub fn window_id(&self) -> Option<u32> {
         let mut id = 0u32;
         // SAFETY: valid out-pointer on a live element.
@@ -353,7 +339,6 @@ fn is_ax_error_value(v: &CFType) -> bool {
         .is_some_and(|v| unsafe { v.r#type() } == AXValueType::AXError)
 }
 
-/// `AXObserverCallback` with the element and notification passed as live references.
 pub type ObserverCallback = unsafe extern "C-unwind" fn(
     observer: NonNull<AXObserver>,
     element: NonNull<AXUIElement>,
@@ -361,8 +346,8 @@ pub type ObserverCallback = unsafe extern "C-unwind" fn(
     refcon: *mut c_void,
 );
 
-/// Notification observer for one process. Its callbacks run on the run loop it is
-/// scheduled on, so each app thread owns its observer.
+/// Callbacks run on the run loop the observer is scheduled on, so each app thread
+/// owns its observer.
 pub struct Observer(CFRetained<AXObserver>);
 
 impl Observer {
@@ -376,8 +361,6 @@ impl Observer {
         Ok(Self(unsafe { CFRetained::from_raw(out) }))
     }
 
-    /// Already-registered notifications count as success.
-    ///
     /// # Safety
     /// `refcon` is passed back to the callback and must be valid whenever it can fire.
     pub unsafe fn add(
@@ -399,7 +382,6 @@ impl Observer {
         AxError::check(unsafe { self.0.remove_notification(element.raw(), name) })
     }
 
-    /// Delivers notifications on the calling thread's run loop.
     pub fn schedule_on_current_run_loop(&self) {
         let Some(run_loop) = CFRunLoop::current() else {
             return;

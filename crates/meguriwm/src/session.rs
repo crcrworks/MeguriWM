@@ -1,14 +1,9 @@
-//! Saving the workspaces of `run` ([`meguri_core::session`]) to a file, and reading
-//! them back when it starts.
+//! A session is written once nothing has changed for [`QUIET`], or [`LIMIT`] after
+//! the first change not written yet when changes keep coming (a drag): a crash or
+//! SIGKILL loses at most that much.
 //!
-//! The core hands every session that differs from the last one to the saver thread,
-//! which writes it once nothing has changed for [`QUIET`], or [`LIMIT`] after the
-//! first change not written yet when changes keep coming (a drag): a crash or SIGKILL
-//! loses at most that much. Stopping writes the last one at once ([`Saver::finish`]).
-//! The file is replaced by a rename, so it is never seen half written.
-//!
-//! The session carries when the system started (`kern.boottime`); one of another
-//! boot is not taken up, since window numbers and pids start over.
+//! A session of another boot (`kern.boottime`) is not taken up, since window numbers
+//! and pids start over.
 
 use meguri_core::{Tiling, World, session::Session};
 use std::{
@@ -18,15 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long the session must stay the same before it is written.
 const QUIET: Duration = Duration::from_millis(500);
-/// How long a change may wait to be written while others keep coming.
 const LIMIT: Duration = Duration::from_secs(2);
-/// How long stopping waits for the last session to be written.
 const FINISH_PATIENCE: Duration = Duration::from_millis(500);
 
-/// Where the session is kept: `explicit` (`--state`), else `meguriwm/session` in
-/// `$XDG_STATE_HOME` or `~/.local/state`. None without a home.
 pub fn locate(explicit: Option<PathBuf>) -> Option<PathBuf> {
     explicit.or_else(|| {
         let base = std::env::var_os("XDG_STATE_HOME")
@@ -42,7 +32,6 @@ pub fn locate(explicit: Option<PathBuf>) -> Option<PathBuf> {
     })
 }
 
-/// When the system started, in microseconds since 1970; 0 if it cannot be read.
 pub fn boot() -> u64 {
     let mut time = libc::timeval {
         tv_sec: 0,
@@ -68,8 +57,6 @@ pub fn boot() -> u64 {
         .map_or(0, |(s, us)| s * 1_000_000 + us)
 }
 
-/// The session saved at `path`. None without a file; one that cannot be read is
-/// warned about and left for the next save to replace.
 pub fn load(path: &Path) -> Option<Session> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -103,11 +90,9 @@ pub fn load(path: &Path) -> Option<Session> {
 
 enum Msg {
     Save(String),
-    /// Write this now, say when it is done, and write nothing after it.
     Finish(String, mpsc::SyncSender<()>),
 }
 
-/// The core's end of the saver thread.
 pub struct Saver {
     tx: mpsc::Sender<Msg>,
     last: Option<Session>,
@@ -127,7 +112,6 @@ impl Saver {
         })
     }
 
-    /// Hands the session of `tiling` on to be written, if it changed.
     pub fn update(&mut self, tiling: &Tiling, world: &World) {
         let session = Session {
             boot: self.boot,
@@ -140,7 +124,6 @@ impl Saver {
         self.last = Some(session);
     }
 
-    /// Writes the session of `tiling` now, waiting at most [`FINISH_PATIENCE`].
     pub fn finish(&mut self, tiling: &Tiling, world: &World) {
         let (done, wait) = mpsc::sync_channel(1);
         if self

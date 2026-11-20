@@ -1,26 +1,11 @@
-//! `meguriwm run`: tiles the windows of every regular app but the ones named with
-//! `--exclude`, or only of the apps named with `--manage`. Prints what the core sees
-//! and does, like `debug watch`.
-//!
-//! The Lua config ([`crate::config`]) gives the bindings, the gaps, the borders and
-//! the animations; without a config file, MeguriWM's built-in one does (Hyprland's
-//! defaults). Windows move through the Dock bridge of this build. When Dock has
-//! none, `run` injects it first (the helper alone is elevated, through `sudo`); when
-//! Dock has another build's, it stops that one and injects this one. They animate
-//! as the config's `windowsMove` says (Hyprland's default: 800 ms along its
-//! `default` curve), by their look only ([`crate::place`]), unless
-//! `--no-animations` is given, and have borders ([`crate::border`]) unless
-//! `--no-borders` is.
-//!
 //! On SIGHUP, SIGINT or SIGTERM, the windows parked by workspace switches are put
-//! back first ([`meguri_core::workspace`]); a second signal, or [`STOP_PATIENCE`]
-//! passing, ends the process at once.
+//! back first; a second signal, or [`STOP_PATIENCE`] passing, ends the process at once.
 
 use crate::{
     bridge,
     clock::Screen,
     config,
-    core::{self, Tiler},
+    core::{self, Handles, Tiler},
     debug::{self, Printer},
     input,
     observe::{server, workspace},
@@ -33,10 +18,7 @@ use meguri_sys::{ax, signal::Termination, skylight};
 use objc2::MainThreadMarker;
 use std::{
     io::Write as _,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
@@ -59,34 +41,27 @@ pub fn exit(code: i32) -> ! {
     }
 }
 
-/// Prints a warning to standard error, if it is still there: `eprintln!` panics when
-/// it is not, which would end the thread before it ends the process.
+/// `eprintln!` panics when standard error is gone, which would end the thread before
+/// it ends the process.
 pub fn warn(message: std::fmt::Arguments) {
     let _ = writeln!(std::io::stderr(), "meguriwm: {message}");
 }
 
 #[derive(Debug, Default)]
 pub struct Options {
-    /// Bundle ids of the apps to tile; none for every regular app.
     pub manage: Vec<String>,
-    /// Bundle ids of the apps not to tile, when `manage` is empty.
     pub exclude: Vec<String>,
     pub area: Option<Rect>,
-    /// Where new windows are inserted as if the pointer were, instead of the real
-    /// pointer, which is then never moved. For tests, so the layout does not depend
-    /// on the mouse, nor moves it.
+    /// Instead of the real pointer, which is then never moved: for tests, so the layout
+    /// neither depends on the mouse nor moves it.
     pub pointer: Option<Point>,
     pub keys: bool,
     pub commands_stdin: bool,
-    /// The config file, instead of the usual place.
     pub config: Option<std::path::PathBuf>,
     pub redact: bool,
-    /// Place windows at once.
     pub no_animations: bool,
     pub no_borders: bool,
-    /// The session file, instead of the usual place ([`session::locate`]).
     pub state: Option<std::path::PathBuf>,
-    /// Start without the saved session (it is still saved).
     pub no_restore: bool,
 }
 
@@ -101,9 +76,7 @@ pub fn run(options: Options) -> Result<()> {
              Accessibility"
                 .into()
         } else {
-            // Under launchd, meguriwm is its own responsible process: the grant is its
-            // app bundle's ([`crate::bundle`]), or the binary's, which an ad-hoc
-            // signature loses when rebuilt.
+            // Under launchd the grant is the app bundle's ([`crate::bundle`]).
             let exe = exe();
             match crate::bundle::app_of(std::path::Path::new(&exe)) {
                 Some(app) => format!(
@@ -148,9 +121,6 @@ pub fn run(options: Options) -> Result<()> {
         }
         screen.as_ref().and(settings.animation)
     };
-    let border = settings.border;
-    let keys_active = Arc::new(AtomicBool::new(false));
-    let left_ours = Arc::new(AtomicBool::new(false));
     let mut tiling = Tiling::new(
         if options.manage.is_empty() {
             Scope::all(options.exclude, Pid(std::process::id() as i32))
@@ -159,14 +129,9 @@ pub fn run(options: Options) -> Result<()> {
         },
         Settings {
             area: options.area,
-            border: border.map_or(0.0, |b| b.width),
-            gaps: settings.gaps,
-            rules: settings.rules.clone(),
+            border: settings.border.map_or(0.0, |b| b.width),
         },
     );
-    tiling.set_special(settings.special);
-    tiling.set_window_rules(settings.window_rules.clone());
-    tiling.set_bindings(settings.bindings.clone());
     let state = session::locate(options.state.clone());
     if state.is_none() {
         eprintln!("meguriwm: no home to keep the session in; it is not saved");
@@ -188,14 +153,12 @@ pub fn run(options: Options) -> Result<()> {
             meguri_sys::input::pointer().map(|p| Point { x: p.x, y: p.y })
         })),
     }
-    let mut tiler = Tiler::new(
-        tiling,
-        Placer::new(dock, animation),
-        keys_active.clone(),
-        left_ours.clone(),
-        screen,
-        border,
-    );
+    let (mut tiler, handles) = Tiler::new(tiling, Placer::new(dock, animation));
+    let Handles {
+        keys_active,
+        left_ours,
+        follows,
+    } = handles;
     tiler.warps = options.pointer.is_none();
     let started = config.tx.clone();
     tiler.on_start = Some(Box::new(move || {
@@ -205,19 +168,12 @@ pub fn run(options: Options) -> Result<()> {
     tiler.on_monitor_focused = Some(Box::new(move |monitor| {
         let _ = events.send(config::Msg::MonitorFocused(monitor));
     }));
-    tiler.set_follow(settings.follow);
-    tiler.set_monitors(settings.monitors);
-    tiler.set_switching(settings.workspaces.clone());
-    tiler.set_opacity(settings.opacity);
-    tiler.placer.set_switch_fade(settings.switch_fade);
-    tiler.set_shadows(settings.shadows.clone());
     if let Some(path) = state {
         match Saver::spawn(path) {
             Ok(saver) => tiler.saver = Some(saver),
             Err(e) => eprintln!("meguriwm: the session is not saved: {e}"),
         }
     }
-    let follows = tiler.follows.clone();
     let cid = skylight::main_connection();
     let printer = Printer::new(
         debug::Mode::Watch,
@@ -227,7 +183,7 @@ pub fn run(options: Options) -> Result<()> {
     );
     let termination = Termination::take()
         .map_err(|e| Error::Precondition(format!("taking termination signals: {e}")))?;
-    let inbox = core::spawn(cid, Some(tiler), Box::new(printer))
+    let inbox = core::tile(cid, tiler, screen, settings, Box::new(printer))
         .map_err(|e| Error::Precondition(format!("core thread: {e}")))?;
     let stopper = inbox.clone();
     thread::Builder::new()
@@ -270,8 +226,6 @@ pub fn run(options: Options) -> Result<()> {
     workspace::run(mtm, cid, inbox)
 }
 
-/// Connects to the Dock bridge of this build, injecting it first if Dock has none,
-/// and replacing it if Dock has another build's (the `run` using that one loses it).
 pub fn connect_dock(sudo: SudoMode) -> Result<DockClient> {
     match DockClient::connect() {
         Ok(client) if client.hello().build_id == BUILD_ID => return Ok(client),
@@ -304,9 +258,8 @@ pub fn connect_dock(sudo: SudoMode) -> Result<DockClient> {
     })
 }
 
-/// How to inject the bridge of this very binary from a terminal. It names the binary
-/// by its path: a `meguriwm` found on PATH may be another build, whose bridge this one
-/// would not take.
+/// Names the binary by its path: a `meguriwm` found on PATH may be another build,
+/// whose bridge this one would not take.
 fn inject_hint() -> String {
     format!(
         "Run `{} dock inject --replace` in a terminal (for the launchd agent, `meguriwm \
@@ -327,8 +280,6 @@ fn terminal() -> bool {
     std::fs::File::open("/dev/tty").is_ok()
 }
 
-/// How sudo asks for the password: on the terminal when there is one, else not at
-/// all.
 pub fn sudo_mode() -> SudoMode {
     if terminal() {
         SudoMode::Interactive
@@ -337,8 +288,6 @@ pub fn sudo_mode() -> SudoMode {
     }
 }
 
-/// Parses `x,y,w,h` (global top-left points).
-/// `x,y` in points.
 pub fn parse_point(s: &str) -> Option<Point> {
     match numbers(s)?[..] {
         [x, y] => Some(Point { x, y }),
@@ -352,6 +301,7 @@ fn numbers(s: &str) -> Option<Vec<f64>> {
         .collect()
 }
 
+/// Parses `x,y,w,h` (global top-left points).
 pub fn parse_area(s: &str) -> Option<Rect> {
     match numbers(s)?[..] {
         [x, y, w, h] if w > 0.0 && h > 0.0 => Some(Rect::new(x, y, w, h)),

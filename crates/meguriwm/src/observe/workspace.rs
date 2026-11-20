@@ -1,6 +1,5 @@
-//! Main-thread observers: app lifecycle and activation from `NSWorkspace`, display
-//! geometry from `NSScreen`, and the active Space. macOS 26 only delivers Space
-//! notifications to a process that runs `NSApplication`, so this owns the main thread.
+//! macOS 26 only delivers Space notifications to a process that runs `NSApplication`,
+//! so this owns the main thread.
 
 use crate::core::Inbox;
 use block2::RcBlock;
@@ -32,13 +31,11 @@ use std::{
 
 type Token = Retained<ProtocolObject<dyn NSObjectProtocol>>;
 
-/// Apps reported to the core. Only regular apps (Dock icon, can own document
-/// windows) are observed; an app that becomes regular later is picked up when it is
-/// activated.
+/// Only regular apps are observed; one that becomes regular later is picked up when
+/// it is activated.
 #[derive(Default)]
 struct Reported(HashSet<i32>);
 
-/// Runs the main thread forever: reports the current state, then forwards changes.
 pub fn run(mtm: MainThreadMarker, cid: ConnectionId, inbox: Arc<Inbox>) -> ! {
     let app = NSApplication::sharedApplication(mtm);
     // A WM never takes focus or shows a Dock icon.

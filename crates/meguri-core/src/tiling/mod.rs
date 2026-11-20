@@ -1,0 +1,596 @@
+//! Workspaces, their dwindle trees and floating windows, laid out over the displays:
+//! [`Tiling::update`] turns the observed [`World`] into [`Target`]s, and
+//! [`Tiling::command`] carries out the user's commands.
+//!
+//! Displays are known by their UUID ([`Monitor`]), so that a display unplugged and
+//! plugged back gets its workspaces back, whatever ids and Spaces it comes back with.
+
+mod drag;
+mod floating;
+mod focus;
+mod monitor;
+mod navigate;
+mod query;
+mod rules;
+mod session;
+mod types;
+mod workspaces;
+
+#[cfg(test)]
+mod tests;
+
+pub use rules::class_of;
+pub use types::{
+    Binding, Command, Effect, Grab, MonitorSettings, PointerSource, Scope, Settings, Shift,
+    SpecialSettings, Switch, Target, TilingConfig, Toggle, WorkspaceRef,
+};
+pub use workspaces::resolve_workspace;
+
+use self::drag::DragState;
+use self::floating::{Floats, Restore, parked};
+use self::focus::FocusState;
+use self::monitor::Warp;
+use self::rules::Rules;
+use self::session::Saved;
+use crate::border::outset;
+use crate::event::{Monitor, SpaceId, WindowId};
+use crate::geometry::{Point, Rect};
+use crate::layout::Dwindle;
+use crate::monitor::MonitorRef;
+use crate::rule::Screen;
+use crate::workspace::{Special, Workspace, hidden};
+use crate::world::World;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Default)]
+struct Tree {
+    dwindle: Dwindle,
+}
+
+struct Pointer(PointerSource);
+
+impl std::fmt::Debug for Pointer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Pointer")
+    }
+}
+
+#[derive(Debug)]
+pub struct Tiling {
+    scope: Scope,
+    settings: Settings,
+    config: TilingConfig,
+    rules: Rules,
+    trees: BTreeMap<Workspace, Tree>,
+    placed: BTreeMap<WindowId, Workspace>,
+    floating: BTreeMap<WindowId, Workspace>,
+    away: BTreeMap<WindowId, Workspace>,
+    /// What the user chose for a window over what it would be: floated, tiled,
+    /// pinned (pinned only while floating).
+    floated: BTreeSet<WindowId>,
+    tiled: BTreeSet<WindowId>,
+    pinned: BTreeSet<WindowId>,
+    floats: Floats,
+    homes: BTreeMap<Workspace, Monitor>,
+    shown: BTreeMap<Monitor, u8>,
+    special: BTreeMap<Monitor, Special>,
+    laid: Vec<Screen>,
+    rebind: bool,
+    focused: Option<Monitor>,
+    remembered: BTreeMap<Monitor, u8>,
+    returns: BTreeMap<Workspace, Monitor>,
+    /// Special workspaces open that had windows at the last update, and the Space of
+    /// their display then: one does not close on empty when its display went to
+    /// another Space (whose windows leave as it is left).
+    filled: BTreeMap<Workspace, Option<SpaceId>>,
+    recent: BTreeMap<Workspace, WindowId>,
+    focus: FocusState,
+    drag: DragState,
+    saved: Saved,
+    warp: Option<Warp>,
+    parked: BTreeSet<WindowId>,
+    switches: Vec<Switch>,
+    shifts: Vec<Shift>,
+    targets: Vec<Target>,
+    pointer: Pointer,
+    /// An update has run: windows seen at the first were open before MeguriWM
+    /// started, and their rules switch nothing.
+    updated: bool,
+    scratch: Scratch,
+}
+
+/// Reused per update.
+#[derive(Debug, Default)]
+struct Scratch {
+    frames: Vec<(WindowId, Rect)>,
+    others: Vec<Rect>,
+}
+
+impl Tiling {
+    pub fn new(scope: Scope, settings: Settings) -> Self {
+        Self {
+            scope,
+            settings,
+            config: TilingConfig::default(),
+            rules: Rules::default(),
+            trees: BTreeMap::new(),
+            placed: BTreeMap::new(),
+            floating: BTreeMap::new(),
+            away: BTreeMap::new(),
+            floated: BTreeSet::new(),
+            tiled: BTreeSet::new(),
+            pinned: BTreeSet::new(),
+            floats: Floats::default(),
+            homes: BTreeMap::new(),
+            shown: BTreeMap::new(),
+            special: BTreeMap::new(),
+            laid: Vec::new(),
+            rebind: false,
+            focused: None,
+            remembered: BTreeMap::new(),
+            returns: BTreeMap::new(),
+            filled: BTreeMap::new(),
+            recent: BTreeMap::new(),
+            focus: FocusState::default(),
+            drag: DragState::default(),
+            saved: Saved::default(),
+            warp: None,
+            parked: BTreeSet::new(),
+            switches: Vec::new(),
+            shifts: Vec::new(),
+            targets: Vec::new(),
+            pointer: Pointer(Box::new(|| None)),
+            updated: false,
+            scratch: Scratch::default(),
+        }
+    }
+
+    /// Takes the whole configuration: the bindings are applied again at the next
+    /// update.
+    pub fn configure(&mut self, config: TilingConfig) {
+        self.config = config;
+        self.rebind = true;
+    }
+
+    pub fn config(&self) -> &TilingConfig {
+        &self.config
+    }
+
+    pub fn monitor_settings(&self) -> MonitorSettings {
+        self.config.monitors
+    }
+
+    pub fn update(&mut self, world: &World) -> &[Target] {
+        self.floated.retain(|id| world.window(*id).is_some());
+        self.tiled.retain(|id| world.window(*id).is_some());
+        self.away.retain(|id, _| world.window(*id).is_some());
+        self.sync_monitors(world);
+        if !self.saved.windows.is_empty() {
+            self.take_up_saved(world);
+        }
+        self.map_new(world);
+        self.note_float_sizes(world);
+        let gone: Vec<WindowId> = self
+            .placed
+            .keys()
+            .copied()
+            .filter(|&id| !self.wants_tile(world, id))
+            .collect();
+        for id in gone {
+            let Some(ws) = self.placed.remove(&id) else {
+                continue;
+            };
+            if let Some(tree) = self.trees.get_mut(&ws) {
+                tree.dwindle.remove(id);
+            }
+            if self.wants_float(world, id) {
+                self.floating.insert(id, ws);
+            } else if world.window(id).is_some() {
+                self.away.insert(id, ws);
+            }
+        }
+        let stale: Vec<WindowId> = self
+            .floating
+            .keys()
+            .copied()
+            .filter(|&id| !self.wants_float(world, id) && !self.wants_tile(world, id))
+            .collect();
+        for id in stale {
+            if let Some(ws) = self.floating.remove(&id)
+                && world.window(id).is_some()
+            {
+                self.away.insert(id, ws);
+            }
+        }
+        let focused = world.focused_window();
+        let new: Vec<WindowId> = world
+            .windows()
+            .map(|w| w.id)
+            .filter(|id| !self.placed.contains_key(id) && self.wants_tile(world, *id))
+            .collect();
+        // New windows split the active window. macOS focuses a window as it opens,
+        // so when the focused window is one of them, the active window is the one
+        // focused before (Hyprland focuses a new window after it is inserted).
+        let active = match focused {
+            Some(f) if new.contains(&f) => self.focus.seen,
+            f => f,
+        };
+        // A new window joining a tree being rebuilt waits until the windows of its
+        // shape are where it has them, then goes in as it would anyway.
+        let mut strangers = Vec::new();
+        for id in new {
+            self.pinned.remove(&id);
+            let ws = match self.floating.remove(&id) {
+                Some(ws) => ws,
+                None => {
+                    let Some(frame) = world.window(id).map(|w| w.frame) else {
+                        continue;
+                    };
+                    let Some(ws) = self.arriving(world, id, frame) else {
+                        continue;
+                    };
+                    ws
+                }
+            };
+            if self.saved.shapes.get(&ws).is_some_and(|s| !s.contains(id)) {
+                strangers.push((ws, id));
+                continue;
+            }
+            self.insert(world, ws, id, active, None);
+            self.arrived(world, id);
+        }
+        if !self.saved.shapes.is_empty() {
+            self.reshape();
+        }
+        for (ws, id) in strangers {
+            self.saved.shapes.remove(&ws);
+            self.insert(world, ws, id, active, None);
+            self.arrived(world, id);
+        }
+        let new: Vec<(WindowId, Rect)> = world
+            .windows()
+            .filter(|w| {
+                !self.placed.contains_key(&w.id)
+                    && !self.floating.contains_key(&w.id)
+                    && self.wants_float(world, w.id)
+            })
+            .map(|w| (w.id, w.frame))
+            .collect();
+        let mut fresh = Vec::new();
+        for (id, frame) in new {
+            let away = self.away.contains_key(&id);
+            if let Some(ws) = self.arriving(world, id, frame) {
+                self.floating.insert(id, ws);
+                self.arrived(world, id);
+                if !away {
+                    fresh.push(id);
+                }
+            }
+        }
+        self.follow_displays(world, &fresh);
+        let waiting: Vec<WindowId> = self
+            .rules
+            .arrivals
+            .keys()
+            .copied()
+            .filter(|id| self.floating.contains_key(id))
+            .collect();
+        for id in waiting {
+            self.place_arrived(world, id);
+        }
+        let (floating, away) = (&self.floating, &self.away);
+        self.floats
+            .restore
+            .retain(|id, _| floating.contains_key(id) || away.contains_key(id));
+        // Only floating windows stay pinned, as in Hyprland: one tiled is unpinned.
+        self.pinned
+            .retain(|id| floating.contains_key(id) || away.contains_key(id));
+        self.floats
+            .resized
+            .retain(|id, _| floating.contains_key(id));
+        self.drop_lost_carry();
+        self.follow_focus(world, focused);
+        self.updated = true;
+        self.focus.seen = focused;
+        self.close_emptied(world);
+        self.trees.retain(|_, t| !t.dwindle.is_empty());
+        self.forget_empty(world);
+        self.lay_out(world);
+        &self.targets
+    }
+
+    fn insert(
+        &mut self,
+        world: &World,
+        ws: Workspace,
+        id: WindowId,
+        active: Option<WindowId>,
+        at: Option<Point>,
+    ) {
+        let area = self.area_of_ws(world, ws);
+        // As Hyprland's dwindle, the boxes of the layout so far decide where the
+        // window goes: their gaps do not count it yet.
+        let gaps = self.gaps_of(ws);
+        let tree = self.trees.entry(ws).or_default();
+        let pointer = match area {
+            Some(_) if !tree.dwindle.is_empty() => at.or_else(|| (self.pointer.0)()),
+            _ => None,
+        };
+        let area = area.unwrap_or_default();
+        tree.dwindle.insert(id, active, pointer, area, gaps);
+        self.placed.insert(id, ws);
+    }
+
+    fn lay_out(&mut self, world: &World) {
+        self.targets.clear();
+        self.parked.clear();
+        let displays = world.displays();
+        let carried = self.carried(world);
+        let mut back = Vec::new();
+        let mut anchors = std::mem::take(&mut self.floats.anchors);
+        anchors.clear();
+        for (d, area) in self.surfaces(displays) {
+            let m = d.monitor;
+            let origin = d.bounds.origin;
+            let number = self.shown(m);
+            let special = self.open_special(m);
+            let shown = move |ws: &Workspace| match *ws {
+                Workspace::Number(n) => Some(n) == number,
+                Workspace::Special(s) => special == Some(s),
+            };
+            let open = special.map(Workspace::special);
+            for ws in number.map(Workspace::numbered).into_iter().chain(open) {
+                if let Some(tree) = self.trees.get(&ws) {
+                    self.scratch.frames.clear();
+                    tree.dwindle
+                        .layout(area, self.gaps_of(ws), &mut self.scratch.frames);
+                    push_tiles(
+                        world,
+                        &self.scratch.frames,
+                        self.settings.border,
+                        &mut self.targets,
+                    );
+                }
+            }
+            self.scratch.others.clear();
+            self.scratch
+                .others
+                .extend(displays.iter().filter(|o| o.id != d.id).map(|o| o.bounds));
+            for (ws, tree) in &self.trees {
+                if self.homes.get(ws) != Some(&m) || shown(ws) {
+                    continue;
+                }
+                for id in tree.dwindle.windows() {
+                    if let Some(w) = world.window(id) {
+                        self.targets.push(Target {
+                            id,
+                            pid: w.pid,
+                            frame: parked(w.frame, d, displays, &self.scratch.others),
+                        });
+                        self.parked.insert(id);
+                    }
+                }
+            }
+            for (&id, &ws) in &self.floating {
+                if self.homes.get(&ws) != Some(&m) || carried.is_some_and(|(c, _)| c == id) {
+                    continue;
+                }
+                let Some(w) = world.window(id) else {
+                    continue;
+                };
+                let in_corner = hidden(w.frame, displays);
+                // A pinned window shows whatever workspace it is in, as in Hyprland.
+                if shown(&ws) || self.pinned.contains(&id) {
+                    if !in_corner && d.bounds.contains(w.frame.center()) {
+                        anchors.insert(id, w.frame.offset(-origin.x, -origin.y));
+                    }
+                    // Back to where it was while it is still in its corner; then it is
+                    // left alone.
+                    let Some(r) = self.floats.restore.get_mut(&id) else {
+                        if let Some(r) = self.floats.resized.get_mut(&id) {
+                            if r.follow(w.frame) {
+                                self.targets.push(Target {
+                                    id,
+                                    pid: w.pid,
+                                    frame: r.frame,
+                                });
+                            } else {
+                                self.floats.resized.remove(&id);
+                            }
+                        }
+                        continue;
+                    };
+                    if in_corner {
+                        r.seen_parked = true;
+                        self.targets.push(Target {
+                            id,
+                            pid: w.pid,
+                            frame: r.frame.offset(origin.x, origin.y),
+                        });
+                    } else if r.seen_parked {
+                        back.push(id);
+                    }
+                    continue;
+                }
+                self.floats.resized.remove(&id);
+                if in_corner {
+                    if let Some(r) = self.floats.restore.get_mut(&id) {
+                        r.seen_parked = true;
+                    }
+                } else if !self.floats.restore.get(&id).is_some_and(|r| r.given) {
+                    self.floats.restore.insert(
+                        id,
+                        Restore {
+                            frame: w.frame.offset(-origin.x, -origin.y),
+                            seen_parked: false,
+                            given: false,
+                        },
+                    );
+                }
+                self.targets.push(Target {
+                    id,
+                    pid: w.pid,
+                    frame: parked(w.frame, d, displays, &self.scratch.others),
+                });
+                self.parked.insert(id);
+            }
+        }
+        self.floats.anchors = anchors;
+        for id in back {
+            self.floats.restore.remove(&id);
+        }
+        if let Some((id, frame)) = carried
+            && let Some(w) = world.window(id)
+        {
+            self.targets.push(Target {
+                id,
+                pid: w.pid,
+                frame,
+            });
+        }
+    }
+
+    /// Where the parked windows go when MeguriWM stops: every hidden workspace laid
+    /// out as if shown on its display (so windows of different workspaces overlap),
+    /// and floating windows where they were. Only parked windows get a target.
+    pub fn unparked(&self, world: &World) -> Vec<Target> {
+        let mut out = Vec::new();
+        let mut frames = Vec::new();
+        for (d, area) in self.surfaces(world.displays()) {
+            for (ws, tree) in &self.trees {
+                if self.homes.get(ws) != Some(&d.monitor) || self.is_shown(*ws) {
+                    continue;
+                }
+                frames.clear();
+                tree.dwindle.layout(area, self.gaps_of(*ws), &mut frames);
+                push_tiles(world, &frames, self.settings.border, &mut out);
+            }
+        }
+        for (&id, r) in &self.floats.restore {
+            if let Some(&ws) = self.floating.get(&id)
+                && let Some(w) = world.window(id)
+                && let Some(o) = self.monitor_of(ws).and_then(|m| Self::origin(world, m))
+            {
+                out.push(Target {
+                    id,
+                    pid: w.pid,
+                    frame: r.frame.offset(o.x, o.y),
+                });
+            }
+        }
+        out.retain(|t| self.parked.contains(&t.id));
+        out
+    }
+
+    pub fn command(
+        &mut self,
+        world: &World,
+        command: Command,
+        subject: Option<WindowId>,
+    ) -> Effect {
+        match command {
+            Command::Workspace(to) => return self.switch(world, to, subject),
+            Command::WorkspaceHere(to) => return self.switch_here(world, to, subject),
+            Command::ToggleSpecial(s) => return self.toggle_special(world, s, subject),
+            Command::FocusMonitor(to) => {
+                let Some(from) = self.command_monitor(world, subject) else {
+                    return Effect::None;
+                };
+                return match self.resolve_monitor(world, from, to) {
+                    Some(to) => self.focus_monitor(world, to),
+                    None => Effect::None,
+                };
+            }
+            Command::MoveWorkspace { workspace, to } => {
+                return self.move_workspace_to(world, workspace, to, subject);
+            }
+            Command::SwapMonitors(a, b) => return self.swap_monitors(world, a, b, subject),
+            _ => {}
+        }
+        // The focused window left on another display than the focused one (the
+        // pointer, or `focusmonitor`, went to a display with no window): Hyprland has
+        // no focused window then, so it is no subject. Focus in a direction goes on
+        // from the focused display.
+        let subject = subject.or_else(|| self.focused_window(world));
+        if subject.is_none()
+            && let Command::Focus(dir) = command
+        {
+            return match self.focused {
+                Some(home) if self.config.monitors.direction_fallback => {
+                    match self.resolve_monitor(world, home, MonitorRef::Direction(dir)) {
+                        Some(next) => self.focus_monitor(world, next),
+                        None => Effect::None,
+                    }
+                }
+                _ => Effect::None,
+            };
+        }
+        let Some(subject) = subject else {
+            return Effect::None;
+        };
+        let subject = Some(subject);
+        let before = subject.and_then(|id| self.placed.get(&id).copied());
+        let effect = self.act(world, command, subject);
+        if !matches!(effect, Effect::None | Effect::Focus(_)) {
+            let after = subject.and_then(|id| self.placed.get(&id).copied());
+            self.settle(before);
+            self.settle(after);
+        }
+        effect
+    }
+
+    fn act(&mut self, world: &World, command: Command, subject: Option<WindowId>) -> Effect {
+        let Some(subject) = subject else {
+            return Effect::None;
+        };
+        let Some(window) = world.window(subject) else {
+            return Effect::None;
+        };
+        if !self.in_scope(world, window.pid) || self.is_parked(subject) {
+            return Effect::None;
+        }
+        match command {
+            Command::Focus(dir) => self.focus_toward(world, subject, dir),
+            Command::Move(dir) => self.move_toward(world, subject, dir),
+            Command::MoveToMonitor { to, follow } => {
+                let Some(from) = self
+                    .workspace_of(subject)
+                    .and_then(|ws| self.monitor_of(ws))
+                else {
+                    return Effect::None;
+                };
+                let Some(to) = self.resolve_monitor(world, from, to) else {
+                    return Effect::None;
+                };
+                // The workspace shown there, as Hyprland's: not a special one open.
+                match self.numbered(to) {
+                    Some(ws) => self.move_to_workspace(world, subject, ws, follow),
+                    None => Effect::None,
+                }
+            }
+            Command::Swap(dir) => self.swap(world, subject, dir),
+            Command::Float(toggle) => self.set_float(world, subject, window, toggle),
+            Command::Pin(toggle) => self.set_pin(subject, toggle),
+            Command::MoveToWorkspace { to, follow } => self.move_to(world, subject, to, follow),
+            Command::Resize { x, y } => self.resize(world, subject, f64::from(x), f64::from(y)),
+            Command::Workspace(_)
+            | Command::WorkspaceHere(_)
+            | Command::ToggleSpecial(_)
+            | Command::FocusMonitor(_)
+            | Command::MoveWorkspace { .. }
+            | Command::SwapMonitors(..) => unreachable!("handled above"),
+        }
+    }
+}
+
+fn push_tiles(world: &World, frames: &[(WindowId, Rect)], border: f64, out: &mut Vec<Target>) {
+    for &(id, frame) in frames {
+        if let Some(w) = world.window(id) {
+            out.push(Target {
+                id,
+                pid: w.pid,
+                frame: outset(frame, -border),
+            });
+        }
+    }
+}

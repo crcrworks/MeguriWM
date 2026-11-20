@@ -1,16 +1,8 @@
-//! Release probe: does dropping an overlay (`meguri_sys::overlay::Overlay`) take its
-//! window out of WindowServer?
+//! Does dropping an overlay (`meguri_sys::overlay::Overlay`) take its window out of
+//! WindowServer?
 //!
-//! Overlays are made in pairs on one connection, drawn, and dropped one after the
-//! other; a window still listed by `CGWindowListCreate` 150 ms later stayed. Each
-//! case is run on many pairs, as a window stays only now and then:
-//! 1. dropped back to back;
-//! 2. dropped 300 ms apart;
-//! 3. both moved in one transaction of this process first;
-//! 4. both shown elsewhere by the Dock bridge in one update first (skipped without
-//!    the bridge of this build);
-//! 5. both on screen (transparent, in a corner of the main display), dropped back to
-//!    back: whether one that stays is still on screen.
+//! A window still listed by `CGWindowListCreate` 150 ms after the drop stayed. Each
+//! case is run on many pairs, as a window stays only now and then.
 //!
 //! Only this process's overlays are touched: off screen, or transparent on screen
 //! for a moment. Whatever stays goes with this process.
@@ -40,7 +32,6 @@ unsafe extern "C" {
 const ALL: u32 = 0;
 const ON_SCREEN: u32 = 1;
 
-/// The windows WindowServer lists (ids only).
 fn listed(option: u32) -> Vec<u32> {
     // SAFETY: the array holds CGWindowID values; released once.
     unsafe {
@@ -67,8 +58,6 @@ fn ring(alpha: f64) -> Ring {
     }
 }
 
-/// How many of the first and of the second of `n` pairs stayed (and of those, how
-/// many are on screen).
 struct Stayed {
     first: usize,
     second: usize,

@@ -1,8 +1,5 @@
-//! macOS bindings used by MeguriWM: the Accessibility client API and the private
-//! SkyLight functions that run in-process (no Dock bridge required).
-//!
-//! The wrappers stay close to the system calls; policy lives in the daemon and the
-//! platform-independent model in `meguri-core`.
+//! Only the SkyLight calls that work in-process (no Dock bridge). The wrappers stay
+//! close to the system calls; policy lives in the daemon and the model in `meguri-core`.
 
 pub mod ax;
 pub mod display;

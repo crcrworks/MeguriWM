@@ -1,21 +1,9 @@
-//! Animated window frames, as Hyprland animates `windowsMove`: the origin and the
-//! size are two values, each eased from where it was to its goal along a cubic
-//! bezier over a fixed duration. A new goal starts that value over from where it is
-//! now, with the full duration; the same goal again changes nothing
-//! (`hyprutils` `CGenericAnimatedVariable::operator=`).
-//!
-//! The defaults are Hyprland's built-in ones: speed 8 on the `global` node, which
-//! `windowsMove` inherits (`AnimationTree.cpp`), so 800 ms, along the curve
-//! `default`, (0, 0.75) (0.15, 1) (hyprutils `DEFAULTBEZIERPOINTS`,
-//! `src/animation/AnimationManager.cpp`).
-//!
-//! Nothing here touches a window: the platform layer shows each frame.
+//! A new goal restarts from the current value with the full duration; the same goal
+//! changes nothing (hyprutils `CGenericAnimatedVariable::operator=`).
 
 use crate::geometry::{Point, Rect, Size};
 use std::time::{Duration, Instant};
 
-/// A cubic bezier from (0, 0) to (1, 1) with two control points, as an easing
-/// curve: progress in time (x) to progress in value (y).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bezier {
     x1: f64,
@@ -25,11 +13,9 @@ pub struct Bezier {
 }
 
 impl Bezier {
-    /// Hyprland's `default` curve.
     pub const DEFAULT: Bezier = Bezier::new(0.0, 0.75, 0.15, 1.0);
 
-    /// The control points' x must lie in 0..=1, so that the curve is a function of
-    /// time; they are clamped there.
+    /// x is clamped to 0..=1 so the curve stays a function of time.
     pub const fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
         Self {
             x1: x1.clamp(0.0, 1.0),
@@ -39,7 +25,6 @@ impl Bezier {
         }
     }
 
-    /// The value at time `x` (0 at the start, 1 at the end; clamped).
     pub fn at(&self, x: f64) -> f64 {
         if x.is_nan() || x <= 0.0 {
             return 0.0;
@@ -50,8 +35,8 @@ impl Bezier {
         cubic(self.y1, self.y2, self.solve(x))
     }
 
-    /// The curve parameter whose x is `x`. Hyprland looks it up in 255 baked points;
-    /// this solves it (Newton, then bisection), which agrees within their spacing.
+    /// Hyprland looks this up in 255 baked points; solving (Newton, then bisection)
+    /// agrees within their spacing.
     fn solve(&self, x: f64) -> f64 {
         const EPSILON: f64 = 1e-7;
         let mut t = x;
@@ -84,7 +69,6 @@ impl Bezier {
     }
 }
 
-/// One coordinate of the curve at `t`, with end points 0 and 1.
 fn cubic(p1: f64, p2: f64, t: f64) -> f64 {
     let u = 1.0 - t;
     3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t
@@ -95,10 +79,7 @@ fn slope(p1: f64, p2: f64, t: f64) -> f64 {
     3.0 * u * u * p1 + 6.0 * u * t * (p2 - p1) + 3.0 * t * t * (1.0 - p2)
 }
 
-/// A damped spring from 0 to 1, as hyprutils' `SSpringCurve` and `advanceSpring`
-/// (`src/animation/Spring.cpp`) move a value: a mass on a spring with damping,
-/// released at 0 toward 1. Its speed does not depend on the animation's `speed`;
-/// it settles once it is within [`SPRING_EPSILON`] of 1 and as slow.
+/// hyprutils' `SSpringCurve`: its speed does not depend on the animation's `speed`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spring {
     pub stiffness: f64,
@@ -106,15 +87,12 @@ pub struct Spring {
     pub mass: f64,
 }
 
-/// hyprutils' `valueEpsilon` and `velocityEpsilon`.
 pub const SPRING_EPSILON: f64 = 0.001;
-/// A spring that has not settled by then is taken for settled.
 const SPRING_LIMIT: Duration = Duration::from_secs(30);
 
 impl Spring {
-    /// The value and its velocity (per second) `t` seconds after it was at 0 with
-    /// velocity `v0`. This is the closed form `advanceSpring` steps by, so stepping
-    /// it frame by frame, as hyprutils does, comes to the same.
+    /// The closed form `advanceSpring` steps by, so it matches hyprutils stepping
+    /// frame by frame.
     pub fn at(&self, v0: f64, t: f64) -> (f64, f64) {
         if t <= 0.0 {
             return (0.0, v0);
@@ -154,7 +132,6 @@ impl Spring {
         let delta = 2.0 * root;
         let gap_time = gamma * t * delta;
         let es = (slow * t).exp();
-        // The difference of the two exponentials divided by the rate gap.
         // Use exp_m1 when the exponentials are nearly equal and scale by time
         // when the gap is close to zero.
         let difference = -(-gap_time).exp_m1();
@@ -173,7 +150,6 @@ impl Spring {
         )
     }
 
-    /// How long it takes from 0 with velocity `v0` to settle, to the millisecond.
     pub fn settles(&self, v0: f64) -> Duration {
         let limit = SPRING_LIMIT.as_millis() as u64;
         (1..=limit)
@@ -185,18 +161,15 @@ impl Spring {
     }
 }
 
-/// How windows animate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Animation {
     /// With a spring, how long it takes to settle from rest.
     pub duration: Duration,
     pub curve: Bezier,
-    /// Moves along this spring instead of the curve.
     pub spring: Option<Spring>,
 }
 
 impl Default for Animation {
-    /// Hyprland's built-in `windowsMove`: 800 ms along `default`.
     fn default() -> Self {
         Self {
             duration: Duration::from_millis(800),
@@ -207,7 +180,6 @@ impl Default for Animation {
 }
 
 impl Animation {
-    /// Along `spring`, over the time it takes to settle from rest.
     pub fn spring(spring: Spring) -> Self {
         Self {
             duration: spring.settles(0.0),
@@ -216,8 +188,7 @@ impl Animation {
         }
     }
 
-    /// Progress of a value that started at `start` at rest, eased: 0 then, 1 once
-    /// the duration has passed. Along a spring, it may go past 1 on the way.
+    /// Along a spring, it may go past 1 on the way.
     pub fn progress(&self, start: Instant, now: Instant) -> f64 {
         if self.duration.is_zero() {
             return 1.0;
@@ -234,19 +205,16 @@ impl Animation {
             .at(spent.as_secs_f64() / self.duration.as_secs_f64())
     }
 
-    /// The spring it moves along, if it animates at all.
     fn springs(&self) -> Option<Spring> {
         self.spring.filter(|_| !self.duration.is_zero())
     }
 }
 
-/// Values a [`Track`] can ease between.
 trait Lerp: Copy {
     fn lerp(self, to: Self, k: f64) -> Self;
     fn same(self, other: Self) -> bool;
 }
 
-/// Goals closer than this count as the same goal.
 const SAME_GOAL: f64 = 0.01;
 
 impl Lerp for Point {
@@ -276,7 +244,6 @@ impl Lerp for Size {
     }
 }
 
-/// One value on its way from `from` to `to`, since `start`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Track<T> {
     from: T,
@@ -299,7 +266,6 @@ impl<T: Lerp> Track<T> {
         }
     }
 
-    /// Its progress at `now`, and its velocity along a spring.
     fn progress(&self, animation: &Animation, now: Instant) -> (f64, f64) {
         match animation.springs() {
             Some(spring) => {
@@ -314,7 +280,6 @@ impl<T: Lerp> Track<T> {
         }
     }
 
-    /// How long it takes from its start.
     fn lasts(&self, animation: &Animation) -> Duration {
         if self.velocity != 0.0 && animation.springs().is_some() {
             self.settle
@@ -327,9 +292,8 @@ impl<T: Lerp> Track<T> {
         self.from.lerp(self.to, self.progress(animation, now).0)
     }
 
-    /// Heads for `to` from where it is. Along a spring still on its way, it keeps
-    /// its velocity, as hyprutils keeps that of a vector (`operator=`: the scale of
-    /// the velocity is 1 for a value that is not a number).
+    /// Along a spring still on its way, it keeps its velocity, as hyprutils does for a
+    /// vector (`operator=`: the scale of the velocity is 1 for a value that is not a number).
     fn retarget(&mut self, animation: &Animation, to: T, now: Instant) -> bool {
         if self.to.same(to) {
             return false;
@@ -353,7 +317,6 @@ impl<T: Lerp> Track<T> {
     }
 }
 
-/// A window's frame on its way to a target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Motion {
     origin: Track<Point>,
@@ -368,7 +331,6 @@ impl Motion {
         }
     }
 
-    /// The frame to show at `now`.
     pub fn at(&self, animation: &Animation, now: Instant) -> Rect {
         Rect {
             origin: self.origin.at(animation, now),
@@ -376,7 +338,6 @@ impl Motion {
         }
     }
 
-    /// Where it is going.
     pub fn target(&self) -> Rect {
         Rect {
             origin: self.origin.to,
@@ -384,21 +345,17 @@ impl Motion {
         }
     }
 
-    /// Heads for `to` from where it is at `now`. The origin and the size start over
-    /// only if their own goal changed. Returns whether either did.
     pub fn retarget(&mut self, animation: &Animation, to: Rect, now: Instant) -> bool {
         let origin = self.origin.retarget(animation, to.origin, now);
         let size = self.size.retarget(animation, to.size, now);
         origin || size
     }
 
-    /// Continue from the frame shown at `now` using a new animation.
     pub fn retime(&mut self, old: &Animation, new: &Animation, now: Instant) {
         self.origin.restart(old, new, self.origin.to, now);
         self.size.restart(old, new, self.size.to, now);
     }
 
-    /// When the last value reaches its goal.
     pub fn ends_at(&self, animation: &Animation) -> Instant {
         (self.origin.start + self.origin.lasts(animation))
             .max(self.size.start + self.size.lasts(animation))
@@ -492,7 +449,6 @@ mod tests {
         assert_eq!(m.ends_at(&a), ms(t0, 800));
         let here = m.at(&a, ms(t0, 300));
         let next = Rect::new(800.0, 0.0, 200.0, 300.0);
-        // Only the size changed: it starts over; the origin keeps its own timeline.
         assert!(m.retarget(&a, next, ms(t0, 300)));
         assert_eq!(m.at(&a, ms(t0, 300)), here);
         assert_eq!(m.ends_at(&a), ms(t0, 1100));
@@ -644,13 +600,11 @@ mod tests {
         let (_, v) = EASY.at(0.0, 0.1);
         assert!(m.retarget(&a, Rect::new(1600.0, 0.0, 400.0, 300.0), mid));
         assert_eq!(m.at(&a, mid), here);
-        // It goes on with the velocity it had, of the new way.
         let next = m.at(&a, ms(t0, 101)).origin.x;
         let (k, _) = EASY.at(v, 0.001);
         assert!((next - (here.origin.x + (1600.0 - here.origin.x) * k)).abs() < 1e-9);
         assert_eq!(m.ends_at(&a), mid + EASY.settles(v));
         assert_eq!(m.at(&a, mid + EASY.settles(v)).origin.x, 1600.0);
-        // The size did not change: it keeps its own way, from rest.
         assert_eq!(m.at(&a, mid).size, from.size);
     }
 

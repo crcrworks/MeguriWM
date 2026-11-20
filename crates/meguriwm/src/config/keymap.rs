@@ -1,31 +1,26 @@
-//! The bindings the config made, and how a key event matches them, as Hyprland's
-//! `src/keybinds/` does with what MeguriWM keeps of it. Whether a key is swallowed
-//! is decided here, from the bindings and their flags alone: the key tap calls this
-//! and never waits for a binding to run (`docs/research/hyprland-lua-config.md`
-//! §6.1).
+//! Whether a key is swallowed is decided here, from the bindings and their flags alone:
+//! the key tap calls this and never waits for a binding to run
+//! (`docs/research/hyprland-lua-config.md` §6.1).
 
 use super::keys::Trigger;
 use meguri_core::{Command, Grab};
 use meguri_sys::input::{KeyPress, Modifiers};
 use std::sync::Arc;
 
-/// What a binding does: a dispatcher of `hl.dsp`, as far as MeguriWM has one.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Dsp {
     Command(Command),
     /// `window.drag()` or `window.resize()` without arguments, on a mouse button.
     Drag(Grab),
-    /// To this submap; `""` is the default one.
+    /// `""` is the default one.
     Submap(String),
     Exec(String),
     Exit,
     Reload,
     NoOp,
-    /// One MeguriWM does not have, by its name (`window.close`, `focus({ monitor })`).
     Unsupported(&'static str),
 }
 
-/// The flags of a binding that MeguriWM acts on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Flags {
     pub repeating: bool,
@@ -44,11 +39,11 @@ pub enum Action {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bind {
-    /// Which binding of the config it is: the same in every keymap one load of the
-    /// config makes, so a key held while bindings are added or removed at run time
-    /// still finds its own. Ascending in a keymap.
+    /// The same in every keymap one load of the config makes, so a key held while
+    /// bindings are added or removed at run time still finds its own. Ascending in a
+    /// keymap.
     pub id: usize,
-    /// The submap it belongs to; `""` is the default one.
+    /// `""` is the default one.
     pub submap: String,
     /// Where to go once it ran, if it did not change the submap itself.
     pub reset: Option<String>,
@@ -58,8 +53,7 @@ pub struct Bind {
     pub action: Action,
 }
 
-/// The enabled bindings of one load of the config, in the order they were made
-/// (several bindings of a key all run, in that order).
+/// Several bindings of a key all run, in the order they were made.
 #[derive(Debug, Default)]
 pub struct Keymap {
     /// Which load of the config made it: Lua functions of an older one are gone.
@@ -73,7 +67,6 @@ impl Keymap {
     }
 }
 
-/// A key that went down and set bindings off, until it comes up.
 #[derive(Debug)]
 struct Held {
     keycode: u16,
@@ -85,7 +78,6 @@ struct Held {
     release: Vec<usize>,
 }
 
-/// What to do with a key event.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Decision {
     pub swallow: bool,
@@ -93,9 +85,6 @@ pub struct Decision {
     pub fire: Vec<usize>,
 }
 
-/// What the key tap keeps: the keymap, the submap it is in and the keys held.
-/// Shared with the config thread, which replaces the keymap and may change the
-/// submap.
 #[derive(Debug, Default)]
 pub struct Tap {
     pub keymap: Arc<Keymap>,
@@ -103,10 +92,8 @@ pub struct Tap {
     held: Vec<Held>,
 }
 
-/// The submap a binding moves to by itself: what its dispatcher names or its reset.
 pub enum Move {
     To(String),
-    /// The dispatcher named a submap with no bindings.
     Missing(String),
 }
 
@@ -119,8 +106,8 @@ impl Tap {
         }
     }
 
-    /// Replaces the keymap, leaving a submap the new one does not have. Keys held
-    /// still swallow their repeats and release, and run nothing more.
+    /// Leaves a submap the new keymap does not have. Keys held still swallow their
+    /// repeats and release, and run nothing more.
     pub fn replace(&mut self, keymap: Arc<Keymap>) {
         if !keymap.has_submap(&self.submap) {
             self.submap.clear();
@@ -145,8 +132,8 @@ impl Tap {
             && (b.flags.ignore_mods || b.mods == mods)
     }
 
-    /// Matches a key event. While `active` is off, a key going down matches
-    /// nothing; one held from before still repeats and comes up as it went down.
+    /// While `active` is off, a key going down matches nothing; one held from before
+    /// still repeats and comes up as it went down.
     pub fn key(&mut self, press: KeyPress, active: bool) -> Decision {
         let at = self.held.iter().position(|h| h.keycode == press.keycode);
         if press.up {
@@ -219,8 +206,6 @@ impl Tap {
         }
     }
 
-    /// Moves to the submap that binding `index` of the current keymap moves to once
-    /// it ran: the one its dispatcher names, else its reset. `None` if it stays.
     pub fn ran(&mut self, index: usize) -> Option<Move> {
         let bind = self.keymap.binds.get(index)?;
         let to = match (&bind.action, &bind.reset) {
@@ -237,7 +222,6 @@ impl Tap {
         Some(Move::To(to))
     }
 
-    /// Moves to submap `name`, if it has bindings.
     pub fn set_submap(&mut self, name: &str) -> Result<(), String> {
         if !self.keymap.has_submap(name) {
             return Err(format!(
@@ -248,8 +232,6 @@ impl Tap {
         Ok(())
     }
 
-    /// What a press of mouse button `button` with `mods` held drags, if a binding
-    /// in the current submap takes it.
     pub fn grab(&self, button: u32, mods: Modifiers) -> Option<Grab> {
         self.keymap.binds.iter().find_map(|b| match b.action {
             Action::Dsp(Dsp::Drag(grab))
@@ -270,10 +252,31 @@ mod tests {
     use meguri_core::Direction;
 
     const OPT: Modifiers = Modifiers::OPTION;
+    const NONE: Modifiers = Modifiers(0);
     const H: u16 = 0x04;
     const ESC: u16 = 0x35;
 
-    fn bind(submap: &str, mods: Modifiers, trigger: Trigger, flags: Flags, action: Action) -> Bind {
+    const PLAIN: Flags = Flags {
+        repeating: false,
+        release: false,
+        non_consuming: false,
+        ignore_mods: false,
+        submap_universal: false,
+    };
+
+    fn flags(set: impl FnOnce(&mut Flags)) -> Flags {
+        let mut flags = Flags::default();
+        set(&mut flags);
+        flags
+    }
+
+    fn bind_in(
+        submap: &str,
+        mods: Modifiers,
+        trigger: Trigger,
+        flags: Flags,
+        action: Action,
+    ) -> Bind {
         Bind {
             id: 0,
             submap: submap.into(),
@@ -285,20 +288,20 @@ mod tests {
         }
     }
 
-    fn focus() -> Action {
-        Action::Dsp(Dsp::Command(Command::Focus(Direction::Left)))
+    fn bind(keycode: u16, flags: Flags) -> Bind {
+        let focus = Action::Dsp(Dsp::Command(Command::Focus(Direction::Left)));
+        bind_in("", OPT, Trigger::Key(keycode), flags, focus)
     }
 
-    fn tap(binds: Vec<Bind>) -> Tap {
-        Tap::new(Arc::new(keymap(1, binds)))
-    }
-
-    /// A keymap of these bindings, with ids by their place.
     fn keymap(generation: u64, mut binds: Vec<Bind>) -> Keymap {
         for (i, b) in binds.iter_mut().enumerate() {
             b.id = i;
         }
         Keymap { generation, binds }
+    }
+
+    fn tap(binds: Vec<Bind>) -> Tap {
+        Tap::new(Arc::new(keymap(1, binds)))
     }
 
     fn down(keycode: u16, modifiers: Modifiers) -> KeyPress {
@@ -332,19 +335,13 @@ mod tests {
     }
 
     #[test]
-    fn modifiers_match_exactly_unless_ignored() {
+    fn modifiers_match_exactly_unless_ignored_and_non_consuming_keys_go_through() {
+        let mut esc = bind(ESC, flags(|f| f.ignore_mods = true));
+        esc.mods = NONE;
         let mut t = tap(vec![
-            bind("", OPT, Trigger::Key(H), Flags::default(), focus()),
-            bind(
-                "",
-                Modifiers::default(),
-                Trigger::Key(ESC),
-                Flags {
-                    ignore_mods: true,
-                    ..Flags::default()
-                },
-                focus(),
-            ),
+            bind(H, PLAIN),
+            esc,
+            bind(0x01, flags(|f| f.non_consuming = true)),
         ]);
         assert_eq!(t.key(down(H, OPT), true), decision(true, &[0]));
         assert_eq!(t.key(up(H), true), decision(true, &[]));
@@ -352,23 +349,18 @@ mod tests {
             t.key(down(H, OPT.with(Modifiers::SHIFT)), true),
             decision(false, &[])
         );
-        assert_eq!(
-            t.key(down(H, Modifiers::default()), true),
-            decision(false, &[])
-        );
+        assert_eq!(t.key(down(H, NONE), true), decision(false, &[]));
         assert_eq!(
             t.key(down(ESC, Modifiers::COMMAND), true),
             decision(true, &[1])
         );
+        assert_eq!(t.key(down(0x01, OPT), true), decision(false, &[2]));
+        assert_eq!(t.key(up(0x01), true), decision(false, &[]));
     }
 
     #[test]
     fn nothing_matches_while_inactive_but_held_keys_finish() {
-        let release = Flags {
-            release: true,
-            ..Flags::default()
-        };
-        let mut t = tap(vec![bind("", OPT, Trigger::Key(H), release, focus())]);
+        let mut t = tap(vec![bind(H, flags(|f| f.release = true))]);
         assert_eq!(t.key(down(H, OPT), false), decision(false, &[]));
         assert_eq!(t.key(up(H), false), decision(false, &[]));
         assert_eq!(t.key(down(H, OPT), true), decision(true, &[]));
@@ -376,110 +368,56 @@ mod tests {
     }
 
     #[test]
-    fn only_repeating_bindings_run_again_and_repeats_are_swallowed_as_the_press() {
-        let repeating = Flags {
-            repeating: true,
-            ..Flags::default()
-        };
+    fn repeats_run_repeating_bindings_and_releases_run_when_the_key_comes_up() {
         let mut t = tap(vec![
-            bind("", OPT, Trigger::Key(H), repeating, focus()),
-            bind("", OPT, Trigger::Key(H), Flags::default(), focus()),
-            bind("", OPT, Trigger::Key(ESC), Flags::default(), focus()),
+            bind(H, flags(|f| f.repeating = true)),
+            bind(H, PLAIN),
+            bind(ESC, PLAIN),
+            bind(0x01, flags(|f| f.release = true)),
         ]);
         assert_eq!(t.key(down(H, OPT), true), decision(true, &[0, 1]));
         assert_eq!(t.key(repeat(H), true), decision(true, &[0]));
         assert_eq!(t.key(down(ESC, OPT), true), decision(true, &[2]));
         assert_eq!(t.key(repeat(ESC), true), decision(true, &[]));
-        assert_eq!(t.key(repeat(0x01), true), decision(false, &[]));
-    }
-
-    #[test]
-    fn release_bindings_run_when_the_key_comes_up() {
-        let release = Flags {
-            release: true,
-            ..Flags::default()
-        };
-        let mut t = tap(vec![
-            bind("", OPT, Trigger::Key(H), release, focus()),
-            bind("", OPT, Trigger::Key(H), Flags::default(), focus()),
-        ]);
-        assert_eq!(t.key(down(H, OPT), true), decision(true, &[1]));
-        assert_eq!(t.key(repeat(H), true), decision(true, &[]));
-        // Released with Option let go first: it still comes up as it went down.
+        assert_eq!(t.key(repeat(0x02), true), decision(false, &[]));
+        assert_eq!(t.key(down(0x01, OPT), true), decision(true, &[]));
+        assert_eq!(t.key(repeat(0x01), true), decision(true, &[]));
         let bare = KeyPress {
-            modifiers: Modifiers::default(),
-            ..up(H)
+            modifiers: NONE,
+            ..up(0x01)
         };
-        assert_eq!(t.key(bare, true), decision(true, &[0]));
-        assert_eq!(t.key(up(H), true), decision(false, &[]));
-    }
-
-    #[test]
-    fn non_consuming_bindings_let_the_key_through() {
-        let pass = Flags {
-            non_consuming: true,
-            ..Flags::default()
-        };
-        let mut t = tap(vec![bind("", OPT, Trigger::Key(H), pass, focus())]);
-        assert_eq!(t.key(down(H, OPT), true), decision(false, &[0]));
-        assert_eq!(t.key(up(H), true), decision(false, &[]));
+        assert_eq!(t.key(bare, true), decision(true, &[3]));
+        assert_eq!(t.key(up(0x01), true), decision(false, &[]));
     }
 
     #[test]
     fn submaps_hold_their_bindings_catchall_and_resets() {
-        let mut resize = bind(
-            "resize",
-            Modifiers::default(),
-            Trigger::Key(H),
-            Flags::default(),
-            focus(),
-        );
+        let submap = |name: &str| Action::Dsp(Dsp::Submap(name.into()));
+        let mut resize = bind(H, PLAIN);
+        resize.submap = "resize".into();
+        resize.mods = NONE;
         resize.reset = Some(String::new());
         let mut t = tap(vec![
-            bind(
-                "",
-                OPT,
-                Trigger::Key(0x0f),
-                Flags::default(),
-                Action::Dsp(Dsp::Submap("resize".into())),
-            ),
+            bind_in("", OPT, Trigger::Key(0x0f), PLAIN, submap("resize")),
             resize,
-            bind(
-                "resize",
-                Modifiers::default(),
-                Trigger::Catchall,
-                Flags::default(),
-                Action::Dsp(Dsp::Submap(String::new())),
-            ),
-            bind(
+            bind_in("resize", NONE, Trigger::Catchall, PLAIN, submap("")),
+            bind_in(
                 "",
-                Modifiers::default(),
+                NONE,
                 Trigger::Key(ESC),
-                Flags {
-                    submap_universal: true,
-                    ..Flags::default()
-                },
+                flags(|f| f.submap_universal = true),
                 Action::Dsp(Dsp::NoOp),
             ),
-            bind(
-                "",
-                OPT,
-                Trigger::Key(0x01),
-                Flags::default(),
-                Action::Dsp(Dsp::Submap("none".into())),
-            ),
+            bind_in("", OPT, Trigger::Key(0x01), PLAIN, submap("none")),
         ]);
-        assert_eq!(
-            t.key(down(H, Modifiers::default()), true),
-            decision(false, &[])
-        );
+        assert_eq!(t.key(down(H, NONE), true), decision(false, &[]));
         assert_eq!(t.key(down(0x0f, OPT), true).fire, [0]);
         assert!(matches!(t.ran(0), Some(Move::To(s)) if s == "resize"));
-        assert_eq!(t.key(down(ESC, Modifiers::default()), true).fire, [3]);
+        assert_eq!(t.key(down(ESC, NONE), true).fire, [3]);
         assert!(t.ran(3).is_none());
         assert_eq!(t.submap, "resize");
-        assert_eq!(t.key(down(0x02, Modifiers::default()), true).fire, [2]);
-        assert_eq!(t.key(down(H, Modifiers::default()), true).fire, [1]);
+        assert_eq!(t.key(down(0x02, NONE), true).fire, [2]);
+        assert_eq!(t.key(down(H, NONE), true).fire, [1]);
         assert!(matches!(t.ran(1), Some(Move::To(s)) if s.is_empty()));
         assert!(t.submap.is_empty());
         assert!(matches!(t.ran(4), Some(Move::Missing(s)) if s == "none"));
@@ -490,80 +428,49 @@ mod tests {
     }
 
     #[test]
-    fn keys_held_across_a_new_keymap_run_nothing_more() {
-        let flags = Flags {
-            repeating: true,
-            ..Flags::default()
-        };
-        let mut t = tap(vec![bind("", OPT, Trigger::Key(H), flags, focus())]);
-        assert_eq!(t.key(down(H, OPT), true), decision(true, &[0]));
-        t.replace(Arc::new(Keymap {
-            generation: 2,
-            binds: Vec::new(),
-        }));
-        assert_eq!(t.key(repeat(H), true), decision(true, &[]));
-        assert_eq!(t.key(up(H), true), decision(true, &[]));
-    }
-
-    #[test]
-    fn keys_held_while_bindings_change_at_run_time_find_their_own() {
-        let release = Flags {
-            release: true,
-            ..Flags::default()
-        };
-        let repeating = Flags {
-            repeating: true,
-            ..Flags::default()
-        };
+    fn keys_held_while_the_bindings_change_find_their_own_or_run_nothing_more() {
+        let release = flags(|f| f.release = true);
         let binds = vec![
-            bind("", OPT, Trigger::Key(H), Flags::default(), focus()),
-            bind("", OPT, Trigger::Key(ESC), Flags::default(), focus()),
-            bind("", OPT, Trigger::Key(H), repeating, focus()),
-            bind("", OPT, Trigger::Key(H), release, focus()),
+            bind(H, PLAIN),
+            bind(ESC, PLAIN),
+            bind(H, flags(|f| f.repeating = true)),
+            bind(H, release),
         ];
         let mut t = tap(binds.clone());
         assert_eq!(t.key(down(H, OPT), true), decision(true, &[0, 2]));
-        // A binding before them goes (the same load: its ids stay).
         let mut fewer = keymap(1, binds);
         fewer.binds.remove(1);
         t.replace(Arc::new(fewer));
         assert_eq!(t.key(repeat(H), true), decision(true, &[1]));
         assert_eq!(t.key(up(H), true), decision(true, &[2]));
-        // And one of the held key's own goes.
-        let mut t = tap(vec![
-            bind("", OPT, Trigger::Key(H), Flags::default(), focus()),
-            bind("", OPT, Trigger::Key(H), release, focus()),
-        ]);
+
+        let mut t = tap(vec![bind(H, PLAIN), bind(H, release)]);
         assert_eq!(t.key(down(H, OPT), true), decision(true, &[0]));
-        let only = keymap(
-            1,
-            vec![bind("", OPT, Trigger::Key(H), Flags::default(), focus())],
-        );
-        t.replace(Arc::new(only));
+        t.replace(Arc::new(keymap(1, vec![bind(H, PLAIN)])));
+        assert_eq!(t.key(up(H), true), decision(true, &[]));
+
+        let mut t = tap(vec![bind(H, flags(|f| f.repeating = true))]);
+        assert_eq!(t.key(down(H, OPT), true), decision(true, &[0]));
+        t.replace(Arc::new(keymap(2, Vec::new())));
+        assert_eq!(t.key(repeat(H), true), decision(true, &[]));
         assert_eq!(t.key(up(H), true), decision(true, &[]));
     }
 
     #[test]
     fn mouse_buttons_grab_in_the_current_submap() {
-        let t = tap(vec![
-            bind(
+        let drag = |button, grab| {
+            bind_in(
                 "",
                 OPT,
-                Trigger::Mouse(0),
-                Flags::default(),
-                Action::Dsp(Dsp::Drag(Grab::Move)),
-            ),
-            bind(
-                "",
-                OPT,
-                Trigger::Mouse(1),
-                Flags::default(),
-                Action::Dsp(Dsp::Drag(Grab::Resize)),
-            ),
-        ]);
+                Trigger::Mouse(button),
+                PLAIN,
+                Action::Dsp(Dsp::Drag(grab)),
+            )
+        };
+        let t = tap(vec![drag(0, Grab::Move), drag(1, Grab::Resize)]);
         assert_eq!(t.grab(0, OPT), Some(Grab::Move));
         assert_eq!(t.grab(1, OPT), Some(Grab::Resize));
-        assert_eq!(t.grab(0, Modifiers::default()), None);
+        assert_eq!(t.grab(0, NONE), None);
         assert_eq!(t.grab(2, OPT), None);
     }
 }

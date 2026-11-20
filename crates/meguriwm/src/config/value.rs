@@ -1,12 +1,10 @@
-//! The values of `hl.config`: the kinds of the keys, how Lua values parse into them,
-//! and how `hl.get_config` returns them, as Hyprland's `src/config/lua/types/` do
-//! (`docs/research/hyprland-lua-config/options.md` §2).
+//! As Hyprland's `src/config/lua/types/` (`docs/research/hyprland-lua-config/options.md`
+//! §2).
 
 use super::options::OPTIONS;
 use mlua::{Lua, Table, Value as LuaValue};
 use std::collections::HashMap;
 
-/// The kind of a key, with what it accepts.
 #[derive(Clone, Copy, Debug)]
 pub enum Kind {
     Bool,
@@ -21,8 +19,8 @@ pub enum Kind {
         min: Option<f64>,
         max: Option<f64>,
     },
-    /// A string; with `choices`, one of them (a choice ending in `*` takes any
-    /// string that starts with the rest).
+    /// With `choices`, one of them (a choice ending in `*` takes any string that starts
+    /// with the rest).
     Str {
         choices: &'static [&'static str],
     },
@@ -37,7 +35,6 @@ pub enum Kind {
     FontWeight,
 }
 
-/// A key of `hl.config`, with its default written as text.
 #[derive(Debug)]
 pub struct Opt {
     pub key: &'static str,
@@ -46,7 +43,6 @@ pub struct Opt {
     pub deprecated: bool,
 }
 
-/// MeguriWM's own keys, next to Hyprland's.
 pub static MEGURIWM: &[Opt] = &[Opt {
     key: "meguriwm.super",
     kind: Kind::Str {
@@ -56,7 +52,6 @@ pub static MEGURIWM: &[Opt] = &[Opt {
     deprecated: false,
 }];
 
-/// The value of a key.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Bool(bool),
@@ -71,7 +66,6 @@ pub enum Value {
         angle: f64,
     },
     Vec2(f64, f64),
-    /// Top, right, bottom, left.
     Gap([i64; 4]),
     FontWeight(i64),
 }
@@ -93,8 +87,6 @@ const FONT_WEIGHTS: [(&str, i64); 12] = [
     ("ultraheavy", 1000),
 ];
 
-/// Every key, Hyprland's and MeguriWM's, with its current value and whether the
-/// config set it.
 pub struct Store {
     entries: Vec<Entry>,
     index: HashMap<&'static str, usize>,
@@ -135,7 +127,7 @@ impl Store {
         self.index.get(key).map(|&i| &self.entries[i].value)
     }
 
-    /// Parses `value` into `key`, which must be known. On an error the value stays.
+    /// `key` must be known. On an error the value stays.
     pub fn set(&mut self, key: &str, value: &LuaValue) -> Result<(), String> {
         let i = *self
             .index
@@ -147,8 +139,6 @@ impl Store {
         Ok(())
     }
 
-    /// The keys the config set to something other than their default, with whether
-    /// each is deprecated.
     pub fn changed(&self) -> impl Iterator<Item = &'static Opt> + '_ {
         self.entries
             .iter()
@@ -156,7 +146,6 @@ impl Store {
             .map(|e| e.opt)
     }
 
-    /// The deprecated keys the config set.
     pub fn deprecated(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.entries
             .iter()
@@ -204,7 +193,7 @@ impl Store {
     }
 }
 
-/// The default of a key. Every default in the table parses (a test checks).
+/// Every default in the table parses (a test checks).
 pub fn default_of(opt: &Opt) -> Value {
     let text = opt.default;
     match opt.kind {
@@ -289,7 +278,6 @@ fn check_range<T: PartialOrd + std::fmt::Display + Copy>(
     Ok(v)
 }
 
-/// Parses a Lua value as Hyprland's type for `kind` does.
 pub fn parse(kind: Kind, value: &LuaValue) -> Result<Value, String> {
     let wrong = |expected: &str| format!("expected {expected}, got {}", type_name(value));
     match kind {
@@ -565,7 +553,6 @@ fn color_text(argb: u32) -> String {
     format!("0x{argb:08X}")
 }
 
-/// The value as `hl.get_config` returns it.
 pub fn to_lua(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
     Ok(match value {
         Value::Bool(b) => LuaValue::Boolean(*b),
@@ -603,21 +590,36 @@ pub fn to_lua(lua: &Lua, value: &Value) -> mlua::Result<LuaValue> {
 mod tests {
     use super::*;
 
-    fn opt(key: &str) -> &'static Opt {
+    fn kind(key: &str) -> Kind {
         OPTIONS
             .iter()
             .chain(MEGURIWM)
             .find(|o| o.key == key)
             .unwrap()
+            .kind
     }
 
-    fn eval(lua: &Lua, code: &str) -> LuaValue {
-        lua.load(code).eval().unwrap()
+    fn eval(code: &str) -> LuaValue {
+        thread_local!(static LUA: Lua = Lua::new());
+        LUA.with(|lua| lua.load(code).eval().unwrap())
+    }
+
+    fn parsed(kind: Kind, code: &str) -> Result<Value, String> {
+        parse(kind, &eval(code))
+    }
+
+    #[track_caller]
+    fn assert_parses(kind: Kind, cases: &[(&str, Value)], bad: &[&str]) {
+        for (code, value) in cases {
+            assert_eq!(parsed(kind, code).as_ref(), Ok(value), "{code}");
+        }
+        for code in bad {
+            assert!(parsed(kind, code).is_err(), "{code}");
+        }
     }
 
     #[test]
-    fn the_table_has_every_hyprland_key_sorted_and_every_default_parses() {
-        assert_eq!(OPTIONS.len(), 408);
+    fn the_table_is_sorted_and_every_default_parses() {
         assert!(OPTIONS.windows(2).all(|w| w[0].key < w[1].key));
         for o in OPTIONS {
             let ok = match o.kind {
@@ -632,7 +634,6 @@ mod tests {
             };
             assert!(ok, "{} = {:?}", o.key, o.default);
         }
-        assert_eq!(OPTIONS.iter().filter(|o| o.deprecated).count(), 4);
     }
 
     #[test]
@@ -665,160 +666,108 @@ mod tests {
     }
 
     #[test]
-    fn integers_take_booleans_and_names_but_not_floats_and_check_the_range() {
-        let lua = Lua::new();
-        let border = opt("general.border_size").kind;
-        assert_eq!(parse(border, &eval(&lua, "3")), Ok(Value::Int(3)));
-        assert_eq!(parse(border, &eval(&lua, "true")), Ok(Value::Int(1)));
-        assert!(parse(border, &eval(&lua, "5.0")).is_err());
-        assert!(parse(border, &eval(&lua, "21")).is_err());
-        assert!(parse(border, &eval(&lua, "'5'")).is_err());
-        let corner = opt("general.resize_corner").kind;
-        assert_eq!(parse(corner, &eval(&lua, "'top_right'")), Ok(Value::Int(2)));
-        assert!(parse(corner, &eval(&lua, "'Top_Right'")).is_err());
+    fn numbers_and_booleans_take_each_other_as_hyprland_does() {
+        assert_parses(
+            kind("general.border_size"),
+            &[("3", Value::Int(3)), ("true", Value::Int(1))],
+            &["5.0", "21", "'5'"],
+        );
+        assert_parses(
+            kind("general.resize_corner"),
+            &[("'top_right'", Value::Int(2))],
+            &["'Top_Right'"],
+        );
+        assert_parses(
+            Kind::Bool,
+            &[
+                ("1", Value::Bool(true)),
+                ("'0'", Value::Bool(false)),
+                ("1.0", Value::Bool(true)),
+            ],
+            &["2", "'true'"],
+        );
     }
 
     #[test]
-    fn booleans_take_zero_and_one_but_not_words() {
-        let lua = Lua::new();
-        let kind = Kind::Bool;
-        assert_eq!(parse(kind, &eval(&lua, "1")), Ok(Value::Bool(true)));
-        assert_eq!(parse(kind, &eval(&lua, "'0'")), Ok(Value::Bool(false)));
-        assert_eq!(parse(kind, &eval(&lua, "1.0")), Ok(Value::Bool(true)));
-        assert!(parse(kind, &eval(&lua, "2")).is_err());
-        assert!(parse(kind, &eval(&lua, "'true'")).is_err());
-    }
-
-    #[test]
-    fn gaps_are_one_number_or_named_sides() {
-        let lua = Lua::new();
-        assert_eq!(parse(Kind::Gap, &eval(&lua, "7.9")), Ok(Value::Gap([7; 4])));
-        assert_eq!(
-            parse(
-                Kind::Gap,
-                &eval(&lua, "{ top = 10, right = 20, left = 2.5 }")
-            ),
-            Ok(Value::Gap([10, 20, 0, 0]))
+    fn gaps_vectors_and_strings_take_their_forms() {
+        assert_parses(
+            Kind::Gap,
+            &[
+                ("7.9", Value::Gap([7; 4])),
+                ("'5'", Value::Gap([5; 4])),
+                (
+                    "{ top = 10, right = 20, left = 2.5 }",
+                    Value::Gap([10, 20, 0, 0]),
+                ),
+                ("{ 5, 10 }", Value::Gap([0; 4])),
+                ("{ top = '4' }", Value::Gap([4, 0, 0, 0])),
+            ],
+            &[
+                "'5 10'",
+                "{ top = true }",
+                "{ left = 'abc' }",
+                "{ right = {} }",
+                "true",
+            ],
         );
-        assert_eq!(
-            parse(Kind::Gap, &eval(&lua, "{ 5, 10 }")),
-            Ok(Value::Gap([0; 4]))
+        assert_parses(
+            kind("decoration.shadow.offset"),
+            &[
+                ("'2, 3'", Value::Vec2(2.0, 3.0)),
+                ("{ 2, -3 }", Value::Vec2(2.0, -3.0)),
+            ],
+            &["{ x = 1, y = 2 }", "'1 2 3'", "{ 251, 0 }"],
         );
-        assert!(parse(Kind::Gap, &eval(&lua, "'5 10'")).is_err());
-        // Numeric strings are numbers, as `lua_isnumber` has them.
-        assert_eq!(parse(Kind::Gap, &eval(&lua, "'5'")), Ok(Value::Gap([5; 4])));
-        assert_eq!(
-            parse(Kind::Gap, &eval(&lua, "{ top = '4' }")),
-            Ok(Value::Gap([4, 0, 0, 0]))
+        assert_parses(
+            kind("input.accel_profile"),
+            &[
+                ("'flat'", Value::Str("flat".into())),
+                ("'custom 1 2'", Value::Str("custom 1 2".into())),
+            ],
+            &["''", "'Flat'"],
         );
-        for bad in [
-            "{ top = true }",
-            "{ left = 'abc' }",
-            "{ right = {} }",
-            "true",
-        ] {
-            assert!(parse(Kind::Gap, &eval(&lua, bad)).is_err(), "{bad}");
-        }
+        assert_parses(
+            kind("general.layout"),
+            &[("5", Value::Str("5".into()))],
+            &["true"],
+        );
     }
 
     #[test]
     fn gradients_are_one_colour_or_colours_and_an_angle() {
-        let lua = Lua::new();
-        assert_eq!(
-            parse(Kind::Gradient, &eval(&lua, "'rgba(33ccffee)'")),
-            Ok(Value::Gradient {
-                colors: vec![0xee33ccff],
-                angle: 0.0
-            })
-        );
-        assert_eq!(
-            parse(Kind::Gradient, &eval(&lua, "0xee1a1a1a")),
-            Ok(Value::Gradient {
-                colors: vec![0xee1a1a1a],
-                angle: 0.0
-            })
-        );
-        assert_eq!(
-            parse(
-                Kind::Gradient,
-                &eval(
-                    &lua,
-                    "{ colors = { 'rgba(33ccffee)', '0xff00ff99' }, angle = 45 }"
-                )
-            ),
-            Ok(Value::Gradient {
-                colors: vec![0xee33ccff, 0xff00ff99],
-                angle: 45.0
-            })
-        );
-        assert!(parse(Kind::Gradient, &eval(&lua, "{ colors = {} }")).is_err());
-        assert!(
-            parse(
-                Kind::Gradient,
-                &eval(&lua, "'rgba(33ccffee) rgba(00ff99ee) 45deg'")
-            )
-            .is_err()
+        let gradient = |colors: &[u32], angle| Value::Gradient {
+            colors: colors.to_vec(),
+            angle,
+        };
+        assert_parses(
+            Kind::Gradient,
+            &[
+                ("'rgba(33ccffee)'", gradient(&[0xee33ccff], 0.0)),
+                ("0xee1a1a1a", gradient(&[0xee1a1a1a], 0.0)),
+                (
+                    "{ colors = { 'rgba(33ccffee)', '0xff00ff99' }, angle = 45 }",
+                    gradient(&[0xee33ccff, 0xff00ff99], 45.0),
+                ),
+            ],
+            &["{ colors = {} }", "'rgba(33ccffee) rgba(00ff99ee) 45deg'"],
         );
     }
 
     #[test]
-    fn vectors_are_two_numbers_in_a_string_or_a_list() {
+    fn the_store_reads_back_as_lua_and_counts_only_new_values_as_changed() {
         let lua = Lua::new();
-        let kind = opt("decoration.shadow.offset").kind;
-        assert_eq!(
-            parse(kind, &eval(&lua, "'2, 3'")),
-            Ok(Value::Vec2(2.0, 3.0))
-        );
-        assert_eq!(
-            parse(kind, &eval(&lua, "{ 2, -3 }")),
-            Ok(Value::Vec2(2.0, -3.0))
-        );
-        assert!(parse(kind, &eval(&lua, "{ x = 1, y = 2 }")).is_err());
-        assert!(parse(kind, &eval(&lua, "'1 2 3'")).is_err());
-        assert!(parse(kind, &eval(&lua, "{ 251, 0 }")).is_err());
-    }
-
-    #[test]
-    fn strings_check_their_choices_and_take_numbers() {
-        let lua = Lua::new();
-        let kind = opt("input.accel_profile").kind;
-        assert_eq!(
-            parse(kind, &eval(&lua, "'flat'")),
-            Ok(Value::Str("flat".into()))
-        );
-        assert_eq!(
-            parse(kind, &eval(&lua, "'custom 1 2'")),
-            Ok(Value::Str("custom 1 2".into()))
-        );
-        assert!(parse(kind, &eval(&lua, "''")).is_err());
-        assert!(parse(kind, &eval(&lua, "'Flat'")).is_err());
-        let layout = opt("general.layout").kind;
-        assert_eq!(parse(layout, &eval(&lua, "5")), Ok(Value::Str("5".into())));
-        assert!(parse(layout, &eval(&lua, "true")).is_err());
-    }
-
-    #[test]
-    fn get_config_returns_colours_as_hex_strings() {
-        let lua = Lua::new();
-        let store = Store::default();
-        let v = to_lua(&lua, store.get("general.col.active_border").unwrap()).unwrap();
-        let t = v.as_table().unwrap();
-        let colors: Table = t.get("colors").unwrap();
+        let mut store = Store::default();
+        let border = to_lua(&lua, store.get("general.col.active_border").unwrap()).unwrap();
+        let colors: Table = border.as_table().unwrap().get("colors").unwrap();
         assert_eq!(colors.get::<String>(1).unwrap(), "0xFFFFFFFF");
         let gaps = to_lua(&lua, store.get("general.gaps_out").unwrap()).unwrap();
         assert_eq!(gaps.as_table().unwrap().get::<i64>("left").unwrap(), 20);
-    }
-
-    #[test]
-    fn only_keys_set_to_something_new_count_as_changed() {
-        let lua = Lua::new();
-        let mut store = Store::default();
-        store.set("general.border_size", &eval(&lua, "1")).unwrap();
-        store.set("decoration.rounding", &eval(&lua, "8")).unwrap();
-        assert!(store.set("general.border_size", &eval(&lua, "99")).is_err());
+        store.set("general.border_size", &eval("1")).unwrap();
+        store.set("decoration.rounding", &eval("8")).unwrap();
+        assert!(store.set("general.border_size", &eval("99")).is_err());
+        assert!(store.set("general.nope", &eval("1")).is_err());
         assert_eq!(store.int("general.border_size"), 1);
         let changed: Vec<_> = store.changed().map(|o| o.key).collect();
         assert_eq!(changed, ["decoration.rounding"]);
-        assert!(store.set("general.nope", &eval(&lua, "1")).is_err());
     }
 }

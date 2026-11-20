@@ -1,18 +1,3 @@
-//! Virtual workspaces: [`COUNT`] numbered ones in all, each on one display, which
-//! shows one of its own at a time ([`crate::tiling`]). The windows of the others are parked: moved into a corner of
-//! their display with [`REVEAL`] points still on it, at their own size. A window
-//! moved entirely off the screens is put back on one by the system, so a point stays
-//! (as rift parks them, `hidden_window_placement.rs`). The point is the window's
-//! own corner, which its rounded corner leaves transparent.
-//!
-//! The corner is the display's own, not that of its visible frame: a Dock at the side
-//! would otherwise leave a strip as wide as itself on the screen, beside it. Where a
-//! window parks and whether it is [`hidden`] are both measured on the bounds.
-//!
-//! Besides the numbered workspaces, there are special workspaces, as Hyprland's
-//! scratchpads: any number of them, each by its name ([`Special`]). One at a time
-//! can be open on a display, over the numbered workspace it shows.
-
 use crate::event::Display;
 use crate::geometry::{Rect, Size};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,19 +5,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Numbered workspaces, from 1, on all displays together.
 pub const COUNT: u8 = 10;
 
-/// A special workspace, by its name: Hyprland's `special:<name>` (`special` alone is
-/// `special:special`). Names are interned for the life of the process, so that a
-/// workspace stays `Copy` and a key binding carries one without allocating. Two
-/// specials are equal when their names are; their order is the order their names
-/// were first seen in, which only keeps maps in a stable order.
+/// Hyprland's `special:<name>` (`special` alone is `special:special`). Names are
+/// interned for the life of the process, so that a workspace stays `Copy` and a key
+/// binding carries one without allocating; their first-seen order only keeps maps
+/// stable.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Special(u32);
 
-/// The names of the specials, by their index.
 static NAMES: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
 
 impl Special {
-    /// The name of `special` alone.
     pub const DEFAULT: &str = "special";
 
     /// The special workspace named `name` (without `special:`).
@@ -48,14 +30,12 @@ impl Special {
         Self(u32::try_from(i).expect("fewer than 2^32 special workspace names"))
     }
 
-    /// Its name, without `special:`.
     pub fn name(self) -> Arc<str> {
         let names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
         names[self.0 as usize].clone()
     }
 }
 
-/// `special:<name>`, as Hyprland names it.
 impl std::fmt::Display for Special {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "special:{}", self.name())
@@ -122,18 +102,16 @@ pub fn display_at(displays: &[Display], frame: Rect) -> Option<&Display> {
         })
 }
 
-/// Points of a parked window left on its display, across and down.
+/// A window moved entirely off the screens is put back by the system, so this much of its
+/// own corner (transparent under its rounding) stays on, as rift parks them.
 pub const REVEAL: f64 = 1.0;
 /// A window showing at most this many points across or down on every display is
 /// hidden (rift's `VISIBLE_THRESHOLD_PX`).
 const HIDDEN_WITHIN: f64 = 3.0;
 
-/// Where a window of `size` is parked on `display`: its top-left point in the
-/// bottom-right corner of the display. When that reaches onto other displays
-/// (`others`, their bounds), the place that reaches onto them least: the bottom-left
-/// corner (its top-right point left on), then beside the display on the right and on
-/// the left, at the top of its visible frame (below the menu bar), where a column of
-/// [`REVEAL`] stays on.
+/// In the bottom-right corner of the display's bounds, not its visible frame (a Dock at the
+/// side would leave a strip on screen). Where that reaches onto `others`, the place reaching
+/// least onto them: bottom-left, then beside the display right and left, below the menu bar.
 pub fn park(display: &Display, size: Size, others: &[Rect]) -> Rect {
     let bounds = display.bounds;
     let right = bounds.max_x() - REVEAL;
@@ -157,14 +135,58 @@ pub fn park(display: &Display, size: Size, others: &[Rect]) -> Rect {
     best
 }
 
-/// Whether `frame` shows no more than a sliver on any display, as a parked window
-/// does. Never with no display known.
+/// Never with no display known.
 pub fn hidden(frame: Rect, displays: &[Display]) -> bool {
     !displays.is_empty()
         && displays.iter().all(|d| {
             let on = d.bounds.intersection(&frame);
             on.size.width <= HIDDEN_WITHIN || on.size.height <= HIDDEN_WITHIN
         })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Workspace {
+    Number(u8),
+    Special(Special),
+}
+
+impl Workspace {
+    pub const fn numbered(number: u8) -> Self {
+        Self::Number(number)
+    }
+
+    pub const fn special(special: Special) -> Self {
+        Self::Special(special)
+    }
+
+    pub fn number(self) -> Option<u8> {
+        match self {
+            Self::Number(n) => Some(n),
+            Self::Special(_) => None,
+        }
+    }
+
+    pub fn as_special(self) -> Option<Special> {
+        match self {
+            Self::Number(_) => None,
+            Self::Special(s) => Some(s),
+        }
+    }
+}
+
+impl std::fmt::Display for Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Number(n) => write!(f, "{n}"),
+            Self::Special(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl std::fmt::Debug for Workspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 #[cfg(test)]
@@ -234,7 +256,6 @@ mod tests {
         for parked in [corner, beside] {
             assert_eq!(BOUNDS.intersection(&parked).size.width, REVEAL);
         }
-        // Still hidden once its app lifts its title bar onto the screen.
         let lifted = Rect::new(999.0, 699.0, 200.0, 100.0);
         assert!(hidden(lifted, std::slice::from_ref(&docked)));
     }
@@ -252,7 +273,6 @@ mod tests {
         assert!(!hidden(Rect::new(900.0, 100.0, 200.0, 100.0), &screen));
         assert!(hidden(Rect::new(5000.0, 100.0, 200.0, 100.0), &screen));
         assert!(!hidden(Rect::new(5000.0, 100.0, 200.0, 100.0), &[]));
-        // Hidden on one display but on another.
         let two = [
             screen[0].clone(),
             display(

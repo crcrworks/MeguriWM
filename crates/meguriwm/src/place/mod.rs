@@ -1,0 +1,813 @@
+//! Places windows through the Dock bridge: moves their frames, has their apps resize
+//! them, and shows them elsewhere by transforms while they animate or a drag has them.
+
+mod attrs;
+mod frame;
+mod motion;
+mod schedule;
+mod stand_in;
+#[cfg(test)]
+mod tests;
+
+pub use attrs::{Rest, Shadow, Want};
+pub use motion::Follow;
+
+use crate::{
+    bridge::{self, Reply, Request, Timing},
+    core::Inbox,
+    observe::app::AppHandle,
+};
+use attrs::Attrs;
+use meguri_core::{Animation, Pid, Point, Rect, Size, Slide, Target, WindowId, World};
+use meguri_dock::{DockClient, Move, MoveStatus, Show, WindowUpdate};
+use motion::{Held, Moving};
+use schedule::{Order, Schedule};
+use stand_in::StandIns;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+/// Fractional frames from WindowServer count as reached within this.
+const EPSILON: f64 = 1.0;
+/// Run-loop timers fire a little early; a missed due check waits for the next event.
+const DUE_TOLERANCE: Duration = Duration::from_millis(1);
+const CLOCK_SLACK: Duration = Duration::from_millis(50);
+/// One query can miss a window that is still there.
+const RESET_ATTEMPTS: u32 = 3;
+const HOLD: Duration = schedule::SETTLE;
+/// Beyond a frame at 144 Hz, with room ([`Placed::Slow`]).
+const SLOW: Duration = Duration::from_millis(10);
+const SLOW_RESIZE: Duration = Duration::from_millis(50);
+
+/// A window of this process that goes along with a placed window (its border).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Companion {
+    pub window: u32,
+    /// The size of the window it was last drawn around, and how far it reaches out
+    /// on every side.
+    pub drawn: Size,
+    pub by: f64,
+}
+
+pub trait Companions {
+    fn companion(&self, id: WindowId) -> Option<Companion>;
+    /// The companion of `id`, also one ordered out: the frames of a window that
+    /// slides in with its workspace show it where the window is before it comes on
+    /// screen ([`Placer::keeps_border_out`]).
+    fn any_companion(&self, id: WindowId) -> Option<Companion> {
+        self.companion(id)
+    }
+    /// `id` is being shown at its own frame `frame` again: put its companion back
+    /// around that frame first; resetting the companion before would show it at its
+    /// old frame for a moment. Returns whether that is reported later
+    /// ([`Placer::companion_settled`]); if not, the companion is reset at once.
+    fn settle(&mut self, id: WindowId, frame: Rect) -> bool;
+}
+
+impl Companions for () {
+    fn companion(&self, _: WindowId) -> Option<Companion> {
+        None
+    }
+
+    fn settle(&mut self, _: WindowId, _: Rect) -> bool {
+        false
+    }
+}
+
+impl<C: Companions> Companions for Option<C> {
+    fn companion(&self, id: WindowId) -> Option<Companion> {
+        self.as_ref()?.companion(id)
+    }
+
+    fn any_companion(&self, id: WindowId) -> Option<Companion> {
+        self.as_ref()?.any_companion(id)
+    }
+
+    fn settle(&mut self, id: WindowId, frame: Rect) -> bool {
+        self.as_mut().is_some_and(|c| c.settle(id, frame))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Placed {
+    Sent {
+        id: WindowId,
+        frame: Rect,
+        moved: bool,
+        resized: bool,
+        attempt: u32,
+    },
+    GaveUp {
+        id: WindowId,
+        target: Rect,
+        frame: Rect,
+    },
+    MoveFailed {
+        id: WindowId,
+        status: MoveStatus,
+    },
+    Animated(Animations),
+    Slow(Slow),
+    Resized {
+        id: WindowId,
+        frame: Rect,
+        took: Duration,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carried {
+    Frame,
+    Place,
+    Move,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slow {
+    pub carried: Carried,
+    pub batch: u64,
+    pub since: Option<Duration>,
+    pub ahead: u32,
+    /// From sending it until the bridge thread took it, from then until the Dock
+    /// answered, and from then until the core took the reply.
+    pub queue: Duration,
+    pub dock: Duration,
+    pub inbox: Duration,
+    pub entries: u32,
+    pub shown: u32,
+    pub resets: u32,
+}
+
+impl Slow {
+    pub fn total(&self) -> Duration {
+        self.queue + self.dock + self.inbox
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Idle {
+    pub frames: u32,
+    pub held: u32,
+    pub covers: u32,
+    pub leaving: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Animations {
+    pub started: u32,
+    pub retargeted: u32,
+    /// Frames sent, and display frames skipped because the last frame was still with
+    /// the bridge.
+    pub frames: u32,
+    pub skipped: u32,
+    pub slowest: Duration,
+    pub took: Duration,
+    /// Display frames while windows animated (sent, skipped or idle), those that
+    /// sent nothing, and the longest between two of them: a long gap is the core
+    /// thread or the display link stalling.
+    pub ticks: u32,
+    pub idle: Idle,
+    pub gap: Duration,
+    /// From the first motion until the last frame a window still moved in; the
+    /// rest of `took` waited for held windows, stand-ins and resets.
+    pub moving: Duration,
+    /// A press on a moving window or the bridge going down ended a motion early.
+    pub cut: bool,
+    pub paints: Paints,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Paints {
+    pub new: u32,
+    pub old: u32,
+    pub blank: u32,
+    pub unsure: u32,
+    /// Windows shown without being found drawn: after [`stand_in::PAINT_PATIENCE`], or
+    /// [`HOLD`] after the drag.
+    pub unpainted: u32,
+    pub waited: Duration,
+}
+
+/// What a pass of [`Placer::apply`] places, and the drag it shows.
+pub struct Placing<'a, C> {
+    pub world: &'a World,
+    pub targets: &'a [Target],
+    /// The processes in scope; nothing outside them is ever moved (the bridge checks
+    /// again).
+    pub pids: &'a [i32],
+    pub apps: &'a HashMap<Pid, AppHandle>,
+    pub companions: &'a C,
+    pub now: Instant,
+    pub follow: Follow,
+    /// The window a move drag let go of since the last pass, even if another drag
+    /// began since: it goes to its target from where it is shown.
+    pub dropped: Option<WindowId>,
+    /// The pointer while the left button is held for someone else's drag (an app's,
+    /// or one of its windows'): sends wait for its release.
+    pub press: Option<Point>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sending {
+    batch: u64,
+    sent: Instant,
+    ahead: u32,
+    entries: u32,
+    shown: u32,
+    resets: u32,
+}
+
+enum Link {
+    Ready(DockClient),
+    Running(mpsc::Sender<Request>),
+    Gone,
+}
+
+pub struct Placer {
+    link: Link,
+    /// The bridge is reachable; while not, nothing is planned and passes wait for
+    /// [`Reply::Up`].
+    up: bool,
+    /// What the bridge can do: update windows (a raise needs it), set their alphas
+    /// (a fading slide too), sublevels, ordering groups and shadows.
+    raises: bool,
+    fades: bool,
+    layers: bool,
+    groups: bool,
+    shades: bool,
+    regroup: bool,
+    /// A pass is due at once (the bridge came back).
+    kick: bool,
+    managed: Option<Vec<i32>>,
+    attrs: Attrs,
+    switch_fade: Option<Animation>,
+    schedule: Schedule,
+    next_batch: u64,
+    /// Moves and updates handed to the bridge thread and not answered yet, in order.
+    in_flight: VecDeque<(Sending, Vec<Order>)>,
+    animation: Option<Animation>,
+    slides: HashMap<WindowId, Slide>,
+    motions: HashMap<WindowId, Moving>,
+    /// Windows shown at a rectangle while a drag resizes or carries them, and after
+    /// it until they get there.
+    held: HashMap<WindowId, Held>,
+    /// Windows shown elsewhere whose motion ended; the next frame resets them.
+    resets: Vec<WindowId>,
+    reset_failures: HashMap<WindowId, u32>,
+    /// Companions the bridge shows elsewhere, per window: reset once the window is.
+    companions: HashMap<WindowId, u32>,
+    /// Companions of windows that were reset, until they are back around them.
+    settling: HashMap<WindowId, u32>,
+    stand_ins: StandIns,
+    #[cfg(test)]
+    resizes: Vec<(WindowId, Rect)>,
+    /// The frame with the bridge.
+    frame: Option<Sending>,
+    last_tick: Option<Instant>,
+    slow: Vec<Placed>,
+    last_frame: Instant,
+    stats: Animations,
+    began: Option<Instant>,
+    // Reused buffers.
+    sends: Vec<Order>,
+    spare_orders: Vec<Vec<Order>>,
+    spare_moves: Vec<(Vec<Move>, Vec<MoveStatus>)>,
+    spare_updates: Vec<(Vec<WindowUpdate>, Vec<MoveStatus>)>,
+}
+
+impl Placer {
+    /// `dock` must have passed [`bridge::check`], and, with an `animation`, be able
+    /// to update windows ([`meguri_dock::DockInfo::can_update`]).
+    pub fn new(dock: DockClient, animation: Option<Animation>) -> Self {
+        let hello = dock.hello();
+        Self {
+            raises: hello.can_update(),
+            fades: hello.can_fade(),
+            layers: hello.can_layer(),
+            groups: hello.can_group(),
+            shades: hello.can_shade(),
+            ..Self::with_link(Link::Ready(dock), animation)
+        }
+    }
+
+    fn with_link(link: Link, animation: Option<Animation>) -> Self {
+        Self {
+            link,
+            up: true,
+            raises: true,
+            fades: true,
+            layers: true,
+            groups: true,
+            shades: true,
+            regroup: false,
+            kick: false,
+            managed: None,
+            attrs: Attrs::default(),
+            switch_fade: None,
+            schedule: Schedule::default(),
+            next_batch: 0,
+            in_flight: VecDeque::new(),
+            animation,
+            slides: HashMap::new(),
+            motions: HashMap::new(),
+            held: HashMap::new(),
+            resets: Vec::new(),
+            reset_failures: HashMap::new(),
+            companions: HashMap::new(),
+            settling: HashMap::new(),
+            stand_ins: StandIns::default(),
+            #[cfg(test)]
+            resizes: Vec::new(),
+            frame: None,
+            last_tick: None,
+            slow: Vec::new(),
+            last_frame: Instant::now(),
+            stats: Animations::default(),
+            began: None,
+            sends: Vec::new(),
+            spare_orders: Vec::new(),
+            spare_moves: Vec::new(),
+            spare_updates: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn linked(bridge: mpsc::Sender<Request>) -> Self {
+        Self::with_link(Link::Running(bridge), None)
+    }
+
+    pub fn start(&mut self, inbox: Arc<Inbox>) -> std::io::Result<()> {
+        if let Link::Ready(dock) = std::mem::replace(&mut self.link, Link::Gone) {
+            self.link = Link::Running(bridge::spawn(dock, inbox)?);
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, request: Request) -> bool {
+        let sent = match &self.link {
+            Link::Running(tx) => tx.send(request).is_ok(),
+            _ => false,
+        };
+        if !sent && !matches!(self.link, Link::Gone) {
+            eprintln!("meguriwm: the Dock bridge thread is gone; windows are no longer placed");
+            self.link = Link::Gone;
+        }
+        if !sent {
+            self.went_down();
+        }
+        sent
+    }
+
+    fn spare_update(&mut self) -> (Vec<WindowUpdate>, Vec<MoveStatus>) {
+        let (mut updates, statuses) = self.spare_updates.pop().unwrap_or_default();
+        updates.clear();
+        (updates, statuses)
+    }
+
+    fn sending(&self, batch: u64, updates: &[WindowUpdate], entries: usize) -> Sending {
+        let (mut shown, mut resets) = (0, 0);
+        for u in updates {
+            match u.show {
+                Show::At { .. } | Show::Faded { .. } | Show::Above { .. } => shown += 1,
+                Show::Reset => resets += 1,
+                _ => {}
+            }
+        }
+        Sending {
+            batch,
+            sent: Instant::now(),
+            ahead: (self.in_flight.len() + usize::from(self.frame.is_some())) as u32,
+            entries: entries as u32,
+            shown,
+            resets,
+        }
+    }
+
+    fn note_reply(&mut self, carried: Carried, sending: &Sending, timing: Timing, now: Instant) {
+        if now.saturating_duration_since(sending.sent) < SLOW {
+            return;
+        }
+        self.slow.push(Placed::Slow(Slow {
+            carried,
+            batch: sending.batch,
+            since: self
+                .began
+                .map(|b| sending.sent.saturating_duration_since(b)),
+            ahead: sending.ahead,
+            queue: timing.picked.saturating_duration_since(sending.sent),
+            dock: timing.answered.saturating_duration_since(timing.picked),
+            inbox: now.saturating_duration_since(timing.answered),
+            entries: sending.entries,
+            shown: sending.shown,
+            resets: sending.resets,
+        }));
+    }
+
+    fn batch(&mut self) -> u64 {
+        self.next_batch += 1;
+        self.next_batch
+    }
+
+    pub fn apply(&mut self, pass: Placing<'_, impl Companions>, out: &mut Vec<Placed>) {
+        let Placing {
+            world,
+            targets,
+            pids,
+            apps,
+            companions,
+            now,
+            follow,
+            dropped,
+            press,
+        } = pass;
+        self.kick = false;
+        if !self.up {
+            // The switches of this pass are over by the time it is back.
+            self.slides.clear();
+            return;
+        }
+        if self.managed.as_deref() != Some(pids) && self.send(Request::Manage(pids.to_vec())) {
+            self.managed = Some(pids.to_vec());
+            self.attrs.rescoped();
+        }
+        // Without transforms, a drag moves windows' frames at once. Windows that do
+        // not move with motions still follow it by transforms: sending a frame (and
+        // a resize) at every move of the pointer is what makes a drag heavy.
+        let (follow, dropped) = match self.animation {
+            Some(_) => (follow, dropped),
+            None => (Follow::No, None),
+        };
+        let mut sends = std::mem::take(&mut self.sends);
+        sends.clear();
+        let carried = follow
+            .carried()
+            .filter(|id| self.held.contains_key(id) || self.room_for(2));
+        // A drag shown by transforms holds every send back until it ends: a resize
+        // drag, and a move drag while there is room to show the window it carries
+        // (the others close up where it was by their look alone). A window let go
+        // of as another is picked up, in the same pass, is sent: the others go as
+        // without a drag then.
+        let shows_drag = follow == Follow::Drag || (carried.is_some() && dropped.is_none());
+        let frame = |id| world.window(id).map(|w| w.frame);
+        self.schedule.plan(
+            targets,
+            world.displays(),
+            frame,
+            press.is_some() || shows_drag,
+            carried,
+            now,
+            &mut sends,
+            out,
+        );
+        match self.animation {
+            Some(animation) => {
+                if let Some(press) = press {
+                    self.release(press, &animation, now, frame);
+                }
+                let drag = motion::Drag {
+                    carried,
+                    dropped,
+                    shown: shows_drag,
+                };
+                self.hold(world, targets, drag, now);
+                self.steer(targets, &sends, &animation, now, frame);
+                let mut pass = motion::Pass {
+                    world,
+                    apps,
+                    companions,
+                    animation,
+                    follow,
+                    now,
+                    out,
+                };
+                self.animate(&sends, &mut pass);
+            }
+            None => self.place(&sends, apps, now, out),
+        }
+        self.sends = sends;
+        self.slides.clear();
+        self.resize_unblocked(apps, now);
+    }
+
+    /// Without animations: moves the windows, and resizes those that only resize.
+    fn place(
+        &mut self,
+        sends: &[Order],
+        apps: &HashMap<Pid, AppHandle>,
+        now: Instant,
+        out: &mut Vec<Placed>,
+    ) {
+        let (mut moves, statuses) = self.spare_moves.pop().unwrap_or_default();
+        let mut moved = self.spare_orders.pop().unwrap_or_default();
+        moves.clear();
+        moved.clear();
+        for s in sends {
+            if s.moved {
+                moves.push(Move {
+                    window: s.id.0,
+                    x: s.frame.origin.x,
+                    y: s.frame.origin.y,
+                });
+                moved.push(*s);
+            } else {
+                out.push(s.placed());
+                self.resize(s, apps, now);
+            }
+        }
+        if moves.is_empty() {
+            self.spare_moves.push((moves, statuses));
+            self.spare_orders.push(moved);
+            return;
+        }
+        let batch = self.batch();
+        let sending = self.sending(batch, &[], moves.len());
+        if self.send(Request::Move {
+            batch,
+            moves,
+            statuses,
+        }) {
+            self.in_flight.push_back((sending, moved));
+        } else {
+            for s in &moved {
+                self.schedule.forget(s.id);
+            }
+        }
+    }
+
+    fn resize(&mut self, s: &Order, apps: &HashMap<Pid, AppHandle>, now: Instant) {
+        #[cfg(test)]
+        if s.resized {
+            self.resizes.push((s.id, s.frame));
+        }
+        if s.resized
+            && let Some(app) = apps.get(&s.pid)
+        {
+            app.resize(s.id, s.frame);
+            self.schedule.resize_requested(s.id, s.frame, now);
+        }
+    }
+
+    /// A window let go of, or on its way, is resized only once its stand-in hides it.
+    fn resize_or_wait(&mut self, s: &Order, apps: &HashMap<Pid, AppHandle>, now: Instant) {
+        let waits = s.resized
+            && (self.held.get(&s.id).is_some_and(|h| h.released.is_some())
+                || self.motions.get(&s.id).is_some_and(|m| m.slide.is_none()))
+            && self.stand_ins.blocks(s.id);
+        if waits {
+            self.stand_ins.wait(*s);
+        } else {
+            self.resize(s, apps, now);
+        }
+    }
+
+    pub fn resize_unblocked(&mut self, apps: &HashMap<Pid, AppHandle>, now: Instant) {
+        for s in self.stand_ins.take_unblocked() {
+            if self.schedule.is_target(s.id, s.frame) {
+                self.resize(&s, apps, now);
+            }
+        }
+    }
+
+    /// Moves the windows to `targets` (their origins only), read back, and then has
+    /// the bridge thread end the process with `code`. Used when stopping, for the
+    /// parked windows. Returns false if the bridge thread is gone; nothing is moved
+    /// then.
+    pub fn quit(&mut self, targets: &[Target], code: i32) -> bool {
+        let moves = targets
+            .iter()
+            .map(|t| Move {
+                window: t.id.0,
+                x: t.frame.origin.x,
+                y: t.frame.origin.y,
+            })
+            .collect();
+        match &self.link {
+            Link::Running(tx) => tx.send(Request::Quit { moves, code }).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// When frames are owed without the display link, which stops when its display
+    /// sleeps or goes away: [`CLOCK_SLACK`] after the last frame. While the link
+    /// runs, every frame moves this later. Nothing while a frame is with the bridge
+    /// (its reply wakes the core).
+    pub fn frame_deadline(&self) -> Option<Instant> {
+        (self.animation.is_some() && self.up && self.frame.is_none() && self.animating())
+            .then(|| self.last_frame + CLOCK_SLACK)
+    }
+
+    /// The bridge is unreachable. Its connection is gone or going, and the bridge
+    /// resets every window a connection showed elsewhere when it closes, and gives
+    /// every window its sublevel 0, alpha 1 and shadow back.
+    fn went_down(&mut self) {
+        self.up = false;
+        self.attrs.forget();
+        if self.animating() {
+            self.stats.cut = true;
+        }
+        self.motions.clear();
+        self.held.clear();
+        self.resets.clear();
+        self.reset_failures.clear();
+        self.companions.clear();
+        self.settling.clear();
+        self.stand_ins.drop_all();
+        self.frame = None;
+    }
+
+    /// Resizes the windows that moved only after the move: one that did not keeps its old
+    /// origin, and growing it there could push it off the screen. The AX thread tells the
+    /// app the origin right before the size, as the app has not seen the move
+    /// (`examples/move_resize.rs`: without that, a window grown after moving up is cut at
+    /// the bottom of the screen; with it, 20 of 20, also with the app's main thread
+    /// stalled). Moves the bridge could not send are forgotten as sent: the failure is not
+    /// the window's attempt.
+    pub fn reply(
+        &mut self,
+        reply: Reply,
+        apps: &HashMap<Pid, AppHandle>,
+        now: Instant,
+        out: &mut Vec<Placed>,
+    ) {
+        match reply {
+            Reply::Up => {
+                self.up = true;
+                self.kick = true;
+                self.regroup = true;
+                // A new connection: the old one gave everything back when it closed.
+                self.attrs.reconnected();
+            }
+            Reply::Moved {
+                batch,
+                moves,
+                statuses,
+                timing,
+            } => {
+                if let Some((sending, orders)) = self.answered(batch) {
+                    self.note_reply(Carried::Move, &sending, timing, now);
+                    self.placed(&orders, &statuses, apps, now, out);
+                    self.spare_orders.push(orders);
+                }
+                self.spare_moves.push((moves, statuses));
+            }
+            Reply::Updated {
+                batch,
+                updates,
+                statuses,
+                timing,
+            } => {
+                self.attrs.answered(&updates, &statuses);
+                // Unanswered entries: the connection went down. Said here too for
+                // updates neither placing nor showing a frame (raises, sublevels).
+                let down = statuses.len() < updates.len();
+                if let Some(sending) = self.frame.filter(|f| f.batch == batch) {
+                    self.note_reply(Carried::Frame, &sending, timing, now);
+                    self.framed(batch, &updates, &statuses, now);
+                } else if let Some((sending, orders)) = self.answered(batch) {
+                    self.note_reply(Carried::Place, &sending, timing, now);
+                    self.placed(&orders, &statuses, apps, now, out);
+                    self.spare_orders.push(orders);
+                }
+                if down && self.up {
+                    self.went_down();
+                }
+                self.spare_updates.push((updates, statuses));
+            }
+        }
+        self.resize_unblocked(apps, now);
+        self.finish(now, out);
+    }
+
+    fn answered(&mut self, batch: u64) -> Option<(Sending, Vec<Order>)> {
+        let index = self.in_flight.iter().position(|(s, _)| s.batch == batch)?;
+        self.in_flight.remove(index)
+    }
+
+    fn placed(
+        &mut self,
+        orders: &[Order],
+        statuses: &[MoveStatus],
+        apps: &HashMap<Pid, AppHandle>,
+        now: Instant,
+        out: &mut Vec<Placed>,
+    ) {
+        for (i, s) in orders.iter().enumerate() {
+            match statuses.get(i) {
+                None => self.schedule.forget(s.id),
+                Some(MoveStatus::Moved) => {
+                    out.push(s.placed());
+                    if self.schedule.is_target(s.id, s.frame) {
+                        self.resize_or_wait(s, apps, now);
+                    }
+                }
+                Some(&status) => {
+                    out.push(Placed::MoveFailed { id: s.id, status });
+                    if self.motions.remove(&s.id).is_some() | self.held.remove(&s.id).is_some() {
+                        self.resets.push(s.id);
+                    }
+                }
+            }
+        }
+        if statuses.len() < orders.len() {
+            self.went_down();
+        }
+    }
+
+    fn finish(&mut self, now: Instant, out: &mut Vec<Placed>) {
+        if self.animating() || self.frame.is_some() {
+            return;
+        }
+        let mut stats = std::mem::take(&mut self.stats);
+        self.last_tick = None;
+        // Frames that only showed held windows started no motion: no animation,
+        // unless windows waited under their stand-ins for their apps to draw them.
+        let began = self.began.take();
+        if began.is_some() || stats.paints != Paints::default() {
+            stats.took = began.map_or(Duration::ZERO, |b| now.saturating_duration_since(b));
+            out.push(Placed::Animated(stats));
+        }
+    }
+
+    /// The requests with the bridge that were slower than [`SLOW`], since the last
+    /// call. Kept apart from what passes and replies report, which tests compare.
+    pub fn take_slow(&mut self) -> impl Iterator<Item = Placed> + '_ {
+        self.slow.drain(..)
+    }
+
+    pub fn resized(&mut self, id: WindowId, frame: Rect, now: Instant) -> Option<Placed> {
+        self.schedule
+            .resized(id, frame, now)
+            .filter(|took| *took >= SLOW_RESIZE)
+            .map(|took| Placed::Resized { id, frame, took })
+    }
+
+    /// When the next pass should run without an event: a settle time ends or a drag
+    /// holds sends back. Nothing while the bridge is down: its return wakes the core.
+    pub fn next_wake(&self, now: Instant) -> Option<Instant> {
+        if !self.up {
+            return None;
+        }
+        if self.kick {
+            return Some(now);
+        }
+        self.schedule.wake()
+    }
+
+    pub fn due(&self, now: Instant) -> bool {
+        self.next_wake(now)
+            .is_some_and(|at| at <= now + DUE_TOLERANCE)
+    }
+
+    pub fn frame_due(&self, now: Instant) -> bool {
+        self.frame_deadline()
+            .is_some_and(|at| at <= now + DUE_TOLERANCE)
+    }
+}
+
+fn showable(r: Rect) -> bool {
+    [r.origin.x, r.origin.y, r.size.width, r.size.height]
+        .iter()
+        .all(|v| v.is_finite())
+        && r.size.width > 0.0
+        && r.size.height > 0.0
+}
+
+/// An overshooting curve could take a shrinking size below zero.
+fn show_at(r: Rect) -> Show {
+    Show::At {
+        x: r.origin.x,
+        y: r.origin.y,
+        width: r.size.width.max(1.0),
+        height: r.size.height.max(1.0),
+    }
+}
+
+fn show_with(r: Rect, alpha: Option<f32>) -> Show {
+    match (show_at(r), alpha) {
+        (
+            Show::At {
+                x,
+                y,
+                width,
+                height,
+            },
+            Some(alpha),
+        ) => Show::Faded {
+            x,
+            y,
+            width,
+            height,
+            alpha,
+        },
+        (show, _) => show,
+    }
+}
+
+/// A point at the centre of `r`: a window shown there is hidden under a stand-in at
+/// `r`, also after its app resizes it (the scale grows by the same factor).
+fn point_in(r: Rect) -> Rect {
+    let c = r.center();
+    Rect::new(c.x - 0.5, c.y - 0.5, 1.0, 1.0)
+}

@@ -1,18 +1,5 @@
-//! `meguriwm service`: runs `meguriwm run` as a launchd agent of the logged-in user
-//! (`gui/<uid>`), from `~/Library/LaunchAgents/com.heisannn.meguriwm.plist`.
-//!
-//! launchd gives the agent no terminal, so `run` there asks sudo with `-n`
-//! ([`crate::run::sudo_mode`]). `start` and `restart` therefore inject the Dock
-//! bridge first, from the terminal they run in, with the agent's own binary, so that
-//! the agent finds it there. `start` injects even when the agent runs: it is how the
-//! bridge comes back after a login or a Dock restart.
-//!
-//! The agent runs meguriwm from its app bundle ([`crate::bundle`]), so that it can be
-//! given Accessibility access. `install` (unless the agent runs the bundle's binary),
-//! `start` (unless the agent runs) and `restart` copy the meguriwm that runs them into
-//! the bundle: after a rebuild, `meguriwm service restart` runs the new build. A
-//! running agent's binary is never replaced: `start` injects the bridge of the binary
-//! that runs, which must be its own.
+//! launchd gives the agent no terminal, so `run` there asks sudo with `-n`: `start`
+//! and `restart` inject the Dock bridge first, from the terminal they run in.
 
 use crate::{
     bundle::{self, Bundle, Signing, Staged},
@@ -71,8 +58,8 @@ pub fn run(command: ServiceCommand) -> Result<()> {
                 agent.install(&[])?;
             }
             match agent.state() {
-                // A running agent may have lost the bridge to a Dock restart, and
-                // waits for it: inject in any case (nothing happens when it is there).
+                // A running agent may have lost the bridge to a login or a Dock restart,
+                // and waits for it: inject in any case (nothing happens when it is there).
                 Some(State { pid: Some(pid), .. }) => {
                     agent.inject()?;
                     println!("{LABEL} is already running (pid {pid}); the Dock bridge is in place");
@@ -133,7 +120,6 @@ fn commit(staged: Option<Staged>) -> Result<()> {
     staged.map_or(Ok(()), Staged::commit)
 }
 
-/// What `launchctl print` says of a loaded agent.
 #[derive(Debug, Default, PartialEq)]
 struct State {
     state: String,
@@ -196,11 +182,9 @@ impl Agent {
                 "the agent has no standard input; --commands-stdin cannot go in it".into(),
             ));
         }
-        // A running agent keeps its binary until `restart`, which copies this one in:
-        // the bridge `start` injects must be the running one's. One that runs another
-        // binary (written before the bundle) leaves the bundle free to be made. The
-        // plist is written once the bundle is there, so that it never names a binary
-        // that is not.
+        // A running agent keeps its binary until `restart`: the bridge `start` injects must
+        // be the running one's. The plist is written once the bundle is there, so that it
+        // never names a binary that is not.
         let exe = self.bundle.exe();
         let running = self.running_program();
         let signing = if running.as_ref() == Some(&exe) {
@@ -258,9 +242,8 @@ impl Agent {
         Ok(())
     }
 
-    /// Makes the app bundle of the meguriwm that runs this, to be committed once the
-    /// agent is stopped, if the plist runs it from there (an agent written before the
-    /// bundle runs the binary it names).
+    /// To be committed once the agent is stopped. None if the plist does not run the
+    /// bundle (an agent written before the bundle runs the binary it names).
     fn refresh(&self) -> Result<Option<Staged>> {
         let program = self.program()?;
         if program == self.bundle.exe() {
@@ -275,8 +258,6 @@ impl Agent {
         }
     }
 
-    /// Makes and signs the app bundle of the meguriwm that runs this; none if it is
-    /// the bundle's own binary.
     fn copy_in(&self) -> Result<Option<Staged>> {
         let exe = std::env::current_exe()
             .and_then(fs::canonicalize)
@@ -301,14 +282,12 @@ impl Agent {
         Ok(Some(staged))
     }
 
-    /// The program of the definition launchd loaded, while the agent runs.
     fn running_program(&self) -> Option<PathBuf> {
         self.state()
             .filter(|s| s.pid.is_some())
             .and_then(|s| s.program)
     }
 
-    /// The program the agent runs: the meguriwm binary it was written with.
     fn program(&self) -> Result<PathBuf> {
         let out = Command::new("/usr/bin/plutil")
             .args(["-extract", "ProgramArguments.0", "raw", "-o", "-"])
@@ -326,8 +305,7 @@ impl Agent {
         Ok(path.into())
     }
 
-    /// Injects the Dock bridge of the agent's binary, asking sudo on this terminal.
-    /// The binary may be another build than this one, so it injects itself.
+    /// The agent's binary may be another build than this one, so it injects itself.
     fn inject(&self) -> Result<()> {
         // A running agent needs the bridge of its own binary, which may not be the
         // plist's any more (written again since it was loaded).
@@ -390,7 +368,6 @@ impl Agent {
         if !out.status.success() && out.status.code() != Some(36) && self.loaded() {
             return Err(failed(&args, &out));
         }
-        // ExitTimeOut, after which launchd sends SIGKILL, and some slack.
         let until = Instant::now() + Duration::from_secs(EXIT_TIMEOUT + 2);
         while self.loaded() {
             if Instant::now() >= until {
@@ -440,8 +417,6 @@ impl Agent {
 }
 
 impl State {
-    /// Reads the top-level `state`, `pid` and `last exit code` lines of `launchctl
-    /// print`. Its nested sections are indented further, and are skipped.
     fn parse(text: &str) -> Self {
         let mut state = Self::default();
         for line in text.lines() {
@@ -489,7 +464,6 @@ fn failed(args: &[&str], out: &Output) -> Error {
     ))
 }
 
-/// `run` arguments with the values of `--config` and `--state` made absolute.
 fn absolute_args(args: &[String]) -> Result<Vec<String>> {
     const PATHS: [&str; 2] = ["--config", "--state"];
     let mut out = Vec::with_capacity(args.len());
@@ -554,9 +528,8 @@ fn plist(program: &[String], env: &[(String, String)], log: &str) -> String {
     }
     // Started at login, and again when `run` fails or crashes, but not when it exits
     // with 0 (the config's exit dispatcher). Interactive: launchd does not throttle
-    // its CPU or timers as it does background agents'. SIGTERM gives `run` time to
-    // put the parked windows back (crate::run::STOP_PATIENCE). What `run` prints and
-    // its warnings go to the same log, in the order they happen.
+    // its CPU or timers as it does background agents'. What `run` prints and its
+    // warnings go to the same log, in the order they happen.
     let log = escape(log);
     let _ = write!(
         s,

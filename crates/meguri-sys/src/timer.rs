@@ -1,12 +1,8 @@
-//! A one-shot timer that fires on time: a libdispatch timer source made with
-//! `DISPATCH_TIMER_STRICT`, on a serial queue of its own at user-interactive QoS.
-//!
-//! The system lets the timers of a process fire late to fire several at once. Armed
-//! for half a frame after a display link callback, a run loop timer,
-//! `mach_wait_until` and `nanosleep` on a user-interactive thread all fired 2.5 to
-//! 3.3 ms late on average, up to 4.2 ms, also with a run loop timer's tolerance at 0
-//! and with `NSActivityLatencyCritical`; this one fired 0.04 ms late on average, up
-//! to 0.12 ms (macOS 26, Apple M5).
+//! `DISPATCH_TIMER_STRICT` on a user-interactive serial queue: the system fires a
+//! process's timers late to batch them. Armed half a frame after a display link
+//! callback, a run loop timer, `mach_wait_until` and `nanosleep` on a user-interactive
+//! thread fired 2.5 to 3.3 ms late on average (max 4.2 ms), even with zero tolerance
+//! and `NSActivityLatencyCritical`; this fired 0.04 ms late (max 0.12 ms), macOS 26, Apple M5.
 
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -48,13 +44,12 @@ const DISPATCH_TIME_FOREVER: u64 = !0;
 /// `QOS_CLASS_USER_INTERACTIVE`.
 const USER_INTERACTIVE: u32 = 0x21;
 
-/// What the timer calls with, owned by its source.
 struct Context<T> {
     value: T,
     handler: fn(&T),
 }
 
-/// The source's event handler. A panic in `handler` aborts.
+/// A panic in `handler` aborts.
 unsafe extern "C" fn fire<T>(context: *mut c_void) {
     // SAFETY: the source's context is the `Context<T>` `StrictTimer::new` made, which
     // lives until the finalizer, and the finalizer runs after the last call.
@@ -62,8 +57,7 @@ unsafe extern "C" fn fire<T>(context: *mut c_void) {
     (context.handler)(&context.value);
 }
 
-/// The source's finalizer: called on its queue once the source is cancelled and
-/// released and no handler runs.
+/// Called on the source's queue once it is cancelled and released and no handler runs.
 unsafe extern "C" fn finalize<T>(context: *mut c_void) {
     // SAFETY: as in `fire`; nothing uses the context after this.
     drop(unsafe { Box::from_raw(context.cast::<Context<T>>()) });
@@ -79,9 +73,8 @@ unsafe impl Send for StrictTimer {}
 unsafe impl Sync for StrictTimer {}
 
 impl StrictTimer {
-    /// A timer, not armed, that calls `handler(&context)` on a serial queue of its
-    /// own each time it fires. `context` is dropped on that queue once the timer is
-    /// dropped and the last call has returned.
+    /// Not armed. `context` is dropped on the timer's queue once the timer is dropped
+    /// and the last call has returned.
     pub fn new<T: Send + Sync + 'static>(
         label: &CStr,
         context: T,
@@ -127,7 +120,7 @@ impl StrictTimer {
         Some(Self { source })
     }
 
-    /// Fires once, `after` from now. Re-arming replaces the previous date.
+    /// Fires once; re-arming replaces the previous date.
     pub fn arm(&self, after: Duration) {
         let after = i64::try_from(after.as_nanos()).unwrap_or(i64::MAX);
         // SAFETY: a live source.
@@ -141,7 +134,6 @@ impl StrictTimer {
         };
     }
 
-    /// Takes back the date [`StrictTimer::arm`] gave, if it has not come.
     pub fn disarm(&self) {
         // SAFETY: a live source.
         unsafe {

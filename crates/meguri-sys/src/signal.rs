@@ -1,8 +1,7 @@
-//! Termination signals (SIGHUP, SIGINT, SIGTERM) taken through kqueue, so the
-//! process can clean up before it exits instead of dying at once. The signals are
-//! ignored, which no thread can undo by leaving them unblocked (threads that system
-//! frameworks start included); `EVFILT_SIGNAL` still reports every one sent. One
-//! that was ignored already (SIGHUP under `nohup`) stays ignored and unreported.
+//! The signals are ignored rather than blocked, which no thread can undo by leaving
+//! them unblocked (threads that system frameworks start included); `EVFILT_SIGNAL`
+//! still reports every one sent. One that was ignored already (SIGHUP under `nohup`)
+//! stays ignored and unreported.
 
 use std::os::raw::{c_int, c_void};
 
@@ -41,14 +40,11 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// The termination signals, once [`Termination::take`] ignores them.
 pub struct Termination {
     kq: c_int,
 }
 
 impl Termination {
-    /// Ignores the termination signals from now on and starts reporting them to
-    /// [`Termination::wait`]. Fails if kqueue does.
     pub fn take() -> std::io::Result<Self> {
         // SAFETY: plain syscalls; the change list is valid for its length.
         unsafe {
@@ -67,8 +63,7 @@ impl Termination {
         }
     }
 
-    /// Waits for the next termination signal and returns it, with how many times it
-    /// was sent since the last wait (kqueue folds repeats into one event).
+    /// With how many times it was sent since the last wait (kqueue folds repeats).
     pub fn wait(&self) -> (c_int, usize) {
         let mut event = KEvent {
             ident: 0,
@@ -97,8 +92,6 @@ impl Termination {
     }
 }
 
-/// Adds or deletes (`flags`) the kqueue events of `signals`.
-///
 /// # Safety
 /// `kq` is a kqueue.
 unsafe fn change(kq: c_int, signals: &[c_int], flags: u16) -> std::io::Result<()> {

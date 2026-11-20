@@ -1,12 +1,6 @@
-//! Windows of this process, drawn with CoreGraphics and placed through SkyLight:
-//! the borders around managed windows, and stand-ins that show a picture of a
-//! window over it ([`capture`], whose pixels [`Pixels`] reads).
-//!
-//! They live on a SkyLight connection of their own ([`Overlays`]), so that holding
+//! Overlays live on a SkyLight connection of their own ([`Overlays`]), so that holding
 //! back its screen updates while a window is reshaped and redrawn
-//! ([`Overlays::hold_updates`]) holds back nothing else. They take no events: a click
-//! on one goes to the window below it. Their pixels are transparent except what is
-//! drawn. Dropping an [`Overlay`] destroys its window. When the process exits,
+//! ([`Overlays::hold_updates`]) holds back nothing else. When the process exits,
 //! WindowServer destroys them with the connection.
 
 use crate::skylight::ConnectionId;
@@ -25,20 +19,17 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-/// Serializes SkyLight overlay window creation, drawing and transaction commits
-/// across threads in this process so concurrent `SLSDeviceLock` / `SLSTransaction`
-/// calls do not stall for 500 ms in `_SLSTransactionWaitSource`.
+/// Serializes overlay creation, drawing and commits across threads: concurrent
+/// `SLSDeviceLock` / `SLSTransaction` calls stall 500 ms in `_SLSTransactionWaitSource`.
 static OVERLAY_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn lock_overlays() -> MutexGuard<'static, ()> {
     OVERLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Window tags (`SLSSetWindowTags`), as JankyBorders sets them: bit 1 floats it above
-/// normal windows' handling, bit 9 lets events through. Bit 3 must stay clear: with
-/// it, the window takes the clicks over it, even with bit 9 (checked by clicking a
-/// window under a border of `meguriwm run`, macOS 26.2). The shadow goes through
-/// [`SHADOW_DENSITY`] instead.
+/// `SLSSetWindowTags`, as JankyBorders: bit 1 floats it above normal windows' handling,
+/// bit 9 lets events through. Bit 3 must stay clear: with it the window takes the
+/// clicks over it even with bit 9 (clicked under a border of `meguriwm run`, macOS 26.2).
 const TAGS: u64 = (1 << 1) | (1 << 9);
 /// The shadow property JankyBorders sets to 0 so that its borders have no shadow.
 const SHADOW_DENSITY: &str = "com.apple.WindowShadowDensity";
@@ -106,17 +97,13 @@ unsafe extern "C" {
     ) -> Option<NonNull<CFArray>>;
 }
 
-/// Whether this process may capture the screen (Screen Recording in System
-/// Settings), which [`capture`] needs.
 pub fn capture_allowed() -> bool {
     CGPreflightScreenCaptureAccess()
 }
 
-/// A picture of window `wid` (any process's) at its display's scale, with its
-/// rounded corners transparent, and as large as its transform shows it: 1 x 2 px for
-/// one shown at a 1 pt point (macOS 26.2). About 8 ms for a 300 x 232 pt window, and
-/// 8 to 25 ms for a 2107 x 1386 pt one; one of VS Code taken right after it resized
-/// its window took 107 ms.
+/// Any process's window, at its display's scale, corners transparent, as large as its
+/// transform shows it (1 x 2 px at a 1 pt point, macOS 26.2). About 8 ms at 300 x 232
+/// pt, 8 to 25 ms at 2107 x 1386 pt, 107 ms for VS Code right after it resized.
 pub fn capture(cid: ConnectionId, wid: u32) -> Option<CFRetained<CGImage>> {
     // SAFETY: one valid window id; the result is owned (+1).
     let images = unsafe { SLSHWCaptureWindowList(cid, &wid, 1, CAPTURE_OPTIONS) }?;
@@ -128,17 +115,14 @@ pub fn capture(cid: ConnectionId, wid: u32) -> Option<CFRetained<CGImage>> {
     first.downcast::<CGImage>().ok()
 }
 
-/// The size in points of a picture taken on a display of scale `scale`.
 pub fn picture_size(image: &CGImage, scale: f64) -> Option<CGSize> {
     let w = CGImage::width(Some(image)) as f64 / scale;
     let h = CGImage::height(Some(image)) as f64 / scale;
     (w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()).then(|| CGSize::new(w, h))
 }
 
-/// The pixels of a picture of 32 bits each, 8 a component, row by row from the top,
-/// in the order of components the picture has: fit to compare pictures [`capture`]
-/// took, not to read colours from. About 1 ms to read for a 2107 x 1386 px window,
-/// after the 8 ms of its capture (macOS 26.2).
+/// In the picture's own component order: fit to compare [`capture`]s, not to read
+/// colours from. About 1 ms to read 2107 x 1386 px (macOS 26.2).
 pub struct Pixels {
     data: CFRetained<CFData>,
     width: usize,
@@ -147,7 +131,6 @@ pub struct Pixels {
 }
 
 impl Pixels {
-    /// `None` for pixels of another size.
     pub fn of(image: &CGImage) -> Option<Self> {
         let image = Some(image);
         if CGImage::bits_per_pixel(image) != 32 || CGImage::bits_per_component(image) != 8 {
@@ -172,7 +155,7 @@ impl Pixels {
         self.height
     }
 
-    /// The pixel at `x`, `y` from the top left, which must be in the picture.
+    /// From the top left.
     pub fn at(&self, x: usize, y: usize) -> u32 {
         debug_assert!(x < self.width && y < self.height);
         // SAFETY: a copy of the pixels of our own, which nothing changes.
@@ -182,14 +165,12 @@ impl Pixels {
     }
 }
 
-/// The shadow properties of a window without a shadow.
 fn no_shadow() -> CFRetained<CFDictionary<CFString, CFNumber>> {
     let key = CFString::from_static_str(SHADOW_DENSITY);
     let zero = CFNumber::new_i32(0);
     CFDictionary::from_slices(&[&*key], &[&*zero])
 }
 
-/// A region of one rectangle, released when dropped.
 struct Region(*const c_void);
 
 impl Region {
@@ -216,7 +197,6 @@ impl Drop for Region {
     }
 }
 
-/// The SkyLight connection the overlays are created on.
 pub struct Overlays {
     cid: ConnectionId,
 }
@@ -278,19 +258,17 @@ impl Overlays {
         unsafe { SLSTransactionCreate(self.cid).map(|t| Transaction(CFRetained::from_raw(t))) }
     }
 
-    /// Puts the overlay `wid` on the Space `space` (a window's Space, from
-    /// [`crate::skylight::window_spaces`]): a new window joins the current Space,
-    /// which need not be the one of the window it borders.
+    /// A new window joins the current Space, which need not be the one of the window
+    /// it borders; `space` comes from [`crate::skylight::window_spaces`].
     pub fn move_to_space(&self, wid: u32, space: u64) -> bool {
         let windows = CFArray::from_retained_objects(&[CFNumber::new_i32(wid as i32)]);
         // SAFETY: our own window; the array outlives the call.
         unsafe { SLSMoveWindowsToManagedSpace(self.cid, windows.as_opaque(), space) == 0 }
     }
 
-    /// Holds back the screen updates of every overlay until the guard is dropped,
-    /// so that a reshape, its redraw and its placement appear together. While any
-    /// overlay is on screen, releasing the hold waits for a display refresh (8 to
-    /// 9 ms at 144 Hz in `examples/border.rs`), so hold once for many changes.
+    /// So that a reshape, its redraw and its placement appear together. While any
+    /// overlay is on screen, the release waits for a display refresh (8 to 9 ms at
+    /// 144 Hz in `examples/border.rs`), so hold once for many changes.
     pub fn hold_updates(&self) -> UpdateHold {
         // SAFETY: plain call on our own connection.
         unsafe { SLSDisableUpdate(self.cid) };
@@ -305,7 +283,6 @@ impl Drop for Overlays {
     }
 }
 
-/// See [`Overlays::hold_updates`].
 pub struct UpdateHold(ConnectionId);
 
 impl Drop for UpdateHold {
@@ -315,22 +292,17 @@ impl Drop for UpdateHold {
     }
 }
 
-/// One overlay window.
 pub struct Overlay {
     cid: ConnectionId,
     wid: u32,
-    /// Its drawing context (`SLWindowContextCreate`), released before the window
-    /// ([`Overlay`]'s `Drop`).
     context: ManuallyDrop<CFRetained<CGContext>>,
     frame: CGRect,
 }
 
-/// A solid ring: a rounded rectangle stroked along its edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ring {
     /// The rectangle the stroke is centred on, in the overlay's own points.
     pub rect: CGRect,
-    /// The horizontal and vertical radii of its corners.
     pub radius: CGSize,
     pub width: f64,
     /// Red, green, blue and alpha, each 0..=1 (sRGB).
@@ -342,13 +314,13 @@ impl Overlay {
         self.wid
     }
 
-    /// Where the overlay is, as last set here (global top-left points).
+    /// As last set here (global top-left points).
     pub fn frame(&self) -> CGRect {
         self.frame
     }
 
-    /// Moves and resizes the overlay. Its pixels are undefined, and what it shows
-    /// stays frozen, until it is drawn again (as JankyBorders does).
+    /// Its pixels are undefined, and what it shows stays frozen, until it is drawn
+    /// again (as JankyBorders does).
     pub fn reshape(&mut self, frame: CGRect) -> bool {
         let Some(region) = Region::new(CGRect::new(CGPoint::ZERO, frame.size)) else {
             return false;
@@ -370,7 +342,6 @@ impl Overlay {
         ok
     }
 
-    /// Clears the overlay and draws `image` over all of it.
     pub fn draw_image(&self, image: &CGImage) {
         let all = CGRect::new(CGPoint::ZERO, self.frame.size);
         let c = Some(&**self.context);
@@ -385,11 +356,9 @@ impl Overlay {
         }
     }
 
-    /// Clears the overlay and draws `ring`. A frame composited between the clear and
-    /// the stroke would show no ring ([`Overlay::redraw`]), so this is for an overlay
-    /// ordered out, or one [`Overlay::reshape`] just froze (JankyBorders draws so
-    /// after a reshape too). Whether the freeze holds such a frame back there was not
-    /// measured; on an overlay not reshaped, it did not.
+    /// Only for an overlay ordered out or just frozen by [`Overlay::reshape`] (as
+    /// JankyBorders): a frame composited between clear and stroke shows no ring (see
+    /// [`Overlay::redraw`]). Whether that freeze hides it is unmeasured; without one it did not.
     pub fn draw(&self, ring: Ring) {
         let c = Some(&**self.context);
         CGContext::save_g_state(c);
@@ -400,19 +369,13 @@ impl Overlay {
         self.flush(None);
     }
 
-    /// Draws `ring` over `last`, the ring drawn last, from which it differs only in
-    /// colour and corners, in an overlay that may be on screen. Only the band the two
-    /// cover changes, and its pixels go straight from the old ring to the new one.
+    /// `last` is the ring drawn last; they differ only in colour and corners, and the
+    /// overlay may be on screen.
     ///
-    /// WindowServer composites an overlay from its pixels as they are, also while
-    /// they are being drawn: clearing the band and then stroking the ring in the
-    /// overlay had a frame now and then show no ring at all, a border gone for a frame
-    /// in a focus fade (3 frames in 60 focus changes with 800 ms fades,
-    /// `meguriwm run` on a 60 Hz display, macOS 26.2). Freezing the overlay around
-    /// that (`SLSWindowFreezeWithOptions`) did not stop it. So each strip of the band
-    /// is drawn apart, in a layer of its own, and copied over the overlay's pixels in
-    /// one go: a frame composited meanwhile shows the old colour in some strips and
-    /// the new one in others, never none.
+    /// WindowServer composites pixels mid-draw: clearing the band then stroking left
+    /// frames with no ring (3 in 60 focus changes with 800 ms fades, 60 Hz, macOS
+    /// 26.2), and `SLSWindowFreezeWithOptions` did not stop it. So each strip is drawn
+    /// in its own layer and copied in one go: a frame shows old and new colours, never none.
     pub fn redraw(&self, ring: Ring, last: Ring) {
         let c = Some(&**self.context);
         let strips =
@@ -425,7 +388,6 @@ impl Overlay {
             // resolution, its colour space and, as checked, its orientation.
             let layer = unsafe { CGLayer::with_context(c, r.size, None) };
             let Some(lc) = layer.as_deref().and_then(|l| CGLayer::context(Some(l))) else {
-                // No layer: in place, as it was before.
                 CGContext::save_g_state(c);
                 CGContext::clip_to_rect(c, r);
                 CGContext::clear_rect(c, r);
@@ -449,8 +411,6 @@ impl Overlay {
         self.flush(region.as_ref());
     }
 
-    /// Has WindowServer show what was drawn in `dirty` (all of the overlay if none),
-    /// and thaws the overlay.
     fn flush(&self, dirty: Option<&Region>) {
         let dirty = dirty.map_or(std::ptr::null(), |d| d.0);
         // SAFETY: our own window; NULL flushes all of it. Thawing a window that is not
@@ -462,7 +422,6 @@ impl Overlay {
     }
 }
 
-/// Strokes `ring` in `c`.
 fn stroke(c: Option<&CGContext>, ring: Ring) {
     let [r, g, b, a] = ring.color;
     CGContext::set_rgb_stroke_color(c, r, g, b, a);
@@ -476,7 +435,6 @@ fn stroke(c: Option<&CGContext>, ring: Ring) {
     CGContext::stroke_path(c);
 }
 
-/// `r` grown to the whole pixels of `c` it touches.
 fn on_pixels(c: Option<&CGContext>, r: CGRect) -> CGRect {
     let d = CGContext::convert_rect_to_device_space(c, r);
     let (x0, y0) = (d.origin.x.floor(), d.origin.y.floor());
@@ -532,7 +490,6 @@ impl Drop for Overlay {
     }
 }
 
-/// Where [`Transaction::order`] puts a window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
     Above = 1,
@@ -540,12 +497,10 @@ pub enum Order {
     Out = 0,
 }
 
-/// Changes to overlays that WindowServer applies together on commit.
 pub struct Transaction(CFRetained<CFType>);
 
 impl Transaction {
-    /// Orders `wid` right above or below `relative` (0: all windows of its level),
-    /// or out.
+    /// `relative` 0 means all windows of `wid`'s level.
     pub fn order(&self, wid: u32, order: Order, relative: u32) {
         // SAFETY: a live transaction.
         unsafe { SLSTransactionOrderWindow(&self.0, wid, order as i32, relative) };
@@ -564,7 +519,7 @@ impl Transaction {
         unsafe { SLSTransactionSetWindowSubLevel(&self.0, wid, sublevel) };
     }
 
-    /// Sets the alpha `wid` is composited with, 0 to 1 (1 when made).
+    /// 0 to 1 (1 when made).
     pub fn set_alpha(&self, wid: u32, alpha: f32) {
         // SAFETY: a live transaction.
         unsafe { SLSTransactionSetWindowAlpha(&self.0, wid, alpha) };
@@ -575,7 +530,6 @@ impl Transaction {
         unsafe { SLSTransactionMoveWindowWithGroup(&self.0, wid, origin) };
     }
 
-    /// The transform of a window shown at its own frame `frame`.
     pub fn reset_transform(&self, wid: u32, frame: CGRect) {
         let t = CGAffineTransform {
             a: 1.0,
@@ -595,7 +549,6 @@ impl Transaction {
     }
 }
 
-/// A size grown by `by` on every side.
 pub fn outset(r: CGRect, by: f64) -> CGRect {
     CGRect::new(
         CGPoint::new(r.origin.x - by, r.origin.y - by),
@@ -612,9 +565,8 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    /// Released overlays leave WindowServer, also each released right after another
-    /// on the same connection. With the window released before its drawing context,
-    /// this failed every time, with 3 to 9 of these 40 left (10 runs, macOS 26.2).
+    /// With the window released before its context, 3 to 9 of these 40 stayed in
+    /// WindowServer (10 runs, macOS 26.2).
     #[test]
     fn released_overlays_leave_window_server() {
         let overlays = Overlays::new().expect("a connection");

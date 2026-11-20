@@ -1,13 +1,5 @@
-//! Window rules, as Hyprland's `hl.window_rule`: a [`Match`] picks the windows a
-//! rule applies to, and the rules that match a window as MeguriWM first manages it
-//! give it its static effects ([`statics`]): whether it floats, its workspace,
-//! whether it is pinned, and where a floating one goes.
-//!
-//! The properties are Hyprland's, read as macOS has them: `class` is the bundle id
-//! of the window's app (its name when it has none), which never changes, so it is
-//! `initial_class` too. What MeguriWM lacks still parses and matches as Hyprland's
-//! would with none of it: there are no groups, no tags, no X11 clients, and a
-//! window in native full screen is not managed, so `fullscreen` is never true.
+//! What MeguriWM lacks still parses and matches as Hyprland's would with none of it: no
+//! groups, tags or X11 clients, and a window in native full screen is not managed.
 
 use crate::geometry::{Point, Rect, Size};
 use crate::rule::{Facts, Filter};
@@ -41,7 +33,6 @@ impl Pattern {
         }
     }
 
-    /// Whether the expression compiled.
     pub fn is_valid(&self) -> bool {
         self.regex.is_some()
     }
@@ -61,7 +52,6 @@ impl PartialEq for Pattern {
     }
 }
 
-/// One property of a [`Match`], with what it must be.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Prop {
     Class(Pattern),
@@ -90,6 +80,7 @@ pub enum Prop {
 impl Prop {
     fn holds(&self, w: &Subject) -> bool {
         match self {
+            // `class` is the bundle id (else the app's name), which never changes.
             Self::Class(p) | Self::InitialClass(p) => p.matches(w.class),
             Self::Title(p) => p.matches(w.title),
             Self::InitialTitle(p) => p.matches(w.initial_title),
@@ -112,8 +103,7 @@ impl Prop {
     }
 }
 
-/// What a rule's windows must be: all of its properties hold. One without any
-/// never matches, as in Hyprland.
+/// One without any property never matches, as in Hyprland.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Match(Vec<Prop>);
 
@@ -140,7 +130,6 @@ impl Match {
     }
 }
 
-/// What a window is matched against.
 #[derive(Clone, Debug, Default)]
 pub struct Subject<'a> {
     pub class: &'a str,
@@ -153,10 +142,8 @@ pub struct Subject<'a> {
     pub workspace: Option<Facts<'a>>,
 }
 
-/// A static effect of a rule, as written.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Static {
-    /// `float` (`tile` is its opposite).
     Float(bool),
     /// `workspace`: where it opens and whether it opens quietly (` silent`), or
     /// `None` for `unset`, which takes back that of rules before.
@@ -174,11 +161,9 @@ pub enum Static {
 /// window is matched against changes, as Hyprland's are.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dynamic {
-    /// `no_shadow`.
     NoShadow(bool),
 }
 
-/// A window rule: what it matches and its static and dynamic effects, in order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WindowRule {
     pub matcher: Match,
@@ -187,14 +172,11 @@ pub struct WindowRule {
 }
 
 impl WindowRule {
-    /// Whether it has an effect MeguriWM acts on.
     pub fn acts(&self) -> bool {
         !self.statics.is_empty() || !self.dynamics.is_empty()
     }
 }
 
-/// Whether the rules matching `w` now take its shadow away (`no_shadow`), the later
-/// ones winning; `None` when none says.
 pub fn no_shadow(rules: &[WindowRule], w: &Subject) -> Option<bool> {
     let mut out = None;
     for rule in rules {
@@ -211,7 +193,6 @@ pub fn no_shadow(rules: &[WindowRule], w: &Subject) -> Option<bool> {
     out
 }
 
-/// Where a floating window goes, from `move` and `center`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Position {
     #[default]
@@ -220,7 +201,6 @@ pub enum Position {
     Center,
 }
 
-/// The static effects of the rules matching a window, the later ones winning.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Statics {
     pub float: Option<bool>,
@@ -236,8 +216,7 @@ impl Statics {
     }
 }
 
-/// The static effects of `rules` (enabled ones, in the order they were made) for
-/// the window `w`.
+/// `rules` are the enabled ones, in the order they were made.
 pub fn statics(rules: &[WindowRule], w: &Subject) -> Statics {
     let mut out = Statics::default();
     for rule in rules.iter().filter(|r| r.matcher.matches(w)) {
@@ -284,11 +263,9 @@ impl Scene {
     }
 }
 
-/// The frame static effects give a floating window now at `scene.window`, if they
-/// move or resize it: `size` first (the window keeps its top-left corner: on macOS
-/// every window has a position), then `move` (with the new size) or `center`, as
-/// Hyprland's floating algorithm takes them. A size not above 0 is dropped, and so
-/// is an expression that does not evaluate. Whole points.
+/// The frame static effects give a floating window at `scene.window`: `size` first, keeping
+/// its top-left corner (every macOS window has a position), then `move` or `center` with the
+/// new size. A size not above 0 or an expression that does not evaluate is dropped.
 pub fn placed(statics: &Statics, scene: Scene) -> Option<Rect> {
     let mut frame = scene.window;
     let mut changed = false;
@@ -337,7 +314,6 @@ pub fn placed(statics: &Statics, scene: Scene) -> Option<Rect> {
     })
 }
 
-/// Two expressions, as Hyprland's `CExpressionVec2`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Vec2 {
     pub x: Expr,
@@ -368,7 +344,6 @@ impl Vec2 {
     }
 }
 
-/// The variables Hyprland gives the expressions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Var {
     MonitorW,
@@ -680,7 +655,6 @@ impl Parser<'_> {
             {
                 self.at += 1;
             }
-            // An exponent: 1e3, 2.5E-2.
             if self
                 .s
                 .get(self.at)
@@ -756,7 +730,7 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tiling::Workspace as WorkspaceId;
+    use crate::workspace::Workspace as WorkspaceId;
 
     fn scene() -> Scene {
         Scene {
@@ -874,8 +848,6 @@ mod tests {
         }
     }
 
-    /// `no_shadow` of the rules matching a window now, the later ones winning; none
-    /// when no rule matching it says.
     #[test]
     fn the_last_rule_matching_a_window_says_whether_it_has_a_shadow() {
         let shadow = |class: &str, b| WindowRule {

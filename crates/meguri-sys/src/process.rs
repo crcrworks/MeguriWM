@@ -1,8 +1,6 @@
-//! Focusing a window through WindowServer's process manager (T1, this process's own
-//! connection): `_SLPSSetFrontProcessWithOptions` makes the app frontmost with the
-//! window as its key window, and two synthesized event records make AppKit treat it
-//! as a user click (yabai `window_manager_make_key_window`, rift `make_key_window`).
-//! No AX: a hung app cannot stall the caller.
+//! Two synthesized event records after `_SLPSSetFrontProcessWithOptions` make AppKit
+//! treat the focus as a user click (yabai `window_manager_make_key_window`, rift
+//! `make_key_window`). No AX: a hung app cannot stall the caller.
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -26,8 +24,6 @@ unsafe extern "C" {
 /// `kCPSUserGenerated`: the switch counts as the user's.
 const USER_GENERATED: u32 = 0x200;
 
-/// Makes `wid` the key window of `pid` and brings the app to the front. Returns the
-/// first failing call's error.
 pub fn focus_window(pid: i32, wid: u32) -> Result<(), String> {
     let mut psn = ProcessSerialNumber::default();
     // SAFETY: valid out-pointer.

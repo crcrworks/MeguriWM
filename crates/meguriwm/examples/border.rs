@@ -1,18 +1,6 @@
-//! Border probe: can this process draw a border around another app's window, stack
-//! it right above that window, let clicks through it, and have the Dock bridge move
-//! and show it together with the window?
-//!
-//! On the fixture's one window:
-//! 1. read its corner radius from WindowServer;
-//! 2. draw a ring in an overlay of this process (`meguri_sys::overlay`) around it
-//!    and order the overlay right above it, at its level;
-//! 3. hit-test points inside the window and on the ring (informational:
-//!    `SLSFindWindowAndOwner` skips this process's own windows, also opaque ones
-//!    without the event tag, so it cannot tell whether clicks pass through);
-//! 4. move both in one bridge transaction, show both elsewhere so that the ring stays
-//!    around the window's look, and reset both;
-//! 5. time creating, drawing and reshaping overlays of several sizes (ordered out);
-//! 6. try an ordering group with the window (informational).
+//! Can this process draw a border around another app's window, stack it right above
+//! that window, let clicks through it, and have the Dock bridge move and show it
+//! together with the window?
 //!
 //! Only the fixture's window and this process's overlays are touched; the fixture
 //! ends where it started. Needs the Dock bridge of this build (`meguriwm dock inject`).
@@ -116,7 +104,6 @@ unsafe extern "C" {
 const SINT32: isize = 3;
 const FLOAT64: isize = 13;
 
-/// The numbers in a CFArray of CFNumbers, or a description of what it is instead.
 fn numbers(array: *const c_void) -> Result<Vec<f64>, String> {
     if array.is_null() {
         return Err("NULL".into());
@@ -211,7 +198,6 @@ fn on_screen_order() -> Vec<u32> {
     }
 }
 
-/// The window that takes a click at `p`, and its connection.
 fn hit(cid: ConnectionId, p: CGPoint) -> (u32, ConnectionId) {
     let (mut wid, mut owner, mut local) = (0, 0, CGPoint::ZERO);
     // SAFETY: valid pointers (yabai's signature).
@@ -313,7 +299,6 @@ fn main() {
         level(cid, wid)
     );
 
-    // 1. Corner radius.
     let (set, resolved) = corner_radii(cid, wid);
     println!("corner radii: set {set:?}, resolved {resolved:?}");
     let radius = set
@@ -324,7 +309,6 @@ fn main() {
     c.check(radius.is_some(), "the window has a corner radius");
     let radius = radius.unwrap_or(0.0);
 
-    // 2. An overlay with a ring around the window, right above it.
     let overlays = Overlays::new().expect("overlay connection");
     let frame = outset(b0, BORDER);
     let begin = Instant::now();
@@ -376,7 +360,8 @@ fn main() {
         "the overlay frames the window",
     );
 
-    // 3. Clicks go through the overlay.
+    // Informational: `SLSFindWindowAndOwner` skips this process's own windows, also
+    // opaque ones without the event tag, so it cannot tell whether clicks pass through.
     let inside = CGPoint::new(
         b0.origin.x + b0.size.width / 2.0,
         b0.origin.y + b0.size.height / 2.0,
@@ -398,7 +383,6 @@ fn main() {
     // SAFETY: as above.
     unsafe { SLSSetWindowTags(overlays.connection(), ov.id(), &TAG_EVENTS, 64) };
     thread::sleep(Duration::from_millis(50));
-    // An opaque patch over the window, with and without the event tag.
     let patch_frame = rect(inside.x - 20.0, inside.y - 20.0, 40.0, 40.0);
     let patch = overlays.create(patch_frame, scale).expect("overlay");
     patch.draw(Ring {
@@ -427,7 +411,6 @@ fn main() {
     );
     drop(patch);
 
-    // 4. Moved and shown together by the bridge.
     let mut statuses = Vec::new();
     let to = CGPoint::new(b0.origin.x - 90.0, b0.origin.y - 40.0);
     let updates = [
@@ -559,7 +542,6 @@ fn main() {
     // The overlay's own record of where it is, after the bridge moved it.
     let _ = ov.reshape(frame);
 
-    // 5. Costs, on overlays that stay ordered out.
     for (w, h) in [(800.0, 600.0), (1712.0, 1424.0), (3424.0, 1424.0)] {
         let (mut create, mut draw, mut reshape, mut redraw, mut recolor) =
             (vec![], vec![], vec![], vec![], vec![]);
@@ -600,8 +582,6 @@ fn main() {
         );
     }
 
-    // 5b. Costs on screen: the overlay around the fixture, grown and shrunk by a
-    // point each time, with and without holding back screen updates.
     let mut ov = ov;
     let sized = |i: usize| {
         let g = outset(frame, (i % 2) as f64);
@@ -687,7 +667,6 @@ fn main() {
     ov.reshape(g);
     ov.draw(r);
 
-    // 6. Ordering group (informational).
     let g = overlays.create(frame, scale).expect("overlay");
     g.draw(ring(frame.size, [0.27, 0.27, 0.27, 1.0]));
     // SAFETY: our own overlay, the fixture's window as the parent.

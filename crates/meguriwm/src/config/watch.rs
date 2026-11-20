@@ -1,8 +1,3 @@
-//! Watches the config's files with kqueue, for the automatic reload. Changes that
-//! come together (an editor writes a file in several steps, or replaces it) are
-//! reported once, after [`QUIET`] without another. A file that is gone is watched
-//! through its directory until it is back.
-
 use std::{
     ffi::CString,
     os::unix::ffi::OsStrExt,
@@ -12,16 +7,13 @@ use std::{
     time::Duration,
 };
 
-/// How long the files must stay unchanged before a change is reported.
 pub const QUIET: Duration = Duration::from_millis(100);
 
-/// The watching thread: [`Watch::set`] tells it what to watch.
 pub struct Watch {
     kq: libc::c_int,
     files: Arc<Mutex<Files>>,
 }
 
-/// What is watched: the paths asked for, and the descriptors open for them.
 #[derive(Default)]
 struct Files {
     wanted: Vec<PathBuf>,
@@ -74,7 +66,6 @@ fn event(ident: libc::uintptr_t, filter: i16, flags: u16, fflags: u32) -> libc::
 }
 
 impl Watch {
-    /// Starts the thread; `changed` runs on it after every burst of changes.
     pub fn spawn(changed: impl Fn() + Send + 'static) -> std::io::Result<Self> {
         // SAFETY: plain syscall.
         let kq = unsafe { libc::kqueue() };
@@ -89,8 +80,7 @@ impl Watch {
         Ok(Self { kq, files })
     }
 
-    /// Watches these files (and directories) from now on, instead of the ones
-    /// before. They are watched once this returns (a kqueue takes new events while
+    /// The paths are watched once this returns (a kqueue takes new events while
     /// another thread waits on it), so a change right after it is not missed.
     pub fn set(&self, paths: Vec<PathBuf>) {
         let mut files = lock(&self.files);
@@ -99,7 +89,6 @@ impl Watch {
     }
 }
 
-/// Opens `path` for events only.
 fn open_events(path: &Path) -> Option<libc::c_int> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: a valid path; the descriptor is only for events.
@@ -107,9 +96,8 @@ fn open_events(path: &Path) -> Option<libc::c_int> {
     (fd >= 0).then_some(fd)
 }
 
-/// Opens the paths and watches them, closing the ones watched before. A path that
-/// cannot be opened (a file deleted, or between an editor's delete and write) is
-/// watched through its directory, whose entries change when it comes back.
+/// A path that cannot be opened (a file deleted, or between an editor's delete and
+/// write) is watched through its directory, whose entries change when it comes back.
 fn sync(kq: libc::c_int, open: &mut Vec<libc::c_int>, paths: &[PathBuf]) {
     for fd in open.drain(..) {
         // SAFETY: the descriptor is ours; closing it drops its events.

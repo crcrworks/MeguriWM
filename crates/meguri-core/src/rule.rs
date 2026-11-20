@@ -1,68 +1,52 @@
-//! Workspace rules, as Hyprland's `hl.workspace_rule`: a [`Filter`] picks the
-//! workspaces a rule applies to, and the rules that match a workspace give it its
-//! gaps ([`gaps`]). Hyprland matches a rule every time it reads one, so a filter
-//! on the state of a workspace (`w[tv1]`, the number of its tiles) follows it as
-//! windows come and go.
-//!
-//! The grammar is Hyprland's `WorkspaceFilter.cpp`. What MeguriWM lacks is still
-//! parsed, and matches as Hyprland's would with none of it: there are no named
-//! workspaces, no groups and no fullscreen. A monitor (`m[…]`) is a monitor
-//! selector, as the `monitor` of a rule ([`MonitorRef`]), resolved among the
-//! displays laid out ([`Screens`]) from the focused one, as Hyprland resolves it.
+//! Hyprland matches a rule every time it reads one, so a filter on a workspace's state
+//! (`w[tv1]`) follows it. What MeguriWM lacks (named workspaces, groups, fullscreen) is
+//! still parsed, and matches as Hyprland's would with none of it.
 
 use crate::event::{Display, Monitor};
 use crate::layout::{Gaps, Sides};
-use crate::tiling::{MonitorRef, Workspace as WorkspaceId, resolve_monitor};
-use crate::workspace::Special;
+use crate::monitor::{MonitorRef, resolve_monitor};
+use crate::workspace::{Special, Workspace as WorkspaceId};
 use std::borrow::Borrow;
 use std::sync::Arc;
 
-/// Hyprland's workspace filter: the workspaces a rule applies to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Filter {
-    /// An empty filter: every workspace.
     All,
-    /// The workspace with this number.
     Number(u32),
     /// A named workspace (`name:X`, or a bare name): MeguriWM has none.
     Name(String),
-    /// A special workspace (`special`, `special:X`).
     Special(Special),
     /// Statements (`w[tv1] s[false]`), all of which must hold.
     Statements(Vec<Statement>),
 }
 
-/// A statement of a [`Filter`], `T[value]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Statement {
-    /// `r[A-B]`: numbered from A to B.
     Range(u32, u32),
-    /// `s[bool]`: special or not.
     Special(bool),
-    /// `n[bool]`: named or not.
     Named(bool),
-    /// `n[s:P]`: the name starts with P.
     Prefix(String),
-    /// `n[e:S]`: the name ends with S.
     Suffix(String),
     /// `m[M]`: on the monitor M. `None` for a selector that names none (`+x`),
     /// which Hyprland's resolves to no monitor either.
     Monitor(Option<Selector>),
-    /// `w[FN]`, `w[FA-B]`: holds from `from` to `to` windows of the kind `count`.
-    Windows { count: Count, from: u32, to: u32 },
+    Windows {
+        count: Count,
+        from: u32,
+        to: u32,
+    },
     /// `f[S]`: the fullscreen state, from -1 (no window fullscreen) to 2.
     Fullscreen(i32),
 }
 
-/// The selector of an `m[…]` statement: a [`MonitorRef`], with the text of a name
-/// or `desc:` taken out as it is parsed, so that matching takes no lock.
+/// The text of a name or `desc:` is taken out as it is parsed, so that matching
+/// takes no lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selector {
     /// The display with this UUID (any case), or this name.
     Named(Box<str>),
     /// The display whose name starts with this.
     Desc(Box<str>),
-    /// The others, which name a display by its place or from the focused one.
     Place(MonitorRef),
 }
 
@@ -75,7 +59,6 @@ impl Selector {
         })
     }
 
-    /// The display it names, as [`resolve_monitor`] finds it.
     fn resolve(&self, screens: Screens) -> Option<Monitor> {
         let displays = screens.displays;
         let found = match self {
@@ -92,20 +75,15 @@ impl Selector {
     }
 }
 
-/// Which windows a `w[…]` statement counts: its flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Count {
     /// Only tiled ones (`t`, `Some(true)`) or only floating ones (`f`).
     pub tiled: Option<bool>,
-    /// Only pinned ones (`p`).
     pub pinned: bool,
-    /// Groups rather than windows (`g`).
     pub groups: bool,
-    /// Only visible ones (`v`).
     pub visible: bool,
 }
 
-/// What a filter is matched against: a workspace, its windows and its display.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Facts<'a> {
     pub id: WorkspaceId,
@@ -113,21 +91,18 @@ pub struct Facts<'a> {
     pub floating: usize,
     /// Of the floating ones, the pinned ones.
     pub pinned: usize,
-    /// The display it is on, if it exists.
     pub monitor: Option<Monitor>,
-    /// The displays an `m[…]` statement is resolved among.
     pub screens: Screens<'a>,
 }
 
-/// The displays laid out, in their order (the main one first), and the focused
-/// one, which Hyprland resolves the selector of `m[…]` from.
+/// In their order, the main one first.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Screens<'a> {
     pub displays: &'a [Screen],
     pub focused: Option<Monitor>,
 }
 
-/// A display laid out, with its UUID read once (reading it takes a lock).
+/// The UUID is read once: reading it takes a lock.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Screen {
     pub display: Display,
@@ -150,10 +125,8 @@ impl Borrow<Display> for Screen {
 }
 
 impl Facts<'_> {
-    /// The windows a `w[…]` statement counts. Every window of a workspace is
-    /// visible in Hyprland's sense (one parked with its workspace is not hidden, as
-    /// a window on a workspace not shown is not in Hyprland), and there are no
-    /// groups. Only floating windows are pinned, so no tile counts with `p`.
+    /// Every window counts as visible (a parked one is just on a workspace not shown) and none
+    /// as a group; only floating windows are pinned, so no tile counts with `p`.
     fn count(&self, count: Count) -> usize {
         if count.groups {
             return 0;
@@ -173,7 +146,6 @@ impl Facts<'_> {
 }
 
 impl Filter {
-    /// Parses a filter as Hyprland's `CWorkspaceFilter` does, with its messages.
     pub fn parse(filter: &str) -> Result<Filter, String> {
         let filter = filter.trim_matches(is_space);
         if filter.is_empty() {
@@ -274,7 +246,6 @@ impl Statement {
     }
 }
 
-/// Parses the value of a statement of `kind` (`parseStatement`).
 fn statement(kind: char, value: &str) -> Result<Statement, String> {
     if value.is_empty() {
         return Err(format!("{kind} statement cannot be empty"));
@@ -378,7 +349,6 @@ fn boolean(value: &str, kind: char) -> Result<bool, String> {
         .map_err(|_| format!("{kind} statement expects a boolean"))
 }
 
-/// The numbered workspace `n`, or none that is (above `u8`).
 fn number_id(n: u32) -> WorkspaceId {
     match u8::try_from(n) {
         Ok(n) => WorkspaceId::Number(n),
@@ -401,7 +371,6 @@ fn is_number(s: &str) -> bool {
 
 /// An integer as hyprutils' `strToNumber` reads one (`std::from_chars`): decimal,
 /// or hexadecimal after `0x`; no spaces, no `+`, and for unsigned types no `-`.
-/// The messages are Hyprland's (`huParseErrorToString`).
 fn number<T: TryFrom<i128>>(s: &str) -> Result<T, &'static str> {
     const BAD: &str = "bad input";
     const RANGE: &str = "out of range";
@@ -434,7 +403,6 @@ fn number<T: TryFrom<i128>>(s: &str) -> Result<T, &'static str> {
     Ok(value)
 }
 
-/// A workspace rule as far as MeguriWM acts on it: its filter and the gaps it sets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GapRule {
     pub filter: Filter,
@@ -442,24 +410,18 @@ pub struct GapRule {
     pub outer: Option<Sides>,
 }
 
-/// A workspace rule that sets how switching to its workspaces animates (its
-/// `animation`, a style of the `workspaces` animations, [`crate::switch`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StyleRule {
     pub filter: Filter,
     pub style: String,
 }
 
-/// A workspace rule that says whether the windows of its workspaces go without their
-/// shadow (`no_shadow`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShadowRule {
     pub filter: Filter,
     pub no_shadow: bool,
 }
 
-/// Whether the rules matching a workspace take the shadow of its windows away, later
-/// rules winning.
 pub fn no_shadow(rules: &[ShadowRule], ws: &Facts) -> bool {
     rules
         .iter()
@@ -468,7 +430,6 @@ pub fn no_shadow(rules: &[ShadowRule], ws: &Facts) -> bool {
         .is_some_and(|r| r.no_shadow)
 }
 
-/// The style the rules matching a workspace set, later rules winning.
 pub fn style<'a>(rules: &'a [StyleRule], ws: &Facts) -> Option<&'a str> {
     rules
         .iter()
@@ -477,8 +438,7 @@ pub fn style<'a>(rules: &'a [StyleRule], ws: &Facts) -> Option<&'a str> {
         .map(|r| r.style.as_str())
 }
 
-/// The gaps of a workspace: `base` (`general.gaps_in` and `gaps_out`), with what the
-/// rules matching it set, later rules winning, as Hyprland merges matching rules.
+/// Later matching rules win, as Hyprland merges matching rules.
 pub fn gaps(rules: &[GapRule], base: Gaps, ws: &Facts) -> Gaps {
     let mut gaps = base;
     for rule in rules.iter().filter(|r| r.filter.matches(ws)) {
@@ -533,7 +493,6 @@ mod tests {
         assert!(matches("w[v2-4]", ws));
         assert!(!matches("w[1]", ws));
         assert!(!matches("w[tv2]", ws));
-        // None of them pinned, and no groups.
         assert!(matches("w[p0]", ws));
         assert!(!matches("w[g1]", ws));
         assert!(matches("w[0]", facts(1, 0, 0)));
@@ -621,11 +580,9 @@ mod tests {
         assert!(matches("m[+1]", on(dell, built_in, 0)));
         assert!(matches("m[-1]", on(built_in, dell, 0)));
         assert!(matches("m[l]", on(built_in, dell, 0)));
-        // Along with the other statements.
         assert!(matches("m[desc:DELL] w[tv1]", on(dell, built_in, 1)));
         assert!(!matches("m[desc:DELL] w[tv1]", on(dell, built_in, 2)));
         assert!(!matches("m[desc:DELL] w[tv1]", on(built_in, built_in, 1)));
-        // A selector that names no display, and a workspace on none.
         assert!(!matches("m[desc:LG]", on(dell, dell, 0)));
         assert!(!matches("m[2]", on(dell, dell, 0)));
         assert!(!matches("m[+x]", on(dell, dell, 0)));
@@ -646,11 +603,9 @@ mod tests {
         assert!(matches("special:special", special("special", 0)));
         assert!(matches("s[true] w[t1]", magic));
         assert!(!matches("s[false]", magic));
-        // Its name is `special:magic`, and it is not a named workspace.
         assert!(matches("n[s:special:]", magic));
         assert!(matches("n[e:gic]", magic));
         assert!(matches("n[false]", magic));
-        // Numbers, ranges and bare names are of the other workspaces only.
         assert!(!matches("1", magic));
         assert!(!matches("r[1-10]", magic));
         assert!(!matches("magic", magic));

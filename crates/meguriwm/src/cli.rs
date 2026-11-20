@@ -1,5 +1,3 @@
-//! The command line, parsed by clap.
-
 use clap::{Args, Parser, Subcommand};
 use meguri_core::{Point, Rect};
 use std::path::PathBuf;

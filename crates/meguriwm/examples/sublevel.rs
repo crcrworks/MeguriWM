@@ -1,19 +1,11 @@
-//! Probe: does a sublevel the Dock bridge gives another app's window keep it behind
-//! the windows of a higher sublevel whatever raises it, and does the bridge give it
-//! back when the connection closes?
+//! Does a sublevel the Dock bridge gives another app's window keep it behind the
+//! windows of a higher sublevel whatever raises it, and does the bridge give it back
+//! when the connection closes?
 //!
 //! Two fixture apps, one window each, overlapping: T, as a tile, and F, as a floating
-//! window (each in an app of its own, so raising T activates another app):
-//! 1. a sublevel is refused for a window whose app is not managed;
-//! 2. T gets the tiles' sublevel (UPDATE SUBLEVEL alone): F is in front of T, and T
-//!    reads that sublevel;
-//! 3. T is raised by the bridge (RAISE), focused as `run` focuses a window
-//!    (`_SLPSSetFrontProcessWithOptions`), made main and raised through AX (`AXMain`,
-//!    `AXRaise`), and clicked where nothing covers it: F stays in front each time,
-//!    and T keeps its sublevel. The order is sampled every few milliseconds after
-//!    each, so a T that comes in front for a moment is seen;
-//! 4. T's app leaves the managed set: T can still be given 0 back, and only that;
-//! 5. the connection closes: T reads 0 again, and raising it brings it in front of F.
+//! window (each in an app of its own, so raising T activates another app). The order
+//! is sampled every few milliseconds after each raise, so a T that comes in front for
+//! a moment is seen.
 //!
 //! The order is read with `CGWindowListCreate`, the sublevels with
 //! `SLSGetWindowSubLevel` on this process's connection. Only the fixtures' windows are
@@ -93,8 +85,6 @@ fn on_screen() -> Vec<u32> {
     }
 }
 
-/// Whether `front` is in front of `back` on screen now (`None` if either is not on
-/// screen).
 fn in_front(front: u32, back: u32) -> Option<bool> {
     let order = on_screen();
     let f = order.iter().position(|&w| w == front)?;
@@ -128,7 +118,6 @@ fn server_frame(cid: ConnectionId, wid: u32) -> CGRect {
         .expect("read a fixture window")
 }
 
-/// Waits for WindowServer to have a size for the fixture's window.
 fn sized(cid: ConnectionId, wid: u32) -> CGRect {
     let until = Instant::now() + Duration::from_secs(3);
     loop {
@@ -182,7 +171,6 @@ fn free_point(
     None
 }
 
-/// The AX element of window `wid` of `pid`.
 fn ax_window(pid: i32, wid: u32) -> Option<Element> {
     Element::application(pid)
         .elements(ax::attr::windows())
@@ -253,7 +241,6 @@ fn main() {
         "both start at sublevel 0",
     );
 
-    // 1. Not managed: refused.
     dock.manage(&[float.pid]).expect("MANAGE");
     let status = update(&mut dock, layer(t, below));
     c.check(
@@ -261,9 +248,9 @@ fn main() {
         &format!("a window of an app not managed is refused ({status:?})"),
     );
 
-    // 2. T goes below. Once it is, every other app's window is in front of it too:
-    // T goes where nothing but the desktop is at the point to click (`click_at`, a
-    // point of T's upper left), and F over T's lower right.
+    // Once T is below, every other app's window is in front of it too: T goes where
+    // nothing but the desktop is at the point to click (`click_at`, a point of T's
+    // upper left), and F over T's lower right.
     dock.manage(&[tile.pid, float.pid]).expect("MANAGE");
     let grab = CGPoint::new(30.0, tb.size.height * 0.2);
     let click_at = free_point(cid, &[t, f], grab, tb.size, fb.size);
@@ -316,7 +303,6 @@ fn main() {
     );
     c.check(in_front(f, t) == Some(true), "F is in front of T");
 
-    // 3. Whatever raises T, F stays in front.
     let after = |c: &mut Checks, what: &str| {
         let (wrong, n) = watch(f, t);
         c.check(
@@ -381,7 +367,6 @@ fn main() {
         None => println!("skip click: no point where only the desktop is"),
     }
 
-    // 4. T's app leaves: 0 only.
     dock.manage(&[float.pid]).expect("MANAGE");
     let status = update(&mut dock, layer(t, -5));
     c.check(
@@ -402,7 +387,6 @@ fn main() {
         &format!("and only while the bridge has it below ({status:?})"),
     );
 
-    // 5. Below again, then the connection closes.
     dock.manage(&[tile.pid, float.pid]).expect("MANAGE");
     update(&mut dock, layer(t, below));
     c.check(sublevel(cid, t) == below, "T below again");

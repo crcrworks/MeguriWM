@@ -1,24 +1,3 @@
-//! Borders around windows, as Hyprland draws them by default: a ring of
-//! `general:border_size` (1) just outside the window, `col.active_border`
-//! (0xffffffff) around the focused window and `col.inactive_border` (0xff444444)
-//! around the others (`ConfigValues.cpp`). macOS rounds windows itself, so the ring
-//! follows the window's own corner radius where Hyprland uses `decoration:rounding`;
-//! its outer radius is that radius plus the width, as in Hyprland.
-//!
-//! A change of colour fades along the `border` animation, which inherits `global`:
-//! 800 ms along `default` (`AnimationTree.cpp`). Hyprland mixes the two colours in
-//! OkLab and their alphas linearly (`gradient.glsl`), and a new border fades in
-//! from transparent (its gradient starts as 0x00000000). One difference: a fade
-//! that changes course here starts from the colour shown, where Hyprland starts
-//! from the colour the cut fade was heading for, which jumps.
-//!
-//! Tiled windows keep their border inside their share of the layout: their frame
-//! is the layout's rectangle less the width on every side, so neighbours' borders
-//! never overlap and the gaps stay as set (Hyprland `WindowTarget.cpp`). Floating
-//! windows keep their frame, and the border lies around it.
-//!
-//! Nothing here draws: the platform layer does.
-
 use crate::{
     animation::Animation,
     geometry::{Rect, Size},
@@ -37,7 +16,6 @@ pub struct Color {
 impl Color {
     pub const TRANSPARENT: Color = Color::argb(0);
 
-    /// From `0xAARRGGBB`, as Hyprland writes colours.
     pub const fn argb(hex: u32) -> Self {
         const fn channel(hex: u32, shift: u32) -> f64 {
             ((hex >> shift) & 0xff) as f64 / 255.0
@@ -50,13 +28,11 @@ impl Color {
         }
     }
 
-    /// `[r, g, b, a]`.
     pub fn components(self) -> [f64; 4] {
         [self.r, self.g, self.b, self.a]
     }
 
-    /// The colour `k` of the way to `to`: lightness and hue in OkLab, alpha
-    /// linearly, as Hyprland mixes border colours.
+    /// Lightness and hue in OkLab, alpha linearly, as Hyprland mixes border colours.
     /// The ends are exact.
     pub fn mix(self, to: Color, k: f64) -> Color {
         if k <= 0.0 {
@@ -128,10 +104,8 @@ fn from_linear(c: f64) -> f64 {
     }
 }
 
-/// How borders look.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
-    /// Points on every side of the window.
     pub width: f64,
     pub active: Color,
     pub inactive: Color,
@@ -139,7 +113,6 @@ pub struct Style {
 }
 
 impl Default for Style {
-    /// Hyprland's defaults.
     fn default() -> Self {
         Self {
             width: 1.0,
@@ -150,7 +123,6 @@ impl Default for Style {
     }
 }
 
-/// A border's colour on its way from one colour to another.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fade {
     from: Color,
@@ -167,7 +139,6 @@ impl Fade {
         }
     }
 
-    /// Where it is going.
     pub fn goal(&self) -> Color {
         self.to
     }
@@ -176,8 +147,8 @@ impl Fade {
         self.from.mix(self.to, animation.progress(self.start, now))
     }
 
-    /// Heads for `to` from the colour shown at `now`, over the full duration; the
-    /// same goal again changes nothing. Returns whether the goal changed.
+    /// Unlike Hyprland, restarts from the colour shown rather than the cut fade's goal,
+    /// which would jump.
     pub fn set(&mut self, animation: &Animation, to: Color, now: Instant) -> bool {
         if to == self.to {
             return false;
@@ -191,7 +162,8 @@ impl Fade {
     }
 }
 
-/// `r` grown by `by` on every side (shrunk for a negative `by`).
+/// Tiled frames are the layout's box outset by `-width`, so neighbours' borders never
+/// overlap and the gaps stay as set.
 pub fn outset(r: Rect, by: f64) -> Rect {
     Rect::new(
         r.origin.x - by,
@@ -201,17 +173,9 @@ pub fn outset(r: Rect, by: f64) -> Rect {
     )
 }
 
-/// The ring of a border drawn around a window frame of size `drawn`, in the border's
-/// own points (the border is that frame grown by `width`): the rectangle the stroke
-/// is centred on, and the horizontal and vertical radii of its corners, for a window
-/// whose corners have `radius` and whose buffer is `window`. The stroke covers
-/// exactly the `width` around the frame.
-///
-/// While the placer shows the window elsewhere, WindowServer scales the window from
-/// its buffer and the border from `drawn` onto the same place ([`around`]). Once the
-/// app resizes its window on the way, the two scales differ, and so would their
-/// corners: the ring's are drawn `drawn / window` as wide and tall, which meets the
-/// window's on screen, elliptical where the window is scaled unevenly.
+/// The stroke's centre line and corner radii. `radius` is the window's own: macOS rounds
+/// windows itself. Once the app resizes during a motion, WindowServer scales the window and
+/// the border ([`around`]) differently, so the corners are drawn `drawn / window` as large.
 pub fn ring(drawn: Size, width: f64, radius: f64, window: Size) -> (Rect, Size) {
     let k = |drawn: f64, window: f64| if window > 0.0 { drawn / window } else { 1.0 };
     (
@@ -228,10 +192,8 @@ pub fn ring(drawn: Size, width: f64, radius: f64, window: Size) -> (Rect, Size) 
     )
 }
 
-/// Where to show a border drawn around a window of size `drawn` (reaching `by` out
-/// on every side) while the window is shown at `shown`. WindowServer scales the
-/// border as it scales the window, so the ring keeps to the window's edge and
-/// reaches `by · shown / drawn` out.
+/// WindowServer scales the border as it scales the window, so the ring keeps to the
+/// window's edge and reaches `by · shown / drawn` out.
 pub fn around(shown: Rect, drawn: Size, by: f64) -> Rect {
     let x = by * shown.size.width / drawn.width;
     let y = by * shown.size.height / drawn.height;
@@ -280,7 +242,6 @@ mod tests {
         let mid = white.mix(grey, 0.5);
         assert!((mid.r - from_linear(lightness.powi(3))).abs() < 1e-6);
         assert!((mid.r - 0.6125).abs() < 1e-3 && (mid.r - mid.b).abs() < 1e-6);
-        // Alpha mixes linearly: a new border fades in from transparent.
         assert!((Color::TRANSPARENT.mix(white, 0.25).a - 0.25).abs() < 1e-12);
     }
 
@@ -311,7 +272,6 @@ mod tests {
             height: 200.0,
         };
         let (rect, radius) = ring(window, 2.0, 16.0, window);
-        // Centred one point out: the stroke spans the border's 0..2 and 302..304.
         assert_eq!(rect, Rect::new(1.0, 1.0, 302.0, 202.0));
         assert_eq!(
             radius,
@@ -331,22 +291,16 @@ mod tests {
             width: 400.0,
             height: 300.0,
         };
-        // At the size it was drawn for, it is the window's frame grown by the width.
         let at = Rect::new(10.0, 20.0, 400.0, 300.0);
         assert_eq!(around(at, drawn, 1.0), outset(at, 1.0));
-        // Shown at half the width, the border is scaled as the window: the ring
-        // reaches half as far out horizontally.
         let half = Rect::new(10.0, 20.0, 200.0, 300.0);
         assert_eq!(around(half, drawn, 1.0), Rect::new(9.5, 19.0, 201.0, 302.0));
-        // The border's own frame maps onto it with the window's scale.
         let b = around(half, drawn, 1.0);
         assert!((b.size.width / (drawn.width + 2.0) - half.size.width / drawn.width).abs() < 1e-12);
     }
 
     #[test]
     fn a_border_keeps_its_corners_on_the_window_resized_on_its_way() {
-        // Drawn around 400 x 300; the app resized its window to 200 x 300 and the
-        // placer shows both at 300 x 150.
         let drawn = Size {
             width: 400.0,
             height: 300.0,
@@ -361,11 +315,8 @@ mod tests {
         };
         let (width, radius) = (1.0, 10.0);
         let (_, corner) = ring(drawn, width, radius, window);
-        // The window's corners on screen: its radius scaled from its buffer.
         let window_x = radius * shown.width / window.width;
         let window_y = radius * shown.height / window.height;
-        // The ring's inner edge, half the width in from the line it is centred on,
-        // scaled from the size it was drawn for.
         let ring_x = (corner.width - width / 2.0) * shown.width / drawn.width;
         let ring_y = (corner.height - width / 2.0) * shown.height / drawn.height;
         assert!((ring_x - window_x).abs() < 1e-12 && (ring_y - window_y).abs() < 1e-12);

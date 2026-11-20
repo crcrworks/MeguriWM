@@ -1,13 +1,5 @@
-//! M3 probe: can the Dock bridge show a window elsewhere without moving it, and give
-//! it its own transform back?
-//!
-//! On the fixture's one window, through `UPDATE`:
-//! 1. show it at another rectangle: the transform changes, the bounds do not;
-//! 2. move it and keep showing it where it was, in one transaction;
-//! 3. reset it: the transform of its new origin;
-//! 4. run a motion like `run` does (move and show where it was, then one show per
-//!    frame at 144 Hz, then a reset) and time the round trips;
-//! 5. show it elsewhere on a second connection and close that: the bridge resets it.
+//! Can the Dock bridge show a window elsewhere without moving it, and give it its own
+//! transform back?
 //!
 //! The transform is read with `SLSGetWindowTransform` on this process's connection,
 //! which reads what WindowServer applies (it reads the same on every connection).
@@ -145,7 +137,6 @@ fn main() {
         "starts with the transform of its own bounds",
     );
 
-    // 1. Shown elsewhere: only the transform changes.
     let v = rect(
         b0.origin.x + 120.0,
         b0.origin.y + 60.0,
@@ -175,7 +166,6 @@ fn main() {
         "show: the bounds stay where they were",
     );
 
-    // 2. Moved and still shown where it was.
     let (mx, my) = (b0.origin.x - 90.0, b0.origin.y - 40.0);
     let status = update(
         &mut dock,
@@ -200,7 +190,6 @@ fn main() {
         "move and show: still shown at the rectangle (moves before transforms)",
     );
 
-    // 3. Reset: the transform of the new origin.
     let reset = WindowUpdate {
         window: wid,
         move_to: None,
@@ -218,7 +207,6 @@ fn main() {
         "reset: the transform of its own bounds",
     );
 
-    // 4. A motion as `run` makes one, back to where the window started.
     let from = moved;
     let status = update(
         &mut dock,
@@ -279,7 +267,6 @@ fn main() {
         percentile(&rtt, 1.0)
     );
 
-    // 5. A connection that goes away has its windows reset by the bridge.
     let mut second = DockClient::connect().expect("second connection");
     second.manage(&[fixture.pid]).expect("MANAGE");
     let status = update(

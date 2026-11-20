@@ -16,7 +16,6 @@ pub struct Size {
 }
 
 impl Size {
-    /// Equality within `epsilon` points on each side.
     pub fn approx_eq(&self, other: &Size, epsilon: f64) -> bool {
         (self.width - other.width).abs() <= epsilon && (self.height - other.height).abs() <= epsilon
     }
@@ -62,8 +61,7 @@ impl Rect {
             && other.origin.y < self.max_y()
     }
 
-    /// The part both share; zero-sized (at the nearer corner) when they do not
-    /// overlap.
+    /// Zero-sized (at the nearer corner) when they do not overlap.
     pub fn intersection(&self, other: &Rect) -> Rect {
         let x0 = self.origin.x.max(other.origin.x);
         let y0 = self.origin.y.max(other.origin.y);
@@ -72,7 +70,6 @@ impl Rect {
         Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
     }
 
-    /// Moved by `dx` across and `dy` down.
     pub fn offset(&self, dx: f64, dy: f64) -> Rect {
         Rect::new(
             self.origin.x + dx,
@@ -86,8 +83,8 @@ impl Rect {
         self.size.width * self.size.height
     }
 
-    /// Equality within `epsilon` points on every edge. WindowServer and AX report
-    /// fractional values for the same frame, so exact comparison causes churn.
+    /// WindowServer and AX report fractional values for the same frame, so exact
+    /// comparison causes churn.
     pub fn approx_eq(&self, other: &Rect, epsilon: f64) -> bool {
         (self.origin.x - other.origin.x).abs() <= epsilon
             && (self.origin.y - other.origin.y).abs() <= epsilon

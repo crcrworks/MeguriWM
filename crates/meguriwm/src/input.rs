@@ -1,14 +1,6 @@
-//! Commands from the keyboard and the mouse, as the config binds them
-//! ([`crate::config`]), and from a line-based input on stdin for tests and scripts.
-//!
-//! The key tap matches key events against the config's keymap, and only while an
-//! app in scope is frontmost; every other key passes through untouched, and no key
-//! is ever logged. It decides from the keymap alone whether a key is swallowed, and
-//! never waits for a binding to run: commands go to the core, Lua functions to the
-//! config thread. The mouse tap takes the presses that a binding of
-//! `window.drag()` (move) or `window.resize()` takes, and gives a plain click back
-//! to the app. A third tap only listens to the pointer's moves, for focusing the
-//! window under it (`input.follow_mouse`).
+//! The key tap decides from the keymap alone whether a key is swallowed, and never
+//! waits for a binding to run: commands go to the core, Lua functions to the config
+//! thread. No key is ever logged.
 
 use crate::{
     config::{
@@ -35,7 +27,6 @@ use std::{
     thread,
 };
 
-/// The `CGMouseButton` number of a button (`mouse:N` in the config).
 fn number(button: Button) -> u32 {
     match button {
         Button::Left => 0,
@@ -47,7 +38,6 @@ fn lock(tap: &Mutex<Tap>) -> std::sync::MutexGuard<'_, Tap> {
     tap.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Runs the bindings a key event set off and moves to the submap they lead to.
 fn run(tap: &mut Tap, fire: &[usize], inbox: &Inbox, to_config: &mpsc::Sender<config::Msg>) {
     let keymap = tap.keymap.clone();
     for &i in fire {
@@ -75,15 +65,11 @@ fn run(tap: &mut Tap, fire: &[usize], inbox: &Inbox, to_config: &mpsc::Sender<co
     }
 }
 
-/// Starts the key and mouse taps on their own thread. While `active` is set (an app
-/// in scope is frontmost, kept by the core), key bindings act and swallow their keys
-/// unless they are `non_consuming`. Otherwise every key passes through, so MeguriWM
-/// takes no shortcut away from the other apps (Option + L types @ on some layouts);
-/// a key held from before still comes up as it went down. Drags go to the core
-/// whatever app is frontmost: the window under the pointer decides. `left_ours` is
-/// set while the left button is down for a drag of the tap's
-/// ([`input::install_drag_tap`]). The pointer's moves go to the core while
-/// `follows` is set (the config lets moving the pointer focus).
+/// Key bindings act only while `active` is set (an app in scope is frontmost).
+/// Otherwise every key passes through, so MeguriWM takes no shortcut away from the
+/// other apps (Option + L types @ on some layouts); a key held from before still comes
+/// up as it went down. Drags go to the core whatever app is frontmost: the window
+/// under the pointer decides.
 pub fn spawn_keys(
     inbox: Arc<Inbox>,
     active: Arc<AtomicBool>,
@@ -151,31 +137,16 @@ pub fn spawn_keys(
         .map_err(|_| "input thread exited during setup".to_owned())?
 }
 
-/// A line of the command input.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Line {
-    /// A command for this window, or for the focused one.
     Command(Command, Option<WindowId>),
     Drag(Drag),
 }
 
-/// Parses `focus|swap <left|right|up|down> [window]`, `float [toggle|on|off]
-/// [window]`, `pin [toggle|on|off] [window]`, `workspace <ws> [window]`,
-/// `movetoworkspace <ws> [window]` (and `movetoworkspacesilent`, which stays), where
-/// `<ws>` is 1-10, +N, -N, `special` or `special:<name>`, `togglespecialworkspace
-/// [name] [window]` (a name alone is the name), `resize <x> <y> [window]`
-/// (as Hyprland's `resize({ x, y, relative = true })`: positive values move the
-/// split to the right and down), or `drag <left|right> <press|move|release> <x> <y>`
-/// (as a binding of that mouse button does at that point: the left one moves, the
-/// right one resizes). Without a window id the command acts on the focused window.
-///
-/// For displays, as Hyprland's dispatchers: `focusmonitor <mon>`, `movewindow
-/// <left|right|up|down|mon:<mon>> [window]` (`movewindowsilent mon:<mon>` leaves the
-/// focus), `focusworkspaceoncurrentmonitor <ws>`, `moveworkspacetomonitor <ws>
-/// <mon>`, `movecurrentworkspacetomonitor <mon>` and `swapactiveworkspaces <mon>
-/// <mon>`, where `<mon>` is a monitor selector without spaces
-/// ([`MonitorRef::parse`]: `current`, `l`, `r`, `u`, `d`, `+N`, `-N`, an index, a
-/// UUID, or `desc:<start of the name>`).
+/// Commands are named as Hyprland's dispatchers; without a window id one acts on the
+/// focused window. `resize <x> <y>` is Hyprland's `resize({ x, y, relative = true })`:
+/// positive values move the split to the right and down. `drag <left|right> …` does
+/// what a binding of that mouse button does: the left one moves, the right one resizes.
 pub fn parse(line: &str) -> Result<Line, String> {
     let mut words = line.split_whitespace().peekable();
     let verb = words.next().ok_or("empty command")?;
@@ -333,7 +304,6 @@ pub fn parse(line: &str) -> Result<Line, String> {
     Ok(Line::Command(command, subject))
 }
 
-/// Reads commands from stdin, one per line, until it closes.
 pub fn spawn_stdin(inbox: Arc<Inbox>) -> std::io::Result<()> {
     thread::Builder::new()
         .name("meguri-commands".into())
@@ -527,7 +497,6 @@ mod tests {
                 None
             ))
         );
-        // A name alone is a name, even a number; a window comes after it.
         assert_eq!(
             parse("togglespecialworkspace 42"),
             Ok(Line::Command(

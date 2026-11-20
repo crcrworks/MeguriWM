@@ -1,0 +1,669 @@
+//! Between the layout ([`Tiling`]) and what shows it ([`Placer`]): commands, drags,
+//! the pointer's focus, and the looks given per window.
+
+mod dress;
+mod pointer;
+#[cfg(test)]
+mod tests;
+
+pub(super) use pointer::Focuser;
+
+use super::inbox::{Action, Drag};
+use crate::{
+    border::Borders,
+    config,
+    observe::app::AppHandle,
+    place::{Companions, Follow, Placer, Placing},
+    query::History,
+    session::Saver,
+};
+use meguri_core::{
+    Change, Command, Effect, Grab, Hover, Monitor, Pid, Point, Style, Switch, Tiling, TilingConfig,
+    Window, WindowId, World,
+};
+use meguri_sys::{
+    display, input,
+    skylight::{self, ConnectionId},
+};
+use objc2_core_foundation::CGPoint;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// The least time between two layouts that follow a drag: a frame at 144 Hz. Hyprland
+/// paces drags by its fastest display; a mouse reports up to 1000 times a second.
+const DRAG_PACE: Duration = Duration::from_micros(6_944);
+
+pub struct Tiler {
+    pub tiling: Tiling,
+    pub placer: Placer,
+    handles: Handles,
+    early: Vec<(Command, Option<WindowId>)>,
+    early_drags: Vec<Drag>,
+    drag_to: Option<Point>,
+    dragged_at: Option<Instant>,
+    show_drag: bool,
+    /// The focus thread; without it, windows are focused on the core thread.
+    pub(super) focuser: Option<Focuser>,
+    /// The window raised as it was picked up, whose focus the focus thread is to
+    /// report: it is raised again then ([`Tiler::focus_and_raise`]).
+    reraise: Option<WindowId>,
+    stopping: Option<(Vec<meguri_core::Target>, i32)>,
+    /// The layout is to be done again at the next batch, whatever changed.
+    reconfigured: bool,
+    hover: Hover,
+    /// To make them key within an app already in front ([`AppHandle::raise`]).
+    raise_in_app: Vec<(Pid, WindowId)>,
+    pub saver: Option<Saver>,
+    /// Whether the pointer is really moved where the layout puts it
+    /// ([`Tiling::take_warp`]): not while the layout reads a pointer of its own, as
+    /// tests give it, so that a test leaves the mouse where it is.
+    pub warps: bool,
+    several: bool,
+    switching: meguri_core::switch::Settings,
+    opacity: config::Opacity,
+    shadows: bool,
+    pub(super) history: History,
+    observed_monitor: Option<Monitor>,
+    /// Called once the windows are first laid out (the config's `hyprland.start`).
+    pub on_start: Option<Box<dyn FnOnce() + Send>>,
+    /// Called when a different monitor gets focus (the config's `monitor.focused`).
+    pub on_monitor_focused: Option<Box<dyn Fn(Monitor) + Send>>,
+}
+
+/// The flags the tiler shares with the input threads, which read them without
+/// locking.
+#[derive(Clone, Default)]
+pub struct Handles {
+    /// Set while an app in scope is frontmost: only then do key bindings act (and
+    /// swallow their keys).
+    pub keys_active: Arc<AtomicBool>,
+    /// Set by the drag tap while the left button is down for a press it swallowed
+    /// (a move, or a press during another drag), until the button comes up: the
+    /// placer is not to take it for an app's drag and hold its sends back.
+    pub left_ours: Arc<AtomicBool>,
+    /// Whether moving the pointer can focus a window, as the config says: the input
+    /// thread reports the pointer's moves only then.
+    pub follows: Arc<AtomicBool>,
+}
+
+/// What the core lends the tiler for a layout.
+pub(super) struct Scene<'a> {
+    pub(super) cid: ConnectionId,
+    pub(super) world: &'a World,
+    pub(super) apps: &'a HashMap<Pid, AppHandle>,
+    pub(super) borders: &'a Option<Borders>,
+    /// Whether this process shows windows of its own (borders, stand-ins): the
+    /// bridge shows them along with their windows.
+    pub(super) own_windows: bool,
+}
+
+/// What the commands and drags of one batch left to do.
+#[derive(Default)]
+struct Pass {
+    relayout: bool,
+    /// The layout is behind the commands applied so far.
+    stale: bool,
+    released: Option<(WindowId, Grab)>,
+    commanded_focus: bool,
+}
+
+impl Pass {
+    fn moved(&mut self) {
+        self.relayout = true;
+        self.stale = true;
+    }
+}
+
+impl Tiler {
+    /// Returns the flags to give the input threads. Nothing is configured until
+    /// [`Tiler::configure`].
+    pub fn new(tiling: Tiling, placer: Placer) -> (Self, Handles) {
+        let handles = Handles::default();
+        let tiler = Self {
+            tiling,
+            placer,
+            handles: handles.clone(),
+            early: Vec::new(),
+            early_drags: Vec::new(),
+            drag_to: None,
+            dragged_at: None,
+            show_drag: false,
+            focuser: None,
+            reraise: None,
+            stopping: None,
+            reconfigured: false,
+            hover: Hover::default(),
+            raise_in_app: Vec::new(),
+            saver: None,
+            warps: true,
+            several: false,
+            switching: meguri_core::switch::Settings::default(),
+            opacity: config::Opacity::default(),
+            shadows: true,
+            history: History::default(),
+            observed_monitor: None,
+            on_start: None,
+            on_monitor_focused: None,
+        };
+        (tiler, handles)
+    }
+
+    /// As the configuration loads, and each time it reloads. Returns the border
+    /// style, which the core gives its borders. With animations turned off, windows
+    /// move as without them, though frames still come; a placer that does not
+    /// animate stays so.
+    pub(super) fn configure(&mut self, settings: config::Settings) -> Option<Style> {
+        let config::Shadows {
+            enabled: shadows,
+            rules: shadow_rules,
+        } = settings.shadows;
+        self.tiling.configure(TilingConfig {
+            gaps: settings.gaps,
+            gap_rules: settings.rules,
+            special: settings.special,
+            monitors: settings.monitors,
+            bindings: settings.bindings,
+            window_rules: settings.window_rules,
+            shadow_rules,
+        });
+        self.hover.set_settings(settings.follow);
+        self.switching = settings.workspaces;
+        self.opacity = settings.opacity;
+        self.shadows = shadows;
+        self.placer.set_switch_fade(settings.switch_fade);
+        self.placer
+            .set_animation(settings.animation.unwrap_or(meguri_core::Animation {
+                duration: Duration::ZERO,
+                ..meguri_core::Animation::default()
+            }));
+        self.report_moves();
+        self.lay_out_again();
+        settings.border
+    }
+
+    pub(super) fn lay_out_again(&mut self) {
+        self.reconfigured = true;
+    }
+
+    fn report_moves(&self) {
+        let wanted = self.hover.settings().wants_moves()
+            || (self.several && self.tiling.monitor_settings().mouse_focuses);
+        self.handles.follows.store(wanted, Ordering::Relaxed);
+    }
+
+    pub(super) fn displays_seen(&mut self, count: usize) {
+        if self.several != (count > 1) {
+            self.several = count > 1;
+            self.report_moves();
+        }
+    }
+
+    pub(super) fn observe_focus(&mut self, world: &World) {
+        self.history.observe(world, &self.tiling);
+        let monitor = self
+            .tiling
+            .focused_monitor()
+            .filter(|m| self.tiling.monitors().any(|laid_out| laid_out == *m));
+        let previous = std::mem::replace(&mut self.observed_monitor, monitor);
+        if monitor != previous
+            && let Some(monitor) = monitor
+            && let Some(notify) = &self.on_monitor_focused
+        {
+            notify(monitor);
+        }
+    }
+
+    pub(super) fn update_keys(&self, world: &World) {
+        let active = world.is_synced()
+            && world
+                .frontmost()
+                .is_some_and(|pid| self.tiling.in_scope(world, pid));
+        self.handles.keys_active.store(active, Ordering::Relaxed);
+    }
+
+    /// Commands and drags wait, rather than act on a layout about to change. Of the
+    /// drags, the moves in a row keep only the last; with `drags` `None` they are
+    /// dropped.
+    pub(super) fn defer(
+        &mut self,
+        mut commands: Vec<(Command, Option<WindowId>)>,
+        drags: Option<Vec<Drag>>,
+    ) {
+        self.early.append(&mut commands);
+        for drag in drags.into_iter().flatten() {
+            match (self.early_drags.last_mut(), drag) {
+                (Some(last @ Drag::Move(_)), Drag::Move(_)) => *last = drag,
+                _ => self.early_drags.push(drag),
+            }
+        }
+    }
+
+    /// Lays out and places what the batch changed. Returns how long that took, or
+    /// `None` if nothing was due: pointer moves alone wait for the drag's pace
+    /// ([`DRAG_PACE`]).
+    pub(super) fn tile(
+        &mut self,
+        scene: &Scene<'_>,
+        changes: &[Change],
+        mut commands: Vec<(Command, Option<WindowId>)>,
+        mut drags: Vec<Drag>,
+        actions: &mut Vec<Action>,
+    ) -> Option<Duration> {
+        let world = scene.world;
+        commands.splice(0..0, self.early.drain(..));
+        drags.splice(0..0, self.early_drags.drain(..));
+        let begin = Instant::now();
+        let mut pass = Pass {
+            relayout: std::mem::take(&mut self.reconfigured)
+                || changes.iter().any(Change::lays_out),
+            ..Pass::default()
+        };
+        if commands.is_empty() && drags.iter().all(|d| matches!(d, Drag::Move(_))) {
+            if let Some(&Drag::Move(at)) = drags.last() {
+                self.drag_to = Some(at);
+            }
+            let drag_due = self.drag_wake(begin).is_some_and(|at| at <= begin);
+            if !pass.relayout && !self.placer.due(begin) && !drag_due {
+                return None;
+            }
+        }
+        if !commands.is_empty() || !drags.is_empty() {
+            // Commands act on the layout the user sees, so bring it up to date first.
+            self.tiling.update(world);
+            pass.relayout = false;
+        }
+        self.run_commands(world, commands, &mut pass, actions);
+        self.run_drags(scene, &drags, &mut pass, actions);
+        if self.follow_drag(world, Instant::now(), false, scene.borders, actions) {
+            pass.relayout = true;
+        }
+        let pids = self.pids(world, scene.own_windows);
+        if pass.relayout {
+            self.tiling.update(world);
+        }
+        // The focus the rules want: back from a window opened quietly, or to one
+        // opened behind in a workspace switched to. Not over a focus a command of
+        // this batch gave.
+        if let Some(id) = self.tiling.take_focus()
+            && !pass.commanded_focus
+        {
+            self.focus(world, id, actions);
+        }
+        self.switch(world, scene.borders, actions);
+        if let Some(at) = self.tiling.take_warp(world)
+            && (!self.warps || display::warp_pointer(CGPoint::new(at.x, at.y)))
+        {
+            actions.push(Action::Warped(at));
+        }
+        self.place(scene, &pids, pass.released, actions);
+        Some(begin.elapsed())
+    }
+
+    /// A command acts on what the ones before it in this batch left: a window a
+    /// switch just parked takes none.
+    fn run_commands(
+        &mut self,
+        world: &World,
+        commands: Vec<(Command, Option<WindowId>)>,
+        pass: &mut Pass,
+        actions: &mut Vec<Action>,
+    ) {
+        for (command, subject) in commands {
+            self.catch_up(world, pass);
+            // Floating or tiling a window ends its drag first, as in Hyprland.
+            if matches!(command, Command::Float(_))
+                && let Some(ended) = self.end_drag(world, actions)
+            {
+                pass.released = Some(ended);
+                self.tiling.update(world);
+            }
+            let effect = self.tiling.command(world, command, subject);
+            actions.push(Action::Command {
+                command,
+                subject,
+                effect,
+            });
+            let to_focus = match effect {
+                Effect::Relayout | Effect::Switched(None) => {
+                    pass.moved();
+                    None
+                }
+                Effect::Switched(Some(id)) => {
+                    pass.moved();
+                    Some(id)
+                }
+                Effect::Focus(id) => Some(id),
+                Effect::None => None,
+            };
+            if let Some(id) = to_focus {
+                self.focus(world, id, actions);
+                pass.commanded_focus = true;
+            }
+        }
+    }
+
+    fn run_drags(
+        &mut self,
+        scene: &Scene<'_>,
+        drags: &[Drag],
+        pass: &mut Pass,
+        actions: &mut Vec<Action>,
+    ) {
+        let world = scene.world;
+        for &drag in drags {
+            self.catch_up(world, pass);
+            match drag {
+                Drag::Press(grab, at) => {
+                    if let Some(ended) = self.end_drag(world, actions) {
+                        pass.released = Some(ended);
+                        self.tiling.update(world);
+                    }
+                    let own = std::process::id() as i32;
+                    let began = skylight::window_at(scene.cid, CGPoint::new(at.x, at.y), own)
+                        .map(WindowId)
+                        .filter(|&id| self.tiling.begin_drag(world, grab, id, at));
+                    actions.push(Action::DragBegan(grab, began));
+                }
+                Drag::Move(at) => self.drag_to = Some(at),
+                Drag::Release(at) => {
+                    if self.tiling.dragging().is_some() {
+                        self.drag_to = Some(at);
+                        if self.follow_drag(world, Instant::now(), true, scene.borders, actions) {
+                            pass.moved();
+                        }
+                    }
+                    if let Some(ended) = self.end_drag(world, actions) {
+                        pass.released = Some(ended);
+                        // A window let go of joins its tree or workspace there.
+                        if ended.1 == Grab::Move {
+                            pass.moved();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn catch_up(&mut self, world: &World, pass: &mut Pass) {
+        if std::mem::take(&mut pass.stale) {
+            self.tiling.update(world);
+        }
+    }
+
+    /// Slides the workspaces switched. A special workspace opened comes in front of
+    /// the numbered one under it before its windows come back from their corner, so
+    /// they show over it at once (and the pinned windows over them).
+    fn switch(&mut self, world: &World, companions: &impl Companions, actions: &mut Vec<Action>) {
+        let switches = self.tiling.take_switches();
+        for shift in self.tiling.take_shifts() {
+            self.slide(world, shift);
+        }
+        self.slide_specials(world, &switches);
+        for switch in &switches {
+            if let Switch::Shown(_, ws) = switch
+                && ws.as_special().is_some()
+            {
+                let raise: Vec<_> = self
+                    .tiling
+                    .special_windows(*ws)
+                    .into_iter()
+                    .map(|id| (id, companions.companion(id)))
+                    .collect();
+                self.placer.raise_all(&raise);
+            }
+        }
+        actions.extend(switches.into_iter().map(Action::Workspace));
+    }
+
+    fn place(
+        &mut self,
+        scene: &Scene<'_>,
+        pids: &[i32],
+        released: Option<(WindowId, Grab)>,
+        actions: &mut Vec<Action>,
+    ) {
+        let (follow, dropped) = follow(self.tiling.dragging(), self.tiling.carrying(), released);
+        let mut placed = Vec::new();
+        self.placer.apply(
+            Placing {
+                world: scene.world,
+                targets: self.tiling.targets(),
+                pids,
+                apps: scene.apps,
+                companions: scene.borders,
+                now: Instant::now(),
+                follow,
+                dropped,
+                press: self.press(),
+            },
+            &mut placed,
+        );
+        actions.extend(placed.into_iter().map(Action::Placed));
+        // Show a drag's step now rather than at the next display frame.
+        self.show_drag = matches!(follow, Follow::Drag | Follow::Move(_));
+    }
+
+    /// As Hyprland's `workspaces` animations move the workspaces.
+    fn slide(&mut self, world: &World, shift: meguri_core::Shift) {
+        let Some(to) = shift.to.number() else {
+            return;
+        };
+        if !self.placer.animates() {
+            return;
+        }
+        let Some(display) = world.displays().iter().find(|d| d.monitor == shift.monitor) else {
+            return;
+        };
+        let (incoming, outgoing) = self.switching.slides(
+            shift.from,
+            to,
+            display.bounds.size,
+            &self.tiling.facts(shift.to),
+            self.tiling.existing(shift.monitor),
+        );
+        let from = meguri_core::Workspace::numbered(shift.from);
+        for (ws, slide) in [(from, outgoing), (shift.to, incoming)] {
+            if let Some(slide) = slide {
+                for id in self.tiling.windows_of(ws) {
+                    self.placer.slide(id, slide);
+                }
+            }
+        }
+    }
+
+    /// As Hyprland's `specialWorkspace` animations move them. A special workspace
+    /// closed for another takes the style of the one opening.
+    fn slide_specials(&mut self, world: &World, switches: &[Switch]) {
+        if !self.placer.animates() {
+            return;
+        }
+        for switch in switches {
+            let (Switch::Shown(monitor, ws) | Switch::Closed(monitor, ws)) = *switch;
+            if ws.as_special().is_none() {
+                continue;
+            }
+            let Some(display) = world.displays().iter().find(|d| d.monitor == monitor) else {
+                continue;
+            };
+            let incoming = matches!(switch, Switch::Shown(..));
+            let styled = if incoming {
+                ws
+            } else {
+                switches
+                    .iter()
+                    .find_map(|s| match *s {
+                        Switch::Shown(m, opened)
+                            if m == monitor && opened.as_special().is_some() =>
+                        {
+                            Some(opened)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(ws)
+            };
+            let Some(slide) =
+                self.switching
+                    .special(incoming, display.bounds.size, &self.tiling.facts(styled))
+            else {
+                continue;
+            };
+            for id in self.tiling.windows_of(ws) {
+                self.placer.slide(id, slide);
+            }
+        }
+    }
+
+    fn drag_wake(&self, now: Instant) -> Option<Instant> {
+        self.drag_to?;
+        Some(self.dragged_at.map_or(now, |at| at + DRAG_PACE))
+    }
+
+    pub(super) fn wake(&self, now: Instant) -> Option<Instant> {
+        self.placer
+            .next_wake(now)
+            .into_iter()
+            .chain(self.drag_wake(now))
+            .min()
+    }
+
+    pub(super) fn due(&self, now: Instant) -> bool {
+        self.placer.due(now) || self.drag_wake(now).is_some_and(|at| at <= now)
+    }
+
+    fn follow_drag(
+        &mut self,
+        world: &World,
+        now: Instant,
+        regardless: bool,
+        companions: &impl Companions,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        let Some(at) = self.drag_to else {
+            return false;
+        };
+        if !regardless && self.drag_wake(now).is_some_and(|wake| now < wake) {
+            return false;
+        }
+        self.drag_to = None;
+        self.dragged_at = Some(now);
+        let relayout = self.tiling.drag_to(world, at) == Effect::Relayout;
+        // Hyprland focuses and raises the window it drags.
+        if let Some(id) = self.tiling.take_picked_up() {
+            self.focus_and_raise(world, id, companions, actions);
+        }
+        relayout
+    }
+
+    fn end_drag(&mut self, world: &World, actions: &mut Vec<Action>) -> Option<(WindowId, Grab)> {
+        self.drag_to = None;
+        self.dragged_at = None;
+        let (id, grab) = self.tiling.end_drag(world)?;
+        actions.push(Action::DragEnded(id, grab));
+        Some((id, grab))
+    }
+
+    /// Whether a frame is to be shown now: a drag's step, a frame due, or a window
+    /// resized while held.
+    pub(super) fn take_frame_owed(&mut self, world: &World, now: Instant) -> bool {
+        std::mem::take(&mut self.show_drag)
+            || self.placer.frame_due(now)
+            || self
+                .placer
+                .held_resized(|id| world.window(id).map(|w| w.frame))
+    }
+
+    pub(super) fn show_frame(
+        &mut self,
+        world: &World,
+        at: Instant,
+        companions: &mut impl Companions,
+    ) {
+        let press = self.press();
+        let frame = |id| world.window(id).map(|w: &Window| w.frame);
+        self.placer.frame(at, press, frame, companions);
+    }
+
+    /// Calls `on_start` after the first layout, and saves the layout after each one
+    /// (but the one of a batch that quits, which [`Tiler::stop`] saves).
+    pub(super) fn laid_out(&mut self, world: &World, quitting: bool) {
+        if let Some(start) = self.on_start.take() {
+            start();
+        }
+        if !quitting && let Some(saver) = self.saver.as_mut() {
+            saver.update(&self.tiling, world);
+        }
+    }
+
+    /// Nothing is placed from now on. Returns how many windows go back from where
+    /// they are parked.
+    pub(super) fn stop(&mut self, world: &World, code: i32) -> usize {
+        let targets = if world.is_synced() {
+            if let Some(saver) = self.saver.as_mut() {
+                saver.finish(&self.tiling, world);
+            }
+            self.tiling.unparked(world)
+        } else {
+            Vec::new()
+        };
+        let count = targets.len();
+        self.stopping = Some((targets, code));
+        count
+    }
+
+    /// Whether the bridge thread is to exit the process, once it put the windows back.
+    pub(super) fn hand_exit_to_bridge(&mut self) -> bool {
+        self.stopping
+            .take()
+            .is_some_and(|(targets, code)| self.placer.quit(&targets, code))
+    }
+
+    /// The pointer while the left button is held for someone else's drag.
+    fn press(&self) -> Option<Point> {
+        if self.handles.left_ours.load(Ordering::Acquire) {
+            return None;
+        }
+        input::left_button_press().map(|p| Point { x: p.x, y: p.y })
+    }
+
+    /// With `own`, this process too: the bridge shows its borders and stand-ins
+    /// along with their windows.
+    fn pids(&self, world: &World, own: bool) -> Vec<i32> {
+        let mut pids: Vec<i32> = world
+            .apps()
+            .filter(|a| self.tiling.scope().contains(&a.info))
+            .map(|a| a.info.pid.0)
+            .collect();
+        if own {
+            pids.push(std::process::id() as i32);
+        }
+        pids.sort_unstable();
+        pids
+    }
+}
+
+/// A resize drag is only shown until it ends; then the windows go there at once.
+/// The window a move lets go of (the second value) goes to its target from where it
+/// is shown, also when a drag began in the same batch.
+fn follow(
+    dragging: Option<(WindowId, Grab)>,
+    carrying: Option<WindowId>,
+    released: Option<(WindowId, Grab)>,
+) -> (Follow, Option<WindowId>) {
+    let follow = match (dragging, carrying) {
+        (_, Some(id)) => Follow::Move(id),
+        (Some((_, Grab::Resize)), _) => Follow::Drag,
+        (Some((_, Grab::Move)), None) => Follow::No,
+        (None, _) => match released {
+            Some((_, Grab::Resize)) => Follow::Release,
+            _ => Follow::No,
+        },
+    };
+    let dropped = released.and_then(|(id, grab)| (grab == Grab::Move).then_some(id));
+    (follow, dropped)
+}

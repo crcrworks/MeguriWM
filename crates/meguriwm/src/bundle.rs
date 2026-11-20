@@ -1,19 +1,13 @@
-//! The app bundle the launchd agent runs meguriwm from: `~/Applications/MeguriWM.app`.
-//!
 //! Under launchd, meguriwm is its own responsible process, so Accessibility access is
 //! granted to it, not to a terminal. On macOS 26, System Settings lists only an app
 //! bundle added with +, not a bare binary, so the agent runs a copy of the binary in a
-//! bundle of its own (with `LABEL` as the bundle identifier).
+//! bundle of its own.
 //!
-//! The bundle is signed with a self-signed certificate made for it in the login
-//! keychain. Its designated requirement is then the identifier and that certificate,
-//! not the hash of the code as an ad-hoc signature's is, so the grant stays when a
-//! rebuild is copied in. Without the certificate (it could not be made), the bundle is
-//! signed ad-hoc and loses the grant at every rebuild.
-//!
-//! A new bundle is made and signed beside the old one ([`Bundle::stage`]), and takes
-//! its place in one rename ([`Staged::commit`]): a bundle that fails to be made or
-//! signed leaves the old one as it was.
+//! The bundle is signed with a self-signed certificate in the login keychain, so its
+//! designated requirement is the identifier and that certificate, not the hash of the
+//! code as an ad-hoc signature's is, and the grant stays when a rebuild is copied in.
+//! Signed ad-hoc (the certificate could not be made), it loses the grant at every
+//! rebuild.
 
 use crate::service::LABEL;
 use meguri_dock::{Error, Result};
@@ -25,7 +19,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-/// The common name of the signing certificate.
 const IDENTITY: &str = "MeguriWM Local Signing";
 const NAME: &str = "MeguriWM";
 const EXECUTABLE: &str = "meguriwm";
@@ -34,18 +27,13 @@ pub struct Bundle {
     pub app: PathBuf,
 }
 
-/// How a bundle is signed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Signing {
-    /// With the certificate of this SHA-1: the grant survives rebuilds.
     Certificate(String),
-    /// Ad-hoc, as the certificate could not be found or made (why).
     AdHoc(String),
 }
 
-/// A bundle made and signed, waiting to take the place of the one there.
 pub struct Staged {
-    /// The directory it was made in, removed once it is committed or dropped.
     dir: PathBuf,
     app: PathBuf,
     to: PathBuf,
@@ -59,13 +47,10 @@ impl Bundle {
         }
     }
 
-    /// The binary in the bundle, which the agent runs.
     pub fn exe(&self) -> PathBuf {
         self.app.join("Contents/MacOS").join(EXECUTABLE)
     }
 
-    /// Makes a bundle of `from` beside this one, signed with the certificate (made
-    /// first if the login keychain has none), or ad-hoc without it.
     pub fn stage(&self, from: &Path) -> Result<Staged> {
         let signing = match self.identity() {
             Ok(hash) => Signing::Certificate(hash),
@@ -110,9 +95,8 @@ impl Bundle {
         Ok(staged)
     }
 
-    /// The SHA-1 of the signing certificate, made first if the login keychain has
-    /// none. It is self-signed, so not trusted (codesign and TCC need it not to be).
-    /// With several, the one the bundle is signed with, which its grant names.
+    /// Self-signed, so not trusted (codesign and TCC need it not to be). With several,
+    /// the one the bundle is signed with, which its grant names.
     fn identity(&self) -> std::result::Result<String, String> {
         // Two runs at once would both make one: the second waits, and finds it.
         let _lock = lock()?;
@@ -148,8 +132,6 @@ impl Bundle {
         Ok(found[0].clone())
     }
 
-    /// The SHA-1 of the certificate the bundle is signed with, from its designated
-    /// requirement.
     fn signed_leaf(&self) -> Option<String> {
         let out = Command::new("/usr/bin/codesign")
             .args(["-d", "-r-"])
@@ -162,8 +144,7 @@ impl Bundle {
 }
 
 impl Staged {
-    /// Puts the bundle in place of the one there, in one rename: swapped with it
-    /// (`RENAME_SWAP`), which is then removed. The binary is never written in place:
+    /// Swaps the bundle in (`RENAME_SWAP`); the binary is never written in place:
     /// macOS keeps the signature of a file it has run, and kills a process whose pages
     /// no longer match it.
     pub fn commit(self) -> Result<()> {
@@ -182,7 +163,6 @@ impl Staged {
                 .map_err(|e| io("put the new app bundle in place", e))?;
         }
         Ok(())
-        // Drop removes the staging directory, with the old bundle now in it.
     }
 }
 
@@ -228,10 +208,7 @@ fn find_identities() -> std::result::Result<Vec<String>, String> {
     Ok(parse_identities(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// The hashes of the identities named [`IDENTITY`] in `security find-identity`, in
-/// the order listed, each once (a trusted one is listed again under "Valid
-/// identities only"): lines such as `  1) A0CA…05EA "MeguriWM Local Signing"
-/// (CSSMERR_TP_NOT_TRUSTED)`.
+/// Each hash once: a trusted identity is listed again under "Valid identities only".
 fn parse_identities(text: &str) -> Vec<String> {
     let quoted = format!("\"{IDENTITY}\"");
     let mut out: Vec<String> = Vec::new();
@@ -253,16 +230,12 @@ fn parse_identities(text: &str) -> Vec<String> {
     out
 }
 
-/// The certificate hash in a designated requirement: `designated => identifier "…"
-/// and certificate leaf = H"a0ca…05ea"`.
 fn parse_leaf(text: &str) -> Option<String> {
     let rest = text.split_once("certificate leaf = H\"")?.1;
     let hash = rest.split_once('"')?.0;
     (hash.len() == 40).then(|| hash.to_owned())
 }
 
-/// Whether the login keychain has a certificate of that name, with or without its
-/// key.
 fn certificate_exists() -> std::result::Result<bool, String> {
     let status = Command::new("/usr/bin/security")
         .args(["find-certificate", "-c", IDENTITY])
@@ -301,8 +274,6 @@ fn user_temp_dir() -> std::result::Result<PathBuf, String> {
     Ok(PathBuf::from(OsString::from_vec(path.to_bytes().to_vec())))
 }
 
-/// Holds an exclusive lock on a file in the user's temporary directory until
-/// dropped.
 fn lock() -> std::result::Result<fs::File, String> {
     use std::os::fd::AsRawFd as _;
     let path = user_temp_dir()?.join("meguriwm-signing.lock");
@@ -318,8 +289,6 @@ fn lock() -> std::result::Result<fs::File, String> {
     Ok(file)
 }
 
-/// A new directory only the user can enter (`mkdtemp`, mode 0700), removed when
-/// dropped.
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -415,7 +384,6 @@ fn run(command: &mut Command) -> std::result::Result<(), String> {
     }
 }
 
-/// An agent app: no Dock icon or menu bar, as meguriwm has neither.
 fn info_plist() -> String {
     let version = env!("CARGO_PKG_VERSION");
     format!(
@@ -438,8 +406,6 @@ fn io(action: &str, e: std::io::Error) -> Error {
     Error::Precondition(format!("{action}: {e}"))
 }
 
-/// Whether `exe` is the binary of an app bundle: `<x>.app/Contents/MacOS/<name>`.
-/// Returns the bundle.
 pub fn app_of(exe: &Path) -> Option<&Path> {
     let app = exe.parent()?.parent()?.parent()?;
     (exe.parent()?.ends_with("Contents/MacOS") && app.extension()? == "app").then_some(app)
@@ -525,7 +491,6 @@ mod tests {
         assert!(bundle.exe().exists());
         codesign(&["--verify", "--strict"], &bundle.app).unwrap();
         let old = fs::metadata(bundle.exe()).unwrap();
-        // Again, over the one there: a new file, never the old one written over.
         let second = bundle
             .stage_signed(Path::new("/usr/bin/false"), adhoc())
             .unwrap();
@@ -538,7 +503,6 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(staging, [OsString::from("MeguriWM.app")], "no staging left");
-        // A bundle that fails to sign leaves the one there as it was.
         let before = fs::read(bundle.exe()).unwrap();
         assert!(
             bundle

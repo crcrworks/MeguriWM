@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end check of the observation pipeline with the self-driven fixture.
 
-Runs `meguriwm debug watch --redact`, then the fixture script, and checks that every
-step of the script shows up for the fixture's own windows, within that step: both
-print the same uptime clock, so each watch line is matched to the fixture step it
-falls in. Only the fixture's windows change; titles are redacted, and the watch log
-is kept only in memory unless --log is given.
+Watch lines are matched to the fixture step they fall in by the uptime clock both
+print. Titles are redacted, and the watch log is kept only in memory unless --log
+is given.
 
 Usage: tools/fixture/e2e.py [--scenario basic|kinds] [--step-ms N] [--log PATH]
   basic  one of each change the pipeline reports (default)
@@ -39,8 +37,6 @@ STEP_LEAD_S = 0.05
 
 
 class Lines:
-    """Collects a pipe's lines on a background thread."""
-
     def __init__(self, pipe):
         self.lines = []
         self._cond = threading.Condition()
@@ -64,8 +60,6 @@ class Lines:
 
 
 class Steps:
-    """The fixture's step lines with their uptime."""
-
     def __init__(self, stdout):
         self.steps = [
             (float(m[1]), m[2])

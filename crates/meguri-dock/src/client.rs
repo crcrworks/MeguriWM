@@ -16,58 +16,45 @@ pub struct DockInfo {
 }
 
 impl DockInfo {
-    /// Whether the payload can move windows ([`DockClient::move_windows`]).
     pub fn can_move(&self) -> bool {
         self.capabilities & protocol::CAPABILITY_MOVE != 0
     }
 
-    /// Whether the payload can also set transforms ([`DockClient::update`]).
     pub fn can_update(&self) -> bool {
         self.capabilities & protocol::CAPABILITY_UPDATE != 0
     }
 
-    /// Whether an update can also set a window's system alpha ([`Show::Faded`]).
     pub fn can_fade(&self) -> bool {
         self.can_update() && self.capabilities & protocol::CAPABILITY_ALPHA != 0
     }
 
-    /// Whether an update can also set sublevels ([`WindowUpdate::sublevel`]).
     pub fn can_layer(&self) -> bool {
         self.can_update() && self.capabilities & protocol::CAPABILITY_SUBLEVEL != 0
     }
 
-    /// Whether an update can also put a window into another's ordering group
-    /// ([`Show::Group`]).
     pub fn can_group(&self) -> bool {
         self.can_update() && self.capabilities & protocol::CAPABILITY_GROUP != 0
     }
 
-    /// Whether an update can also take a window's shadow away ([`Show::Shadow`]).
     pub fn can_shade(&self) -> bool {
         self.can_update() && self.capabilities & protocol::CAPABILITY_SHADOW != 0
     }
 }
 
-/// What a window should look like after an [`DockClient::update`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Show {
-    /// Leave its transform as it is.
     Keep,
-    /// Show it at this rectangle (global top-left-origin points) by scaling its
-    /// current size to it with its transform. Its bounds, input and AX frame stay
-    /// where they are. Width and height must be positive.
+    /// Global top-left-origin points, reached by its transform alone: bounds, input
+    /// and AX frame stay. Width and height must be positive.
     At {
         x: f64,
         y: f64,
         width: f64,
         height: f64,
     },
-    /// Show it at its own bounds again (the transform of its current origin). May not
-    /// be combined with a move.
+    /// May not be combined with a move.
     Reset,
-    /// As [`Show::At`], and order it right above `window` (not 0) at its own level, in
-    /// the same transaction: a stand-in of this client brought over the window it
-    /// stands in for. Refused for a window of another process.
+    /// [`Show::At`] ordered right above `window`. Refused for another process's window.
     Above {
         x: f64,
         y: f64,
@@ -75,34 +62,20 @@ pub enum Show {
         height: f64,
         window: u32,
     },
-    /// As [`Show::Reset`], and order it out: a stand-in taken away. May not be
-    /// combined with a move. Refused for a window of another process.
+    /// [`Show::Reset`] and ordered out. Refused for another process's window.
     Away,
-    /// Keep its transform and bring it to the front of its level: a window a drag
-    /// picks up. Only while it is on screen: one that is not (minimized, hidden with
-    /// its app, ordered out) stays out ([`MoveStatus::NotApplied`]). May not be
-    /// combined with a move.
+    /// A window not on screen (minimized, hidden, ordered out) stays out
+    /// ([`MoveStatus::NotApplied`]).
     Raise,
-    /// Keep its transform and order it right above `window` (not 0) at its own
-    /// level, after the windows before it in the update: a border brought along with
-    /// the window it is around. Refused for a window of another process.
+    /// Orders follow the update's order. Refused for another process's window.
     Over { window: u32 },
-    /// Put it into the ordering group of `window` (not 0), right above it, once the
-    /// transaction is committed: WindowServer orders it along with `window` from then
-    /// on, also when it brings `window` to the front itself on a click, which would
-    /// otherwise take `window` past a border of a process that runs an app (as
-    /// meguriwm does). It stays in the group while ordered out, and is ordered in
-    /// again along with `window`. Refused for a window of another process, or for a
-    /// `window` outside the managed set or of this process (the window itself among
-    /// them); a status other than [`MoveStatus::Moved`] or [`MoveStatus::Refused`] is
-    /// WindowServer's error. May not be combined with a move or a sublevel. Only with
-    /// [`DockInfo::can_group`].
+    /// Joins `window`'s ordering group after commit, so a click that brings `window`
+    /// to the front does not take it past a border of a process that runs an app (as
+    /// meguriwm does). `window` must be of another managed process; a status other
+    /// than Moved or Refused is WindowServer's error.
     Group { window: u32 },
-    /// As [`Show::At`], and set its system alpha (WindowServer's, apart from the one
-    /// its app sets) to `alpha`, from 0 to 1: a window fading as it moves. A reset
-    /// gives it back the alpha it rests at ([`Show::Opacity`], else 1), and the
-    /// bridge gives it 1 when the connection closes. Only with
-    /// [`DockInfo::can_fade`].
+    /// [`Show::At`] with the system alpha (apart from the app's) at `alpha`. A reset
+    /// gives back the resting alpha ([`Show::Opacity`], else 1).
     Faded {
         x: f64,
         y: f64,
@@ -110,39 +83,24 @@ pub enum Show {
         height: f64,
         alpha: f32,
     },
-    /// Keep its transform and have it rest at the system alpha `alpha`, from 0 to 1:
-    /// set now, and given back by a reset after a fade ([`Show::Faded`]). 1 forgets
-    /// it, and may be given to a window resting at another also after its owner left
-    /// the managed set. The bridge gives every window resting at another alpha 1 when
-    /// the connection closes. At most [`crate::MAX_RESTED`] windows still there rest
-    /// at another alpha than 1 at a time; more are refused. May not be combined with a
-    /// move. Only with [`DockInfo::can_fade`].
+    /// The resting alpha, also given back by a reset after [`Show::Faded`]. 1 forgets
+    /// it, also after its owner left the managed set. At most [`crate::MAX_RESTED`]
+    /// windows rest at other than 1; more are refused.
     Opacity { alpha: f32 },
-    /// Keep its transform, and take its shadow away (`shown: false`) or give it back
-    /// (`true`), once the transaction is committed. A window its app draws without a
-    /// shadow is left as it is, and a shadow is given back only to a window this
-    /// connection took it from, also after its owner left the managed set. The bridge
-    /// gives every window whose shadow it took its shadow back when the connection
-    /// closes. At most [`crate::MAX_SHADED`] windows still there go without their
-    /// shadow at a time; more are refused. A status other than [`MoveStatus::Moved`]
-    /// or [`MoveStatus::Refused`] is WindowServer's error. May not be combined with a
-    /// move or a sublevel. Only with [`DockInfo::can_shade`].
+    /// Applied after commit. A window its app draws shadowless is left alone, and a
+    /// shadow goes back only where this connection took it, also after its owner left
+    /// the managed set. At most [`crate::MAX_SHADED`] windows go shadowless; more are
+    /// refused. A status other than Moved or Refused is WindowServer's error.
     Shadow { shown: bool },
 }
 
-/// One window of an [`DockClient::update`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowUpdate {
     pub window: u32,
-    /// The new top-left of its bounds, if it moves.
     pub move_to: Option<(f64, f64)>,
     pub show: Show,
-    /// The sublevel to give it, before it is ordered: it then stays above every
-    /// window of its level with a lower sublevel and below every one with a higher,
-    /// whatever raises it. One taken to another sublevel goes to the front of it.
-    /// Needs [`DockInfo::can_layer`]. The bridge gives the windows it gave one other
-    /// than 0 back 0 when the connection closes; a connection may give a window 0
-    /// also after its owner left the managed set.
+    /// Set before ordering; entering a sublevel puts the window at its front. 0 may be
+    /// given also after its owner left the managed set.
     pub sublevel: Option<i32>,
 }
 
@@ -157,39 +115,32 @@ pub struct Move {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MoveOptions {
-    /// Move each window on its own (`SLSMoveWindowWithGroup`) and report its error,
-    /// instead of one transaction for all of them. A transaction reports only
-    /// refusals and a failed commit; [`verify`](Self::verify) finds the rest.
+    /// `SLSMoveWindowWithGroup` per window, reporting its error. A transaction reports
+    /// only refusals and a failed commit; [`verify`](Self::verify) finds the rest.
     pub direct: bool,
     /// Let moved windows join the Space of the display they land on.
     pub reassociate: bool,
-    /// Read the moved windows back after the moves (one WindowServer query for all
-    /// of them), and report [`MoveStatus::NotApplied`] for one that is not at its
-    /// new origin.
+    /// One read-back query for all windows; one off its origin is
+    /// [`MoveStatus::NotApplied`].
     pub verify: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoveStatus {
     Moved,
-    /// The window is not owned by a process given to [`DockClient::manage`] (or it
-    /// no longer exists).
+    /// Not owned by a process given to [`DockClient::manage`], or gone.
     Refused,
-    /// Read back after the move ([`MoveOptions::verify`]), the window was not at its
-    /// new origin: WindowServer did not move it, something moved it again, or it is
-    /// gone.
+    /// [`MoveOptions::verify`] found it off its origin: not moved, moved again, or gone.
     NotApplied,
-    /// WindowServer's error for a direct move.
     Failed(i32),
 }
 
 pub struct DockClient {
     stream: UnixStream,
     identity: DockIdentity,
-    /// The HELLO reply received when connecting.
     hello: DockInfo,
     next_id: u64,
-    /// Reused for every request so that frequent requests do not allocate.
+    /// Reused so that frequent requests do not allocate.
     body: Vec<u8>,
     reply: Vec<u8>,
 }
@@ -228,14 +179,11 @@ impl DockClient {
         client.hello = client.info()?;
         Ok(client)
     }
-    /// The server's HELLO reply from when the connection was made, without another
-    /// round trip.
     pub fn hello(&self) -> &DockInfo {
         &self.hello
     }
-    /// Sends `opcode` with `self.body` and reads a reply body of exactly `expected`
-    /// bytes into `self.reply`. Any failure closes the connection: a half-read reply
-    /// would desynchronise the stream.
+    /// Any failure closes the connection: a half-read reply would desynchronise the
+    /// stream.
     fn request(&mut self, opcode: u16, expected: usize) -> Result<()> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
@@ -293,8 +241,6 @@ impl DockClient {
         }
         self.request(protocol::MANAGE, 0)
     }
-    /// Moves windows of managed processes, at most [`protocol::MAX_MOVES`] per call.
-    /// `statuses` receives one entry per move, in order.
     pub fn move_windows(
         &mut self,
         moves: &[Move],
@@ -327,16 +273,10 @@ impl DockClient {
         self.request(protocol::MOVE, 4 + moves.len() * 4)?;
         self.read_statuses(moves.len(), statuses)
     }
-    /// Moves windows, sets their transforms and sublevels and orders them in one
-    /// transaction: every move first, then every transform, every sublevel, and every
-    /// order, so they appear together; windows are put into groups
-    /// ([`Show::Group`]) after it. The payload reads the windows'
-    /// sizes itself, right before. `verify` reads the moved windows back as for
-    /// [`MoveOptions::verify`]. A window to show or reset that is gone reports
-    /// [`MoveStatus::NotApplied`].
-    ///
-    /// The bridge remembers the windows this connection shows elsewhere and resets
-    /// them when the connection closes, for whatever reason.
+    /// One transaction (groups and shadows follow its commit), so the changes appear
+    /// together. A window to show or reset that is gone reports
+    /// [`MoveStatus::NotApplied`]. Shown, faded, layered and shaded windows are
+    /// restored when the connection closes, for whatever reason.
     pub fn update(
         &mut self,
         updates: &[WindowUpdate],
@@ -491,7 +431,6 @@ impl DockClient {
         self.read_statuses(updates.len(), statuses)
     }
 
-    /// Parses the reply of a MOVE or UPDATE with `count` windows.
     fn read_statuses(&mut self, count: usize, statuses: &mut Vec<MoveStatus>) -> Result<()> {
         let word = |i: usize| u32::from_be_bytes(self.reply[i..i + 4].try_into().unwrap());
         if word(0) as usize != count {

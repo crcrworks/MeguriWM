@@ -1,9 +1,5 @@
-//! One thread per observed app, for what WindowServer does not report: which window
-//! of the app has focus, and that a title changed (the core then re-reads the title
-//! from WindowServer). It also sets window sizes, which needs the app's cooperation.
-//! Windows themselves are discovered and tracked from WindowServer by the core. Every
-//! Accessibility call is a blocking IPC into the app, so a hung app only stalls its
-//! own thread; the core never calls AX.
+//! Every Accessibility call is a blocking IPC into the app, so each app gets its own
+//! thread and a hung app only stalls that thread; the core never calls AX.
 
 use super::runloop::{Mailbox, Waker};
 use crate::core::Inbox;
@@ -27,8 +23,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Upper bound for one AX call into the app. A hung app blocks only its own thread,
-/// but it blocks it for this long per call.
 const MESSAGING_TIMEOUT: f32 = 1.0;
 /// Freshly launched apps refuse registration until their AX server is up.
 const RETRY_FIRST: Duration = Duration::from_millis(20);
@@ -43,7 +37,7 @@ enum Command {
     Stop,
 }
 
-/// Owned by the core thread. Dropping it does not stop the thread; call [`stop`].
+/// Dropping it does not stop the thread; call [`stop`].
 ///
 /// [`stop`]: AppHandle::stop
 pub struct AppHandle {
@@ -53,9 +47,8 @@ pub struct AppHandle {
 }
 
 impl AppHandle {
-    /// Starts observing `pid`. Every event the thread sends carries `generation`, so
-    /// the core can drop events from an observer it has replaced. Returns once the
-    /// thread can take commands; all AX work happens afterwards on that thread.
+    /// Every event the thread sends carries `generation`, so the core can drop events
+    /// from an observer it has replaced.
     pub fn spawn(pid: Pid, generation: u64, sink: Arc<Inbox>) -> std::io::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -77,37 +70,30 @@ impl AppHandle {
         self.generation
     }
 
-    /// Attaches title observers to windows that became visible (after a Space
-    /// switch: `AXWindows` only lists windows on the active Spaces).
+    /// After a Space switch: `AXWindows` only lists windows on the active Spaces.
     pub fn rescan(&self) {
         self.mailbox.send(Command::Rescan);
     }
 
-    /// Asks the thread to read which window of the app has focus and report it
-    /// (`FocusedWindowChanged`, also when it did not change): after the app is
+    /// Reports `FocusedWindowChanged` also when it did not change: after the app is
     /// activated, the core's is the one it had when last in front until then.
     pub fn read_focus(&self) {
         self.mailbox.send(Command::ReadFocus);
     }
 
-    /// Asks the thread to make `id` the app's main window and raise it (AX
-    /// `AXMain`, `AXRaise`, as yabai and rift do): within an app already in front,
-    /// WindowServer's focus alone does not change its key window. Only the last of
-    /// the raises queued is carried out.
+    /// AX `AXMain` + `AXRaise` (as yabai and rift do): within an app already in front,
+    /// WindowServer's focus alone does not change its key window.
     pub fn raise(&self, id: WindowId) {
         self.mailbox.send(Command::Raise(id));
     }
 
-    /// Asks the thread to give the window `frame`'s size. The window must already be
-    /// at `frame`'s origin (moved by WindowServer). Requests queued for the same
-    /// window collapse into the latest one. The thread reports each one it carried
-    /// out (or failed) with [`Inbox::resized`].
+    /// The window must already be at `frame`'s origin (moved by WindowServer).
     pub fn resize(&self, id: WindowId, frame: Rect) {
         self.mailbox.send(Command::Resize(id, frame));
     }
 
-    /// Asks the thread to exit. Does not wait: the thread may be blocked in an AX
-    /// call for up to [`MESSAGING_TIMEOUT`].
+    /// Does not wait: the thread may be blocked in an AX call for up to
+    /// [`MESSAGING_TIMEOUT`].
     pub fn stop(self) {
         self.stopping.store(true, Ordering::Relaxed);
         self.mailbox.send(Command::Stop);
@@ -122,10 +108,9 @@ struct AppThread {
     generation: u64,
     app: Element,
     observer: Option<Observer>,
-    /// Windows with a title observer. Apps may hand out several elements for one
-    /// window, so several keys can map to the same id.
+    /// Apps may hand out several elements for one window, so several keys can map to
+    /// the same id.
     windows: HashMap<Element, WindowId>,
-    /// The element last seen for each window, to set its size.
     elements: HashMap<WindowId, Element>,
     sink: Arc<Inbox>,
     mailbox: Option<Arc<Mailbox<Command>>>,
@@ -230,8 +215,8 @@ impl AppThread {
         Ok(())
     }
 
-    /// Attaches title observers to every window AX lists. A failure only loses title
-    /// change notices; the windows are tracked from WindowServer.
+    /// A failure only loses title change notices; the windows are tracked from
+    /// WindowServer.
     fn attach_all(&mut self) {
         match self.app.elements(attr::windows()) {
             Ok(elements) => {
@@ -243,8 +228,6 @@ impl AppThread {
         }
     }
 
-    /// Observes the title of a window element once. Its current title comes from
-    /// WindowServer when the core discovers the window.
     fn attach(&mut self, element: Element) {
         if self.windows.contains_key(&element) {
             return;
@@ -333,7 +316,7 @@ impl AppThread {
         }
     }
 
-    /// Sets window sizes. The app fits a new size below the origin it has cached and
+    /// The app fits a new size below the origin it has cached and
     /// keeps the frame on screen, but it has not seen the move WindowServer just
     /// made: a window grown after moving up would be cut at the bottom of the screen
     /// (examples/move_resize.rs, `tall`: every growing trial). So the position goes
@@ -347,7 +330,6 @@ impl AppThread {
         let restore =
             matches!(self.app.bool(eui), Ok(Some(true))) && self.app.set_bool(eui, false).is_ok();
         for &(id, frame) in resizes {
-            // An element the app has since replaced is invalid; look it up again once.
             if self.set_frame(id, frame) == Err(AxError::INVALID_ELEMENT) {
                 self.forget_element(id);
                 let _ = self.set_frame(id, frame);
@@ -359,8 +341,6 @@ impl AppThread {
         }
     }
 
-    /// Sets the position, then the size (see [`AppThread::resize`]). Returns the
-    /// first error, after warning about anything but an invalid element.
     fn set_frame(&mut self, id: WindowId, frame: Rect) -> ax::Result<()> {
         if !self.elements.contains_key(&id) {
             // Created before the observer, or on a Space AX did not list yet.
@@ -392,9 +372,6 @@ impl AppThread {
         )
     }
 
-    /// Makes `id` the main window and raises it, which makes it key in an app in
-    /// front. Returns the raise's error, after warning about anything but an
-    /// invalid element.
     fn raise(&mut self, id: WindowId) -> ax::Result<()> {
         if !self.elements.contains_key(&id) {
             self.attach_all();
@@ -427,7 +404,6 @@ impl AppThread {
     }
 }
 
-/// Retries `f` with exponential backoff while the app's AX server is not ready.
 fn retry(stopping: &AtomicBool, mut f: impl FnMut() -> ax::Result<()>) -> ax::Result<()> {
     let begin = Instant::now();
     let mut delay = RETRY_FIRST;
@@ -446,7 +422,7 @@ fn retry(stopping: &AtomicBool, mut f: impl FnMut() -> ax::Result<()>) -> ax::Re
     }
 }
 
-/// Runs `f`, turning a panic into `None` so it never unwinds into CoreFoundation.
+/// A panic must never unwind into CoreFoundation.
 fn guard<R>(pid: Pid, f: impl FnOnce() -> R) -> Option<R> {
     let result = catch_unwind(AssertUnwindSafe(f));
     if result.is_err() {

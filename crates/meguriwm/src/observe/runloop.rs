@@ -1,5 +1,3 @@
-//! Cross-thread wakeups for threads that sit in `CFRunLoopRun`.
-
 use objc2_core_foundation::{
     CFAbsoluteTimeGetCurrent, CFRetained, CFRunLoop, CFRunLoopSource, CFRunLoopSourceContext,
     CFRunLoopTimer, CFRunLoopTimerContext, kCFRunLoopCommonModes,
@@ -21,9 +19,6 @@ unsafe impl Send for Waker {}
 unsafe impl Sync for Waker {}
 
 impl Waker {
-    /// Adds a source to the current thread's run loop that calls `perform(info)` on this
-    /// thread after [`Waker::wake`].
-    ///
     /// # Safety
     /// `info` must stay valid while the run loop can still run the source.
     pub unsafe fn install(info: *mut c_void, perform: Perform) -> Option<Self> {
@@ -53,16 +48,13 @@ impl Waker {
         self.run_loop.wake_up();
     }
 
-    /// Detaches the source so `perform` can no longer run, even if the run loop is
-    /// entered again. Later [`Waker::wake`] calls become no-ops.
     pub fn invalidate(&self) {
         self.source.invalidate();
     }
 }
 
-/// A queue drained on the thread that installed its [`Waker`]. Senders only signal
-/// the run loop when the queue goes from empty to non-empty, so a burst of messages
-/// costs one wakeup.
+/// Senders only signal the run loop when the queue goes from empty to non-empty, so a
+/// burst of messages costs one wakeup.
 pub struct Mailbox<T> {
     queue: Mutex<Vec<T>>,
     waker: Waker,
@@ -87,7 +79,6 @@ impl<T> Mailbox<T> {
         }
     }
 
-    /// Takes everything queued so far. Called from the run-loop thread.
     pub fn take(&self) -> Vec<T> {
         std::mem::take(&mut *self.queue.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -108,8 +99,7 @@ impl<T> Mailbox<T> {
     }
 }
 
-/// A re-armable one-shot timer on the run loop of the thread that installed it. Only
-/// that thread may arm it.
+/// Only the thread that installed it may arm it.
 pub struct Timer(CFRetained<CFRunLoopTimer>);
 
 /// Seconds far enough ahead that an unarmed timer never fires in practice.
@@ -147,7 +137,6 @@ impl Timer {
         Some(Self(timer))
     }
 
-    /// Fires once, `after` from now. Re-arming replaces the previous date.
     pub fn arm(&self, after: Duration) {
         self.0
             .set_next_fire_date(CFAbsoluteTimeGetCurrent() + after.as_secs_f64());
@@ -218,7 +207,6 @@ mod tests {
         mailbox.take_into(&mut buffer);
         assert_eq!(buffer, [1, 2]);
         buffer.clear();
-        // The queue now holds the spare buffer: the next message goes there.
         mailbox.send(3);
         let mut next = Vec::new();
         mailbox.take_into(&mut next);
@@ -246,7 +234,6 @@ mod tests {
             2,
             "re-arming replaces the date"
         );
-        // Leave nothing scheduled on this test thread's run loop.
         timer.0.invalidate();
     }
 }

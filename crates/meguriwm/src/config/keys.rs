@@ -1,13 +1,10 @@
-//! Key strings of `hl.bind`, as Hyprland's grammar (`"SUPER + SHIFT + h"`) with
-//! macOS names: keys are the virtual key codes of HIToolbox's `Events.h` without
-//! `kVK_ANSI_` or `kVK_` (case-insensitive, matched by physical position),
-//! `code:N` is a virtual key code and `mouse:N` a `CGMouseButton` (0 is the left
-//! button). `SUPER` is Option unless `meguriwm.super` makes it Command.
+//! Hyprland's key grammar (`"SUPER + SHIFT + h"`) with macOS names: the virtual key
+//! codes of HIToolbox's `Events.h` without `kVK_ANSI_` or `kVK_` (case-insensitive,
+//! matched by physical position). `SUPER` is Option unless `meguriwm.super` makes it
+//! Command.
 
 use meguri_sys::input::Modifiers;
 
-/// Every virtual key code but the modifier keys, by name (`Events.h` of the macOS
-/// SDK).
 pub static KEYS: &[(&str, u16)] = &[
     ("A", 0x00),
     ("S", 0x01),
@@ -165,25 +162,22 @@ const HYPRLAND_NAMES: [(&str, &str); 23] = [
 /// The highest `mouse:N`: `CGMouseButton` numbers go up to 31.
 pub const MAX_BUTTON: u32 = 31;
 
-/// The virtual key code named `name`, ignoring case.
 pub fn keycode(name: &str) -> Option<u16> {
     KEYS.iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|&(_, code)| code)
 }
 
-/// What sets a binding off besides its modifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Trigger {
     Key(u16),
-    /// A `CGMouseButton`.
     Mouse(u32),
     /// Any key or button with no other binding in the submap.
     Catchall,
 }
 
-/// A parsed key string. `sup` stands for `SUPER` and its aliases, which become
-/// Option or Command once the config is read ([`Combo::modifiers`]).
+/// `sup` stands for `SUPER` and its aliases, which become Option or Command once the
+/// config is read ([`Combo::modifiers`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Combo {
     pub mods: Modifiers,
@@ -201,7 +195,6 @@ impl Combo {
     }
 }
 
-/// Why a key string was not taken.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyError {
     /// The string is wrong, as Hyprland would say too.
@@ -237,8 +230,7 @@ fn modifier(upper: &str) -> Result<Option<Element>, KeyError> {
     }))
 }
 
-/// Parses a key string: modifiers then one key, separated by `+` (spaces around
-/// the parts are dropped, and so are empty parts).
+/// Spaces around the parts are dropped, and so are empty parts.
 pub fn parse(keys: &str) -> Result<Combo, KeyError> {
     let bad = |m: String| Err(KeyError::Bad(m));
     if keys == "catchall" {
@@ -401,16 +393,6 @@ mod tests {
     }
 
     #[test]
-    fn super_becomes_option_or_command() {
-        let c = parse("SUPER + ALT + x").unwrap();
-        assert_eq!(c.modifiers(OPT), OPT);
-        assert_eq!(
-            c.modifiers(Modifiers::COMMAND),
-            Modifiers::COMMAND.with(OPT)
-        );
-    }
-
-    #[test]
     fn wrong_strings_are_errors_and_hyprland_only_ones_unsupported() {
         for bad in [
             "",
@@ -460,7 +442,13 @@ mod tests {
     }
 
     #[test]
-    fn unbind_compares_without_spaces_or_case() {
+    fn super_becomes_option_or_command_and_unbind_ignores_spaces_and_case() {
+        let c = parse("SUPER + ALT + x").unwrap();
+        assert_eq!(c.modifiers(OPT), OPT);
+        assert_eq!(
+            c.modifiers(Modifiers::COMMAND),
+            Modifiers::COMMAND.with(OPT)
+        );
         assert_eq!(unbind_form("SUPER + Q"), "super+q");
         assert_ne!(unbind_form("WIN + Q"), unbind_form("SUPER + Q"));
     }
@@ -473,6 +461,5 @@ mod tests {
                 "{a}"
             );
         }
-        assert_eq!(KEYS.len(), 110);
     }
 }

@@ -1,26 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end check that the border of a window that goes goes with it.
 
-Runs `meguriwm run --manage dev.meguri.fixture` confined to a rectangle in the
-bottom-right corner of the test display, as tile_e2e.py does, and the fixture's
-`commands` scenario, which opens and destroys its windows when told. Each fixture
-window that goes, its border (meguriwm's window around it) must leave the screen within
-FRAMES display frames of the window, and WindowServer within LIST_MS (WindowServer can be
-slow to list what went; this only checks that the border does not stay):
-- a window closed where it is;
-- a window closed while it moves (its border shown on the way by the Dock bridge);
-- a window parked on a hidden workspace;
-- a window on a special workspace, shown, then hidden (parked);
-- windows closed in pairs, back to back (--rounds times): what left a border behind
-  now and then;
-- the app quitting with its windows open (one on a hidden workspace, one on a
-  special workspace).
-After each case, meguriwm must have no window in WindowServer but the borders of the
-fixture windows still open: opening and closing windows must not add up. Other
-windows are read for their ids and owners only.
-
-Prints how long each border took to leave after its window: off the screen, and out
-of WindowServer (CGWindowListCreate, polled about every millisecond).
+Each fixture window that goes, its border must leave the screen within FRAMES
+display frames of the window, and WindowServer within LIST_MS. After each case,
+meguriwm must have no window in WindowServer but the borders of the fixture windows
+still open. Other windows are read for their ids and owners only.
 
 Needs the Dock bridge of this build: `meguriwm dock inject`.
 Usage: tools/fixture/close_e2e.py [--rounds N] [--log PATH]
@@ -28,16 +12,15 @@ Build first: cargo build && tools/fixture/build.sh
 """
 
 import argparse
-import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 from display import test_display
-from tile_e2e import (AREA_H, AREA_W, BORDER, BUNDLE, CF, CG, CONFIG, FIXTURE, LOOK_S, MARGIN,
-                      MEGURIWM, SETTLE_S, STATE, Lines, bounds, debug_windows, natural,
-                      owner, shown_elsewhere, transform)
+from tiling import (AREA_H, AREA_W, BUNDLE, CF, CG, CONFIG, FIXTURE, LOOK_S, MARGIN, MEGURIWM,
+                    SETTLE_S, STATE, Lines, bounds, debug_windows, natural, owner,
+                    shown_elsewhere, transform)
 
 # A display frame at 144 Hz, and how many a border may take after its window.
 FRAME_MS = 1000 / 144
@@ -52,7 +35,6 @@ LIST_MS = 100
 
 
 def listed(on_screen_only):
-    """Ids of the windows WindowServer lists: all, or those on screen (ids only)."""
     array = CG.CGWindowListCreate(1 if on_screen_only else 0, 0)
     if not array:
         return set()
@@ -99,7 +81,6 @@ def main():
         wm.stdin.flush()
 
     def mine():
-        """meguriwm's windows in WindowServer."""
         found = set()
         for w in listed(False):
             if w not in owners:
@@ -111,7 +92,6 @@ def main():
     fx = fx_out = None
     # meguriwm's windows after each pair closed back to back.
     counts = []
-    # Open fixture windows, and the border of each.
     wid, border = {}, {}
 
     def send(line):
@@ -119,8 +99,6 @@ def main():
         fx.stdin.flush()
 
     def open_window(name):
-        """Opens fixture window `name` and waits for its border: the one window of
-        meguriwm's that was not there before."""
         before = mine()
         mark = len(fx_out.lines)
         send(f"open {name}")
@@ -138,7 +116,6 @@ def main():
         sys.exit(f"no border for fixture window {name}")
 
     def settle():
-        """Waits for the windows to land and their animations to end."""
         time.sleep(SETTLE_S)
         deadline = time.monotonic() + LOOK_S
         while time.monotonic() < deadline:
@@ -147,8 +124,6 @@ def main():
             time.sleep(0.02)
 
     def only_borders(name):
-        """Within 1 s: meguriwm's windows in WindowServer are the borders of the open
-        fixture windows."""
         want = set(border.values())
         deadline = time.monotonic() + 1
         while (have := mine()) != want and time.monotonic() < deadline:
@@ -159,9 +134,7 @@ def main():
         return len(have)
 
     def close(case, names, line):
-        """Sends `line`, which closes fixture windows `names`, and times their borders:
-        each must leave the screen (if it was on it) within FRAMES frames of its window,
-        and WindowServer within LIST_MS."""
+        """Sends `line`, which closes fixture windows `names`, and times their borders."""
         windows = {n: wid.pop(n) for n in names}
         borders = {n: border.pop(n) for n in names}
         everything = listed(False)
@@ -206,16 +179,12 @@ def main():
                   f"out of WindowServer +{after_all:.1f}ms")
 
     def moved_silently(case, n):
-        """Moves fixture window `n` to hidden workspace 2 and waits for meguriwm to say
-        it did."""
         mark = len(out.lines)
         command(f"movetoworkspacesilent 2 {wid[n]}")
         check(f"{case}: {n} goes to hidden workspace 2",
               out.wait_for(rf"command movetoworkspacesilent-2 {wid[n]} -> relayout$", 1, mark))
 
     def moved_to_special(case, n):
-        """Moves fixture window `n` to special workspace magic, shown, and waits for
-        meguriwm to say it did."""
         mark = len(out.lines)
         command(f"movetoworkspace special:magic {wid[n]}")
         check(f"{case}: {n} goes to special workspace magic, shown",
@@ -234,7 +203,6 @@ def main():
         if not fx_out.wait_for(r"pid=(\d+)", 5):
             sys.exit("the fixture did not start")
 
-        # A window closed where it is.
         open_window("A")
         open_window("B")
         settle()
@@ -242,7 +210,7 @@ def main():
         settle()
         only_borders("closing a window")
 
-        # A window closed on its way: both tiles move when they swap.
+        # Both tiles move when they swap.
         open_window("C")
         settle()
         command(f"swap left {wid['C']}")
@@ -257,7 +225,6 @@ def main():
         settle()
         only_borders("closing a window on its way")
 
-        # A window parked on a hidden workspace.
         open_window("D")
         settle()
         moved_silently("closing a parked window", "D")
@@ -268,7 +235,6 @@ def main():
         settle()
         only_borders("closing a parked window")
 
-        # A window on a special workspace, shown, then hidden.
         open_window("E")
         settle()
         moved_to_special("closing a window on a special workspace", "E")
@@ -293,7 +259,8 @@ def main():
         settle()
         only_borders("closing a window on a hidden special workspace")
 
-        # Pairs closed back to back: the fixture frees both in one turn of its loop.
+        # The fixture frees both in one turn of its loop: what left a border behind now
+        # and then.
         for _ in range(args.rounds):
             open_window("P")
             open_window("Q")
@@ -302,7 +269,6 @@ def main():
             settle()
             counts.append(only_borders("closing two windows back to back"))
 
-        # The app quits with its windows open.
         for n in "RST":
             open_window(n)
         settle()

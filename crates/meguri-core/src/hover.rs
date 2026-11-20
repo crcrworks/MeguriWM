@@ -1,18 +1,10 @@
-//! Focus that follows the mouse, as Hyprland's `input.follow_mouse` and the keys
-//! around it decide (Hyprland 0767f6347, `CInputManager::mouseMoveUnified`).
-//!
-//! The platform reports each move of the pointer with no button held, and the window
-//! WindowServer found under it; [`Hover`] decides which window, if any, to focus.
-
 use crate::{event::WindowId, geometry::Point, geometry::Rect};
 use std::time::{Duration, Instant};
 
-/// `input.follow_mouse`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FollowMouse {
     /// 0: moving the pointer never focuses (but see [`FollowSettings::float_switch`]).
     Disabled,
-    /// 1: the window under the pointer is focused.
     #[default]
     Follow,
     /// 2: as 0 here. In Hyprland the pointer's focus goes its own way and a click
@@ -35,20 +27,14 @@ impl FollowMouse {
     }
 }
 
-/// The keys of `input` that decide what the pointer focuses. The defaults are
-/// Hyprland's.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FollowSettings {
     pub mode: FollowMouse,
-    /// `follow_mouse_threshold`: how far (points) the pointer must go, in a motion
-    /// without a pause of [`PAUSE`], before it focuses. With [`FollowMouse::Follow`]
-    /// only.
+    /// Distance moved without a [`PAUSE`] before it focuses; with [`FollowMouse::Follow`] only.
     pub threshold: f64,
     /// `mouse_refocus`: false focuses only on going into another window, so a window
     /// the keyboard left the pointer over keeps the focus elsewhere until then.
     pub refocus: bool,
-    /// `follow_mouse_shrink`: how far (points) in from its edges the pointer must be
-    /// over a window that is not focused to focus it.
     pub shrink: f64,
     /// `float_switch_override_focus`, without [`FollowMouse::Follow`]: 1 focuses the
     /// window under the pointer when it goes between a tile and a floating window,
@@ -69,8 +55,6 @@ impl Default for FollowSettings {
 }
 
 impl FollowSettings {
-    /// Whether moving the pointer can focus a window at all: only then do its moves
-    /// need reporting.
     pub fn wants_moves(&self) -> bool {
         match self.mode {
             FollowMouse::Follow => true,
@@ -80,11 +64,8 @@ impl FollowSettings {
     }
 }
 
-/// A pause in the pointer's motion this long starts counting the distance for
-/// [`FollowSettings::threshold`] again.
 pub const PAUSE: Duration = Duration::from_millis(500);
 
-/// A window in scope under the pointer, or focused.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hovered {
     pub id: WindowId,
@@ -92,16 +73,12 @@ pub struct Hovered {
     pub frame: Rect,
 }
 
-/// What the pointer did so far, for deciding what its next move focuses.
 #[derive(Debug, Default)]
 pub struct Hover {
     settings: FollowSettings,
-    /// The whole point the pointer was last at, and when it moved there.
     last: Option<((f64, f64), Instant)>,
-    /// How far it went since its last pause.
     distance: f64,
-    /// The window the pointer was last over that it could focus (Hyprland's
-    /// `m_lastMouseFocus`).
+    /// The window the pointer was last over that it could focus.
     over: Option<WindowId>,
     /// The window last asked to be focused, and the focused window then. Until the
     /// focus changes from that, the window asked for counts as focused: the focus
@@ -118,8 +95,7 @@ impl Hover {
         self.settings = settings;
     }
 
-    /// The pointer moved to `at` at `now`. Returns false when it is still in the
-    /// same whole point: such a move decides nothing.
+    /// Returns false within the same whole point: such a move decides nothing.
     pub fn moved(&mut self, at: Point, now: Instant) -> bool {
         let point = (at.x.floor(), at.y.floor());
         if self.last.is_some_and(|(p, _)| p == point) {
@@ -138,15 +114,12 @@ impl Hover {
         true
     }
 
-    /// `id` is being focused (by the pointer, a key or a drag) while `focused` is
-    /// the focused window.
     pub fn focusing(&mut self, id: WindowId, focused: Option<WindowId>) {
         self.asked = Some((id, focused));
     }
 
-    /// The focused window, as far as it is known: the one asked for, until the focus
-    /// changes from what it was then. Once it has, the request is forgotten: a focus
-    /// that later goes back to what it was then (Cmd-Tab) is not taken for it.
+    /// The request is forgotten once the focus changes, so a focus that later goes
+    /// back to what it was then (Cmd-Tab) is not taken for it.
     pub fn focused(&mut self, focused: Option<WindowId>) -> Option<WindowId> {
         match self.asked {
             Some((id, then)) if then == focused => Some(id),
@@ -157,19 +130,15 @@ impl Hover {
         }
     }
 
-    /// Focusing `id` failed: it is not coming.
     pub fn failed(&mut self, id: WindowId) {
         if self.asked.is_some_and(|(a, _)| a == id) {
             self.asked = None;
         }
     }
 
-    /// The window to focus with the pointer at `at` (after [`Hover::moved`] said it
-    /// moved): `under` is the window in scope under it, if that is what is under it.
-    /// `focused` is the focused window, the one a popup key belongs to
+    /// `focused` is the one a popup key belongs to
     /// ([`World::focused_toplevel`](crate::World::focused_toplevel)): focusing that
-    /// one under the pointer would close the popup. `floating` tells whether a window
-    /// in scope floats (`None` for one out of scope).
+    /// one under the pointer would close the popup.
     pub fn decide(
         &mut self,
         at: Point,
@@ -207,8 +176,6 @@ impl Hover {
     }
 }
 
-/// `r` with `by` taken off each side; empty (containing nothing) if that is more
-/// than it has.
 fn inset(r: Rect, by: f64) -> Rect {
     Rect::new(
         r.origin.x + by,
@@ -246,8 +213,6 @@ mod tests {
         Some(id == F)
     }
 
-    /// Moves the pointer along `path` (1 ms apart from `start`), and decides at the
-    /// last point.
     fn go(
         hover: &mut Hover,
         start: Instant,
@@ -269,7 +234,6 @@ mod tests {
     fn the_window_under_the_pointer_is_focused_once_it_moves() {
         let mut h = Hover::default();
         let t = Instant::now();
-        // The first move after a pause has gone no distance yet.
         assert_eq!(
             go(&mut h, t, &[(150.0, 50.0)], Some(tile(B, 100.0)), Some(A)),
             None
@@ -278,14 +242,11 @@ mod tests {
             go(&mut h, t, &[(151.0, 50.0)], Some(tile(B, 100.0)), Some(A)),
             Some(B)
         );
-        // B counts as focused until the focus changes, so it is not asked again.
         assert_eq!(
             go(&mut h, t, &[(152.0, 50.0)], Some(tile(B, 100.0)), Some(A)),
             None
         );
-        // Over nothing in scope, nothing is focused.
         assert_eq!(go(&mut h, t, &[(153.0, 50.0)], None, Some(B)), None);
-        // Within a whole point, nothing is decided.
         assert_eq!(
             go(
                 &mut h,
@@ -299,9 +260,6 @@ mod tests {
         assert!(!h.moved(Point { x: 50.1, y: 50.7 }, t));
     }
 
-    /// A focus asked for counts only until the focus changes: when it comes back to
-    /// what it was (the user switched back), the window under the pointer is
-    /// focused again. So it is after a failure.
     #[test]
     fn a_focus_asked_for_is_forgotten_once_the_focus_moves_on_or_fails() {
         let mut h = Hover::default();
@@ -311,7 +269,6 @@ mod tests {
             go(&mut h, t, &[(151.0, 50.0)], Some(tile(B, 100.0)), Some(A)),
             Some(B)
         );
-        // B came, then the user went back to A.
         assert_eq!(
             go(&mut h, t, &[(152.0, 50.0)], Some(tile(B, 100.0)), Some(B)),
             None
@@ -346,11 +303,9 @@ mod tests {
                 ),
                 None
             );
-            // A key focused B; the pointer is still over A.
             h.focusing(B, Some(A));
             let again = go(&mut h, t, &[(12.0, 10.0)], Some(tile(A, 0.0)), Some(B));
             assert_eq!(again, refocus.then_some(A), "refocus {refocus}");
-            // Into B and back into A focuses A either way.
             go(&mut h, t, &[(150.0, 10.0)], Some(tile(B, 100.0)), Some(B));
             assert_eq!(
                 go(&mut h, t, &[(13.0, 10.0)], Some(tile(A, 0.0)), Some(B)),
@@ -387,7 +342,6 @@ mod tests {
             ),
             Some(A)
         );
-        // After a pause it counts from zero again.
         let later = t + PAUSE * 2;
         assert_eq!(
             go(

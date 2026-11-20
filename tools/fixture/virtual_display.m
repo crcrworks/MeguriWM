@@ -201,7 +201,6 @@ int main(int argc, char **argv) {
                     } else if (settled_since < 0) {
                         settled_since = now;
                     }
-                    // Report only once it has stayed so for a while.
                     if (settled_since >= 0 && now - settled_since >= 0.5) {
                         ready = YES;
                         printf("%u\n", display_id);

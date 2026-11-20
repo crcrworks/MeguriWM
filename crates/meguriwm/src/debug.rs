@@ -1,5 +1,4 @@
-//! `meguriwm debug …`: runs the observation pipeline read-only and prints what the
-//! core sees. Nothing here moves, resizes or focuses a window.
+//! Read-only: nothing here moves, resizes or focuses a window.
 
 use crate::{
     core::{self, Action, BatchStats, Call, Outcome, Output},
@@ -23,15 +22,12 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// Print one snapshot after the initial sync and exit.
     Windows,
-    /// Print the snapshot, then every change with batch timings.
     Watch,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
-    /// Print title lengths instead of titles.
     pub redact: bool,
 }
 
@@ -47,7 +43,7 @@ pub fn run(mode: Mode, options: Options) -> Result<()> {
         ));
     }
     let cid = skylight::main_connection();
-    let inbox = core::spawn(cid, None, Box::new(Printer::new(mode, options)))
+    let inbox = core::observe_only(cid, Box::new(Printer::new(mode, options)))
         .map_err(|e| Error::Precondition(format!("core thread: {e}")))?;
     server::register(cid, inbox.clone()).map_err(Error::Precondition)?;
     workspace::run(mtm, cid, inbox)
@@ -216,8 +212,8 @@ impl Printer {
             Change::AppHiddenChanged(pid) => {
                 let hidden = world.app(*pid).is_some_and(|a| a.info.hidden);
                 let _ = write!(out, "hidden {} {hidden}", self.app_label(world, *pid));
-                // How each window of the app is managed now (no `state` line follows
-                // when its tags changed before the app's visibility did).
+                // No `state` line follows when its tags changed before the app's
+                // visibility did.
                 for w in world.windows().filter(|w| w.pid == *pid) {
                     let _ = write!(
                         out,
@@ -246,7 +242,6 @@ impl Printer {
                     self.app_label(world, *pid),
                     ignore_label(reason)
                 );
-                // What a popup is told apart by from a child window that stays.
                 match world.child(*id) {
                     Some(c) => write!(
                         out,
@@ -336,7 +331,6 @@ impl Printer {
     }
 }
 
-/// What a drag does, as the output names it.
 fn grab_name(grab: Grab) -> &'static str {
     match grab {
         Grab::Move => "move",
@@ -344,8 +338,6 @@ fn grab_name(grab: Grab) -> &'static str {
     }
 }
 
-/// Tiling actions, one line each: `command …`, `workspace …`, `drag …`, `place …`,
-/// `gave-up …`, `move! …`, `focus! …`.
 fn action_line(out: &mut String, action: &Action) {
     let _ = match action {
         Action::Command {
@@ -573,8 +565,6 @@ fn ignore_label(reason: &IgnoreReason) -> String {
     }
 }
 
-/// `N/time`, with `,failed` or `,incomplete` (fewer windows than it counted) appended
-/// when the call did not succeed.
 fn call_label(call: Call) -> String {
     let label = format!("{}/{}", call.windows, ms(call.took));
     match call.outcome {
@@ -607,8 +597,6 @@ fn uptime() -> Duration {
     Duration::from_nanos(clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
 }
 
-/// The checks of windows under their stand-ins, if any: by what they found, the
-/// windows shown without being found drawn, and the longest wait.
 fn paints(p: &Paints) -> String {
     if *p == Paints::default() {
         return String::new();
@@ -633,9 +621,8 @@ fn exit(code: i32) -> ! {
     std::process::exit(code)
 }
 
-/// Writes `out` to standard output. A reader that went away (a pipe closed by `tee`
-/// on Ctrl-C) is not an error: `print!` would panic, which aborts the core before it
-/// puts parked windows back.
+/// A reader that went away (a pipe closed by `tee` on Ctrl-C) is not an error:
+/// `print!` would panic, which aborts the core before it puts parked windows back.
 fn emit(out: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = stdout.write_all(out.as_bytes());

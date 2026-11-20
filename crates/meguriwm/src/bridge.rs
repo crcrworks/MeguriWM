@@ -1,11 +1,5 @@
-//! The Dock bridge on a thread of its own. The core hands it moves and updates
-//! (moves and transforms, for animations) and gets the results back through its
-//! inbox, so neither the IPC (2 s I/O timeouts) nor reconnecting (finding Dock,
-//! connecting, HELLO) ever blocks the core thread.
-//!
-//! Requests are handled in order. The thread keeps the set of processes it may move
-//! windows of and tells every new connection, so the core sends it only when it
-//! changes.
+//! The Dock bridge on a thread of its own, so neither the IPC (2 s I/O timeouts)
+//! nor reconnecting ever blocks the core thread.
 
 use crate::core::Inbox;
 use meguri_dock::{
@@ -22,7 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Delay between attempts to reach the bridge while it is down.
 const RECONNECT: Duration = Duration::from_secs(1);
 /// Tiling moves are read back (one query per request), so a window WindowServer
 /// did not move is not resized at its old origin.
@@ -33,31 +26,22 @@ const OPTIONS: MoveOptions = MoveOptions {
 };
 
 pub enum Request {
-    /// The processes whose windows may be moved.
     Manage(Vec<i32>),
-    /// Moves to make; `statuses` is an empty buffer for the reply.
     Move {
         batch: u64,
         moves: Vec<Move>,
         statuses: Vec<MoveStatus>,
     },
-    /// Updates to make, read back if `verify` (as moves are); `statuses` is an
-    /// empty buffer for the reply.
     Update {
         batch: u64,
         updates: Vec<WindowUpdate>,
         verify: bool,
         statuses: Vec<MoveStatus>,
     },
-    /// The last request: makes these moves (if the bridge can be reached) and ends
-    /// the process with `code`. Closing the connection then resets every window it
-    /// showed elsewhere.
+    /// Closing the connection afterwards resets every window it showed elsewhere.
     Quit { moves: Vec<Move>, code: i32 },
 }
 
-/// When the bridge thread took a request from its queue, and when it had the
-/// answer of the Dock (or gave up on it): with the time it was sent and the time
-/// the core took the reply, it tells where a slow round trip went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
     pub picked: Instant,
@@ -65,7 +49,6 @@ pub struct Timing {
 }
 
 impl Timing {
-    /// Both at `at`, for replies made up without the thread.
     #[cfg(test)]
     pub fn at(at: Instant) -> Self {
         Self {
@@ -77,26 +60,23 @@ impl Timing {
 
 #[derive(Debug)]
 pub enum Reply {
-    /// What became of the moves of `batch`: `statuses` covers the first moves; the
-    /// rest were not sent because the bridge is down.
+    /// `statuses` covers the first moves; the rest were not sent because the
+    /// bridge is down.
     Moved {
         batch: u64,
         moves: Vec<Move>,
         statuses: Vec<MoveStatus>,
         timing: Timing,
     },
-    /// What became of the updates of `batch`, as for [`Reply::Moved`].
     Updated {
         batch: u64,
         updates: Vec<WindowUpdate>,
         statuses: Vec<MoveStatus>,
         timing: Timing,
     },
-    /// The bridge is reachable again after being down.
     Up,
 }
 
-/// Accepts a bridge connection only if it runs this build and can move windows.
 pub fn check(client: DockClient) -> Result<DockClient> {
     let info = client.hello();
     if info.build_id != BUILD_ID {
@@ -113,7 +93,6 @@ pub fn check(client: DockClient) -> Result<DockClient> {
     Ok(client)
 }
 
-/// Starts the bridge thread with a checked connection.
 pub fn spawn(dock: DockClient, inbox: Arc<Inbox>) -> std::io::Result<mpsc::Sender<Request>> {
     let (tx, rx) = mpsc::channel();
     let worker = Worker {
@@ -137,7 +116,6 @@ struct Worker {
     dock: Option<DockClient>,
     reconnect_at: Instant,
     warned_down: bool,
-    /// What the core asked for, and what the current connection was told.
     wanted: Vec<i32>,
     managed: Option<Vec<i32>>,
     limit_warned: bool,
@@ -269,7 +247,6 @@ impl Worker {
         self.reconnect_at = Instant::now() + RECONNECT;
     }
 
-    /// Tells the connection the wanted processes, if it does not have them yet.
     /// Dock itself is left out (the bridge refuses it), and at most [`MAX_MANAGED`]
     /// are sent; windows of the others are then refused.
     fn sync_managed(&mut self) -> bool {

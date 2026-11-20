@@ -1,4 +1,3 @@
-//! Lifecycle and authenticated IPC for MeguriWM's arm64e Dock bridge.
 mod artifacts;
 mod client;
 mod error;

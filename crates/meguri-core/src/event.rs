@@ -1,35 +1,25 @@
-//! Facts reported by the platform layer. The core never talks to macOS; every
-//! observation arrives as one of these values, which keeps the model testable.
-
 use crate::geometry::Rect;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// CoreGraphics / SkyLight window number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pid(pub i32);
 
-/// CoreGraphics display id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DisplayId(pub u32);
 
-/// A display as MeguriWM knows it across reconnections: its UUID
-/// (`CGDisplayCreateUUIDFromDisplayID`), which SkyLight's Space calls and
-/// WindowServer's saved arrangement key displays by. A [`DisplayId`] can be given to
-/// another display while one is reconnected (a stand-in display took the id of the
-/// one unplugged), so it is only for calls made now. UUIDs are interned for the life
-/// of the process, so that a monitor stays `Copy`; the order is the order they were
-/// first seen in, which only keeps maps in a stable order.
+/// Displays are told apart by UUID: a [`DisplayId`] can pass to another display while one is
+/// reconnected. UUIDs are interned for the process's life so that a monitor stays `Copy`;
+/// their first-seen order only keeps maps stable.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Monitor(u32);
 
 static MONITORS: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
 
 impl Monitor {
-    /// The monitor whose UUID is `uuid`.
     pub fn named(uuid: &str) -> Self {
         let mut names = MONITORS.lock().unwrap_or_else(PoisonError::into_inner);
         let i = match names.iter().position(|n| &**n == uuid) {
@@ -42,7 +32,6 @@ impl Monitor {
         Self(u32::try_from(i).expect("fewer than 2^32 displays"))
     }
 
-    /// Its UUID.
     pub fn uuid(self) -> Arc<str> {
         let names = MONITORS.lock().unwrap_or_else(PoisonError::into_inner);
         names[self.0 as usize].clone()
@@ -61,7 +50,6 @@ impl fmt::Debug for Monitor {
     }
 }
 
-/// SkyLight managed space id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpaceId(pub u64);
 
@@ -129,7 +117,6 @@ impl WindowTags {
     }
 }
 
-/// Facts about a window read from WindowServer in one batched query.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ServerWindow {
     pub id: WindowId,
@@ -151,16 +138,11 @@ pub struct ServerWindow {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
     pub id: DisplayId,
-    /// The display by its UUID: what MeguriWM keeps its workspaces on.
     pub monitor: Monitor,
-    /// Its name as the system shows it (`NSScreen.localizedName`), for selectors.
     pub name: String,
-    /// Full display bounds.
     pub bounds: Rect,
-    /// Bounds minus menu bar and Dock.
     pub visible: Rect,
     pub current_space: Option<SpaceId>,
-    /// Pixels per point (2 on Retina displays).
     pub scale: f64,
 }
 
@@ -193,32 +175,25 @@ pub enum ServerNotice {
 pub enum Event {
     AppLaunched {
         app: AppInfo,
-        /// Reported by the startup listing rather than a launch notification. For
-        /// diagnostics only: the listing that [`Event::InitialAppsListed`] requests
-        /// covers the windows of these apps.
+        /// From the startup listing rather than a launch notification; for diagnostics only.
         initial: bool,
     },
-    /// Every app running at startup has been reported. The initial sync completes
-    /// once the windows on the current Spaces have been listed and read.
     InitialAppsListed,
     AppTerminated(Pid),
     AppActivated(Pid),
     AppHidden(Pid),
     AppShown(Pid),
-    /// The app's AX observer is set up; it reports focus and title changes from now on.
     AppObserved {
         pid: Pid,
         focused: Option<WindowId>,
     },
-    /// The app's AX observer could not be set up. Its windows are still tracked from
-    /// WindowServer; only focus and title changes are missing.
+    /// Its windows are still tracked from WindowServer; only focus and title changes
+    /// are missing.
     AppObservationFailed {
         pid: Pid,
         reason: String,
     },
-    /// Windows WindowServer lists on the current Spaces. Unknown ones are read and
-    /// added if they belong to a known app. Absence from a listing removes nothing:
-    /// windows on other Spaces are not listed.
+    /// Absence from a listing removes nothing: windows on other Spaces are not listed.
     WindowsListed(Vec<WindowId>),
     /// From AX: the window's title changed. WindowServer sends no notice for titles
     /// (1322 never arrived), so AX is the trigger; the title itself is re-read from
@@ -228,23 +203,18 @@ pub enum Event {
         pid: Pid,
         id: Option<WindowId>,
     },
-    /// A WindowServer notification arrived; the window is re-read in a batch.
     Server {
         notice: ServerNotice,
         id: WindowId,
     },
-    /// Result of a batched WindowServer read. Unknown windows become tracked if they
-    /// belong to a known app and are top-level document or floating windows.
     ServerWindows {
         windows: Vec<ServerWindow>,
         /// The read asked for titles ([`crate::Reads::titles`]), so a `None` title
         /// means the window has none (or titles are withheld).
         titles: bool,
     },
-    /// A complete batched read did not return these ids. A window is removed on its
-    /// second consecutive absence; the first one only schedules a re-read. Ids of a
-    /// failed or incomplete read are not reported this way: they go back through
-    /// [`crate::World::retry_reads`].
+    /// A complete batched read did not return these ids. Ids of a failed or incomplete read
+    /// go back through [`crate::World::retry_reads`] instead.
     ServerWindowsMissing(Vec<WindowId>),
     DisplaysChanged(Vec<Display>),
     ActiveSpaceChanged,

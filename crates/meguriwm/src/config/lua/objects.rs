@@ -1,15 +1,13 @@
-//! Hyprland's queries (`hl.get_*`) and the objects they return: `HL.Window`,
-//! `HL.Workspace` and `HL.Monitor` (`docs/research/hyprland-lua-config/queries-layouts.md`).
-//!
-//! The state lives on the core thread. The first query of a call into Lua asks the
-//! core for a [`Snapshot`] (it answers after the commands sent before), and the
-//! rest of that call reads the same one, until a dispatcher runs. An object is the
-//! id of what it stands for, so reading a field reads the snapshot of the moment,
-//! as Hyprland's objects read the current value; one whose window, workspace or
+//! The first query of a call into Lua asks the core for a [`Snapshot`] (it answers after
+//! the commands sent before), and the rest of that call reads the same one, until a
+//! dispatcher runs. An object is only an id, so a field reads the snapshot of the
+//! moment, as Hyprland's objects read the current value; one whose window, workspace or
 //! display is gone reads as `nil`.
 
 use super::{
-    Host, NO_EFFECT, error, notice, st, string_of, truthy, type_name, workspace as workspace_ref,
+    Host, NO_EFFECT,
+    dispatch::{monitor as monitor_ref, workspace as workspace_ref},
+    error, notice, st, string_of, truthy, type_name,
 };
 use crate::query::{MonitorInfo, Snapshot, WindowInfo};
 use meguri_core::{
@@ -19,7 +17,6 @@ use meguri_core::{
 use mlua::{AnyUserData, Lua, MetaMethod, MultiValue, UserData, UserDataMethods, Value};
 use std::sync::Arc;
 
-/// The snapshot of this call into Lua: asked of the core on the first query.
 pub(super) fn view(lua: &Lua) -> Arc<Snapshot> {
     if let Some(v) = st(lua).view.clone() {
         return v;
@@ -36,25 +33,18 @@ pub(super) fn view(lua: &Lua) -> Arc<Snapshot> {
     v
 }
 
-/// The next query asks the core again: a dispatcher ran, or a call into Lua ends.
 pub(super) fn forget(lua: &Lua) {
     if let Some(mut s) = lua.app_data_mut::<super::St>() {
         s.view = None;
     }
 }
 
-// ---------------------------------------------------------------------------
-// Objects
-
-/// `HL.Window`.
 #[derive(Clone, Copy)]
 pub(super) struct WindowUd(pub WindowId);
 
-/// `HL.Workspace`.
 #[derive(Clone, Copy)]
 pub(super) struct WorkspaceUd(pub Workspace);
 
-/// `HL.Monitor`.
 #[derive(Clone, Copy)]
 pub(super) struct MonitorUd(pub Monitor);
 
@@ -99,12 +89,10 @@ fn windows(lua: &Lua, ids: impl IntoIterator<Item = WindowId>) -> mlua::Result<V
     Ok(Value::Table(t))
 }
 
-/// `0x` and the window number in hex: what MeguriWM gives as a window's address.
 fn address(id: WindowId) -> String {
     format!("0x{:x}", id.0)
 }
 
-/// Its addressable name: its number, or `special:<name>`.
 fn name_of(ws: Workspace) -> String {
     ws.to_string()
 }
@@ -418,10 +406,6 @@ fn monitor_field(lua: &Lua, v: &Snapshot, info: &MonitorInfo, key: &str) -> mlua
     })
 }
 
-// ---------------------------------------------------------------------------
-// Selectors
-
-/// The windows a selector looks among: mapped ones, in their order.
 fn mapped(v: &Snapshot) -> impl Iterator<Item = &WindowInfo> {
     v.windows.iter().filter(|w| w.mapped)
 }
@@ -482,9 +466,7 @@ fn window_by(v: &Snapshot, text: &str) -> Option<WindowId> {
     found(&|w| p.matches(&w.class))
 }
 
-/// How a selector argument came out.
 enum Picked<T> {
-    /// `nil`: none given.
     Nil,
     Found(T),
     /// A selector or an object that names nothing there is.
@@ -511,7 +493,6 @@ fn window_arg(v: &Snapshot, arg: &Value) -> Picked<WindowId> {
     }
 }
 
-/// The display a selector is counted from: the focused one.
 fn focused(v: &Snapshot) -> Option<Monitor> {
     v.focused_monitor
 }
@@ -529,7 +510,7 @@ fn monitor_arg(v: &Snapshot, arg: &Value) -> Picked<Monitor> {
             Err(_) => Picked::Wrong,
         },
         Value::Integer(_) | Value::Number(_) | Value::String(_) => {
-            match super::monitor(arg).ok().and_then(|s| monitor_by(v, s)) {
+            match monitor_ref(arg).ok().and_then(|s| monitor_by(v, s)) {
                 Some(m) => Picked::Found(m),
                 None => Picked::Missing,
             }
@@ -538,9 +519,6 @@ fn monitor_arg(v: &Snapshot, arg: &Value) -> Picked<Monitor> {
     }
 }
 
-/// The workspace a selector names, if it exists, counted from the focused display:
-/// what MeguriWM's dispatchers take, and `previous`, `prev` and
-/// `previous_per_monitor` from the history.
 fn workspace_by(v: &Snapshot, arg: &Value) -> Option<Workspace> {
     let from = focused(v);
     let text = string_of(arg).unwrap_or_default();
@@ -591,8 +569,6 @@ fn last_workspace(v: &Snapshot, on: Option<Monitor>) -> Option<Workspace> {
         .map(|&(ws, _)| ws)
 }
 
-/// A dispatcher's selector made from an object: the workspace's, the display's
-/// UUID. `None` for anything else.
 pub(super) fn workspace_of_object(v: &Value) -> Option<WorkspaceRef> {
     let Value::UserData(u) = v else {
         return None;
@@ -611,9 +587,6 @@ pub(super) fn monitor_of_object(v: &Value) -> Option<MonitorRef> {
     let m = u.borrow::<MonitorUd>().ok()?.0;
     Some(MonitorRef::Named(Label::new(&m.uuid())))
 }
-
-// ---------------------------------------------------------------------------
-// The query functions
 
 fn first(args: &MultiValue) -> Value {
     args.front().cloned().unwrap_or(Value::Nil)
@@ -779,8 +752,8 @@ fn hl_get_workspace_windows(lua: &Lua, args: MultiValue) -> mlua::Result<Value> 
     )
 }
 
-/// The display an optional argument names: the focused one when there is none.
-/// `Err` (reported) for one of the wrong kind.
+/// The focused display when there is no argument. `Err` (reported) for one of the wrong
+/// kind.
 fn monitor_or_focused(
     lua: &Lua,
     name: &str,
@@ -899,7 +872,6 @@ fn hl_get_active_monitor(lua: &Lua, _: MultiValue) -> mlua::Result<Value> {
     }
 }
 
-/// The display that holds `at`, else the closest one.
 fn monitor_at(lua: &Lua, at: Point) -> mlua::Result<Value> {
     let v = view(lua);
     match monitor_near(&v.displays_in_order(), at) {
@@ -987,7 +959,6 @@ fn nothing_to_list(lua: &Lua, what: &'static str, args: &MultiValue) -> mlua::Re
 
 type Query = fn(&Lua, MultiValue) -> mlua::Result<Value>;
 
-/// The queries, by their name in `hl`.
 pub(super) const QUERIES: [(&str, Query); 20] = [
     ("get_active_window", hl_get_active_window),
     ("get_window", hl_get_window),
