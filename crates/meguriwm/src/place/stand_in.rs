@@ -845,6 +845,39 @@ impl StandIns {
         }
     }
 
+    /// Only the plate of `id` to `rect` in a frame, under a window no frame shows
+    /// ([`Placer::frame_early_plates`]); `advanced` takes it for
+    /// [`StandIns::advance_plates`].
+    pub(super) fn frame_plate(
+        &mut self,
+        id: WindowId,
+        rect: Rect,
+        sublevel: i32,
+        e: &Episode,
+        updates: &mut Vec<WindowUpdate>,
+        advanced: &mut Vec<WindowId>,
+    ) {
+        if let Some(p) = self.plates.get_mut(&id) {
+            updates.extend(p.follow(id, rect, sublevel, e));
+            if p.advances() {
+                advanced.push(id);
+            }
+        }
+    }
+
+    /// The plate of `id` is seen while no frame showed the window stretched: the
+    /// first frame to show the window shows it unstretched, so its resize waits for
+    /// no frame of its own.
+    pub(super) fn unhold_seen(&mut self, id: WindowId) {
+        if let Some(p) = self
+            .plates
+            .get_mut(&id)
+            .filter(|p| p.seen() && matches!(p.hold, Hold::Holds | Hold::Unfill))
+        {
+            p.hold = Hold::Free;
+        }
+    }
+
     /// The plate of `id` to `rect`, once a frame put it on screen.
     pub(super) fn follow_plate(
         &mut self,
@@ -1154,18 +1187,30 @@ impl StandIns {
                     stand => stand,
                 };
             }
-            if let Some(p) = self.plates.get_mut(id) {
-                if let PlateStand::Made(w) = p.stand {
-                    p.stand = PlateStand::Coming(w, batch);
-                }
-                if p.hold == Hold::Unfill {
-                    p.hold = Hold::Unfilled(batch);
-                }
-            }
+            self.advance_plate(*id, batch);
         }
         for (_, leave) in &mut self.leaving {
             if *leave == Leave::Next {
                 *leave = Leave::Answer(batch);
+            }
+        }
+    }
+
+    /// The frame `batch` went out with the plates of `plates` alone, their stand-ins
+    /// not shown.
+    pub(super) fn advance_plates(&mut self, plates: &[WindowId], batch: u64) {
+        for id in plates {
+            self.advance_plate(*id, batch);
+        }
+    }
+
+    fn advance_plate(&mut self, id: WindowId, batch: u64) {
+        if let Some(p) = self.plates.get_mut(&id) {
+            if let PlateStand::Made(w) = p.stand {
+                p.stand = PlateStand::Coming(w, batch);
+            }
+            if p.hold == Hold::Unfill {
+                p.hold = Hold::Unfilled(batch);
             }
         }
     }
@@ -1354,6 +1399,10 @@ impl Placer {
         self.stand_ins.on = false;
         self.stand_ins.retain(|_| false);
         self.stand_ins.ops.clear();
+        // No plate comes: the pass held back goes, its windows stretched.
+        if !self.deferred.is_empty() {
+            self.kick = true;
+        }
     }
 
     pub fn take_cover_ops(&mut self) -> Vec<Op> {
@@ -1376,6 +1425,8 @@ impl Placer {
             Reply::Failed { id, ask } => self.stand_ins.failed(id, ask),
             Reply::Plated { id, ask, plate } => {
                 self.stand_ins.plated(id, ask, plate);
+                // None can be made: the pass held back goes.
+                self.kick_deferred(Instant::now());
             }
             Reply::Pictured { id, ask, radius } => {
                 if self.stand_ins.pictured(id, ask)

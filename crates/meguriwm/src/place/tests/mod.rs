@@ -3,6 +3,7 @@
 
 mod attrs;
 mod clip;
+mod defer;
 mod drag;
 mod drag_clip;
 mod motion;

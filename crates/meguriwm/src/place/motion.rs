@@ -292,6 +292,11 @@ impl Placer {
         self.cut();
         self.stand_ins.drop_all();
         self.episodes.clear();
+        // Placed at once by the next pass.
+        if !self.deferred.is_empty() {
+            self.kick = true;
+        }
+        self.drop_deferred();
         self.attrs.stop_fading();
     }
 
@@ -317,6 +322,7 @@ impl Placer {
     pub fn animating(&self) -> bool {
         !self.motions.is_empty()
             || !self.held.is_empty()
+            || !self.deferred.is_empty()
             || !self.resets.is_empty()
             || !self.stand_ins.is_empty()
             || self.attrs.fading()
@@ -1017,7 +1023,7 @@ impl Placer {
     /// One that grows on an axis for the first time and has no plate gets one:
     /// stretched meanwhile if its app was not told a size yet, its resize waiting for
     /// the plate then.
-    fn retarget_episode(
+    pub(super) fn retarget_episode(
         &mut self,
         world: &World,
         id: WindowId,

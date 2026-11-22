@@ -97,7 +97,19 @@ fn only_the_axes_a_window_grows_on_are_stretched() {
     for (mut p, rx) in [still(), on_way()] {
         p.enable_covers();
         let w = world(&[(A, TALL)]);
-        place(&mut p, &w, &[target(A, WIDE)], Instant::now());
+        let t0 = Instant::now();
+        place(&mut p, &w, &[target(A, WIDE)], t0);
+        let (ask, edges) = make_with_plate(&mut p);
+        if !p.moves() {
+            // Held back for its plate; none can come, so it goes stretched.
+            assert!(rx.try_recv().is_err());
+            p.cover_reply(Reply::Plated {
+                id: A,
+                ask,
+                plate: None,
+            });
+            place(&mut p, &w, &[target(A, WIDE)], t0);
+        }
         let (_, updates, _) = update(&rx);
         let a = of(&updates, A);
         assert_eq!(
@@ -108,7 +120,6 @@ fn only_the_axes_a_window_grows_on_are_stretched() {
             },
             "never stretched down, where it shrinks"
         );
-        let (_, edges) = make_with_plate(&mut p);
         assert_eq!(
             edges,
             Edges {
@@ -131,62 +142,74 @@ fn a_shrinking_window_has_no_plate() {
     assert_eq!(p.stand_ins.plate(A), None);
 }
 
-/// A growing from LEFT to FULL without motions: resized only once its plate is seen
-/// and a frame showed it unstretched, which comes back as the time.
+/// A growing from LEFT to FULL without motions: nothing is shown until its plate,
+/// shown under it at its own frame, is seen; then one update shows it at its target
+/// unstretched over its plate, and its app is resized once that is answered. Comes
+/// back with the time and every entry sent.
 fn growing_still() -> (Placer, mpsc::Receiver<Request>, Instant, Vec<WindowUpdate>) {
     let (mut p, rx) = still();
     p.enable_covers();
     let w = world(&[(A, LEFT)]);
     let t0 = Instant::now();
     place(&mut p, &w, &[target(A, FULL)], t0);
-    let (batch, updates, _) = update(&rx);
-    let mut log = updates.clone();
-    assert_eq!(of(&updates, A).fit, shift(false, false, true));
+    assert!(rx.try_recv().is_err(), "held back for its plate");
+    assert!(p.animating(), "frames tick meanwhile");
     let (ask, _) = make_with_plate(&mut p);
-    answer(&mut p, batch, updates, moved(1), t0);
+    assert!(frame_at(&mut p, &rx, t0 + ms(7), |_| Some(LEFT)).is_empty());
     pictured(&mut p, ask, None, t0 + ms(10));
-    assert!(p.resizes.is_empty(), "stretched, it waits for its plate");
     made(&mut p, ask, t0 + ms(13));
     plated(&mut p, ask, t0 + ms(13));
+    assert!(!p.due(t0 + ms(13)));
 
-    // Both come with the window, the plate right below it, scaled to where it is.
+    // The plate alone comes, right below the window at its own frame, unseen.
     let t1 = t0 + ms(14);
     let seen = frame_and_resize(&mut p, &rx, t1, |_| Some(LEFT));
-    log.extend(&seen);
-    let [s, plate] = seen[..] else {
+    let mut log = seen.clone();
+    let [plate] = seen[..] else {
         panic!("{seen:?}");
     };
-    assert_eq!(s.show, above(FULL, A));
     assert_eq!(
         plate.show,
         Show::Below {
             x: 0.0,
             y: 0.0,
-            width: FULL.size.width,
-            height: FULL.size.height,
+            width: LEFT.size.width,
+            height: LEFT.size.height,
             window: A.0
         }
     );
     assert_eq!((plate.window, plate.fit), (PLATE, Fit::Scale));
-    assert_eq!(clipped_to(&plate).0, FULL);
+    assert_eq!(clipped_to(&plate).0, LEFT);
     assert_eq!(p.stand_ins.plate(A), Some(PlateStand::Over(PLATE)));
     let mut t = t1;
     for _ in 1..SEEN_FRAMES {
         t += ms(7);
-        log.extend(frame_and_resize(&mut p, &rx, t, |_| Some(LEFT)));
-        assert!(p.resizes.is_empty(), "its plate not seen yet");
+        assert!(frame_and_resize(&mut p, &rx, t, |_| Some(LEFT)).is_empty());
+        assert!(!p.due(t), "its plate not seen yet");
     }
-    // Seen: the frame shows it unstretched, and its resize goes once that is answered.
     t += ms(7);
-    p.frame(t, None, |_| Some(LEFT), &mut ());
+    assert!(frame_and_resize(&mut p, &rx, t, |_| Some(LEFT)).is_empty());
+    assert!(p.due(t), "seen: the pass goes at once");
+
+    // One update: the window at its target unstretched, its plate there under it.
+    place(&mut p, &w, &[target(A, FULL)], t);
     let (batch, updates, _) = update(&rx);
     log.extend(&updates);
-    assert_eq!(shows(&updates), [(A.0, show_at(FULL))]);
+    assert_eq!(
+        shows(&updates),
+        [(A.0, show_at(FULL)), (PLATE, show_at(FULL))]
+    );
     assert_eq!(of(&updates, A).fit, shift(false, false, false));
-    p.resize_unblocked(no_apps(), t);
-    assert!(p.resizes.is_empty(), "not before that frame is answered");
-    answer(&mut p, batch, updates, moved(1), t);
+    assert_eq!(clipped_to(of(&updates, WindowId(PLATE))).0, FULL);
+    assert!(p.resizes.is_empty(), "not before that update is answered");
+    let n = updates.len();
+    answer(&mut p, batch, updates, moved(n), t);
     assert_eq!(p.resizes, [(A, FULL)]);
+    // Its stand-in comes with the next frame, over it.
+    t += ms(7);
+    let seen = frame_at(&mut p, &rx, t, |_| Some(LEFT));
+    log.extend(&seen);
+    assert_eq!(shows(&seen), [(STAND_IN, above(FULL, A))]);
     (p, rx, t, log)
 }
 
@@ -222,18 +245,10 @@ fn once_its_plate_is_seen_a_window_is_never_stretched_again() {
     );
     assert!(!p.animating() && p.episodes.is_empty());
     assert_eq!(p.stand_ins.plate(A), None);
-    // Every entry of the window after its plate was seen is unstretched.
-    let first = log
-        .iter()
-        .position(|u| u.window == A.0 && fill_of(u) == Axes::NONE)
-        .unwrap();
-    assert!(log[..first].iter().all(|u| u.window != A.0 || fill_of(u).x));
-    assert!(
-        log[first..]
-            .iter()
-            .filter(|u| u.window == A.0)
-            .all(|u| fill_of(u) == Axes::NONE)
-    );
+    // Never stretched: the window was first shown once its plate was seen.
+    let entries: Vec<_> = log.iter().filter(|u| u.window == A.0).collect();
+    assert!(!entries.is_empty());
+    assert!(entries.iter().all(|u| fill_of(u) == Axes::NONE), "{log:?}");
 }
 
 #[test]
@@ -308,14 +323,18 @@ fn a_plate_not_seen_in_time_lets_the_resize_go_stretched() {
     let w = world(&[(A, LEFT)]);
     let t0 = Instant::now();
     place(&mut p, &w, &[target(A, FULL)], t0);
-    let (batch, updates, _) = update(&rx);
+    assert!(rx.try_recv().is_err(), "held back for its plate");
     let (ask, _) = make_with_plate(&mut p);
-    answer(&mut p, batch, updates, moved(1), t0);
     pictured(&mut p, ask, None, t0 + ms(10));
-    frame_and_resize(&mut p, &rx, t0 + ms(50), |_| Some(LEFT));
-    frame_and_resize(&mut p, &rx, t0 + PLATE_PATIENCE - ms(1), |_| Some(LEFT));
-    assert!(p.resizes.is_empty());
-    frame_and_resize(&mut p, &rx, t0 + PLATE_PATIENCE, |_| Some(LEFT));
+    assert!(frame_and_resize(&mut p, &rx, t0 + ms(50), |_| Some(LEFT)).is_empty());
+    assert!(!p.due(t0 + PLATE_PATIENCE - ms(2)));
+    assert_eq!(p.next_wake(t0 + ms(50)), Some(t0 + PLATE_PATIENCE));
+    // Past that, the pass goes stretched as before, and the resize with it.
+    let t = t0 + PLATE_PATIENCE;
+    place(&mut p, &w, &[target(A, FULL)], t);
+    let (batch, updates, _) = update(&rx);
+    assert_eq!(of(&updates, A).fit, shift(false, false, true));
+    answer(&mut p, batch, updates, moved(1), t);
     assert_eq!(p.resizes, [(A, FULL)], "stretched, as no plate shows");
     assert!(p.episodes[&A].fill && p.episodes[&A].stretched);
     // The plate comes late: the window stays stretched until it is seen.
@@ -336,38 +355,41 @@ fn a_plate_not_seen_in_time_lets_the_resize_go_stretched() {
 
 #[test]
 fn a_plate_that_cannot_be_made_or_shown_leaves_the_window_stretched_and_resized() {
-    // Not made.
+    // Not made: the pass held back goes at once, stretched.
     let (mut p, rx) = still();
     p.enable_covers();
     let w = world(&[(A, LEFT)]);
     let t0 = Instant::now();
     place(&mut p, &w, &[target(A, FULL)], t0);
-    let (batch, updates, _) = update(&rx);
+    assert!(rx.try_recv().is_err(), "held back for its plate");
     let (ask, _) = make_with_plate(&mut p);
-    answer(&mut p, batch, updates, moved(1), t0);
     pictured(&mut p, ask, None, t0 + ms(10));
-    assert!(p.resizes.is_empty());
     p.cover_reply(Reply::Plated {
         id: A,
         ask,
         plate: None,
     });
-    p.resize_unblocked(no_apps(), t0 + ms(11));
+    assert!(p.due(t0 + ms(11)));
+    place(&mut p, &w, &[target(A, FULL)], t0 + ms(11));
+    let (batch, updates, _) = update(&rx);
+    assert_eq!(of(&updates, A).fit, shift(false, false, true));
+    assert!(p.resizes.is_empty());
+    answer(&mut p, batch, updates, moved(1), t0 + ms(11));
     assert_eq!(p.resizes, [(A, FULL)]);
     assert_eq!(p.stand_ins.plate(A), None);
 
-    // Refused by the bridge.
+    // Refused by the bridge, under the window not shown yet: the same.
     let (mut p, rx) = still();
     p.enable_covers();
     place(&mut p, &w, &[target(A, FULL)], t0);
-    let (batch, updates, _) = update(&rx);
+    assert!(rx.try_recv().is_err(), "held back for its plate");
     let (ask, _) = make_with_plate(&mut p);
-    answer(&mut p, batch, updates, moved(1), t0);
     pictured(&mut p, ask, None, t0 + ms(10));
     made(&mut p, ask, t0 + ms(12));
     plated(&mut p, ask, t0 + ms(12));
     p.frame(t0 + ms(14), None, |_| Some(LEFT), &mut ());
     let (batch, updates, _) = update(&rx);
+    assert_eq!(shows(&updates).len(), 1, "the plate alone: {updates:?}");
     let statuses = updates
         .iter()
         .map(|u| {
@@ -379,10 +401,18 @@ fn a_plate_that_cannot_be_made_or_shown_leaves_the_window_stretched_and_resized(
         })
         .collect();
     answer(&mut p, batch, updates, statuses, t0 + ms(14));
+    assert!(p.due(t0 + ms(14)));
+    place(&mut p, &w, &[target(A, FULL)], t0 + ms(14));
+    let (batch, updates, _) = update(&rx);
+    assert_eq!(of(&updates, A).fit, shift(false, false, true));
+    let n = updates.len();
+    answer(&mut p, batch, updates, moved(n), t0 + ms(14));
     assert_eq!(p.resizes, [(A, FULL)]);
     let seen = frame_at(&mut p, &rx, t0 + ms(21), |_| Some(LEFT));
     // Stretched by the size the bridge reads, shown again until it has its new size.
-    assert_eq!(shows(&seen), [(A.0, show_at(FULL)), (PLATE, Show::Away)]);
+    let seen = shows(&seen);
+    assert!(seen.contains(&(A.0, show_at(FULL))), "{seen:?}");
+    assert!(seen.contains(&(PLATE, Show::Away)), "{seen:?}");
     assert!(p.episodes[&A].fill, "still stretched");
 }
 
@@ -393,16 +423,16 @@ fn told_stretched_a_window_waits_for_the_plate_of_a_new_axis() {
     let w = world(&[(A, LEFT)]);
     let t0 = Instant::now();
     place(&mut p, &w, &[target(A, FULL)], t0);
-    let (batch, updates, _) = update(&rx);
     let (ask, _) = make_with_plate(&mut p);
-    answer(&mut p, batch, updates, moved(1), t0);
     pictured(&mut p, ask, None, t0 + ms(10));
     p.cover_reply(Reply::Plated {
         id: A,
         ask,
         plate: None,
     });
-    p.resize_unblocked(no_apps(), t0 + ms(11));
+    place(&mut p, &w, &[target(A, FULL)], t0 + ms(11));
+    let (batch, updates, _) = update(&rx);
+    answer(&mut p, batch, updates, moved(1), t0 + ms(11));
     assert_eq!(p.resizes, [(A, FULL)], "stretched, as no plate can come");
     assert!(p.episodes[&A].stretched);
     p.resizes.clear();
@@ -563,7 +593,8 @@ fn an_episode_counts_three_clips() {
         }
         let w = world(&[(A, LEFT)]);
         place(&mut p, &w, &[target(A, FULL)], Instant::now());
-        update(&rx);
+        // Clipped, it is held back for its plate.
+        assert_eq!(rx.try_recv().is_err(), clipped);
         assert_eq!(p.episodes.contains_key(&A), clipped, "{episodes} episodes");
     }
 }
@@ -584,7 +615,7 @@ fn a_growing_window_needs_room_for_its_plate() {
     let w = world(&[(A, LEFT)]);
     place(&mut p, &w, &[target(A, FULL)], Instant::now());
     update(&rx);
-    assert!(!p.episodes.contains_key(&A));
+    assert!(!p.episodes.contains_key(&A), "nor is it held back");
     // A shrinking one has none.
     let (mut p, rx) = still();
     p.enable_covers();

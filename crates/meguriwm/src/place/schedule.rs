@@ -220,6 +220,18 @@ impl Schedule {
             .is_some_and(|s| s.target.approx_eq(&frame, EPSILON))
     }
 
+    /// `id`, sent as `frame`, settles from `at` at the earliest: a pass held back for
+    /// a plate ([`super::defer`]) goes only then, and a pass late meanwhile (the core
+    /// stalled with WindowServer) must not send it again.
+    pub(super) fn settle_from(&mut self, id: WindowId, frame: Rect, at: Instant) {
+        if let Some(s) = self.sent.get_mut(&id)
+            && s.target.approx_eq(&frame, EPSILON)
+            && let Some(deadline) = s.deadline
+        {
+            s.deadline = Some(deadline.max(at + SETTLE));
+        }
+    }
+
     pub(super) fn resize_requested(&mut self, id: WindowId, frame: Rect, now: Instant) {
         if let Some(s) = self.sent.get_mut(&id) {
             s.ax_pending = Some(frame);

@@ -3,6 +3,7 @@
 
 mod attrs;
 mod clip;
+mod defer;
 mod frame;
 mod motion;
 mod schedule;
@@ -26,7 +27,7 @@ use motion::{Held, Moving};
 use schedule::{Order, Schedule};
 use stand_in::StandIns;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -279,6 +280,13 @@ pub struct Placer {
     episodes: HashMap<WindowId, Episode>,
     /// [`clip::UNMOVING_SHRINK_WAITS_FOR_STAND_IN`], which tests change.
     unmoving_shrink_waits: bool,
+    /// A pass without motions that grows a window, held back until that window's
+    /// plate is seen ([`defer`]), and since when.
+    deferred: Vec<Order>,
+    deferred_since: Option<Instant>,
+    /// The windows of that pass resized without motions, whose episodes began as it
+    /// was held back: neither held nor shown elsewhere yet.
+    early: HashSet<WindowId>,
     #[cfg(test)]
     resizes: Vec<(WindowId, Rect)>,
     /// Resizes of drags' pauses ([`Order::paused`]).
@@ -357,6 +365,9 @@ impl Placer {
             stand_ins: StandIns::default(),
             episodes: HashMap::new(),
             unmoving_shrink_waits: clip::UNMOVING_SHRINK_WAITS_FOR_STAND_IN,
+            deferred: Vec::new(),
+            deferred_since: None,
+            early: HashSet::new(),
             #[cfg(test)]
             resizes: Vec::new(),
             #[cfg(test)]
@@ -531,6 +542,11 @@ impl Placer {
                     self.resize_paused(world, companions, now);
                 }
                 self.steer(world, targets, &sends, &animation, now, frame);
+                let still = follow == Follow::No
+                    && dropped.is_none()
+                    && press.is_none()
+                    && self.slides.is_empty();
+                self.defer_growth(world, companions, &mut sends, still, now);
                 let mut pass = motion::Pass {
                     world,
                     apps,
@@ -701,6 +717,7 @@ impl Placer {
         self.settling.clear();
         self.stand_ins.drop_all();
         self.episodes.clear();
+        self.drop_deferred();
         self.frame = None;
     }
 
@@ -735,11 +752,13 @@ impl Placer {
         let e = match begin {
             Begin::OnWay => e,
             Begin::Held { .. } => e.held(self.moves()),
-            Begin::Still => e.held(self.moves()).still(),
+            Begin::Still | Begin::Early => e.held(self.moves()).still(),
         };
         let covers = usize::from(self.stand_ins.enabled());
-        // The window, its stand-in, and its plate if it grows.
-        let slots = 1 + covers + covers * usize::from(e.grows.any());
+        // The window, its stand-in, and its plate if it grows; begun early, the
+        // window is held only once its pass goes.
+        let slots =
+            1 + covers + covers * usize::from(e.grows.any()) + usize::from(begin == Begin::Early);
         if !clip::resizes(own.size, to.size)
             || !showable(from)
             || self.stand_ins.has(id)
@@ -815,6 +834,8 @@ impl Placer {
             }
         }
         self.resize_unblocked(apps, now);
+        // A plate the bridge refused lets the pass held back go.
+        self.kick_deferred(now);
         self.finish(now, out);
     }
 
@@ -897,7 +918,12 @@ impl Placer {
             .filter_map(|(_, h)| h.moved_at)
             .map(|at| at + DRAG_IDLE)
             .min();
-        self.schedule.wake().into_iter().chain(paused).min()
+        self.schedule
+            .wake()
+            .into_iter()
+            .chain(paused)
+            .chain(self.deferred_deadline())
+            .min()
     }
 
     pub fn due(&self, now: Instant) -> bool {
@@ -912,13 +938,15 @@ impl Placer {
 }
 
 /// How an episode begins: on its way (a motion), held where a drag has its window
-/// (pictured at once as it lets go, or only once it pauses), or held at its target by
-/// a resize without motions ([`Episode::still`]).
+/// (pictured at once as it lets go, or only once it pauses), held at its target by a
+/// resize without motions ([`Episode::still`]), or as that before its pass goes,
+/// held back for a plate ([`defer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Begin {
     OnWay,
     Held { picture: bool },
     Still,
+    Early,
 }
 
 fn showable(r: Rect) -> bool {

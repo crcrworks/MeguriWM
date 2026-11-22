@@ -309,6 +309,7 @@ impl Placer {
         self.ticked();
         self.stand_ins.tick(at);
         self.stand_ins.give_up_waiting(at);
+        self.kick_deferred(at);
         if self.frame.is_some() {
             self.stats.skipped += 1;
             return;
@@ -326,10 +327,13 @@ impl Placer {
             &mut updates,
             &mut advanced,
         );
-        // Only a window held, or on its way (with a workspace only clipped), keeps its
-        // stand-in.
+        let mut plates = Vec::new();
+        self.frame_early_plates(&frame, &mut updates, &mut plates);
+        // Only a window held, or on its way (with a workspace only clipped), or
+        // pictured early for a pass held back, keeps its stand-in.
         self.stand_ins.retain(|id| {
             self.held.contains_key(&id)
+                || self.early.contains(&id)
                 || self
                     .motions
                     .get(&id)
@@ -337,7 +341,10 @@ impl Placer {
         });
         // An episode lasts until its window's reset (which also takes the clip off).
         self.episodes.retain(|id, _| {
-            self.held.contains_key(id) || self.motions.contains_key(id) || self.resets.contains(id)
+            self.held.contains_key(id)
+                || self.motions.contains_key(id)
+                || self.resets.contains(id)
+                || self.early.contains(id)
         });
         self.stand_ins.leave(&mut updates);
         self.reset_shown(&frame, companions, &mut updates);
@@ -374,6 +381,7 @@ impl Placer {
             self.last_frame = sending.sent;
             self.stats.frames += 1;
             self.stand_ins.advance(&advanced, batch);
+            self.stand_ins.advance_plates(&plates, batch);
         }
     }
 
