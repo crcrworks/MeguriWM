@@ -18,7 +18,9 @@ from pathlib import Path
 from .geometry import natural
 
 ROOT = Path(__file__).resolve().parents[3]
-MEGURIWM = ROOT / "target/debug/meguriwm"
+# MEGURIWM_BIN names another build (a frozen one, say); the debug build otherwise.
+MEGURIWM = (Path(os.environ["MEGURIWM_BIN"]) if os.environ.get("MEGURIWM_BIN")
+            else ROOT / "target/debug/meguriwm")
 # The built-in config, named so that a config of your own does not change the gaps
 # and borders this expects.
 CONFIG = ROOT / "crates/meguriwm/src/config/default.lua"
