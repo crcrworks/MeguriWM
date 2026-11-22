@@ -1,0 +1,12 @@
+# Build output if build.sh is pointed here, and run outputs if --out is.
+/out/
+/build/
+/results-*/
+*.dylib
+*.o
+*.bgra
+__pycache__/
+*.pyc
+/loader
+/meguri-clip-fixture
+/tool
