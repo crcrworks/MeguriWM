@@ -6,7 +6,7 @@ use meguri_core::{
     ServerWindow, Settings, SpaceId, Toggle, WindowTags,
 };
 use meguri_core::{FollowSettings, Rect, TilingConfig, WindowRule, window_rule};
-use meguri_dock::{Show, WindowUpdate};
+use meguri_dock::{Clip, Fit, Show, WindowUpdate};
 use std::sync::mpsc;
 
 const STANDARD: u64 = WindowTags::DOCUMENT | WindowTags::TILE_CAPABLE;
@@ -211,6 +211,8 @@ fn borders_are_grouped_once_made_and_again_once_the_bridge_is_back() {
             bridge::Reply::Updated {
                 batch: 0,
                 updates: vec![WindowUpdate {
+                    fit: Fit::Scale,
+                    clip: Clip::Keep,
                     window: 100,
                     move_to: None,
                     show: Show::Group { window },

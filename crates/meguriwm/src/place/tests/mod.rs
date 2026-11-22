@@ -9,7 +9,7 @@ mod stand_ins;
 use super::*;
 use crate::cover::{Op, Paint};
 use meguri_core::{Motion, Target, border};
-use meguri_dock::{MAX_MOVES, MAX_SHOWN};
+use meguri_dock::{Clip, Fit, MAX_MOVES, MAX_SHOWN};
 
 pub(super) const A: WindowId = WindowId(1);
 pub(super) const B: WindowId = WindowId(2);

@@ -9,7 +9,7 @@
 //!
 //! usage: cargo run --example overlay_release
 
-use meguri_dock::{BUILD_ID, DockClient, Show, WindowUpdate};
+use meguri_dock::{BUILD_ID, Clip, DockClient, Fit, Show, WindowUpdate};
 use meguri_sys::overlay::{Order, Overlays, Ring};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use std::{ffi::c_void, thread, time::Duration};
@@ -176,6 +176,8 @@ fn main() {
                 "4. shown together by the bridge first",
                 pairs(&overlays, 30, OFF, false, at_once, |ids| {
                     let updates = ids.map(|window| WindowUpdate {
+                        fit: Fit::Scale,
+                        clip: Clip::Keep,
                         window,
                         move_to: None,
                         show,

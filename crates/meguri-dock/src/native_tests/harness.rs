@@ -182,9 +182,10 @@ impl Drop for Host {
 /// UPDATE ops that do not go together (protocol.h), each with its `above`.
 const UNPAIRED_OPS: &[(u32, u32)] = {
     use protocol::{
-        UPDATE_ABOVE as A, UPDATE_ALPHA as ALPHA, UPDATE_GROUP as G, UPDATE_MOVE as M,
-        UPDATE_OUT as O, UPDATE_RAISE as RAISE, UPDATE_RESET as R, UPDATE_SHADOW as SHADE,
-        UPDATE_SHOW as S, UPDATE_SUBLEVEL as SUB,
+        UPDATE_ABOVE as A, UPDATE_ALPHA as ALPHA, UPDATE_BELOW as B, UPDATE_CLIP as C,
+        UPDATE_FILL as F, UPDATE_GROUP as G, UPDATE_MOVE as M, UPDATE_OUT as O,
+        UPDATE_RAISE as RAISE, UPDATE_RESET as R, UPDATE_SHADOW as SHADE, UPDATE_SHOW as S,
+        UPDATE_SUBLEVEL as SUB, UPDATE_TRANSLATE as T, UPDATE_UNCLIP as U,
     };
     &[
         (0, 0),
@@ -218,6 +219,63 @@ const UNPAIRED_OPS: &[(u32, u32)] = {
         (SHADE | SUB, 1),
         (SHADE | M, 1),
         (SHADE | ALPHA, 1),
+        (C | U, 0),
+        (S | C | U, 0),
+        (C | R, 0),
+        (U | R, 0),
+        (C | R | O, 0),
+        (U | R | O, 0),
+        (C | RAISE, 0),
+        (U | RAISE, 0),
+        (C | G, 1),
+        (U | G, 1),
+        (C | SHADE, 1),
+        (U | SHADE, 0),
+        // An opacity, not a fade.
+        (C | ALPHA, 0),
+        (U | ALPHA, 0),
+        (T, 0),
+        (T | M, 0),
+        (T | ALPHA, 0),
+        (T | F, 0),
+        (S | F, 0),
+        (F, 0),
+        (S | B, 0),
+        (B, 0),
+        (S | A | B, 1),
+        (A | B, 1),
+        (R | B, 1),
+        (R | O | B, 1),
+        (RAISE | B, 1),
+        (G | B, 1),
+        (SHADE | B, 1),
+        (S | ALPHA | B, 1),
+    ]
+};
+
+/// UPDATE ops that go together with clips, shifts and backdrops, each with its `above`.
+pub(super) const PAIRED_CLIP_OPS: &[(u32, u32)] = {
+    use protocol::{
+        UPDATE_ABOVE as A, UPDATE_ALPHA as ALPHA, UPDATE_BELOW as B, UPDATE_CLIP as C,
+        UPDATE_FILL as F, UPDATE_MOVE as M, UPDATE_SHOW as S, UPDATE_SUBLEVEL as SUB,
+        UPDATE_TRANSLATE as T, UPDATE_UNCLIP as U,
+    };
+    &[
+        (C, 0),
+        (U, 0),
+        (C | M, 0),
+        (U | SUB, 0),
+        (S | C, 0),
+        (S | ALPHA | C, 0),
+        (S | ALPHA | U, 0),
+        (S | ALPHA | T | F | C | M, 0),
+        (S | A | C, 1),
+        (A | C, 1),
+        (S | B, 1),
+        (S | B | C | T | SUB, 1),
+        (B, 1),
+        (S | T, 0),
+        (S | T | F | U, 0),
     ]
 };
 
@@ -292,6 +350,74 @@ pub(super) fn update_body(wid: u32, ops: u32, above: u32) -> Vec<u8> {
     body
 }
 
+/// An UPDATE entry of `ops` for `wid` with a clip rect, radius, scale and anchor.
+pub(super) fn clip_entry(
+    wid: u32,
+    ops: u32,
+    clip: [f64; 4],
+    radius: f32,
+    scale: f32,
+    anchor: u32,
+) -> Vec<u8> {
+    let mut e = update_body(wid, ops, 0).split_off(8);
+    for (i, v) in clip.iter().enumerate() {
+        e[68 + i * 8..76 + i * 8].copy_from_slice(&v.to_bits().to_be_bytes());
+    }
+    e[100..104].copy_from_slice(&radius.to_bits().to_be_bytes());
+    e[104..108].copy_from_slice(&scale.to_bits().to_be_bytes());
+    e[108..112].copy_from_slice(&anchor.to_be_bytes());
+    e
+}
+
+impl Host {
+    /// The statuses of an UPDATE of `entries`, sent on a connection of its own (which
+    /// manages nothing).
+    pub(super) fn raw_update(&self, entries: &[Vec<u8>]) -> Vec<u32> {
+        let mut body = [0, 0, 0, 0].to_vec();
+        body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        body.extend(entries.iter().flatten());
+        let mut s = self.raw();
+        s.write_all(&protocol::request_with_body(
+            protocol::UPDATE,
+            5,
+            body.len(),
+        ))
+        .unwrap();
+        s.write_all(&body).unwrap();
+        let mut header = [0; protocol::HEADER_SIZE];
+        s.read_exact(&mut header).unwrap();
+        let length = 4 + entries.len() * 4;
+        protocol::response_header(&header, protocol::UPDATE, 5, length).unwrap();
+        let mut reply = vec![0; length];
+        s.read_exact(&mut reply).unwrap();
+        let word = |i: usize| u32::from_be_bytes(reply[i..i + 4].try_into().unwrap());
+        assert_eq!(word(0) as usize, entries.len());
+        (0..entries.len()).map(|i| word(4 + i * 4)).collect()
+    }
+}
+
+/// The payload's clip rects for `clip` with `radius` and `scale`, as `[x, y, w, h]`.
+pub(super) fn clip_rects(clip: [f64; 4], radius: f64, scale: f64) -> Vec<[f64; 4]> {
+    let out = Command::new(concat!(env!("OUT_DIR"), "/meguri-test-host"))
+        .arg("--clip-rects")
+        .args(
+            clip.iter()
+                .chain([&radius, &scale])
+                .map(|v| format!("{v:?}")),
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let v: Vec<f64> = l.split(' ').map(|v| v.parse().unwrap()).collect();
+            v.try_into().unwrap()
+        })
+        .collect()
+}
+
 pub(super) fn update(client: &mut DockClient, updates: &[WindowUpdate]) -> Vec<MoveStatus> {
     let mut statuses = Vec::new();
     client.update(updates, false, &mut statuses).unwrap();
@@ -299,12 +425,7 @@ pub(super) fn update(client: &mut DockClient, updates: &[WindowUpdate]) -> Vec<M
 }
 
 pub(super) fn entry(window: u32, show: Show) -> WindowUpdate {
-    WindowUpdate {
-        window,
-        move_to: None,
-        show,
-        sublevel: None,
-    }
+    WindowUpdate::shown(window, show)
 }
 
 pub(super) fn show(window: u32, x: f64, width: f64) -> WindowUpdate {

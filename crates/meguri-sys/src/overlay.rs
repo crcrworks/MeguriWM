@@ -369,6 +369,19 @@ impl Overlay {
         self.flush(None);
     }
 
+    /// Fills the whole overlay with a solid sRGB `color` (`[r, g, b, a]`).
+    pub fn fill(&self, color: [f64; 4]) {
+        let all = CGRect::new(CGPoint::ZERO, self.frame.size);
+        let c = Some(&**self.context);
+        CGContext::save_g_state(c);
+        CGContext::clear_rect(c, all);
+        CGContext::set_rgb_fill_color(c, color[0], color[1], color[2], color[3]);
+        CGContext::fill_rect(c, all);
+        CGContext::flush(c);
+        CGContext::restore_g_state(c);
+        self.flush(None);
+    }
+
     /// `last` is the ring drawn last; they differ only in colour and corners, and the
     /// overlay may be on screen.
     ///

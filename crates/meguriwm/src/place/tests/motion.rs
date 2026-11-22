@@ -430,6 +430,8 @@ fn windows_parked_or_coming_back_from_their_corner_move_without_a_motion() {
     let (_, updates, verify) = update(&rx);
     assert!(verify);
     let jumped = |id: WindowId, to| WindowUpdate {
+        fit: Fit::Scale,
+        clip: Clip::Keep,
         window: id.0,
         move_to: origin(to),
         show: Show::Keep,
@@ -458,6 +460,8 @@ fn a_window_parked_on_its_way_is_shown_there_at_once_and_reset() {
     assert_eq!(
         updates,
         [WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: A.0,
             move_to: origin(CORNER),
             show: show_at(CORNER),

@@ -12,7 +12,7 @@
 mod fixture;
 
 use fixture::{Fixture, rect};
-use meguri_dock::{DockClient, MoveStatus, Show, WindowUpdate};
+use meguri_dock::{Clip, DockClient, Fit, MoveStatus, Show, WindowUpdate};
 use meguri_sys::skylight::{self, ConnectionId};
 use objc2_core_foundation::{CGAffineTransform, CGRect, CGSize};
 use std::{
@@ -146,6 +146,8 @@ fn main() {
     let status = update(
         &mut dock,
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: wid,
             move_to: None,
             show: at(v),
@@ -170,6 +172,8 @@ fn main() {
     let status = update(
         &mut dock,
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: wid,
             move_to: Some((mx, my)),
             show: at(v),
@@ -191,6 +195,8 @@ fn main() {
     );
 
     let reset = WindowUpdate {
+        fit: Fit::Scale,
+        clip: Clip::Keep,
         window: wid,
         move_to: None,
         show: Show::Reset,
@@ -211,6 +217,8 @@ fn main() {
     let status = update(
         &mut dock,
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: wid,
             move_to: Some((b0.origin.x, b0.origin.y)),
             show: at(from),
@@ -233,6 +241,8 @@ fn main() {
         let status = update(
             &mut dock,
             WindowUpdate {
+                fit: Fit::Scale,
+                clip: Clip::Keep,
                 window: wid,
                 move_to: None,
                 show: at(visual),
@@ -272,6 +282,8 @@ fn main() {
     let status = update(
         &mut second,
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: wid,
             move_to: None,
             show: at(v),

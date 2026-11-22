@@ -4,7 +4,7 @@
 use super::{Paints, Placer, schedule::Order, show_at};
 use crate::cover::{Op, Paint, Reply};
 use meguri_core::{Rect, Size, WindowId, World};
-use meguri_dock::{Show, WindowUpdate};
+use meguri_dock::{Clip, Fit, Show, WindowUpdate};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -81,6 +81,8 @@ impl StandIn {
             show_at(rect)
         };
         Some(WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: w,
             move_to: None,
             show,
@@ -489,6 +491,8 @@ impl StandIns {
         for &(w, leave) in &self.leaving {
             if leave == Leave::Next {
                 updates.push(WindowUpdate {
+                    fit: Fit::Scale,
+                    clip: Clip::Keep,
                     window: w,
                     move_to: None,
                     show: Show::Away,

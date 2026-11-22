@@ -27,6 +27,7 @@ fn main() {
     );
     let files = [
         "protocol.h",
+        "clip.h",
         "process.h",
         "remote_thread.h",
         "bootstrap.h",

@@ -10,7 +10,7 @@
 use super::{Companion, Companions, Placer, motion::Fading};
 use crate::bridge::Request;
 use meguri_core::{Animation, WindowId};
-use meguri_dock::{MAX_MOVES, MoveStatus, Show, WindowUpdate};
+use meguri_dock::{Clip, Fit, MAX_MOVES, MoveStatus, Show, WindowUpdate};
 use std::{
     collections::{HashMap, HashSet},
     time::Instant,
@@ -342,6 +342,8 @@ impl Attrs {
 
 fn update(id: WindowId, show: Show, sublevel: Option<i32>) -> WindowUpdate {
     WindowUpdate {
+        fit: Fit::Scale,
+        clip: Clip::Keep,
         window: id.0,
         move_to: None,
         show,

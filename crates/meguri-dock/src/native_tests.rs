@@ -1,8 +1,8 @@
 mod harness;
 
 use crate::{
-    BUILD_ID, Error, Move, MoveOptions, MoveStatus, Show, WindowUpdate, artifacts::Artifacts,
-    client::DockClient, native, protocol,
+    Anchor, BUILD_ID, Clip, Error, Fit, Move, MoveOptions, MoveStatus, Show, WindowUpdate,
+    artifacts::Artifacts, client::DockClient, native, protocol,
 };
 use MoveStatus::{Moved, NotApplied, Refused};
 use harness::*;
@@ -56,7 +56,8 @@ fn the_payload_authenticates_frames_requests_and_starts_again_after_a_stop() {
             && info.can_fade()
             && info.can_layer()
             && info.can_group()
-            && info.can_shade(),
+            && info.can_shade()
+            && info.can_clip(),
         "capabilities {:#x}",
         info.capabilities
     );
@@ -143,6 +144,13 @@ fn malformed_requests_are_refused_and_close_the_connection() {
         ),
         0
     );
+    for &(ops, above) in PAIRED_CLIP_OPS {
+        assert_eq!(
+            host.raw_status(protocol::UPDATE, &update_body(wid, ops, above)),
+            0,
+            "UPDATE ops {ops:#x} above {above}"
+        );
+    }
     let mut client = host.managing(&pids);
     let mut statuses = Vec::new();
     let unused = |i: u32| Move {
@@ -517,12 +525,13 @@ fn every_set_a_client_gives_back_is_bounded_and_makes_room_by_forgetting_gone_wi
     // Whether the gone window must first be found gone by an update of its own: a
     // window shown is forgotten only then.
     type Kind = (&'static str, usize, fn(u32) -> WindowUpdate, bool);
-    let kinds: [Kind; 5] = [
+    let kinds: [Kind; 6] = [
         ("shown", crate::MAX_SHOWN, |w| show(w, -150.0, 2.0), true),
         ("faded", crate::MAX_SHOWN, |w| fade(w, 0.5), true),
         ("rested", crate::MAX_RESTED, |w| opacity(w, 0.5), false),
         ("layered", crate::MAX_LAYERED, |w| layer(w, -20), false),
         ("shaded", crate::MAX_SHADED, |w| shadow(w, false), false),
+        ("clipped", crate::MAX_CLIPPED, clip, false),
     ];
     let most = kinds.iter().map(|k| k.1).max().unwrap();
     let mut windows: Vec<OwnWindow> = (0..most + kinds.len()).map(|_| OwnWindow::new()).collect();
@@ -671,4 +680,248 @@ fn idle_clients_keep_their_connection_but_stalled_requests_time_out() {
     idle.move_windows(&moves, MoveOptions::default(), &mut statuses)
         .unwrap();
     assert_eq!(statuses, [Refused]);
+}
+
+fn clip(window: u32) -> WindowUpdate {
+    WindowUpdate {
+        clip: Clip::To {
+            x: -150.0,
+            y: -150.0,
+            width: 2.0,
+            height: 2.0,
+            radius: 1.0,
+            scale: 2.0,
+        },
+        ..entry(window, Show::Keep)
+    }
+}
+
+fn unclip(window: u32) -> WindowUpdate {
+    WindowUpdate {
+        clip: Clip::Release,
+        ..entry(window, Show::Keep)
+    }
+}
+
+#[test]
+fn a_client_clips_managed_and_own_windows_and_releases_what_it_clipped() {
+    let host = Host::start();
+    let mut client = host.client();
+    let own = OwnWindow::new();
+    let wid = own.0;
+    // Of no process: neither managed nor its own.
+    let nobody = u32::MAX - 1;
+    assert_eq!(
+        update(&mut client, &[clip(nobody), unclip(nobody)]),
+        [Refused, Refused]
+    );
+    // Its own process's window, managed or not (a stand-in or a backdrop).
+    assert_eq!(update(&mut client, &[clip(wid)]), [Moved]);
+    assert_eq!(update(&mut client, &[unclip(wid)]), [Moved]);
+    assert_eq!(
+        update(&mut client, &[unclip(wid)]),
+        [Refused],
+        "no longer clipped"
+    );
+
+    client.manage(&[me()]).unwrap();
+    let shifted = |anchor, fill| WindowUpdate {
+        fit: Fit::Shift { anchor, fill },
+        ..clip(wid)
+    };
+    let corner = Anchor {
+        right: true,
+        bottom: true,
+    };
+    let shown = |u: WindowUpdate| WindowUpdate {
+        show: show(wid, -150.0, 2.0).show,
+        ..u
+    };
+    let below = WindowUpdate {
+        show: Show::Below {
+            x: -150.0,
+            y: -150.0,
+            width: 2.0,
+            height: 2.0,
+            window: 1,
+        },
+        ..clip(wid)
+    };
+    assert_eq!(
+        update(
+            &mut client,
+            &[
+                shown(shifted(Anchor::default(), false)),
+                shown(shifted(corner, true)),
+                below,
+                WindowUpdate {
+                    fit: Fit::Shift {
+                        anchor: corner,
+                        fill: false
+                    },
+                    ..fade(wid, 0.5)
+                },
+            ]
+        ),
+        [Moved; 4]
+    );
+    // No longer managed: a reset gives back the transform and the clip at once.
+    client.manage(&[1]).unwrap();
+    assert_eq!(update(&mut client, &[reset(wid)]), [Moved]);
+    assert_eq!(
+        update(&mut client, &[unclip(wid)]),
+        [Refused],
+        "unclipped by the reset"
+    );
+    // A clip, then a reset in the same request: the reset decides.
+    client.manage(&[me()]).unwrap();
+    assert_eq!(
+        update(&mut client, &[shown(clip(wid)), reset(wid)]),
+        [Moved, Moved]
+    );
+    client.manage(&[1]).unwrap();
+    assert_eq!(update(&mut client, &[unclip(wid)]), [Refused]);
+}
+
+#[test]
+fn the_payload_refuses_a_clip_without_a_rectangle_radius_scale_or_known_anchor() {
+    let host = Host::start();
+    let own = OwnWindow::new();
+    let c = protocol::UPDATE_CLIP;
+    let rect = [-150.0, -150.0, 2.0, 2.0];
+    // Its own window, so that no managed set is needed.
+    let status = |clip, radius, scale, anchor| {
+        host.raw_update(&[clip_entry(own.0, c, clip, radius, scale, anchor)])[0]
+    };
+    for (clip, radius, scale, anchor, expected) in [
+        (rect, 0.0, 1.0, 0, 0),
+        (rect, 1e9, 4.0, 3, 0),
+        ([0.0, 0.0, 0.0, 2.0], 0.0, 1.0, 0, 1),
+        ([0.0, 0.0, 2.0, -1.0], 0.0, 1.0, 0, 1),
+        ([f64::NAN, 0.0, 2.0, 2.0], 0.0, 1.0, 0, 1),
+        ([0.0, f64::INFINITY, 2.0, 2.0], 0.0, 1.0, 0, 1),
+        ([1e308, 0.0, 1e308, 2.0], 0.0, 1.0, 0, 1),
+        (rect, -1.0, 1.0, 0, 1),
+        (rect, f32::NAN, 1.0, 0, 1),
+        (rect, 0.0, 0.0, 0, 1),
+        (rect, 0.0, 4.5, 0, 1),
+        (rect, 0.0, f32::INFINITY, 0, 1),
+        (rect, 0.0, 1.0, 4, 1),
+    ] {
+        assert_eq!(
+            status(clip, radius, scale, anchor),
+            expected,
+            "clip {clip:?} radius {radius} scale {scale} anchor {anchor}"
+        );
+    }
+    // The rest is read only for a clip.
+    let release = clip_entry(own.0, protocol::UPDATE_UNCLIP, [f64::NAN; 4], -1.0, 0.0, 0);
+    assert_eq!(
+        host.raw_update(&[clip_entry(own.0, c, rect, 1.0, 2.0, 0), release]),
+        [0, 0]
+    );
+}
+
+/// Every edge on the pixel grid of `scale`.
+fn on_grid(v: f64, scale: f64) -> bool {
+    (v * scale - (v * scale).round()).abs() < 1e-9
+}
+
+/// Rows in order, touching, filling `clip` (on whole pixels of `scale`), cut alike on both
+/// sides; the insets of the rows from the top.
+fn rows(rects: &[[f64; 4]], clip: [f64; 4], scale: f64) -> Vec<f64> {
+    let [x, y, w, h] = clip;
+    let mut at = y;
+    let insets = rects
+        .iter()
+        .map(|&[rx, ry, rw, rh]| {
+            assert!((ry - at).abs() < 1e-9, "{rects:?}");
+            assert!(rw > 0.0 && rh > 0.0, "{rects:?}");
+            for edge in [rx, ry, rx + rw, ry + rh] {
+                assert!(on_grid(edge, scale), "{edge} in {rects:?}");
+            }
+            at = ry + rh;
+            let inset = rx - x;
+            assert!(inset >= 0.0);
+            assert!((x + w - (rx + rw) - inset).abs() < 1e-9, "{rects:?}");
+            inset
+        })
+        .collect();
+    assert!((at - (y + h)).abs() < 1e-9, "{rects:?}");
+    insets
+}
+
+#[test]
+fn a_rounded_clip_is_rows_cut_by_the_corner_on_whole_pixels() {
+    // No radius: the clip itself, fractions and all.
+    let clip = [10.25, 20.5, 30.75, 40.0];
+    for radius in [0.0, -3.0, f64::NAN] {
+        assert_eq!(clip_rects(clip, radius, 2.0), [clip], "{radius}");
+    }
+
+    // 24 points at 1x: 24 rows a corner, each cut where the arc crosses its middle.
+    let clip = [0.0, 0.0, 200.0, 100.0];
+    let rects = clip_rects(clip, 24.0, 1.0);
+    assert_eq!(rects.len(), 24 + 1 + 24);
+    let insets = rows(&rects, clip, 1.0);
+    for i in 0..24 {
+        let d = 24.0 - (i as f64 + 0.5);
+        let inset = (24.0 - (24.0f64 * 24.0 - d * d).sqrt()).round();
+        assert_eq!(insets[i], inset, "row {i}");
+        assert_eq!(insets[48 - i], inset, "mirrored row {i}");
+        assert_eq!(rects[i][3], 1.0);
+    }
+    assert_eq!(insets[0], 19.0);
+    assert!(insets[..25].windows(2).all(|w| w[0] >= w[1]), "{insets:?}");
+    assert_eq!(rects[24], [0.0, 24.0, 200.0, 52.0], "the middle");
+
+    // At 2x, steps of half a point; a fractional clip is first widened to whole pixels.
+    let rects = clip_rects([0.3, 0.6, 50.0, 50.0], 10.0, 2.0);
+    assert_eq!(rects.len(), 20 + 1 + 20);
+    let insets = rows(&rects, [0.0, 0.5, 50.5, 50.5], 2.0);
+    assert_eq!(insets[20], 0.0, "the middle");
+    assert!(insets[0] > 0.0);
+
+    // At most MG_CLIP_MAX_ROWS rows a corner.
+    let clip = [0.0, 0.0, 400.0, 400.0];
+    let rects = clip_rects(clip, 100.0, 4.0);
+    assert_eq!(rects.len(), 2 * 64 + 1);
+    rows(&rects, clip, 4.0);
+
+    // Within half the shorter side: no middle, and the widest rows reach the sides.
+    let clip = [0.0, 0.0, 100.0, 40.0];
+    let rects = clip_rects(clip, 1000.0, 1.0);
+    assert_eq!(rects.len(), 40);
+    let insets = rows(&rects, clip, 1.0);
+    assert_eq!((insets[19], insets[20]), (0.0, 0.0));
+    assert_eq!(insets[0], (20.0 - (400.0f64 - 19.5 * 19.5).sqrt()).round());
+
+    // Smaller than a pixel: the pixel.
+    assert_eq!(
+        clip_rects([0.2, 0.2, 0.1, 0.1], 0.05, 1.0),
+        [[0.0, 0.0, 1.0, 1.0]]
+    );
+
+    // Fractional radius and negative origins stay vertically and horizontally symmetric.
+    for clip in [
+        [0.0, 0.0, 100.0, 100.0],
+        [-1920.0, -100.0, 100.0, 101.0],
+        [-1520.0, 220.0, 640.0, 420.0],
+    ] {
+        for (r, scale) in [(4.5, 1.0), (10.25, 2.0), (1000.0, 1.0)] {
+            let rects = clip_rects(clip, r, scale);
+            let insets = rows(&rects, clip, scale);
+            let m = rects.len();
+            for i in 0..m / 2 {
+                assert!(
+                    (insets[i] - insets[m - 1 - i]).abs() < 1e-9,
+                    "asymmetric inset for {clip:?} r={r} s={scale}: {rects:?}"
+                );
+                assert!(
+                    (rects[i][3] - rects[m - 1 - i][3]).abs() < 1e-9,
+                    "asymmetric row height for {clip:?} r={r} s={scale}: {rects:?}"
+                );
+            }
+        }
+    }
 }

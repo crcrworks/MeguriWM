@@ -42,6 +42,8 @@ fn a_drag_only_shows_windows_at_their_targets_and_its_end_sends_them_there() {
     assert_eq!(
         updates,
         [WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: A.0,
             move_to: origin(RIGHT),
             show: show_at(RIGHT),
@@ -94,6 +96,8 @@ fn without_motions_a_drag_is_still_shown_by_transforms_and_its_end_goes_at_once(
     assert_eq!(
         updates,
         [WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: A.0,
             move_to: origin(RIGHT),
             show: show_at(RIGHT),
@@ -296,6 +300,8 @@ fn a_window_let_go_where_it_floats_is_shown_there_until_it_gets_there() {
     assert_eq!(
         updates,
         [WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: A.0,
             move_to: origin(CARRIED),
             show: show_at(CARRIED),

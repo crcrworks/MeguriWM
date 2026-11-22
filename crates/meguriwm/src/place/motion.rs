@@ -9,7 +9,7 @@ use meguri_core::{
     Animation, Motion, Pid, Point, Rect, Size, Slide, Target, WindowId, World, border,
     workspace::hidden,
 };
-use meguri_dock::{MAX_MOVES, MAX_SHOWN, MoveStatus, Show, WindowUpdate};
+use meguri_dock::{Clip, Fit, MAX_MOVES, MAX_SHOWN, MoveStatus, Show, WindowUpdate};
 use std::{collections::HashMap, time::Instant};
 
 #[derive(Clone, Copy, Debug)]
@@ -165,6 +165,8 @@ struct Outgoing {
 impl Outgoing {
     fn push(&mut self, s: &Order, show: Show) {
         self.updates.push(WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: s.id.0,
             move_to: s.origin(),
             show,
@@ -725,6 +727,8 @@ impl Placer {
             .filter(|_| (self.companions.contains_key(&s.id) || self.room()) && sent.room());
         if let Some(c) = c {
             sent.along.push(WindowUpdate {
+                fit: Fit::Scale,
+                clip: Clip::Keep,
                 window: c.window,
                 move_to: None,
                 show: show_with(border::around(s.frame, c.drawn, c.by), faded.then_some(1.0)),

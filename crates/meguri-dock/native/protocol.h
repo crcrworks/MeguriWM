@@ -25,6 +25,7 @@
 #define MG_CAP_SUBLEVEL 16u
 #define MG_CAP_GROUP 32u
 #define MG_CAP_SHADOW 64u
+#define MG_CAP_CLIP 128u
 // MANAGE: count (4) + count pids (4 each). Replaces the managed set.
 #define MG_MAX_MANAGED 64u
 // MOVE: flags (4) + count (4) + count x {wid (4), x (8), y (8)}, f64 as IEEE 754 bits.
@@ -41,10 +42,12 @@
 #define MG_MOVE_NOT_APPLIED 2u
 #define MG_MOVE_TOLERANCE 1.0
 // UPDATE: flags (4, only MG_MOVE_VERIFY) + count (4, as MOVE) + count x {wid (4), ops (4),
-// above (4), origin x, y and visual rect x, y, w, h (f64 each), alpha (f32), sublevel (i32)}.
-// One transaction: moves, then transforms (a move shifts the transform), then sublevels,
-// then orders (an order stays within its sublevel); orders go in entry order. Reply as MOVE.
-#define MG_UPDATE_ENTRY 68u
+// above (4), origin x, y and visual rect x, y, w, h (f64 each), alpha (f32), sublevel (i32),
+// clip rect x, y, w, h (f64 each), radius (f32), scale (f32), anchor (u32)}.
+// One transaction: moves, then transforms (a move shifts the transform), then clips, then
+// sublevels, then orders (an order stays within its sublevel); orders go in entry order.
+// Reply as MOVE.
+#define MG_UPDATE_ENTRY 112u
 #define MG_UPDATE_MOVE 1u
 // Transform onto the visual rectangle; bounds stay.
 #define MG_UPDATE_SHOW 2u
@@ -84,6 +87,35 @@
 // away. Needs MG_CAP_SHADOW.
 #define MG_UPDATE_SHADOW 512u
 #define MG_MAX_SHADED 512u
+// GlobalClip (global top-left-origin screen points, cut after the transform) to the clip
+// rect (w, h > 0) with corners of `radius` (0 or more, kept within min(w, h) / 2) in steps
+// of 1 / `scale` points (1 to 4). Alone or with MOVE, SHOW, ALPHA (with SHOW), ABOVE, BELOW,
+// TRANSLATE and SUBLEVEL; not with RESET, RAISE, GROUP or SHADOW. Managed-process windows or
+// own-process ones. Clipped ones (at most MG_MAX_CLIPPED) are unclipped when the client goes
+// away. Needs MG_CAP_CLIP, as do UNCLIP, TRANSLATE, FILL and BELOW.
+#define MG_UPDATE_CLIP 1024u
+// GlobalClip back to none (NULL: an empty region would hide the whole window). Not with
+// CLIP; otherwise as CLIP. Also for a window this client clipped once it left the managed
+// set. RESET (and RESET | OUT) also unclips a window this client clipped.
+#define MG_UPDATE_UNCLIP 2048u
+// SHOW by a translation alone (sx = sy = 1). With bounds b read by Dock and visual rect v:
+//   x0 = (anchor & RIGHT)  ? v.x + v.w - b.w : v.x
+//   y0 = (anchor & BOTTOM) ? v.y + v.h - b.h : v.y
+// Only with SHOW. With a RIGHT or BOTTOM anchor, read again after commit and redone if the
+// window's size changed in between.
+#define MG_UPDATE_TRANSLATE 4096u
+// With TRANSLATE: an axis where b is smaller than v is stretched to v (no anchor on it),
+// never shrunk. Only with TRANSLATE.
+#define MG_UPDATE_FILL 8192u
+// Right below `above` (not 0) at its own level. Not with ABOVE, RESET, OUT, RAISE, GROUP or
+// SHADOW; own-process windows only.
+#define MG_UPDATE_BELOW 16384u
+#define MG_ANCHOR_RIGHT 1u
+#define MG_ANCHOR_BOTTOM 2u
+#define MG_MAX_CLIPPED 256u
+// Steps per rounded corner: a clip region has at most 2 * MG_CLIP_MAX_ROWS + 1 rects.
+#define MG_CLIP_MAX_ROWS 64u
+#define MG_CLIP_MAX_RECTS (2u * MG_CLIP_MAX_ROWS + 1u)
 // docs/research/poc-results.md, 1-6.
 #define MG_TAG_NO_SHADOW (1ull << 3)
 // SLSWindowIteratorGetAttributes: set while the window is on screen.

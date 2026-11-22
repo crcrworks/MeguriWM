@@ -1,3 +1,4 @@
+#include "clip.h"
 #include "process.h"
 #include "protocol.h"
 #include <CoreGraphics/CGGeometry.h>
@@ -48,6 +49,7 @@ typedef struct {
     float alpha[MG_MAX_RESTED];
 } Rested;
 _Static_assert(MG_MAX_RESTED <= MG_TRACKED, "rested windows fit");
+_Static_assert(MG_MAX_CLIPPED <= MG_TRACKED, "clipped windows fit");
 typedef struct {
     int fd;
     pid_t peer;
@@ -66,6 +68,7 @@ typedef struct {
     Rested rested;
     Tracked layered;
     Tracked shaded;
+    Tracked clipped;
 } Client;
 typedef struct {
     int fd, cid;
@@ -108,10 +111,16 @@ typedef struct {
     int (*get_tags)(int cid, uint32_t wid, uint64_t *tags, int size);
     int (*set_tags)(int cid, uint32_t wid, const uint64_t *tags, int size);
     int (*clear_tags)(int cid, uint32_t wid, const uint64_t *tags, int size);
+    // Global top-left-origin screen points, cut after the transform; NULL unclips (an
+    // empty region hides the whole window). The other shape calls break another app's
+    // bounds or scale it (docs/design/non-stretch-resize.md, section 0).
+    void (*global_clip)(CFTypeRef tx, uint32_t wid, CFTypeRef region);
+    int (*region_rect)(const CGRect *rect, CFTypeRef *region);
+    int (*region_rects)(const CGRect *rects, uint32_t count, CFTypeRef *region);
 } Sky;
 static Server server = {.fd = -1};
 static Sky sky;
-static bool can_move, can_update, can_fade, can_layer, can_group, can_shade;
+static bool can_move, can_update, can_fade, can_layer, can_group, can_shade, can_clip;
 static Client clients[MG_CLIENTS];
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static double now(void) {
@@ -127,6 +136,7 @@ static void reset_client(Client *c) {
     c->rested.set.capacity = MG_MAX_RESTED;
     c->layered.capacity = MG_MAX_LAYERED;
     c->shaded.capacity = MG_MAX_SHADED;
+    c->clipped.capacity = MG_MAX_CLIPPED;
 }
 static void restore_shown(Client *c);
 static void restore_layered(Client *c);
@@ -444,7 +454,7 @@ static void restoring(NSString *what, void (^restore)(void)) {
     }
 }
 static void restore_shown(Client *c) {
-    if (can_update && (c->shown.count || c->faded.count || c->rested.set.count)) {
+    if (can_update && (c->shown.count || c->faded.count || c->rested.set.count || c->clipped.count)) {
         uint32_t reset[MG_MAX_SHOWN], *rs = reset;
         CGRect before[MG_MAX_SHOWN], *bs = before;
         __block uint32_t n = 0;
@@ -460,6 +470,10 @@ static void restore_shown(Client *c) {
                         if (!tracks(&c->faded, c->rested.set.wids[i]))
                             sky.transaction_system_alpha(tx, c->rested.set.wids[i], 1);
                 }
+                // As alphas: a window gone takes nothing.
+                if (can_clip)
+                    for (uint32_t i = 0; i < c->clipped.count; i++)
+                        sky.global_clip(tx, c->clipped.wids[i], NULL);
                 read_windows(window_array(c->shown.wids, c->shown.count),
                              ^(uint32_t wid, CGRect bounds, uint64_t attributes) {
                                  (void)attributes;
@@ -473,7 +487,7 @@ static void restore_shown(Client *c) {
             redo_moved_resets(rs, bs, n);
         });
     }
-    c->shown.count = c->faded.count = 0;
+    c->shown.count = c->faded.count = c->clipped.count = 0;
     forget_rests(&c->rested);
 }
 static void restore_layered(Client *c) {
@@ -523,7 +537,15 @@ enum {
     AT_VISUAL = 28,
     AT_ALPHA = 60,
     AT_SUBLEVEL = 64,
+    AT_CLIP = 68,
+    AT_RADIUS = 100,
+    AT_SCALE = 104,
+    AT_ANCHOR = 108,
 };
+_Static_assert(AT_ANCHOR + 4 == MG_UPDATE_ENTRY, "an UPDATE entry ends with its anchor");
+#define MG_UPDATE_CLIPS (MG_UPDATE_CLIP | MG_UPDATE_UNCLIP)
+// What goes along with SHOW and changes only how it is shown.
+#define MG_UPDATE_SHOW_WITH (MG_UPDATE_TRANSLATE | MG_UPDATE_FILL)
 #define MG_UPDATE_READS (MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_RAISE)
 typedef struct {
     const uint8_t *entries;
@@ -534,9 +556,11 @@ typedef struct {
     bool found[MG_MAX_MOVES];
     CGRect bounds[MG_MAX_MOVES];
     uint64_t attributes[MG_MAX_MOVES];
-    bool pruned_faded, pruned_layered, pruned_rested, pruned_shaded;
+    bool pruned_faded, pruned_layered, pruned_rested, pruned_shaded, pruned_clipped;
     uint32_t resets, reset[MG_MAX_MOVES];
     CGRect reset_bounds[MG_MAX_MOVES];
+    // The CLIP entries' regions, made before the transaction and released after it.
+    CFTypeRef regions[MG_MAX_MOVES];
 } Update;
 static const uint8_t *update_entry(const Update *u, uint32_t i) {
     return u->entries + i * MG_UPDATE_ENTRY;
@@ -549,23 +573,35 @@ static uint32_t update_ops_supported(void) {
     return MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_RESET | MG_UPDATE_ABOVE | MG_UPDATE_OUT |
            MG_UPDATE_RAISE | (can_fade ? MG_UPDATE_ALPHA : 0) |
            (can_layer ? MG_UPDATE_SUBLEVEL : 0) | (can_group ? MG_UPDATE_GROUP : 0) |
-           (can_shade ? MG_UPDATE_SHADOW : 0);
+           (can_shade ? MG_UPDATE_SHADOW : 0) |
+           (can_clip ? MG_UPDATE_CLIPS | MG_UPDATE_SHOW_WITH | MG_UPDATE_BELOW : 0);
 }
 // Which ops go together (protocol.h); SUBLEVEL goes with any but GROUP and SHADOW.
 static bool update_ops_valid(const uint8_t *e, uint32_t supported) {
     uint32_t op = mg_u32(e + AT_OPS), base = op & ~MG_UPDATE_SUBLEVEL, above = mg_u32(e + AT_ABOVE);
     if (!op || (op & ~supported))
         return false;
-    if ((base & MG_UPDATE_RESET) && (base & (MG_UPDATE_MOVE | MG_UPDATE_SHOW)))
+    if ((base & MG_UPDATE_RESET) &&
+        (base & (MG_UPDATE_MOVE | MG_UPDATE_SHOW | MG_UPDATE_CLIPS | MG_UPDATE_BELOW)))
         return false;
-    if ((base & MG_UPDATE_ABOVE) && ((base & MG_UPDATE_RESET) || !above))
+    if ((base & MG_UPDATE_ABOVE) && ((base & (MG_UPDATE_RESET | MG_UPDATE_BELOW)) || !above))
+        return false;
+    if ((base & MG_UPDATE_BELOW) && !above)
         return false;
     if ((base & MG_UPDATE_OUT) && base != (MG_UPDATE_RESET | MG_UPDATE_OUT))
         return false;
     if ((base & MG_UPDATE_RAISE) && base != MG_UPDATE_RAISE)
         return false;
+    // Alone, or as a fade: with SHOW and what may go with that, but no order.
     if ((base & MG_UPDATE_ALPHA) && base != MG_UPDATE_ALPHA &&
-        (base & ~MG_UPDATE_MOVE) != (MG_UPDATE_SHOW | MG_UPDATE_ALPHA))
+        (base & ~(MG_UPDATE_MOVE | MG_UPDATE_CLIPS | MG_UPDATE_SHOW_WITH)) !=
+            (MG_UPDATE_SHOW | MG_UPDATE_ALPHA))
+        return false;
+    if ((base & MG_UPDATE_CLIPS) == MG_UPDATE_CLIPS)
+        return false;
+    if ((base & MG_UPDATE_TRANSLATE) && !(base & MG_UPDATE_SHOW))
+        return false;
+    if ((base & MG_UPDATE_FILL) && !(base & MG_UPDATE_TRANSLATE))
         return false;
     if ((op & MG_UPDATE_GROUP) && (op != MG_UPDATE_GROUP || !above))
         return false;
@@ -586,12 +622,23 @@ static bool update_values_valid(const uint8_t *e, uint32_t op) {
         if (!(isfinite(a) && a >= 0 && a <= 1))
             return false;
     }
-    return true;
+    if (op & MG_UPDATE_CLIP) {
+        double x = mg_f64(e + AT_CLIP), y = mg_f64(e + AT_CLIP + 8),
+               w = mg_f64(e + AT_CLIP + 16), h = mg_f64(e + AT_CLIP + 24);
+        float radius = mg_f32(e + AT_RADIUS), scale = mg_f32(e + AT_SCALE);
+        if (!(isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h) && isfinite(x + w) &&
+              isfinite(y + h) && fabs(x) <= 1e7 && fabs(y) <= 1e7 && w > 0 && w <= 1e7 &&
+              h > 0 && h <= 1e7 && isfinite(radius) && radius >= 0 && isfinite(scale) &&
+              scale >= 1 && scale <= 4))
+            return false;
+    }
+    return !(mg_u32(e + AT_ANCHOR) & ~(MG_ANCHOR_RIGHT | MG_ANCHOR_BOTTOM));
 }
 // Whether this client may apply the entry to its window: one of a managed process, or
 // one it changed and gives back.
 static bool update_allowed(Client *c, const uint8_t *e, uint32_t op) {
-    uint32_t wid = mg_u32(e), base = op & ~MG_UPDATE_SUBLEVEL, above = mg_u32(e + AT_ABOVE);
+    uint32_t wid = mg_u32(e), base = op & ~(MG_UPDATE_SUBLEVEL | MG_UPDATE_CLIPS),
+             above = mg_u32(e + AT_ABOVE);
     int32_t sublevel = (int32_t)mg_u32(e + AT_SUBLEVEL);
     bool allowed = true;
     if ((base & ~MG_UPDATE_OUT) == MG_UPDATE_RESET)
@@ -604,7 +651,12 @@ static bool update_allowed(Client *c, const uint8_t *e, uint32_t op) {
         allowed = may_move(c, wid);
     if (op & MG_UPDATE_SUBLEVEL)
         allowed = allowed && (may_move(c, wid) || (sublevel == 0 && tracks(&c->layered, wid)));
-    if (base & (MG_UPDATE_ABOVE | MG_UPDATE_OUT | MG_UPDATE_GROUP))
+    // A stand-in or a backdrop of the client's own is clipped too.
+    if (op & MG_UPDATE_CLIP)
+        allowed = allowed && (may_move(c, wid) || owned_by_peer(c, wid));
+    if (op & MG_UPDATE_UNCLIP)
+        allowed = allowed && (tracks(&c->clipped, wid) || may_move(c, wid));
+    if (base & (MG_UPDATE_ABOVE | MG_UPDATE_BELOW | MG_UPDATE_OUT | MG_UPDATE_GROUP))
         allowed = allowed && owned_by_peer(c, wid);
     // With a window of another process: what WindowServer makes of a group of
     // one process's windows, or of a loop, was not seen.
@@ -645,6 +697,8 @@ static uint32_t admit_update(Client *c, Update *u, uint32_t i) {
     if ((op & MG_UPDATE_SHOW) && !track(&c->shown, wid, NULL))
         return MG_MOVE_REFUSED;
     if ((op & MG_UPDATE_SHOW) && (op & MG_UPDATE_ALPHA) && !track(&c->faded, wid, &u->pruned_faded))
+        return MG_MOVE_REFUSED;
+    if ((op & MG_UPDATE_CLIP) && !track(&c->clipped, wid, &u->pruned_clipped))
         return MG_MOVE_REFUSED;
     // 1 is forgotten only once staged (`stage_looks`): forgotten now, a window left at
     // another alpha by a request that fails would not get 1 back with the client.
@@ -711,6 +765,33 @@ static CGAffineTransform shown_transform(CGRect bounds, const uint8_t *visual) {
     double sy = bounds.size.height / mg_f64(visual + 24);
     return (CGAffineTransform){sx, 0, 0, sy, -mg_f64(visual) * sx, -mg_f64(visual + 8) * sy};
 }
+// The visual rectangle by a translation alone, the window at its own size against the
+// anchored sides; with `fill`, an axis on which the window is smaller is stretched to the
+// rectangle instead.
+static CGAffineTransform translated_transform(CGRect bounds, const uint8_t *visual,
+                                              uint32_t anchor, bool fill) {
+    double vx = mg_f64(visual), vy = mg_f64(visual + 8), vw = mg_f64(visual + 16),
+           vh = mg_f64(visual + 24), bw = bounds.size.width, bh = bounds.size.height;
+    double sx = 1, sy = 1, x0, y0;
+    if (fill && bw < vw) {
+        sx = bw / vw;
+        x0 = vx;
+    } else
+        x0 = (anchor & MG_ANCHOR_RIGHT) ? vx + vw - bw : vx;
+    if (fill && bh < vh) {
+        sy = bh / vh;
+        y0 = vy;
+    } else
+        y0 = (anchor & MG_ANCHOR_BOTTOM) ? vy + vh - bh : vy;
+    return (CGAffineTransform){sx, 0, 0, sy, -x0 * sx, -y0 * sy};
+}
+static CGAffineTransform entry_transform(const uint8_t *e, CGRect bounds) {
+    uint32_t op = mg_u32(e + AT_OPS);
+    return (op & MG_UPDATE_TRANSLATE)
+               ? translated_transform(bounds, e + AT_VISUAL, mg_u32(e + AT_ANCHOR),
+                                      op & MG_UPDATE_FILL)
+               : shown_transform(bounds, e + AT_VISUAL);
+}
 // Transforms and system alphas, after the moves: a move shifts the transform.
 static void stage_looks(Client *c, Update *u, CFTypeRef tx) {
     for (uint32_t i = 0; i < u->count; i++) {
@@ -719,7 +800,7 @@ static void stage_looks(Client *c, Update *u, CFTypeRef tx) {
         const uint8_t *e = update_entry(u, i);
         uint32_t wid = mg_u32(e), op = mg_u32(e + AT_OPS);
         if (op & MG_UPDATE_SHOW) {
-            sky.transaction_transform(tx, wid, 0, 0, shown_transform(u->bounds[i], e + AT_VISUAL));
+            sky.transaction_transform(tx, wid, 0, 0, entry_transform(e, u->bounds[i]));
             if (op & MG_UPDATE_ALPHA)
                 sky.transaction_system_alpha(tx, wid, mg_f32(e + AT_ALPHA));
         } else if (op & MG_UPDATE_RESET) {
@@ -739,6 +820,60 @@ static void stage_looks(Client *c, Update *u, CFTypeRef tx) {
             // its fade: set now, it would show at it until the next frame.
             if (!tracks(&c->faded, wid))
                 sky.transaction_system_alpha(tx, wid, alpha);
+        }
+    }
+}
+// The CLIP entries' regions, before the transaction: an entry whose region cannot be made
+// is not applied at all, and reports the error.
+static void make_clip_regions(Update *u) {
+    for (uint32_t i = 0; i < u->count; i++) {
+        const uint8_t *e = update_entry(u, i);
+        if (u->status[i] != MG_OK || !(mg_u32(e + AT_OPS) & MG_UPDATE_CLIP))
+            continue;
+        CGRect clip = {{mg_f64(e + AT_CLIP), mg_f64(e + AT_CLIP + 8)},
+                       {mg_f64(e + AT_CLIP + 16), mg_f64(e + AT_CLIP + 24)}};
+        CGRect rects[MG_CLIP_MAX_RECTS];
+        uint32_t n = mg_clip_rects(clip, mg_f32(e + AT_RADIUS), mg_f32(e + AT_SCALE), rects);
+        CFTypeRef region = NULL;
+        // None should not come; the plain rect then, which WindowServer widens to a pixel.
+        int error = n > 1 ? sky.region_rects(rects, n, &region)
+                          : sky.region_rect(n ? &rects[0] : &clip, &region);
+        if (!error && !region)
+            error = MG_FAILED;
+        if (error) {
+            if (region)
+                CFRelease(region);
+            u->status[i] = (uint32_t)error;
+            continue;
+        }
+        u->regions[i] = region;
+    }
+}
+static void release_clip_regions(Update *u) {
+    for (uint32_t i = 0; i < u->count; i++)
+        if (u->regions[i]) {
+            CFRelease(u->regions[i]);
+            u->regions[i] = NULL;
+        }
+}
+// After the transforms, which they cut after (in the same commit, so either order shows
+// the same), and in the order of the entries, so that the last one for a window decides.
+// A RESET of a window this client clipped unclips it too, so that the frame that ends a
+// resize is one entry.
+static void stage_clips(Client *c, Update *u, CFTypeRef tx) {
+    for (uint32_t i = 0; i < u->count; i++) {
+        if (u->status[i] != MG_OK)
+            continue;
+        uint32_t wid = update_wid(u, i), op = update_ops(u, i);
+        if (op & MG_UPDATE_CLIP) {
+            sky.global_clip(tx, wid, u->regions[i]);
+            // Recorded again: an entry before may have unclipped it, which left its own
+            // place free. Cannot fail here because every CLIP entry already reserved a
+            // slot in `admit_update`.
+            track(&c->clipped, wid, &u->pruned_clipped);
+        } else if ((op & (MG_UPDATE_UNCLIP | MG_UPDATE_RESET)) && tracks(&c->clipped, wid)) {
+            sky.global_clip(tx, wid, NULL);
+            untrack(&c->clipped, wid);
         }
     }
 }
@@ -767,10 +902,66 @@ static void stage_orders(const Update *u, CFTypeRef tx) {
         uint32_t wid = update_wid(u, i), op = update_ops(u, i);
         if (op & MG_UPDATE_ABOVE)
             sky.transaction_order(tx, wid, 1, mg_u32(update_entry(u, i) + AT_ABOVE));
+        else if (op & MG_UPDATE_BELOW)
+            sky.transaction_order(tx, wid, -1, mg_u32(update_entry(u, i) + AT_ABOVE));
         else if (op & MG_UPDATE_OUT)
             sky.transaction_order(tx, wid, 0, 0);
         else if (op & MG_UPDATE_RAISE)
             sky.transaction_order(tx, wid, 1, 0);
+    }
+}
+static bool entry_needs_shift_redo(const uint8_t *e, uint32_t op) {
+    return (op & MG_UPDATE_SHOW) && (op & MG_UPDATE_TRANSLATE) &&
+           ((mg_u32(e + AT_ANCHOR) & (MG_ANCHOR_RIGHT | MG_ANCHOR_BOTTOM)) ||
+            (op & MG_UPDATE_FILL));
+}
+static bool is_last_transform_for_window(const Update *u, uint32_t i) {
+    uint32_t wid = update_wid(u, i);
+    for (uint32_t j = i + 1; j < u->count; j++)
+        if (u->status[j] == MG_OK && update_wid(u, j) == wid &&
+            (update_ops(u, j) & (MG_UPDATE_SHOW | MG_UPDATE_RESET)))
+            return false;
+    return true;
+}
+// A window whose final transform in the batch depends on its size (right/bottom anchor or
+// FILL) that its app resized between the read and the commit is off by the change: read
+// again and redo only that final entry if the size changed.
+static void redo_shifted(const Update *u) {
+    uint32_t wids[MG_MAX_MOVES], idx[MG_MAX_MOVES], n = 0;
+    for (uint32_t i = 0; i < u->count; i++) {
+        if (u->status[i] != MG_OK || !is_last_transform_for_window(u, i))
+            continue;
+        const uint8_t *e = update_entry(u, i);
+        if (entry_needs_shift_redo(e, mg_u32(e + AT_OPS))) {
+            wids[n] = mg_u32(e);
+            idx[n++] = i;
+        }
+    }
+    if (!n)
+        return;
+    __block CFTypeRef tx = NULL;
+    const uint32_t *wids_p = wids, *idx_p = idx;
+    read_windows(window_array(wids, n), ^(uint32_t wid, CGRect r, uint64_t attributes) {
+        (void)attributes;
+        if (!(r.size.width > 0 && r.size.height > 0))
+            return;
+        for (uint32_t k = 0; k < n; k++) {
+            if (wids_p[k] != wid)
+                continue;
+            uint32_t i = idx_p[k];
+            if (r.size.width == u->bounds[i].size.width &&
+                r.size.height == u->bounds[i].size.height)
+                return;
+            if (!tx)
+                tx = sky.transaction(server.cid);
+            if (tx)
+                sky.transaction_transform(tx, wid, 0, 0, entry_transform(update_entry(u, i), r));
+            return;
+        }
+    });
+    if (tx) {
+        sky.commit(tx, 0);
+        CFRelease(tx);
     }
 }
 static void apply_groups(Update *u) {
@@ -812,16 +1003,26 @@ static uint32_t handle_update(Client *c, uint32_t length) {
         u.status[i] = admit_update(c, &u, i);
     }
     read_update_windows(c, &u);
-    if (!commit_staged(^(CFTypeRef tx) {
+    bool committed = false;
+    @try {
+        make_clip_regions(&u);
+        committed = commit_staged(^(CFTypeRef tx) {
             stage_moves(up, tx);
             stage_looks(c, up, tx);
+            stage_clips(c, up, tx);
             stage_sublevels(c, up, tx);
             stage_orders(up, tx);
-        }))
+        });
+    } @finally {
+        // Only once committed: WindowServer takes the region with the commit.
+        release_clip_regions(&u);
+    }
+    if (!committed)
         return MG_FAILED;
     apply_groups(&u);
     apply_shadows(c, &u);
     redo_moved_resets(u.reset, u.reset_bounds, u.resets);
+    redo_shifted(&u);
     if (flags & MG_MOVE_VERIFY)
         verify_moves(entries, count, MG_UPDATE_ENTRY, AT_ORIGIN, u.moving, u.status);
     reply_statuses(c, u.status, count);
@@ -876,7 +1077,7 @@ static void handle_hello(Client *c) {
     mg_put32(b + 12, MG_CAP_SKYLIGHT | (can_move ? MG_CAP_MOVE : 0) |
                          (can_update ? MG_CAP_UPDATE : 0) | (can_fade ? MG_CAP_ALPHA : 0) |
                          (can_layer ? MG_CAP_SUBLEVEL : 0) | (can_group ? MG_CAP_GROUP : 0) |
-                         (can_shade ? MG_CAP_SHADOW : 0));
+                         (can_shade ? MG_CAP_SHADOW : 0) | (can_clip ? MG_CAP_CLIP : 0));
     mg_put64(b + 16, server.identity.start_us);
     memcpy(b + 24, MG_BUILD_ID, strlen(MG_BUILD_ID));
     respond(c, MG_OK, MG_HELLO_SIZE);
@@ -1076,6 +1277,9 @@ static void resolve_skylight(void) {
         .get_tags = dlsym(RTLD_DEFAULT, "SLSGetWindowTags"),
         .set_tags = dlsym(RTLD_DEFAULT, "SLSSetWindowTags"),
         .clear_tags = dlsym(RTLD_DEFAULT, "SLSClearWindowTags"),
+        .global_clip = dlsym(RTLD_DEFAULT, "SLSTransactionSetWindowGlobalClipShape"),
+        .region_rect = dlsym(RTLD_DEFAULT, "CGSNewRegionWithRect"),
+        .region_rects = dlsym(RTLD_DEFAULT, "CGSNewRegionWithRectList"),
     };
     can_move = sky.window_owner && sky.connection_pid && sky.move && sky.transaction &&
                sky.transaction_move && sky.commit && sky.reassociate && sky.query &&
@@ -1087,6 +1291,7 @@ static void resolve_skylight(void) {
     can_layer = can_update && sky.transaction_sublevel;
     can_group = can_update && sky.group;
     can_shade = can_update && sky.get_tags && sky.set_tags && sky.clear_tags;
+    can_clip = can_update && sky.global_clip && sky.region_rect && sky.region_rects;
 }
 static int start_locked(void) {
     if (server.running)

@@ -11,7 +11,7 @@
 mod fixture;
 
 use fixture::{Fixture, rect};
-use meguri_dock::{DockClient, MoveStatus, Show, WindowUpdate};
+use meguri_dock::{Clip, DockClient, Fit, MoveStatus, Show, WindowUpdate};
 use meguri_sys::{
     overlay::{Order, Overlays, Ring, outset},
     skylight::{self, ConnectionId},
@@ -415,12 +415,16 @@ fn main() {
     let to = CGPoint::new(b0.origin.x - 90.0, b0.origin.y - 40.0);
     let updates = [
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: wid,
             move_to: Some((to.x, to.y)),
             show: Show::Keep,
             sublevel: None,
         },
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: ov.id(),
             move_to: Some((to.x - BORDER, to.y - BORDER)),
             show: Show::Keep,
@@ -451,12 +455,16 @@ fn main() {
     let ov_visual = around(visual, moved.size, BORDER);
     let updates = [
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: wid,
             move_to: None,
             show: show(visual),
             sublevel: None,
         },
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: ov.id(),
             move_to: None,
             show: show(ov_visual),
@@ -495,12 +503,16 @@ fn main() {
     );
     let resets = [
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: wid,
             move_to: None,
             show: Show::Reset,
             sublevel: None,
         },
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: ov.id(),
             move_to: None,
             show: Show::Reset,
@@ -525,12 +537,16 @@ fn main() {
     );
     let back_home = [
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: wid,
             move_to: Some((b0.origin.x, b0.origin.y)),
             show: Show::Keep,
             sublevel: None,
         },
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: ov.id(),
             move_to: Some((b0.origin.x - BORDER, b0.origin.y - BORDER)),
             show: Show::Keep,
@@ -676,6 +692,8 @@ fn main() {
     let gb = server_frame(cid, g.id());
     dock.update(
         &[WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: wid,
             move_to: Some((b0.origin.x - 30.0, b0.origin.y)),
             show: Show::Keep,

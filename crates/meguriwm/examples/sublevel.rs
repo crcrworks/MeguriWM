@@ -20,7 +20,7 @@ mod fixture;
 
 use fixture::Fixture;
 use meguri_core::Layer;
-use meguri_dock::{DockClient, MoveStatus, Show, WindowUpdate};
+use meguri_dock::{Clip, DockClient, Fit, MoveStatus, Show, WindowUpdate};
 use meguri_sys::{
     ax::{self, Element},
     input, process,
@@ -222,6 +222,8 @@ fn main() {
         statuses[0]
     };
     let layer = |window, sublevel| WindowUpdate {
+        fit: Fit::Scale,
+        clip: Clip::Keep,
         window,
         move_to: None,
         show: Show::Keep,
@@ -263,6 +265,8 @@ fn main() {
         let status = update(
             &mut dock,
             WindowUpdate {
+                fit: Fit::Scale,
+                clip: Clip::Keep,
                 window,
                 move_to: Some(to),
                 show: Show::Keep,
@@ -278,6 +282,8 @@ fn main() {
     let status = update(
         &mut dock,
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: t,
             move_to: None,
             show: Show::Raise,
@@ -317,6 +323,8 @@ fn main() {
     let status = update(
         &mut dock,
         WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: t,
             move_to: None,
             show: Show::Raise,

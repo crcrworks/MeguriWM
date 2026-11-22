@@ -10,7 +10,7 @@ use super::{
 };
 use crate::bridge::Request;
 use meguri_core::{Animation, Point, Rect, WindowId, border};
-use meguri_dock::{MAX_MOVES, MoveStatus, Show, WindowUpdate};
+use meguri_dock::{Clip, Fit, MAX_MOVES, MoveStatus, Show, WindowUpdate};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -34,6 +34,8 @@ struct Cx<'a, C> {
 impl<C: Companions> Cx<'_, C> {
     fn show(&mut self, window: u32, rect: Rect, alpha: Option<f32>) {
         self.updates.push(WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window,
             move_to: None,
             show: show_with(rect, alpha),
@@ -269,6 +271,8 @@ impl Placer {
         updates: &mut Vec<WindowUpdate>,
     ) {
         let reset = |window| WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window,
             move_to: None,
             show: Show::Reset,

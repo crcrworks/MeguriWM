@@ -1,3 +1,4 @@
+#include "clip.h"
 #include "remote_thread.h"
 #import <Foundation/Foundation.h>
 #include <dlfcn.h>
@@ -8,6 +9,18 @@
 int main(int argc, char **argv) {
     @autoreleasepool {
         @try {
+            // --clip-rects x y w h radius scale: the payload's clip rects, one per line.
+            if (argc == 8 && !strcmp(argv[1], "--clip-rects")) {
+                double v[6];
+                for (int i = 0; i < 6; i++)
+                    v[i] = strtod(argv[i + 2], NULL);
+                CGRect rects[MG_CLIP_MAX_RECTS];
+                uint32_t n = mg_clip_rects(CGRectMake(v[0], v[1], v[2], v[3]), v[4], v[5], rects);
+                for (uint32_t i = 0; i < n; i++)
+                    printf("%.17g %.17g %.17g %.17g\n", rects[i].origin.x, rects[i].origin.y,
+                           rects[i].size.width, rects[i].size.height);
+                return 0;
+            }
             if (argc != 2)
                 return 2;
             if (!strcmp(argv[1], "--check-remote-pc")) {

@@ -39,6 +39,11 @@ impl DockInfo {
     pub fn can_shade(&self) -> bool {
         self.can_update() && self.capabilities & protocol::CAPABILITY_SHADOW != 0
     }
+
+    /// [`Fit::Shift`], [`Clip::To`], [`Clip::Release`] and [`Show::Below`].
+    pub fn can_clip(&self) -> bool {
+        self.can_update() && self.capabilities & protocol::CAPABILITY_CLIP != 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,18 +67,31 @@ pub enum Show {
         height: f64,
         window: u32,
     },
+    /// [`Show::At`] ordered right below `window` (a backdrop). Refused for another
+    /// process's window. Needs [`DockInfo::can_clip`].
+    Below {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        window: u32,
+    },
     /// [`Show::Reset`] and ordered out. Refused for another process's window.
     Away,
     /// A window not on screen (minimized, hidden, ordered out) stays out
     /// ([`MoveStatus::NotApplied`]).
     Raise,
     /// Orders follow the update's order. Refused for another process's window.
-    Over { window: u32 },
+    Over {
+        window: u32,
+    },
     /// Joins `window`'s ordering group after commit, so a click that brings `window`
     /// to the front does not take it past a border of a process that runs an app (as
     /// meguriwm does). `window` must be of another managed process; a status other
     /// than Moved or Refused is WindowServer's error.
-    Group { window: u32 },
+    Group {
+        window: u32,
+    },
     /// [`Show::At`] with the system alpha (apart from the app's) at `alpha`. A reset
     /// gives back the resting alpha ([`Show::Opacity`], else 1).
     Faded {
@@ -86,12 +104,71 @@ pub enum Show {
     /// The resting alpha, also given back by a reset after [`Show::Faded`]. 1 forgets
     /// it, also after its owner left the managed set. At most [`crate::MAX_RESTED`]
     /// windows rest at other than 1; more are refused.
-    Opacity { alpha: f32 },
+    Opacity {
+        alpha: f32,
+    },
     /// Applied after commit. A window its app draws shadowless is left alone, and a
     /// shadow goes back only where this connection took it, also after its owner left
     /// the managed set. At most [`crate::MAX_SHADED`] windows go shadowless; more are
     /// refused. A status other than Moved or Refused is WindowServer's error.
-    Shadow { shown: bool },
+    Shadow {
+        shown: bool,
+    },
+}
+
+impl Show {
+    /// Whether it shows the window onto a rectangle, so that [`Fit::Shift`] applies.
+    fn onto_rect(&self) -> bool {
+        matches!(
+            self,
+            Self::At { .. } | Self::Faded { .. } | Self::Above { .. } | Self::Below { .. }
+        )
+    }
+}
+
+/// How a [`Show`] onto a rectangle fits the window to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fit {
+    /// Scaled onto the rectangle.
+    #[default]
+    Scale,
+    /// At its own size (a translation alone) against the anchored sides of the
+    /// rectangle; Dock reads the size as it commits. With `fill`, an axis on which the
+    /// window is smaller than the rectangle is stretched to it instead (never shrunk).
+    /// Needs [`DockInfo::can_clip`].
+    Shift { anchor: Anchor, fill: bool },
+}
+
+/// The sides a [`Fit::Shift`] keeps the window against: left and top when false.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Anchor {
+    pub right: bool,
+    pub bottom: bool,
+}
+
+/// What of the window is seen, cut by WindowServer after its transform. Needs
+/// [`DockInfo::can_clip`] unless kept; not with [`Show::Reset`], [`Show::Away`],
+/// [`Show::Raise`], [`Show::Group`], [`Show::Shadow`] or [`Show::Opacity`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Clip {
+    #[default]
+    Keep,
+    /// Only what falls in this rectangle, in global top-left-origin points, with
+    /// corners of `radius` (kept within half the shorter side) in steps of 1 /
+    /// `scale` points (the display's backing scale, 1 to 4). Refused for a window
+    /// neither managed nor of this process; at most [`crate::MAX_CLIPPED`] windows are
+    /// clipped, more are refused. Released when the connection closes.
+    To {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        radius: f64,
+        scale: f64,
+    },
+    /// The whole window again. [`Show::Reset`] and [`Show::Away`] also release a window
+    /// this connection clipped.
+    Release,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,9 +176,25 @@ pub struct WindowUpdate {
     pub window: u32,
     pub move_to: Option<(f64, f64)>,
     pub show: Show,
+    pub fit: Fit,
+    pub clip: Clip,
     /// Set before ordering; entering a sublevel puts the window at its front. 0 may be
     /// given also after its owner left the managed set.
     pub sublevel: Option<i32>,
+}
+
+impl WindowUpdate {
+    /// `show` alone: not moved, scaled to fit, its clip and sublevel kept.
+    pub fn shown(window: u32, show: Show) -> Self {
+        Self {
+            window,
+            move_to: None,
+            show,
+            fit: Fit::Scale,
+            clip: Clip::Keep,
+            sublevel: None,
+        }
+    }
 }
 
 /// A window to place at `x, y` (top-left of its frame, in global top-left-origin
@@ -275,7 +368,7 @@ impl DockClient {
     }
     /// One transaction (groups and shadows follow its commit), so the changes appear
     /// together. A window to show or reset that is gone reports
-    /// [`MoveStatus::NotApplied`]. Shown, faded, layered and shaded windows are
+    /// [`MoveStatus::NotApplied`]. Shown, faded, layered, shaded and clipped windows are
     /// restored when the connection closes, for whatever reason.
     pub fn update(
         &mut self,
@@ -283,149 +376,14 @@ impl DockClient {
         verify: bool,
         statuses: &mut Vec<MoveStatus>,
     ) -> Result<()> {
-        if updates.is_empty() || updates.len() > protocol::MAX_MOVES {
-            return Err(Error::Protocol(format!(
-                "an update request carries 1 to {} windows",
-                protocol::MAX_MOVES
-            )));
-        }
-        if updates.iter().any(|u| {
-            u.move_to.is_some()
-                && matches!(
-                    u.show,
-                    Show::Reset
-                        | Show::Away
-                        | Show::Raise
-                        | Show::Opacity { .. }
-                        | Show::Shadow { .. }
-                )
-        }) {
-            return Err(Error::Protocol(
-                "a reset, a raise, an opacity or a shadow cannot move the window".into(),
-            ));
-        }
-        if updates.iter().any(|u| {
-            matches!(
-                u.show,
-                Show::Above { window: 0, .. }
-                    | Show::Over { window: 0 }
-                    | Show::Group { window: 0 }
-            )
-        }) {
-            return Err(Error::Protocol("a window is ordered above window 0".into()));
-        }
-        if updates.iter().any(|u| {
-            matches!(u.show, Show::Group { .. } | Show::Shadow { .. })
-                && (u.move_to.is_some() || u.sublevel.is_some())
-        }) {
-            return Err(Error::Protocol(
-                "a window put into a group or given a shadow is neither moved nor layered".into(),
-            ));
-        }
-        if !self.hello.can_shade()
-            && updates
-                .iter()
-                .any(|u| matches!(u.show, Show::Shadow { .. }))
-        {
-            return Err(Error::Protocol(
-                "the bridge cannot take shadows away (capability bit 6)".into(),
-            ));
-        }
-        if !self.hello.can_layer() && updates.iter().any(|u| u.sublevel.is_some()) {
-            return Err(Error::Protocol(
-                "the bridge cannot set sublevels (capability bit 4)".into(),
-            ));
-        }
-        if !self.hello.can_group() && updates.iter().any(|u| matches!(u.show, Show::Group { .. })) {
-            return Err(Error::Protocol(
-                "the bridge cannot group windows (capability bit 5)".into(),
-            ));
-        }
-        if !self.hello.can_fade()
-            && updates
-                .iter()
-                .any(|u| matches!(u.show, Show::Opacity { .. }))
-        {
-            return Err(Error::Protocol(
-                "the bridge cannot set alphas (capability bit 3)".into(),
-            ));
-        }
+        check_updates(&self.hello, updates)?;
         let flags = if verify { protocol::MOVE_VERIFY } else { 0 };
         self.body.clear();
         self.body.extend_from_slice(&flags.to_be_bytes());
         self.body
             .extend_from_slice(&(updates.len() as u32).to_be_bytes());
         for u in updates {
-            let (mx, my) = u.move_to.unwrap_or((0.0, 0.0));
-            let mut alpha = 0.0f32;
-            let (show, above, [vx, vy, vw, vh]) = match u.show {
-                Show::Keep => (0, 0, [0.0; 4]),
-                Show::Faded {
-                    x,
-                    y,
-                    width,
-                    height,
-                    alpha: a,
-                } => {
-                    alpha = a;
-                    (
-                        protocol::UPDATE_SHOW | protocol::UPDATE_ALPHA,
-                        0,
-                        [x, y, width, height],
-                    )
-                }
-                Show::At {
-                    x,
-                    y,
-                    width,
-                    height,
-                } => (protocol::UPDATE_SHOW, 0, [x, y, width, height]),
-                Show::Reset => (protocol::UPDATE_RESET, 0, [0.0; 4]),
-                Show::Above {
-                    x,
-                    y,
-                    width,
-                    height,
-                    window,
-                } => (
-                    protocol::UPDATE_SHOW | protocol::UPDATE_ABOVE,
-                    window,
-                    [x, y, width, height],
-                ),
-                Show::Away => (protocol::UPDATE_RESET | protocol::UPDATE_OUT, 0, [0.0; 4]),
-                Show::Raise => (protocol::UPDATE_RAISE, 0, [0.0; 4]),
-                Show::Over { window } => (protocol::UPDATE_ABOVE, window, [0.0; 4]),
-                Show::Group { window } => (protocol::UPDATE_GROUP, window, [0.0; 4]),
-                Show::Shadow { shown } => (protocol::UPDATE_SHADOW, u32::from(!shown), [0.0; 4]),
-                Show::Opacity { alpha: a } => {
-                    alpha = a;
-                    (protocol::UPDATE_ALPHA, 0, [0.0; 4])
-                }
-            };
-            let ops =
-                show | if u.move_to.is_some() {
-                    protocol::UPDATE_MOVE
-                } else {
-                    0
-                } | if u.sublevel.is_some() {
-                    protocol::UPDATE_SUBLEVEL
-                } else {
-                    0
-                };
-            if ops == 0 {
-                return Err(Error::Protocol(
-                    "an update must move, show, reset, order or layer the window".into(),
-                ));
-            }
-            self.body.extend_from_slice(&u.window.to_be_bytes());
-            self.body.extend_from_slice(&ops.to_be_bytes());
-            self.body.extend_from_slice(&above.to_be_bytes());
-            for v in [mx, my, vx, vy, vw, vh] {
-                self.body.extend_from_slice(&v.to_bits().to_be_bytes());
-            }
-            self.body.extend_from_slice(&alpha.to_bits().to_be_bytes());
-            self.body
-                .extend_from_slice(&u.sublevel.unwrap_or(0).to_be_bytes());
+            encode_update(u, &mut self.body)?;
         }
         self.request(protocol::UPDATE, 4 + updates.len() * 4)?;
         self.read_statuses(updates.len(), statuses)
@@ -451,5 +409,512 @@ impl DockClient {
     pub fn stop(mut self) -> Result<()> {
         self.body.clear();
         self.request(protocol::STOP, 0)
+    }
+}
+
+fn protocol_error(message: &str) -> Error {
+    Error::Protocol(message.into())
+}
+
+/// What the bridge would refuse as malformed, or cannot do (`hello`).
+fn check_updates(hello: &DockInfo, updates: &[WindowUpdate]) -> Result<()> {
+    if updates.is_empty() || updates.len() > protocol::MAX_MOVES {
+        return Err(Error::Protocol(format!(
+            "an update request carries 1 to {} windows",
+            protocol::MAX_MOVES
+        )));
+    }
+    for u in updates {
+        check_update(hello, u)?;
+    }
+    Ok(())
+}
+
+fn check_update(hello: &DockInfo, u: &WindowUpdate) -> Result<()> {
+    if u.move_to.is_some()
+        && matches!(
+            u.show,
+            Show::Reset | Show::Away | Show::Raise | Show::Opacity { .. } | Show::Shadow { .. }
+        )
+    {
+        return Err(protocol_error(
+            "a reset, a raise, an opacity or a shadow cannot move the window",
+        ));
+    }
+    if matches!(
+        u.show,
+        Show::Above { window: 0, .. }
+            | Show::Below { window: 0, .. }
+            | Show::Over { window: 0 }
+            | Show::Group { window: 0 }
+    ) {
+        return Err(protocol_error("a window is ordered against window 0"));
+    }
+    if matches!(u.show, Show::Group { .. } | Show::Shadow { .. })
+        && (u.move_to.is_some() || u.sublevel.is_some())
+    {
+        return Err(protocol_error(
+            "a window put into a group or given a shadow is neither moved nor layered",
+        ));
+    }
+    if matches!(u.fit, Fit::Shift { .. }) && !u.show.onto_rect() {
+        return Err(protocol_error(
+            "only a show onto a rectangle shifts the window instead of scaling it",
+        ));
+    }
+    if u.clip != Clip::Keep
+        && matches!(
+            u.show,
+            Show::Reset
+                | Show::Away
+                | Show::Raise
+                | Show::Group { .. }
+                | Show::Shadow { .. }
+                | Show::Opacity { .. }
+        )
+    {
+        return Err(protocol_error(
+            "a reset, a raise, a group, a shadow or an opacity does not clip the window",
+        ));
+    }
+    if let Clip::To {
+        x,
+        y,
+        width,
+        height,
+        radius,
+        scale,
+    } = u.clip
+    {
+        // As the bridge reads them: the radius and scale go as f32.
+        let (radius, scale) = (radius as f32, scale as f32);
+        if !([x, y, width, height, x + width, y + height]
+            .iter()
+            .all(|v| v.is_finite())
+            && x.abs() <= 1e7
+            && y.abs() <= 1e7
+            && width > 0.0
+            && width <= 1e7
+            && height > 0.0
+            && height <= 1e7
+            && radius.is_finite()
+            && radius >= 0.0
+            && scale.is_finite()
+            && (1.0..=4.0).contains(&scale))
+        {
+            return Err(protocol_error(
+                "a clip needs a finite rectangle of positive size, a finite radius of 0 or \
+                 more and a scale of 1 to 4",
+            ));
+        }
+    }
+    let capability = |can: bool, message: &str| {
+        if can {
+            Ok(())
+        } else {
+            Err(protocol_error(message))
+        }
+    };
+    capability(
+        hello.can_shade() || !matches!(u.show, Show::Shadow { .. }),
+        "the bridge cannot take shadows away (capability bit 6)",
+    )?;
+    capability(
+        hello.can_layer() || u.sublevel.is_none(),
+        "the bridge cannot set sublevels (capability bit 4)",
+    )?;
+    capability(
+        hello.can_group() || !matches!(u.show, Show::Group { .. }),
+        "the bridge cannot group windows (capability bit 5)",
+    )?;
+    capability(
+        hello.can_fade() || !matches!(u.show, Show::Opacity { .. }),
+        "the bridge cannot set alphas (capability bit 3)",
+    )?;
+    capability(
+        hello.can_clip()
+            || !(matches!(u.fit, Fit::Shift { .. })
+                || u.clip != Clip::Keep
+                || matches!(u.show, Show::Below { .. })),
+        "the bridge cannot clip, shift or order windows below (capability bit 7)",
+    )
+}
+
+/// One UPDATE entry of [`protocol::UPDATE_ENTRY`] bytes onto `body`.
+fn encode_update(u: &WindowUpdate, body: &mut Vec<u8>) -> Result<()> {
+    let (mx, my) = u.move_to.unwrap_or((0.0, 0.0));
+    let mut alpha = 0.0f32;
+    let (show, above, [vx, vy, vw, vh]) = match u.show {
+        Show::Keep => (0, 0, [0.0; 4]),
+        Show::Faded {
+            x,
+            y,
+            width,
+            height,
+            alpha: a,
+        } => {
+            alpha = a;
+            (
+                protocol::UPDATE_SHOW | protocol::UPDATE_ALPHA,
+                0,
+                [x, y, width, height],
+            )
+        }
+        Show::At {
+            x,
+            y,
+            width,
+            height,
+        } => (protocol::UPDATE_SHOW, 0, [x, y, width, height]),
+        Show::Reset => (protocol::UPDATE_RESET, 0, [0.0; 4]),
+        Show::Above {
+            x,
+            y,
+            width,
+            height,
+            window,
+        } => (
+            protocol::UPDATE_SHOW | protocol::UPDATE_ABOVE,
+            window,
+            [x, y, width, height],
+        ),
+        Show::Below {
+            x,
+            y,
+            width,
+            height,
+            window,
+        } => (
+            protocol::UPDATE_SHOW | protocol::UPDATE_BELOW,
+            window,
+            [x, y, width, height],
+        ),
+        Show::Away => (protocol::UPDATE_RESET | protocol::UPDATE_OUT, 0, [0.0; 4]),
+        Show::Raise => (protocol::UPDATE_RAISE, 0, [0.0; 4]),
+        Show::Over { window } => (protocol::UPDATE_ABOVE, window, [0.0; 4]),
+        Show::Group { window } => (protocol::UPDATE_GROUP, window, [0.0; 4]),
+        Show::Shadow { shown } => (protocol::UPDATE_SHADOW, u32::from(!shown), [0.0; 4]),
+        Show::Opacity { alpha: a } => {
+            alpha = a;
+            (protocol::UPDATE_ALPHA, 0, [0.0; 4])
+        }
+    };
+    let (fit, anchor) = match u.fit {
+        Fit::Scale => (0, 0),
+        Fit::Shift { anchor, fill } => (
+            protocol::UPDATE_TRANSLATE | if fill { protocol::UPDATE_FILL } else { 0 },
+            if anchor.right {
+                protocol::ANCHOR_RIGHT
+            } else {
+                0
+            } | if anchor.bottom {
+                protocol::ANCHOR_BOTTOM
+            } else {
+                0
+            },
+        ),
+    };
+    let (clip, [cx, cy, cw, ch], radius, scale) = match u.clip {
+        Clip::Keep => (0, [0.0; 4], 0.0, 0.0),
+        Clip::To {
+            x,
+            y,
+            width,
+            height,
+            radius,
+            scale,
+        } => (
+            protocol::UPDATE_CLIP,
+            [x, y, width, height],
+            radius as f32,
+            scale as f32,
+        ),
+        Clip::Release => (protocol::UPDATE_UNCLIP, [0.0; 4], 0.0, 0.0),
+    };
+    let flag = |on: bool, op: u32| if on { op } else { 0 };
+    let ops = show
+        | fit
+        | clip
+        | flag(u.move_to.is_some(), protocol::UPDATE_MOVE)
+        | flag(u.sublevel.is_some(), protocol::UPDATE_SUBLEVEL);
+    if ops == 0 {
+        return Err(protocol_error(
+            "an update must move, show, reset, order, layer or clip the window",
+        ));
+    }
+    body.extend_from_slice(&u.window.to_be_bytes());
+    body.extend_from_slice(&ops.to_be_bytes());
+    body.extend_from_slice(&above.to_be_bytes());
+    for v in [mx, my, vx, vy, vw, vh] {
+        body.extend_from_slice(&v.to_bits().to_be_bytes());
+    }
+    body.extend_from_slice(&alpha.to_bits().to_be_bytes());
+    body.extend_from_slice(&u.sublevel.unwrap_or(0).to_be_bytes());
+    for v in [cx, cy, cw, ch] {
+        body.extend_from_slice(&v.to_bits().to_be_bytes());
+    }
+    for v in [radius, scale] {
+        body.extend_from_slice(&v.to_bits().to_be_bytes());
+    }
+    body.extend_from_slice(&anchor.to_be_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bridge(capabilities: u32) -> DockInfo {
+        DockInfo {
+            process: DockIdentity {
+                pid: 1,
+                uid: 0,
+                start_us: 0,
+            },
+            skylight_connection: 0,
+            capabilities,
+            build_id: String::new(),
+        }
+    }
+
+    fn every() -> DockInfo {
+        bridge(255)
+    }
+
+    const AT: Show = Show::At {
+        x: 1.0,
+        y: 2.0,
+        width: 3.0,
+        height: 4.0,
+    };
+
+    const CLIP: Clip = Clip::To {
+        x: 10.0,
+        y: 20.0,
+        width: 30.0,
+        height: 40.0,
+        radius: 12.0,
+        scale: 2.0,
+    };
+
+    const SHIFT: Fit = Fit::Shift {
+        anchor: Anchor {
+            right: true,
+            bottom: false,
+        },
+        fill: true,
+    };
+
+    fn with(show: Show, fit: Fit, clip: Clip) -> WindowUpdate {
+        WindowUpdate {
+            fit,
+            clip,
+            ..WindowUpdate::shown(7, show)
+        }
+    }
+
+    fn below(window: u32) -> Show {
+        Show::Below {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            window,
+        }
+    }
+
+    fn encoded(u: WindowUpdate) -> Vec<u8> {
+        let mut body = Vec::new();
+        encode_update(&u, &mut body).unwrap();
+        body
+    }
+
+    fn word(b: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    fn f64_at(b: &[u8], at: usize) -> f64 {
+        f64::from_bits(u64::from_be_bytes(b[at..at + 8].try_into().unwrap()))
+    }
+
+    fn f32_at(b: &[u8], at: usize) -> f32 {
+        f32::from_bits(word(b, at))
+    }
+
+    #[test]
+    fn an_entry_carries_its_clip_scale_and_anchor_after_the_sublevel() {
+        let b = encoded(WindowUpdate {
+            sublevel: Some(-3),
+            ..with(AT, SHIFT, CLIP)
+        });
+        assert_eq!(b.len(), protocol::UPDATE_ENTRY);
+        assert_eq!(b.len(), 112);
+        assert_eq!(word(&b, 0), 7);
+        assert_eq!(
+            word(&b, 4),
+            protocol::UPDATE_SHOW
+                | protocol::UPDATE_TRANSLATE
+                | protocol::UPDATE_FILL
+                | protocol::UPDATE_CLIP
+                | protocol::UPDATE_SUBLEVEL
+        );
+        assert_eq!(word(&b, 64) as i32, -3);
+        let clip: Vec<f64> = [68, 76, 84, 92].map(|at| f64_at(&b, at)).into();
+        assert_eq!(clip, [10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(f32_at(&b, 100), 12.0);
+        assert_eq!(f32_at(&b, 104), 2.0);
+        assert_eq!(word(&b, 108), protocol::ANCHOR_RIGHT);
+
+        let shift = |right, bottom| Fit::Shift {
+            anchor: Anchor { right, bottom },
+            fill: false,
+        };
+        let b = encoded(with(AT, shift(false, true), Clip::Release));
+        assert_eq!(
+            word(&b, 4),
+            protocol::UPDATE_SHOW | protocol::UPDATE_TRANSLATE | protocol::UPDATE_UNCLIP
+        );
+        assert_eq!(word(&b, 108), protocol::ANCHOR_BOTTOM);
+        assert!(b[68..108].iter().all(|&v| v == 0));
+        let b = encoded(with(AT, shift(true, true), Clip::Keep));
+        assert_eq!(
+            word(&b, 108),
+            protocol::ANCHOR_RIGHT | protocol::ANCHOR_BOTTOM
+        );
+
+        let b = encoded(WindowUpdate::shown(7, below(9)));
+        assert_eq!(word(&b, 4), protocol::UPDATE_SHOW | protocol::UPDATE_BELOW);
+        assert_eq!(word(&b, 8), 9);
+        // What there was before is unchanged, and a plain show has nothing after it.
+        let b = encoded(WindowUpdate::shown(7, AT));
+        assert_eq!(word(&b, 4), protocol::UPDATE_SHOW);
+        assert_eq!(f64_at(&b, 44), 3.0);
+        assert!(b[68..].iter().all(|&v| v == 0));
+        // A release alone is an update of its own.
+        assert_eq!(
+            word(&encoded(with(Show::Keep, Fit::Scale, Clip::Release)), 4),
+            protocol::UPDATE_UNCLIP
+        );
+    }
+
+    #[test]
+    fn clips_shifts_and_backdrops_need_capability_bit_7() {
+        let uses = [
+            with(AT, SHIFT, Clip::Keep),
+            with(AT, Fit::Scale, CLIP),
+            with(Show::Keep, Fit::Scale, Clip::Release),
+            WindowUpdate::shown(7, below(3)),
+        ];
+        for u in uses {
+            assert!(check_updates(&bridge(127), &[u]).is_err(), "{u:?}");
+            assert!(check_updates(&every(), &[u]).is_ok(), "{u:?}");
+            // Not without UPDATE either.
+            assert!(
+                check_updates(&bridge(protocol::CAPABILITY_CLIP), &[u]).is_err(),
+                "{u:?}"
+            );
+        }
+        assert!(check_updates(&bridge(127), &[WindowUpdate::shown(7, AT)]).is_ok());
+    }
+
+    #[test]
+    fn clips_and_shifts_go_only_with_what_the_bridge_takes_them_with() {
+        let faded = Show::Faded {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            alpha: 0.5,
+        };
+        let above = Show::Above {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+            window: 3,
+        };
+        let not_onto_rect = [
+            Show::Keep,
+            Show::Reset,
+            Show::Away,
+            Show::Raise,
+            Show::Over { window: 3 },
+            Show::Group { window: 3 },
+            Show::Shadow { shown: false },
+            Show::Opacity { alpha: 0.5 },
+        ];
+        for show in [AT, faded, above, below(3)] {
+            for clip in [Clip::Keep, CLIP, Clip::Release] {
+                let u = with(show, SHIFT, clip);
+                assert!(check_updates(&every(), &[u]).is_ok(), "{u:?}");
+            }
+        }
+        for show in not_onto_rect {
+            let u = with(show, SHIFT, Clip::Keep);
+            assert!(check_updates(&every(), &[u]).is_err(), "{u:?}");
+        }
+        for (show, clips) in [
+            (Show::Keep, true),
+            (Show::Over { window: 3 }, true),
+            (Show::Reset, false),
+            (Show::Away, false),
+            (Show::Raise, false),
+            (Show::Group { window: 3 }, false),
+            (Show::Shadow { shown: true }, false),
+            (Show::Opacity { alpha: 0.5 }, false),
+        ] {
+            for clip in [CLIP, Clip::Release] {
+                let u = with(show, Fit::Scale, clip);
+                assert_eq!(check_updates(&every(), &[u]).is_ok(), clips, "{u:?}");
+            }
+        }
+        assert!(check_updates(&every(), &[WindowUpdate::shown(7, below(0))]).is_err());
+    }
+
+    #[test]
+    fn a_clip_needs_a_finite_rectangle_radius_and_scale() {
+        let at = |x: f64, y: f64, width: f64, height: f64, radius: f64, scale: f64| Clip::To {
+            x,
+            y,
+            width,
+            height,
+            radius,
+            scale,
+        };
+        let clip = |width, height, radius, scale| at(0.0, 0.0, width, height, radius, scale);
+        let valid = [
+            clip(1.0, 1.0, 0.0, 1.0),
+            clip(1.0, 1.0, 1000.0, 4.0),
+            clip(0.5, 0.5, 0.25, 1.5),
+        ];
+        for c in valid {
+            assert!(
+                check_updates(&every(), &[with(AT, Fit::Scale, c)]).is_ok(),
+                "{c:?}"
+            );
+        }
+        let invalid = [
+            clip(0.0, 1.0, 0.0, 1.0),
+            clip(1.0, -1.0, 0.0, 1.0),
+            clip(f64::NAN, 1.0, 0.0, 1.0),
+            clip(1.0, f64::INFINITY, 0.0, 1.0),
+            clip(1.0, 1.0, -1.0, 1.0),
+            clip(1.0, 1.0, f64::NAN, 1.0),
+            // Beyond f32.
+            clip(1.0, 1.0, 1e300, 1.0),
+            clip(1.0, 1.0, 0.0, 0.5),
+            clip(1.0, 1.0, 0.0, 4.5),
+            clip(1.0, 1.0, 0.0, f64::NAN),
+            at(f64::NAN, 0.0, 1.0, 1.0, 0.0, 1.0),
+            at(0.0, f64::NEG_INFINITY, 1.0, 1.0, 0.0, 1.0),
+            at(1e308, 0.0, 1e308, 1.0, 0.0, 1.0),
+            at(0.0, -2e7, 1.0, 1.0, 0.0, 1.0),
+        ];
+        for c in invalid {
+            assert!(
+                check_updates(&every(), &[with(AT, Fit::Scale, c)]).is_err(),
+                "{c:?}"
+            );
+        }
     }
 }

@@ -384,6 +384,8 @@ fn a_window_sent_on_under_its_stand_in_goes_on_from_its_target_with_it() {
     assert_eq!(
         updates,
         [WindowUpdate {
+            fit: Fit::Scale,
+            clip: Clip::Keep,
             window: A.0,
             move_to: origin(further),
             show: show_at(point_in(WIDE)),
