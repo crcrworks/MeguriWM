@@ -2,10 +2,12 @@
 //! the pointer's focus, and the looks given per window.
 
 mod dress;
+mod events;
 mod pointer;
 #[cfg(test)]
 mod tests;
 
+pub use events::CoreEvent;
 pub(super) use pointer::Focuser;
 
 use super::inbox::{Action, Drag};
@@ -18,8 +20,8 @@ use crate::{
     session::Saver,
 };
 use meguri_core::{
-    Change, Command, Effect, Grab, Hover, Monitor, Pid, Point, Style, Switch, Tiling, TilingConfig,
-    Window, WindowId, World,
+    Change, Command, Effect, Grab, Hover, Pid, Point, Style, Switch, Tiling, TilingConfig, Window,
+    WindowId, World,
 };
 use meguri_sys::{
     display, input,
@@ -69,11 +71,15 @@ pub struct Tiler {
     opacity: config::Opacity,
     shadows: bool,
     pub(super) history: History,
-    observed_monitor: Option<Monitor>,
+    observer: events::Observer,
+    /// The window the pointer last asked to focus, until another focus is asked for
+    /// or a focus is reported: its focus is reported as the pointer's.
+    followed: Option<WindowId>,
     /// Called once the windows are first laid out (the config's `hyprland.start`).
     pub on_start: Option<Box<dyn FnOnce() + Send>>,
-    /// Called when a different monitor gets focus (the config's `monitor.focused`).
-    pub on_monitor_focused: Option<Box<dyn Fn(Monitor) + Send>>,
+    /// Called with what changed after each batch (the config's `hl.on`). Only the
+    /// tests leave it unset, and then only the monitor's focus is followed.
+    pub on_event: Option<Box<dyn Fn(CoreEvent) + Send>>,
 }
 
 /// The flags the tiler shares with the input threads, which read them without
@@ -147,14 +153,16 @@ impl Tiler {
             opacity: config::Opacity::default(),
             shadows: true,
             history: History::default(),
-            observed_monitor: None,
+            observer: events::Observer::default(),
+            followed: None,
             on_start: None,
-            on_monitor_focused: None,
+            on_event: None,
         };
         (tiler, handles)
     }
 
-    /// As the configuration loads, and each time it reloads. Returns the border
+    /// As the configuration loads, each time it reloads, and when the config changes
+    /// a setting while it runs (`hl.config` from a timer or an event). Returns the border
     /// style, which the core gives its borders. With animations turned off, windows
     /// move as without them, though frames still come; a placer that does not
     /// animate stays so.
@@ -204,18 +212,40 @@ impl Tiler {
         }
     }
 
+    /// After a batch that may have changed the windows or workspaces: they are
+    /// compared with what the batch before left.
     pub(super) fn observe_focus(&mut self, world: &World) {
+        self.observe(world, true);
+    }
+
+    /// After a batch of pointer moves alone: only the focus is compared.
+    pub(super) fn observe_pointer(&mut self, world: &World) {
+        self.observe(world, false);
+    }
+
+    fn observe(&mut self, world: &World, full: bool) {
         self.history.observe(world, &self.tiling);
-        let monitor = self
-            .tiling
-            .focused_monitor()
-            .filter(|m| self.tiling.monitors().any(|laid_out| laid_out == *m));
-        let previous = std::mem::replace(&mut self.observed_monitor, monitor);
-        if monitor != previous
-            && let Some(monitor) = monitor
-            && let Some(notify) = &self.on_monitor_focused
-        {
-            notify(monitor);
+        let compare = self.on_event.is_some();
+        let followed_mouse = compare
+            && self
+                .followed
+                .is_some_and(|id| self.tiling.focused_window(world) == Some(id));
+        if full {
+            self.observer
+                .observe(world, &self.tiling, followed_mouse, compare);
+        } else {
+            self.observer
+                .observe_pointer(world, &self.tiling, followed_mouse);
+        }
+        for event in self.observer.events.drain(..) {
+            if let CoreEvent::WindowActive(Some(id), _) = event
+                && self.followed == Some(id)
+            {
+                self.followed = None;
+            }
+            if let Some(notify) = &self.on_event {
+                notify(event);
+            }
         }
     }
 

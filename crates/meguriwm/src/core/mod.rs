@@ -6,7 +6,7 @@ mod observe;
 mod tiler;
 
 pub use inbox::{Action, BatchStats, Call, Drag, Inbox, Outcome, Output};
-pub use tiler::{Handles, Tiler};
+pub use tiler::{CoreEvent, Handles, Tiler};
 
 use crate::{
     border::{self, Borders},
@@ -294,7 +294,7 @@ impl Core {
         if let Some(tiler) = &mut self.tiler {
             if live {
                 tiler.follow_mouse(&self.world, moves, &mut actions);
-                tiler.observe_focus(&self.world);
+                tiler.observe_pointer(&self.world);
             }
             tiler.raise_in_apps(&self.apps);
         }
@@ -412,9 +412,14 @@ impl Core {
             layout,
             processing: begin.elapsed(),
         };
-        // After the pointer had its say on the focus.
+        // After the pointer had its say on the focus. Without a change nor a layout,
+        // no window nor workspace changed: only the focus is compared.
         if let Some(tiler) = &mut self.tiler {
-            tiler.observe_focus(&self.world);
+            if layout.is_none() && batch.changes.is_empty() {
+                tiler.observe_pointer(&self.world);
+            } else {
+                tiler.observe_focus(&self.world);
+            }
         }
         self.answer(batch.queries);
         if let Some(code) = batch.quit {

@@ -145,11 +145,14 @@ impl Tiling {
         }
     }
 
-    /// Takes the whole configuration: the bindings are applied again at the next
-    /// update.
+    /// Takes the whole configuration: different bindings are applied again at the
+    /// next update. The same ones are not, so the workspaces stay where they are
+    /// when only something else changes.
     pub fn configure(&mut self, config: TilingConfig) {
+        if self.config.bindings != config.bindings {
+            self.rebind = true;
+        }
         self.config = config;
-        self.rebind = true;
     }
 
     pub fn config(&self) -> &TilingConfig {

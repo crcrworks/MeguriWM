@@ -1,4 +1,5 @@
 use super::*;
+use meguri_core::Monitor;
 
 #[derive(Default)]
 struct Recorder {
@@ -637,11 +638,16 @@ fn timers_and_events_run_their_functions() {
         local sub = hl.on("config.reloaded", function() error("never") end)
         sub:remove()
         assert(not sub:is_active())
-        hl.on("window.open", function() end)
+        hl.on("window.urgent", function() end)
         assert(hl.on("nope", function() end) == nil)
         "#,
     );
     assert_eq!(config.errors().len(), 1, "{:?}", config.errors());
+    assert!(
+        notices(&config)[NO_EFFECT].contains("the event window.urgent, which never fires"),
+        "{:?}",
+        notices(&config)
+    );
     let due = config.next_timer().unwrap();
     config.run_timers(due);
     config.run_timers(due + Duration::from_millis(10));
@@ -907,8 +913,280 @@ fn a_call_into_lua_reads_one_state_until_a_dispatcher_runs() {
     config
         .eval(r#"assert(kept.title == nil and tostring(kept) == "HL.Window(expired)")"#)
         .unwrap();
-    config.monitor_focused(Monitor::named("BBBB-2"));
+    config.core_event(CoreEvent::MonitorFocused(Monitor::named("BBBB-2")));
     config
         .eval(r#"assert(focused == hl.get_active_monitor() and focused.name == "DELL U2720Q")"#)
+        .unwrap();
+}
+
+#[test]
+fn config_curves_and_animations_set_after_the_load_reconfigure() {
+    let (config, host) = load(
+        r#"
+        hl.config({ input = { follow_mouse = 1 } })
+        hl.curve("snap", { type = "bezier", points = { { 0, 0 }, { 1, 1 } } })
+        hl.animation({ leaf = "windows", enabled = true, speed = 2, bezier = "snap" })
+        "#,
+    );
+    assert_errors(&config, &[]);
+    let reconfigures = || *host.reconfigures.borrow();
+    assert_eq!(reconfigures(), 0, "nothing to tell while loading");
+    config
+        .eval("hl.config({ input = { follow_mouse = 1 } })")
+        .unwrap();
+    assert_eq!(reconfigures(), 0, "the same value changes nothing");
+    config
+        .eval("hl.config({ input = { follow_mouse = 0 } })")
+        .unwrap();
+    assert_eq!(reconfigures(), 1);
+    config.eval("hl.config({ input = { bogus = 1 } })").unwrap();
+    assert_eq!(reconfigures(), 1, "an error changes nothing");
+    config
+        .eval(r#"hl.curve("bounce", { type = "spring", stiffness = 100, damping = 10, mass = 1 })"#)
+        .unwrap();
+    assert_eq!(reconfigures(), 2);
+    config
+        .eval(r#"hl.animation({ leaf = "windows", enabled = false })"#)
+        .unwrap();
+    assert_eq!(reconfigures(), 3);
+    config
+        .eval(r#"hl.animation({ leaf = "nope", enabled = false })"#)
+        .unwrap();
+    assert_eq!(reconfigures(), 3, "an animation not set changes nothing");
+}
+
+#[test]
+fn core_events_reach_their_subscribers_with_hyprland_arguments() {
+    use meguri_core::{Special, WindowId, Workspace};
+    let (config, host) = load_with(
+        r#"
+        log = {}
+        local function title(w) return w == nil and "nil" or w.title end
+        local function name(o) return o == nil and "nil" or o.name end
+        hl.on("monitor.focused", function(m) log.monitor = name(m) end)
+        hl.on("window.open", function(w) log.open = title(w) end)
+        hl.on("window.close", function(w)
+            closed = w
+            log.close = { w.class, w.title, tostring(w), w.pid, w.address }
+        end)
+        hl.on("window.minimize", function(w, minimized) log.minimize = { title(w), minimized } end)
+        hl.on("window.move_to_workspace", function(w, ws) log.moved = { title(w), name(ws) } end)
+        hl.on("window.pin", function(w) log.pin = title(w) end)
+        hl.on("window.active", function(w, reason) log.active = { title(w), reason } end)
+        hl.on("workspace.active", function(ws) log.workspace = name(ws) end)
+        hl.on("workspace.special_active", function(ws, m) log.special = { name(ws), name(m) } end)
+        "#,
+        state(),
+    );
+    assert_errors(&config, &[]);
+    assert!(
+        notices(&config)
+            .get(NO_EFFECT)
+            .is_none_or(|n| !n.iter().any(|n| n.contains("event"))),
+        "{:?}",
+        notices(&config)
+    );
+    let mut gone = state().windows.remove(2);
+    gone.id = WindowId(9);
+    let scratch = Workspace::special(Special::named("scratch"));
+    let events = [
+        CoreEvent::MonitorFocused(Monitor::named("BBBB-2")),
+        CoreEvent::WindowOpen(WindowId(1)),
+        CoreEvent::WindowClose(gone),
+        CoreEvent::WindowMinimize(WindowId(4), true),
+        CoreEvent::WindowMoveToWorkspace(WindowId(3), Workspace::numbered(2)),
+        CoreEvent::WindowPin(WindowId(2)),
+        CoreEvent::WorkspaceActive(Workspace::numbered(1)),
+    ];
+    for event in events {
+        config.core_event(event);
+    }
+    config
+        .eval(
+            r#"
+            assert(log.monitor == "DELL U2720Q", log.monitor)
+            assert(log.open == "zsh")
+            assert(log.close[1] == "org.mozilla.firefox" and log.close[2] == "Mozilla")
+            assert(log.close[3] == "HL.Window(0x9)" and log.close[4] == 103)
+            assert(log.close[5] == "0x9")
+            assert(closed.class == nil and closed.title == nil)
+            assert(tostring(closed) == "HL.Window(expired)")
+            assert(log.minimize[1] == "Notes" and log.minimize[2] == true)
+            assert(log.moved[1] == "Mozilla" and log.moved[2] == "2")
+            assert(log.pin == "Apple")
+            assert(log.workspace == "1")
+            "#,
+        )
+        .unwrap();
+    config.core_event(CoreEvent::WindowActive(Some(WindowId(2)), 1));
+    config
+        .eval(r#"assert(log.active[1] == "Apple" and math.type(log.active[2]) == "integer" and log.active[2] == 1)"#)
+        .unwrap();
+    config.core_event(CoreEvent::WindowActive(None, 0));
+    config
+        .eval(r#"assert(log.active[1] == "nil" and log.active[2] == 0)"#)
+        .unwrap();
+    config.core_event(CoreEvent::WorkspaceSpecialActive(
+        Some(scratch),
+        Monitor::named("AAAA-1"),
+    ));
+    config
+        .eval(&format!(
+            r#"assert(log.special[1] == "{scratch}" and log.special[2] == "Built-in", log.special[1])"#
+        ))
+        .unwrap();
+    config.core_event(CoreEvent::WorkspaceSpecialActive(
+        None,
+        Monitor::named("BBBB-2"),
+    ));
+    config
+        .eval(r#"assert(log.special[1] == "nil" and log.special[2] == "DELL U2720Q")"#)
+        .unwrap();
+    assert!(host.commands.borrow().is_empty());
+}
+
+#[test]
+fn a_window_close_subscriber_that_fails_lets_the_window_go() {
+    use meguri_core::WindowId;
+    let (config, _) = load_with(
+        r#"
+        hl.on("window.close", function(w)
+            closed = w
+            seen = w.title
+            error("boom")
+        end)
+        "#,
+        state(),
+    );
+    assert_errors(&config, &[]);
+    let mut gone = state().windows.remove(0);
+    gone.id = WindowId(9);
+    config.core_event(CoreEvent::WindowClose(gone));
+    config
+        .eval(r#"assert(seen == "zsh" and closed.title == nil and tostring(closed) == "HL.Window(expired)")"#)
+        .unwrap();
+}
+
+#[test]
+fn an_event_subscriber_reconfigures() {
+    let (config, host) = load_with(
+        r#"
+        hl.on("window.active", function()
+            hl.config({
+                input = { follow_mouse = 0, float_switch_override_focus = 0 },
+                misc = { mouse_move_focuses_monitor = false },
+            })
+        end)
+        "#,
+        state(),
+    );
+    assert_errors(&config, &[]);
+    assert_eq!(*host.reconfigures.borrow(), 0);
+    config.core_event(CoreEvent::WindowActive(Some(meguri_core::WindowId(1)), 0));
+    assert_eq!(*host.reconfigures.borrow(), 1);
+    config.core_event(CoreEvent::WindowActive(None, 0));
+    assert_eq!(
+        *host.reconfigures.borrow(),
+        1,
+        "the same values change nothing"
+    );
+}
+
+#[test]
+fn displays_added_and_removed_reach_their_subscribers() {
+    let (config, _) = load_with(
+        r#"
+        hl.on("monitor.added", function(m) added = { m.name, m.id, tostring(m) } end)
+        hl.on("monitor.removed", function(m)
+            removed = m
+            seen = { m.name, m.id, m.x, m.width, tostring(m) }
+        end)
+        "#,
+        state(),
+    );
+    assert_errors(&config, &[]);
+    assert!(
+        notices(&config)
+            .get(NO_EFFECT)
+            .is_none_or(|n| !n.iter().any(|n| n.contains("monitor."))),
+        "{:?}",
+        notices(&config)
+    );
+    config.core_event(CoreEvent::MonitorAdded(Monitor::named("BBBB-2")));
+    config
+        .eval(
+            r#"
+            assert(added[1] == "DELL U2720Q" and added[2] == 1, added[2])
+            assert(added[3] == "HL.Monitor(1:DELL U2720Q)", added[3])
+            "#,
+        )
+        .unwrap();
+    let mut gone = state().monitors.remove(1);
+    gone.display.monitor = Monitor::named("CCCC-3");
+    gone.display.name = "LG UltraFine".into();
+    gone.display.bounds.origin.x = 2000.0;
+    config.core_event(CoreEvent::MonitorRemoved(gone));
+    config
+        .eval(
+            r#"
+            assert(seen[1] == "LG UltraFine" and seen[2] == -1 and seen[3] == 2000, seen[3])
+            assert(math.type(seen[4]) == "integer" and seen[4] > 0)
+            assert(seen[5] == "HL.Monitor(-1:LG UltraFine)", seen[5])
+            assert(removed.name == nil and removed.x == nil)
+            assert(tostring(removed) == "HL.Monitor(expired)")
+            "#,
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_monitor_removed_subscriber_that_fails_lets_the_display_go() {
+    let (config, _) = load_with(
+        r#"
+        hl.on("monitor.removed", function(m)
+            removed = m
+            seen = m.name
+            error("boom")
+        end)
+        "#,
+        state(),
+    );
+    assert_errors(&config, &[]);
+    let mut gone = state().monitors.remove(1);
+    gone.display.monitor = Monitor::named("CCCC-3");
+    config.core_event(CoreEvent::MonitorRemoved(gone));
+    config
+        .eval(r#"assert(seen == "DELL U2720Q" and removed.name == nil and tostring(removed) == "HL.Monitor(expired)")"#)
+        .unwrap();
+}
+
+#[test]
+fn a_window_close_subscriber_lists_the_windows_left() {
+    use meguri_core::WindowId;
+    let (config, _) = load_with(
+        r#"
+        hl.on("window.close", function(w)
+            listed = {}
+            for _, other in ipairs(hl.get_windows()) do
+                listed[#listed + 1] = other.address
+                assert(other ~= w)
+            end
+            class = w.class
+        end)
+        "#,
+        state(),
+    );
+    assert_errors(&config, &[]);
+    let mut gone = state().windows.remove(2);
+    gone.id = WindowId(9);
+    config.core_event(CoreEvent::WindowClose(gone));
+    config
+        .eval(
+            r#"
+            assert(class == "org.mozilla.firefox", class)
+            assert(#listed == 3 and #listed == #hl.get_windows(), #listed)
+            for _, address in ipairs(listed) do assert(address ~= "0x9") end
+            "#,
+        )
         .unwrap();
 }

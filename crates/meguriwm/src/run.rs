@@ -165,8 +165,8 @@ pub fn run(options: Options) -> Result<()> {
         let _ = started.send(config::Msg::Started);
     }));
     let events = config.tx.clone();
-    tiler.on_monitor_focused = Some(Box::new(move |monitor| {
-        let _ = events.send(config::Msg::MonitorFocused(monitor));
+    tiler.on_event = Some(Box::new(move |event| {
+        let _ = events.send(config::Msg::CoreEvent(event));
     }));
     if let Some(path) = state {
         match Saver::spawn(path) {

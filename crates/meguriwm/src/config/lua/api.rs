@@ -11,10 +11,17 @@ fn hl_config(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
         error(lua, "hl.config: argument must be a table");
         return Ok(());
     };
-    walk(lua, "", t)
+    let mut changed = false;
+    // What was set before an error still reaches MeguriWM.
+    let walked = walk(lua, "", t, &mut changed);
+    if changed {
+        reconfigure(lua);
+    }
+    walked
 }
 
-fn walk(lua: &Lua, prefix: &str, t: &Table) -> mlua::Result<()> {
+/// Sets `changed` when it changed a value.
+fn walk(lua: &Lua, prefix: &str, t: &Table, changed: &mut bool) -> mlua::Result<()> {
     let mut pairs = Vec::new();
     for pair in t.clone().pairs::<Value, Value>() {
         let (k, v) = pair?;
@@ -31,18 +38,27 @@ fn walk(lua: &Lua, prefix: &str, t: &Table) -> mlua::Result<()> {
         let known = st(lua).store.knows(&full);
         if !known {
             if let Value::Table(inner) = &value {
-                walk(lua, &full, inner)?;
+                walk(lua, &full, inner, changed)?;
             } else {
                 error(lua, format!("unknown config key '{full}'"));
             }
             continue;
         }
         let set = st(lua).store.set(&full, &value);
-        if let Err(e) = set {
-            error(lua, format!("error setting '{full}': {e}"));
+        match set {
+            Ok(c) => *changed |= c,
+            Err(e) => error(lua, format!("error setting '{full}': {e}")),
         }
     }
     Ok(())
+}
+
+/// Tells the host after the load, when what was set changes the settings.
+fn reconfigure(lua: &Lua) {
+    if !st(lua).loading {
+        let host = st(lua).host.clone();
+        host.reconfigure();
+    }
 }
 
 fn hl_get_config(lua: &Lua, key: Value) -> mlua::Result<MultiValue> {
@@ -109,6 +125,7 @@ fn hl_curve(lua: &Lua, (name, spec): (Value, Value)) -> mlua::Result<()> {
             st(lua)
                 .anims
                 .add_bezier(name, Bezier::new(p[0], p[1], p[2], p[3]));
+            reconfigure(lua);
         }
         Some("spring") => {
             let get = |n: &str| number_field(&spec, n);
@@ -130,6 +147,7 @@ fn hl_curve(lua: &Lua, (name, spec): (Value, Value)) -> mlua::Result<()> {
                 return Ok(());
             }
             st(lua).anims.add_spring(name, stiffness, damping, mass);
+            reconfigure(lua);
         }
         _ => error(lua, "hl.curve: type must be \"bezier\" or \"spring\""),
     }
@@ -181,8 +199,9 @@ fn hl_animation(lua: &Lua, spec: Value) -> mlua::Result<()> {
         style: string_field(&t, "style"),
     };
     let set = st(lua).anims.set(spec);
-    if let Err(e) = set {
-        error(lua, format!("hl.animation: {e}"));
+    match set {
+        Ok(()) => reconfigure(lua),
+        Err(e) => error(lua, format!("hl.animation: {e}")),
     }
     Ok(())
 }

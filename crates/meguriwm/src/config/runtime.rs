@@ -3,8 +3,12 @@
 use super::keymap::Tap;
 use super::lua::{Config, Host};
 use super::{Overrides, Settings, locate, read, report, settings::resolve};
-use crate::{core::Inbox, query::Snapshot, run::warn};
-use meguri_core::{Command, Monitor, Point};
+use crate::{
+    core::{CoreEvent, Inbox},
+    query::Snapshot,
+    run::warn,
+};
+use meguri_core::{Command, Point};
 use meguri_sys::{display::Hardware, input::Modifiers};
 use std::{
     cell::{Cell, RefCell},
@@ -24,15 +28,42 @@ pub enum Msg {
     Exec(String),
     Reload,
     Submap(String),
-    /// A different monitor has focus at the end of a core batch.
-    MonitorFocused(Monitor),
+    /// What changed in a core batch (the config's `hl.on`).
+    CoreEvent(CoreEvent),
     Report(String),
     Exit,
     /// The core started: commands go to it from now on.
-    Attach(Arc<Inbox>),
+    Attach(Arc<dyn Core + Send + Sync>),
     /// The core laid out the windows for the first time: what the queries read is
     /// there.
     Started,
+}
+
+/// What the config thread sends to the core: its [`Inbox`], or a stand-in in the
+/// tests.
+pub trait Core {
+    fn command(&self, command: Command);
+    fn configure(&self, settings: Settings);
+    fn query(&self, reply: mpsc::Sender<Arc<Snapshot>>);
+    fn quit(&self, code: i32);
+}
+
+impl Core for Inbox {
+    fn command(&self, command: Command) {
+        Inbox::command(self, command, None);
+    }
+
+    fn configure(&self, settings: Settings) {
+        Inbox::configure(self, settings);
+    }
+
+    fn query(&self, reply: mpsc::Sender<Arc<Snapshot>>) {
+        Inbox::query(self, reply);
+    }
+
+    fn quit(&self, code: i32) {
+        Inbox::quit(self, code);
+    }
 }
 
 pub struct Handle {
@@ -44,7 +75,7 @@ pub struct Handle {
 struct Thread {
     tx: mpsc::Sender<Msg>,
     tap: Arc<Mutex<Tap>>,
-    inbox: RefCell<Option<Arc<Inbox>>>,
+    inbox: RefCell<Option<Arc<dyn Core + Send + Sync>>>,
     /// Commands from before the core started.
     early: RefCell<Vec<Command>>,
     env: RefCell<Vec<(String, String)>>,
@@ -61,7 +92,7 @@ impl Thread {
 impl Host for Thread {
     fn command(&self, command: Command) {
         match &*self.inbox.borrow() {
-            Some(inbox) => inbox.command(command, None),
+            Some(inbox) => inbox.command(command),
             None => self.early.borrow_mut().push(command),
         }
     }
@@ -230,6 +261,10 @@ impl Runner {
 
     fn install(&self, loaded: &Loaded) {
         self.publish(loaded);
+        self.watch(loaded);
+    }
+
+    fn watch(&self, loaded: &Loaded) {
         if let Some(watch) = &self.watch {
             // When the built-in config stands in for a broken one, the broken one's
             // files are watched: fixing them reloads.
@@ -238,6 +273,30 @@ impl Runner {
             } else {
                 Vec::new()
             });
+        }
+    }
+
+    /// Takes what Lua set after the load. The settings the core is told about only
+    /// change when the config does in what MeguriWM reads.
+    fn reconfigure(&self, loaded: &mut Loaded, first: &Settings) {
+        let new = resolve(&loaded.config, self.overrides).0;
+        if new == loaded.settings {
+            return;
+        }
+        restart_notes(first, &loaded.settings, &new);
+        let (sup, autoreload) = (
+            new.sup != loaded.settings.sup,
+            new.autoreload != loaded.settings.autoreload,
+        );
+        loaded.settings = new;
+        if sup {
+            self.host.rebind.set(true);
+        }
+        if autoreload {
+            self.watch(loaded);
+        }
+        if let Some(inbox) = &*self.host.inbox.borrow() {
+            inbox.configure(loaded.settings.clone());
         }
     }
 
@@ -259,7 +318,7 @@ impl Runner {
         current.config.emit("config.unload", ());
         match self.load(false) {
             Ok(new) => {
-                restart_notes(first, &new.settings);
+                restart_notes(first, &current.settings, &new.settings);
                 *current = new;
                 self.install(current);
                 if let Some(inbox) = &*self.host.inbox.borrow() {
@@ -277,21 +336,30 @@ impl Runner {
     }
 }
 
-fn restart_notes(first: &Settings, new: &Settings) {
-    let mut later = Vec::new();
-    if first.border.map(|b| b.width) != new.border.map(|b| b.width) {
-        later.push("general.border_size");
-    }
-    // Turning them off goes at once ([`crate::core`]'s `configure`).
-    if first.animation.is_none() && new.animation.is_some() {
-        later.push("turning animations on");
-    }
+/// Warns of what `new` changes from `before` that waits for a restart.
+fn restart_notes(first: &Settings, before: &Settings, new: &Settings) {
+    let later = restart_later(first, before, new);
     if !later.is_empty() {
         warn(format_args!(
             "config: {} take effect once MeguriWM restarts",
             later.join(" and ")
         ));
     }
+}
+
+/// What `new` changes from `before` that waits for a restart: what the core
+/// started with (`first`) is what it keeps, so a value warned of once is not again.
+fn restart_later(first: &Settings, before: &Settings, new: &Settings) -> Vec<&'static str> {
+    let mut later = Vec::new();
+    let width = |s: &Settings| s.border.map(|b| b.width);
+    if width(first) != width(new) && width(before) != width(new) {
+        later.push("general.border_size");
+    }
+    // Turning them off goes at once ([`crate::core`]'s `configure`).
+    if first.animation.is_none() && new.animation.is_some() && before.animation.is_none() {
+        later.push("turning animations on");
+    }
+    later
 }
 
 /// Returns once the first load is done, with its settings.
@@ -377,6 +445,9 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
     // `hyprland.start` fires once the core is attached and has laid out, in
     // whichever order they come.
     let (mut attached, mut laid_out) = (false, false);
+    // What the core reported before it was attached waits for it: the handlers
+    // query it.
+    let mut early_events = Vec::new();
     loop {
         let msg = match pending.take() {
             Some(m) => Some(m),
@@ -416,7 +487,8 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
                 runner.reload(loaded, first);
             }
             Some(Msg::Submap(name)) => loaded.config.emit("keybinds.submap", name.as_str()),
-            Some(Msg::MonitorFocused(monitor)) => loaded.config.monitor_focused(monitor),
+            Some(Msg::CoreEvent(event)) if !attached => early_events.push(event),
+            Some(Msg::CoreEvent(event)) => loaded.config.core_event(event),
             Some(Msg::Report(message)) => warn(format_args!("config: {message}")),
             Some(Msg::Exit) => {
                 loaded.config.emit("config.unload", ());
@@ -433,12 +505,15 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
                     inbox.configure(loaded.settings.clone());
                 }
                 for command in runner.host.early.borrow_mut().drain(..) {
-                    inbox.command(command, None);
+                    inbox.command(command);
                 }
                 *runner.host.inbox.borrow_mut() = Some(inbox);
                 attached = true;
                 if laid_out {
                     loaded.config.emit("hyprland.start", ());
+                }
+                for event in early_events.drain(..) {
+                    loaded.config.core_event(event);
                 }
             }
             Some(Msg::Started) => {
@@ -448,15 +523,13 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
                 }
             }
         }
-        if runner.host.rebind.get() {
-            runner.publish(loaded);
-        }
+        // First: a different modifier rebinds the keys.
         if runner.host.reconfigure.take() {
             // The notices were reported with the load.
-            loaded.settings = resolve(&loaded.config, runner.overrides).0;
-            if let Some(inbox) = &*runner.host.inbox.borrow() {
-                inbox.configure(loaded.settings.clone());
-            }
+            runner.reconfigure(loaded, first);
+        }
+        if runner.host.rebind.get() {
+            runner.publish(loaded);
         }
     }
 }
@@ -464,6 +537,96 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A runner for `source` in a directory of its own, named after `name`.
+    fn runner(name: &str, source: &str) -> (PathBuf, Rc<Thread>, Runner) {
+        let dir = std::env::temp_dir().join(format!("meguriwm-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meguriwm.lua");
+        std::fs::write(&path, source).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let host = Rc::new(Thread {
+            tx,
+            tap: Arc::new(Mutex::new(Tap::default())),
+            inbox: RefCell::new(None),
+            early: RefCell::new(Vec::new()),
+            env: RefCell::new(Vec::new()),
+            rebind: Cell::new(false),
+            reconfigure: Cell::new(false),
+        });
+        let runner = Runner {
+            path: Some(path),
+            dir: dir.clone(),
+            overrides: Overrides::default(),
+            host: host.clone(),
+            watch: None,
+            generation: 0,
+        };
+        (dir, host, runner)
+    }
+
+    /// Records what the config thread sends to the core.
+    #[derive(Default)]
+    struct FakeCore {
+        configured: Mutex<Vec<Settings>>,
+        queries: Mutex<usize>,
+    }
+
+    impl Core for FakeCore {
+        fn command(&self, _: Command) {}
+
+        fn configure(&self, settings: Settings) {
+            self.configured.lock().unwrap().push(settings);
+        }
+
+        // The reply is dropped: the query reads as nothing at once.
+        fn query(&self, _: mpsc::Sender<Arc<Snapshot>>) {
+            *self.queries.lock().unwrap() += 1;
+        }
+
+        fn quit(&self, _: i32) {}
+    }
+
+    /// Runs `msgs` through [`run`] until they are all handled.
+    fn run_all(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, msgs: Vec<Msg>) {
+        let (tx, rx) = mpsc::channel();
+        for msg in msgs {
+            tx.send(msg).unwrap();
+        }
+        drop(tx);
+        run(runner, loaded, first, &rx);
+    }
+
+    #[test]
+    fn config_set_after_the_load_changes_the_settings_and_the_modifier() {
+        let (dir, host, mut runner) = runner("reconfigure", "hl.bind('SUPER + h', hl.dsp.no_op())");
+        let mut loaded = runner.load(false).unwrap();
+        runner.install(&loaded);
+        let first = loaded.settings.clone();
+        let mods = || host.tap().keymap.binds[0].mods;
+        assert_eq!(mods(), Modifiers::OPTION);
+        // What MeguriWM does not read leaves the settings as they are.
+        loaded
+            .config
+            .eval("hl.config({ decoration = { dim_strength = 0.3 } })")
+            .unwrap();
+        assert!(host.reconfigure.take());
+        runner.reconfigure(&mut loaded, &first);
+        assert_eq!(loaded.settings, first);
+        assert!(!host.rebind.get());
+        loaded
+            .config
+            .eval("hl.config({ input = { follow_mouse = 0 }, meguriwm = { super = 'command' } })")
+            .unwrap();
+        assert!(host.reconfigure.take());
+        runner.reconfigure(&mut loaded, &first);
+        assert_ne!(loaded.settings.follow, first.follow);
+        assert_eq!(loaded.settings.sup, Modifiers::COMMAND);
+        assert!(host.rebind.get(), "a different modifier rebinds the keys");
+        runner.publish(&loaded);
+        assert_eq!(mods(), Modifiers::COMMAND);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn changed_files_reload_and_broken_or_deleted_ones_keep_the_last_config() {
@@ -510,5 +673,184 @@ mod tests {
             "the file made again did not reload"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn config_set_by_a_binding_reaches_the_core() {
+        let (dir, _host, mut runner) = runner(
+            "reconfigure-core",
+            "hl.bind('SUPER + h', function() hl.config({ input = { follow_mouse = 0 } }) end)",
+        );
+        let mut loaded = runner.load(false).unwrap();
+        runner.install(&loaded);
+        let first = loaded.settings.clone();
+        let core = Arc::new(FakeCore::default());
+        let fire = Msg::Fire {
+            generation: loaded.generation,
+            index: 0,
+        };
+        run_all(
+            &mut runner,
+            &mut loaded,
+            &first,
+            vec![Msg::Attach(core.clone()), fire],
+        );
+        let configured = core.configured.lock().unwrap();
+        assert_eq!(*configured, vec![loaded.settings.clone()]);
+        assert_ne!(configured[0].follow, first.follow);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn core_events_from_before_the_attach_reach_the_config_once_it_can_query() {
+        let (dir, _host, mut runner) = runner(
+            "early-events",
+            r#"
+            seen = {}
+            hl.on("window.open", function()
+                hl.get_windows()
+                table.insert(seen, "open")
+            end)
+            hl.on("window.pin", function()
+                hl.get_windows()
+                table.insert(seen, "pin")
+            end)
+            "#,
+        );
+        let mut loaded = runner.load(false).unwrap();
+        runner.install(&loaded);
+        let first = loaded.settings.clone();
+        let core = Arc::new(FakeCore::default());
+        let id = meguri_core::WindowId(1);
+        run_all(
+            &mut runner,
+            &mut loaded,
+            &first,
+            vec![
+                Msg::CoreEvent(CoreEvent::WindowOpen(id)),
+                Msg::CoreEvent(CoreEvent::WindowPin(id)),
+                Msg::Attach(core.clone()),
+            ],
+        );
+        assert_eq!(
+            *core.queries.lock().unwrap(),
+            2,
+            "each handler queried the core"
+        );
+        loaded
+            .config
+            .eval(r#"assert(table.concat(seen, " ") == "open pin", "in the order they came")"#)
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn turning_autoreload_off_and_on_at_run_time_stops_and_starts_the_watch() {
+        let (dir, host, mut runner) = runner("autoreload", "");
+        let path = runner.path.clone().unwrap();
+        let (changed_tx, changed) = mpsc::channel();
+        runner.watch = Some(
+            super::super::watch::Watch::spawn(move || {
+                let _ = changed_tx.send(());
+            })
+            .unwrap(),
+        );
+        let mut loaded = runner.load(false).unwrap();
+        runner.install(&loaded);
+        let first = loaded.settings.clone();
+        // Waits out the quiet time of the watch, then tells whether it fired.
+        let touched = |n: u32| {
+            std::fs::write(&path, format!("-- {n}")).unwrap();
+            let fired = changed.recv_timeout(Duration::from_secs(2)).is_ok();
+            while changed.recv_timeout(Duration::from_millis(300)).is_ok() {}
+            fired
+        };
+        assert!(touched(1), "watched after the load");
+        let set = |loaded: &Loaded, disabled: bool| {
+            loaded
+                .config
+                .eval(&format!(
+                    "hl.config({{ misc = {{ disable_autoreload = {disabled} }} }})"
+                ))
+                .unwrap();
+            assert!(host.reconfigure.take());
+        };
+        set(&loaded, true);
+        runner.reconfigure(&mut loaded, &first);
+        assert!(!loaded.settings.autoreload);
+        assert!(!touched(2), "still watched with autoreload off");
+        set(&loaded, false);
+        runner.reconfigure(&mut loaded, &first);
+        assert!(loaded.settings.autoreload);
+        assert!(touched(3), "not watched again with autoreload on");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_curve_changed_at_run_time_changes_the_animation() {
+        let (dir, host, mut runner) = runner(
+            "curve",
+            r#"
+            hl.curve("mine", { type = "bezier", points = { { 0, 0 }, { 1, 1 } } })
+            hl.animation({ leaf = "windowsMove", enabled = true, speed = 3, bezier = "mine" })
+            "#,
+        );
+        let mut loaded = runner.load(false).unwrap();
+        runner.install(&loaded);
+        let first = loaded.settings.clone();
+        assert!(first.animation.is_some());
+        loaded
+            .config
+            .eval(r#"hl.curve("mine", { type = "bezier", points = { { 0.2, 0.9 }, { 0.1, 1 } } })"#)
+            .unwrap();
+        assert!(host.reconfigure.take());
+        runner.reconfigure(&mut loaded, &first);
+        let animation = loaded.settings.animation.unwrap();
+        assert_ne!(Some(animation), first.animation);
+        assert_eq!(animation.duration, first.animation.unwrap().duration);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_waits_for_a_restart_is_warned_of_once_per_new_value() {
+        let (dir, _host, mut runner) = runner("restart", "");
+        let first = runner.load(false).unwrap().settings;
+        std::fs::remove_dir_all(&dir).unwrap();
+        let with_width = |width: f64| {
+            let mut s = first.clone();
+            s.border.as_mut().unwrap().width = width;
+            s
+        };
+        let width = first.border.unwrap().width;
+        let (wide, wider) = (with_width(width + 1.0), with_width(width + 2.0));
+        assert_eq!(
+            restart_later(&first, &first, &wide),
+            ["general.border_size"]
+        );
+        assert!(
+            restart_later(&first, &wide, &wide).is_empty(),
+            "the same value again"
+        );
+        assert_eq!(
+            restart_later(&first, &wide, &wider),
+            ["general.border_size"]
+        );
+        assert!(
+            restart_later(&first, &wide, &first).is_empty(),
+            "back to the first"
+        );
+        // A reload that keeps the value is not warned of again.
+        assert!(restart_later(&first, &wider, &wider).is_empty());
+        let off = Settings {
+            animation: None,
+            ..first.clone()
+        };
+        let on = || first.clone();
+        assert_eq!(restart_later(&off, &off, &on()), ["turning animations on"]);
+        assert!(restart_later(&off, &on(), &on()).is_empty());
+        assert!(
+            restart_later(&first, &first, &off).is_empty(),
+            "turning them off goes at once"
+        );
     }
 }

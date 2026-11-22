@@ -81,7 +81,8 @@ impl Tiler {
         });
         if let Some(id) = pick {
             actions.push(Action::FollowedMouse(id));
-            self.focus(world, id, actions);
+            self.reraise = None;
+            self.request_focus(world, id, false, true, actions);
         }
     }
 
@@ -118,7 +119,7 @@ impl Tiler {
     /// among the windows ([`Tiler::focus_and_raise`] brings it forward).
     pub(super) fn focus(&mut self, world: &World, id: WindowId, actions: &mut Vec<Action>) {
         self.reraise = None;
-        self.request_focus(world, id, false, actions);
+        self.request_focus(world, id, false, false, actions);
     }
 
     /// The raise goes out at once, and again once the focus thread has focused it:
@@ -130,7 +131,7 @@ impl Tiler {
         companions: &impl Companions,
         actions: &mut Vec<Action>,
     ) {
-        let reported = self.request_focus(world, id, true, actions);
+        let reported = self.request_focus(world, id, true, false, actions);
         self.reraise = reported.then_some(id);
         self.placer.raise(id, companions.companion(id));
     }
@@ -147,23 +148,33 @@ impl Tiler {
     pub(in crate::core) fn focus_failed(&mut self, id: WindowId) {
         self.tiling.focus_failed(id);
         self.hover.failed(id);
+        if self.followed == Some(id) {
+            self.followed = None;
+        }
         if self.reraise == Some(id) {
             self.reraise = None;
         }
     }
 
     /// Returns whether it went to the focus thread. Without the thread there is no
-    /// report: it would come before anything else.
+    /// report: it would come before anything else. With `followed`, the focus is the
+    /// pointer's once it comes, unless asking for it fails.
     fn request_focus(
         &mut self,
         world: &World,
         id: WindowId,
         report: bool,
+        followed: bool,
         actions: &mut Vec<Action>,
     ) -> bool {
+        self.followed = None;
         let Some(w) = world.window(id) else {
             return false;
         };
+        // Before asking: a focus failing at once forgets it ([`Tiler::focus_failed`]).
+        if followed {
+            self.followed = Some(id);
+        }
         // Within the app in front (or the app of the window key now, as far as it is
         // known: a focus asked for may not have come yet), WindowServer's focus
         // leaves its key window as it is; the app's own thread raises it (AX). The

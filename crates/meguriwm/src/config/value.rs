@@ -127,16 +127,19 @@ impl Store {
         self.index.get(key).map(|&i| &self.entries[i].value)
     }
 
-    /// `key` must be known. On an error the value stays.
-    pub fn set(&mut self, key: &str, value: &LuaValue) -> Result<(), String> {
+    /// `key` must be known. On an error the value stays. `Ok(true)` when the value
+    /// is a different one.
+    pub fn set(&mut self, key: &str, value: &LuaValue) -> Result<bool, String> {
         let i = *self
             .index
             .get(key)
             .ok_or_else(|| format!("unknown config key '{key}'"))?;
         let entry = &mut self.entries[i];
-        entry.value = parse(entry.opt.kind, value)?;
+        let value = parse(entry.opt.kind, value)?;
+        let changed = entry.value != value;
+        entry.value = value;
         entry.set = true;
-        Ok(())
+        Ok(changed)
     }
 
     pub fn changed(&self) -> impl Iterator<Item = &'static Opt> + '_ {
@@ -762,8 +765,9 @@ mod tests {
         assert_eq!(colors.get::<String>(1).unwrap(), "0xFFFFFFFF");
         let gaps = to_lua(&lua, store.get("general.gaps_out").unwrap()).unwrap();
         assert_eq!(gaps.as_table().unwrap().get::<i64>("left").unwrap(), 20);
-        store.set("general.border_size", &eval("1")).unwrap();
-        store.set("decoration.rounding", &eval("8")).unwrap();
+        assert!(!store.set("general.border_size", &eval("1")).unwrap());
+        assert!(store.set("decoration.rounding", &eval("8")).unwrap());
+        assert!(!store.set("decoration.rounding", &eval("8")).unwrap());
         assert!(store.set("general.border_size", &eval("99")).is_err());
         assert!(store.set("general.nope", &eval("1")).is_err());
         assert_eq!(store.int("general.border_size"), 1);

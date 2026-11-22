@@ -15,11 +15,14 @@ use super::{
     keys::{self, Combo, KeyError, Trigger},
     value::{self, Store},
 };
-use crate::query::Snapshot;
+use crate::{
+    core::CoreEvent,
+    query::{MonitorInfo, Snapshot, WindowInfo},
+};
 use api::install;
 use meguri_core::Point;
 use meguri_core::{
-    Bezier, Command, Direction, Filter, Grab, Monitor, MonitorRef, Special, Toggle, WindowRule,
+    Bezier, Command, Direction, Filter, Grab, MonitorRef, Special, Toggle, WindowRule,
     WorkspaceRef,
     window_rule::{Dynamic, Pattern, Prop, Static, Vec2},
     workspace::COUNT,
@@ -52,40 +55,40 @@ pub type Notices = BTreeMap<&'static str, BTreeSet<String>>;
 pub const NO_EFFECT: &str = "no effect in MeguriWM";
 pub const LEFT_OUT: &str = "not supported by MeguriWM, so their bindings are left out";
 
-const EVENTS: [&str; 6] = [
+const EVENTS: [&str; 16] = [
     "hyprland.start",
     "hyprland.shutdown",
     "config.reloaded",
     "config.unload",
     "keybinds.submap",
     "monitor.focused",
+    "monitor.added",
+    "monitor.removed",
+    "window.open",
+    "window.close",
+    "window.minimize",
+    "window.move_to_workspace",
+    "window.pin",
+    "window.active",
+    "workspace.active",
+    "workspace.special_active",
 ];
 
 /// Hyprland's other events: subscribing works, they never fire.
-const QUIET_EVENTS: [&str; 30] = [
-    "window.open",
+const QUIET_EVENTS: [&str; 20] = [
     "window.open_early",
-    "window.close",
     "window.destroy",
     "window.kill",
-    "window.active",
     "window.urgent",
     "window.title",
     "window.class",
-    "window.pin",
     "window.fullscreen",
     "window.update_state",
     "window.update_rules",
-    "window.move_to_workspace",
     "window.bell",
-    "window.minimize",
     "layer.opened",
     "layer.closed",
-    "monitor.added",
-    "monitor.removed",
     "monitor.layout_changed",
-    "workspace.active",
-    "workspace.special_active",
     "workspace.created",
     "workspace.created_early",
     "workspace.removed",
@@ -235,6 +238,10 @@ struct St {
     /// The `hl.dsp` factories, to tell one passed uncalled.
     factories: HashSet<usize>,
     view: Option<Arc<Snapshot>>,
+    /// The window `window.close` is told of, while its subscribers run.
+    closed_window: Option<WindowInfo>,
+    /// The display `monitor.removed` is told of, while its subscribers run.
+    removed_monitor: Option<MonitorInfo>,
 }
 
 fn st(lua: &Lua) -> mlua::AppDataRefMut<'_, St> {
@@ -377,6 +384,30 @@ pub struct Config {
     lua: Lua,
 }
 
+/// Holds what an event is told of and the core no longer has (a closed window, a
+/// removed display) for its subscribers, and lets it go however they end.
+struct Holding<'a, T> {
+    lua: &'a Lua,
+    slot: fn(&mut St) -> &mut Option<T>,
+    before: Option<T>,
+}
+
+impl<'a, T> Holding<'a, T> {
+    fn new(lua: &'a Lua, slot: fn(&mut St) -> &mut Option<T>, held: T) -> Self {
+        let before = slot(&mut st(lua)).replace(held);
+        Holding { lua, slot, before }
+    }
+}
+
+impl<T> Drop for Holding<'_, T> {
+    fn drop(&mut self) {
+        // Not borrowed while a panic unwinds through a borrow of it.
+        if let Ok(Some(mut s)) = self.lua.try_app_data_mut::<St>() {
+            *(self.slot)(&mut s) = self.before.take();
+        }
+    }
+}
+
 impl Config {
     /// `Err` for a syntax error of the main file: nothing ran.
     pub fn load(source: &Source, host: Rc<dyn Host>) -> Result<Config, String> {
@@ -411,6 +442,8 @@ impl Config {
             subs: Vec::new(),
             factories: HashSet::new(),
             view: None,
+            closed_window: None,
+            removed_monitor: None,
         });
         install(&lua).map_err(|e| message(&e))?;
         let main = lua
@@ -530,8 +563,39 @@ impl Config {
         }
     }
 
-    pub fn monitor_focused(&self, monitor: Monitor) {
-        self.emit("monitor.focused", objects::MonitorUd(monitor));
+    /// With the arguments Hyprland gives its events.
+    pub fn core_event(&self, event: CoreEvent) {
+        use objects::{MonitorUd, WindowUd, WorkspaceUd};
+        match event {
+            CoreEvent::MonitorFocused(m) => self.emit("monitor.focused", MonitorUd(m)),
+            CoreEvent::MonitorAdded(m) => self.emit("monitor.added", MonitorUd(m)),
+            CoreEvent::MonitorRemoved(info) => {
+                let m = info.display.monitor;
+                let _held = Holding::new(&self.lua, |s| &mut s.removed_monitor, info);
+                self.emit("monitor.removed", MonitorUd(m));
+            }
+            CoreEvent::WindowOpen(id) => self.emit("window.open", WindowUd(id)),
+            CoreEvent::WindowClose(info) => {
+                let id = info.id;
+                let _held = Holding::new(&self.lua, |s| &mut s.closed_window, info);
+                self.emit("window.close", WindowUd(id));
+            }
+            CoreEvent::WindowMinimize(id, minimized) => {
+                self.emit("window.minimize", (WindowUd(id), minimized));
+            }
+            CoreEvent::WindowMoveToWorkspace(id, ws) => {
+                self.emit("window.move_to_workspace", (WindowUd(id), WorkspaceUd(ws)));
+            }
+            CoreEvent::WindowPin(id) => self.emit("window.pin", WindowUd(id)),
+            CoreEvent::WindowActive(id, reason) => {
+                self.emit("window.active", (id.map(WindowUd), i64::from(reason)));
+            }
+            CoreEvent::WorkspaceActive(ws) => self.emit("workspace.active", WorkspaceUd(ws)),
+            CoreEvent::WorkspaceSpecialActive(ws, m) => self.emit(
+                "workspace.special_active",
+                (ws.map(WorkspaceUd), MonitorUd(m)),
+            ),
+        }
     }
 
     pub fn next_timer(&self) -> Option<Instant> {

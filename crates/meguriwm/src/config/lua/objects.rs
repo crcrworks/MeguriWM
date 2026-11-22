@@ -104,7 +104,10 @@ impl UserData for WindowUd {
             let v = view(lua);
             match v.window(this.0) {
                 Some(w) => window_field(lua, &v, w, &key),
-                None => Ok(Value::Nil),
+                None => match closed(lua, this.0) {
+                    Some(w) => window_field(lua, &v, &w, &key),
+                    None => Ok(Value::Nil),
+                },
             }
         });
         m.add_meta_method(MetaMethod::NewIndex, |lua, _, _: MultiValue| {
@@ -115,12 +118,38 @@ impl UserData for WindowUd {
             Ok(matches!(&other, Value::UserData(u) if u.borrow::<WindowUd>().is_ok_and(|o| o.0 == this.0)))
         });
         m.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
-            Ok(match view(lua).window(this.0) {
-                Some(_) => format!("HL.Window({})", address(this.0)),
-                None => "HL.Window(expired)".to_owned(),
+            let known = view(lua).window(this.0).is_some() || is_closed(lua, this.0);
+            Ok(if known {
+                format!("HL.Window({})", address(this.0))
+            } else {
+                "HL.Window(expired)".to_owned()
             })
         });
     }
+}
+
+/// The window `window.close` is told of, while its subscribers run: the core no
+/// longer has it. A copy, so that reading its fields does not hold the state.
+fn closed(lua: &Lua, id: WindowId) -> Option<WindowInfo> {
+    st(lua)
+        .closed_window
+        .as_ref()
+        .filter(|w| w.id == id)
+        .cloned()
+}
+
+fn is_closed(lua: &Lua, id: WindowId) -> bool {
+    st(lua).closed_window.as_ref().is_some_and(|w| w.id == id)
+}
+
+/// The display `monitor.removed` is told of, while its subscribers run, as
+/// [`closed`] is.
+fn removed(lua: &Lua, m: Monitor) -> Option<MonitorInfo> {
+    st(lua)
+        .removed_monitor
+        .as_ref()
+        .filter(|i| i.display.monitor == m)
+        .cloned()
 }
 
 fn window_field(lua: &Lua, v: &Snapshot, w: &WindowInfo, key: &str) -> mlua::Result<Value> {
@@ -270,7 +299,10 @@ impl UserData for MonitorUd {
             let v = view(lua);
             match v.monitor(this.0) {
                 Some(info) => monitor_field(lua, &v, info, &key),
-                None => Ok(Value::Nil),
+                None => match removed(lua, this.0) {
+                    Some(info) => monitor_field(lua, &v, &info, &key),
+                    None => Ok(Value::Nil),
+                },
             }
         });
         m.add_meta_method(MetaMethod::NewIndex, |lua, _, _: MultiValue| {
@@ -282,8 +314,15 @@ impl UserData for MonitorUd {
         });
         m.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
             let v = view(lua);
-            Ok(match (v.monitor_index(this.0), v.monitor(this.0)) {
-                (Some(i), Some(info)) => format!("HL.Monitor({i}:{})", info.display.name),
+            if let (Some(i), Some(info)) = (v.monitor_index(this.0), v.monitor(this.0)) {
+                return Ok(format!("HL.Monitor({i}:{})", info.display.name));
+            }
+            // A removed display has no index any more, as its `id` reads -1.
+            let s = st(lua);
+            Ok(match s.removed_monitor.as_ref() {
+                Some(info) if info.display.monitor == this.0 => {
+                    format!("HL.Monitor(-1:{})", info.display.name)
+                }
                 _ => "HL.Monitor(expired)".to_owned(),
             })
         });

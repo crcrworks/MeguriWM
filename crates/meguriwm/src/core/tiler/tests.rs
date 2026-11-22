@@ -2,8 +2,8 @@ use super::pointer::FocusRequest;
 use super::*;
 use crate::{border, bridge, core::inbox::Move};
 use meguri_core::{
-    ActivationPolicy, AppInfo, Display, DisplayId, Event, Scope, ServerNotice, ServerWindow,
-    Settings, SpaceId, Toggle, WindowTags,
+    ActivationPolicy, AppInfo, Display, DisplayId, Event, Monitor, Scope, ServerNotice,
+    ServerWindow, Settings, SpaceId, Toggle, WindowTags,
 };
 use meguri_core::{FollowSettings, Rect, TilingConfig, WindowRule, window_rule};
 use meguri_dock::{Show, WindowUpdate};
@@ -282,14 +282,20 @@ fn monitor_focus_is_reported_once_per_change() {
         ..first.clone()
     };
     let (send, focused) = mpsc::channel();
-    rig.tiler.on_monitor_focused = Some(Box::new(move |monitor| send.send(monitor).unwrap()));
+    rig.tiler.on_event = Some(Box::new(move |event| send.send(event).unwrap()));
     let observe = |rig: &mut Rig, displays: Option<Vec<Display>>| {
         if let Some(displays) = displays {
             rig.apply(Event::DisplaysChanged(displays));
         }
         rig.tiler.observe_focus(&rig.world);
         rig.tiler.observe_focus(&rig.world);
-        focused.try_iter().collect::<Vec<_>>()
+        focused
+            .try_iter()
+            .filter_map(|event| match event {
+                CoreEvent::MonitorFocused(monitor) => Some(monitor),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
     assert_eq!(
         observe(&mut rig, Some(vec![first.clone(), second.clone()])),
@@ -610,4 +616,561 @@ fn drags_are_followed_and_a_window_let_go_goes_on_whatever_began_since() {
     assert_eq!(follow(moving, None, dropped), (Follow::No, Some(b)));
     assert_eq!(follow(moving, Some(a), dropped), (Follow::Move(a), Some(b)));
     assert_eq!(follow(resizing, None, dropped), (Follow::Drag, Some(b)));
+}
+
+/// A rig whose world is synced, with what it reports caught.
+fn reporting() -> (Rig, mpsc::Receiver<CoreEvent>) {
+    let mut rig = Rig::new();
+    let (send, events) = mpsc::channel();
+    rig.tiler.on_event = Some(Box::new(move |event| send.send(event).unwrap()));
+    rig.tiler.observe_focus(&rig.world);
+    assert!(!rig.world.is_synced());
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [CoreEvent::MonitorFocused(Monitor::named("1"))],
+        "no window is compared before the world is synced"
+    );
+    rig.world.take_listing();
+    rig.world.take_reads();
+    rig.world.apply(Event::ActiveSpaceChanged);
+    assert!(rig.world.is_synced());
+    (rig, events)
+}
+
+fn observed(rig: &mut Rig, events: &mpsc::Receiver<CoreEvent>) -> Vec<CoreEvent> {
+    rig.tiler.tiling.update(&rig.world);
+    rig.tiler.observe_focus(&rig.world);
+    events.try_iter().collect()
+}
+
+#[test]
+fn the_windows_there_at_first_open_none() {
+    let (mut rig, events) = reporting();
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    assert_eq!(observed(&mut rig, &events), []);
+    assert_eq!(observed(&mut rig, &events), []);
+}
+
+#[test]
+fn windows_opened_and_closed_are_reported_with_what_they_were() {
+    let (mut rig, events) = reporting();
+    assert_eq!(observed(&mut rig, &events), []);
+    let mut titled = window(2, 0, None, Rect::new(0.0, 30.0, 500.0, 600.0));
+    titled.title = Some("Notes".into());
+    rig.add([titled]);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowOpen(WindowId(2))]
+    );
+    rig.apply(Event::Server {
+        notice: ServerNotice::Destroyed,
+        id: WindowId(2),
+    });
+    let closed = observed(&mut rig, &events);
+    let [CoreEvent::WindowClose(info)] = closed.as_slice() else {
+        panic!("{closed:?}");
+    };
+    assert_eq!(info.id, WindowId(2));
+    assert_eq!(info.class, "dev.meguri.fixture");
+    assert_eq!(info.title, "Notes");
+    assert_eq!(observed(&mut rig, &events), []);
+}
+
+#[test]
+fn hiding_moving_and_pinning_windows_is_reported() {
+    let (mut rig, events) = reporting();
+    rig.add([window(2, 0, None, Rect::new(0.0, 30.0, 500.0, 600.0))]);
+    observed(&mut rig, &events);
+    rig.apply(Event::AppHidden(PID));
+    let mut hidden = observed(&mut rig, &events);
+    hidden.sort_by_key(|e| format!("{e:?}"));
+    assert_eq!(
+        hidden,
+        [
+            CoreEvent::WindowMinimize(WindowId(1), true),
+            CoreEvent::WindowMinimize(WindowId(2), true),
+        ]
+    );
+    rig.apply(Event::AppShown(PID));
+    let mut shown = observed(&mut rig, &events);
+    shown.sort_by_key(|e| format!("{e:?}"));
+    assert_eq!(
+        shown,
+        [
+            CoreEvent::WindowMinimize(WindowId(1), false),
+            CoreEvent::WindowMinimize(WindowId(2), false),
+        ]
+    );
+    let to = Command::MoveToWorkspace {
+        to: meguri_core::WorkspaceRef::Number(3),
+        follow: false,
+    };
+    rig.tiler.tiling.command(&rig.world, to, Some(WindowId(2)));
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowMoveToWorkspace(
+            WindowId(2),
+            meguri_core::Workspace::numbered(3)
+        )]
+    );
+    // Only a floating window is pinned, as in Hyprland.
+    let float = Command::Float(Toggle::On);
+    rig.tiler
+        .tiling
+        .command(&rig.world, float, Some(WindowId(1)));
+    observed(&mut rig, &events);
+    let pin = Command::Pin(Toggle::Toggle);
+    rig.tiler.tiling.command(&rig.world, pin, Some(WindowId(1)));
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowPin(WindowId(1))]
+    );
+}
+
+#[test]
+fn the_focus_is_reported_with_whether_the_pointer_gave_it() {
+    let (mut rig, events) = reporting();
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    observed(&mut rig, &events);
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+    );
+    rig.follow(FollowSettings::default());
+    rig.point(300.0, &[(700.0, Some(2)), (701.0, Some(2))]);
+    assert_eq!(rig.focus_requests(), [(2, false)]);
+    assert_eq!(observed(&mut rig, &events), [], "until the focus comes");
+    rig.key(2);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(Some(WindowId(2)), 1)]
+    );
+    rig.key(1);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+    );
+}
+
+#[test]
+fn workspaces_shown_and_special_ones_opened_are_reported() {
+    let (mut rig, events) = reporting();
+    observed(&mut rig, &events);
+    let monitor = Monitor::named("1");
+    let go = Command::Workspace(meguri_core::WorkspaceRef::Number(4));
+    rig.tiler.tiling.command(&rig.world, go, None);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WorkspaceActive(
+            meguri_core::Workspace::numbered(4)
+        )]
+    );
+    let special = meguri_core::Special::named("events-scratch");
+    let toggle = Command::ToggleSpecial(special);
+    rig.tiler.tiling.command(&rig.world, toggle, None);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WorkspaceSpecialActive(
+            Some(meguri_core::Workspace::special(special)),
+            monitor
+        )]
+    );
+    rig.tiler.tiling.command(&rig.world, toggle, None);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WorkspaceSpecialActive(None, monitor)]
+    );
+}
+
+#[test]
+fn minimized_and_fullscreen_windows_are_reported_as_minimized() {
+    let (mut rig, events) = reporting();
+    let frame = Rect::new(0.0, 30.0, 500.0, 600.0);
+    rig.add([window(2, 0, None, frame)]);
+    observed(&mut rig, &events);
+    let tagged = |tags: u64, on_screen: bool| ServerWindow {
+        tags: WindowTags(STANDARD | tags),
+        on_screen,
+        ..window(2, 0, None, frame)
+    };
+    rig.add([tagged(WindowTags::MINIATURIZED, false)]);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowMinimize(WindowId(2), true)]
+    );
+    rig.add([tagged(0, true)]);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowMinimize(WindowId(2), false)]
+    );
+    // Native fullscreen takes the window to a Space of its own.
+    rig.add([tagged(WindowTags::FULL_SCREEN, true)]);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowMinimize(WindowId(2), true)]
+    );
+    rig.add([tagged(0, true)]);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowMinimize(WindowId(2), false)]
+    );
+}
+
+const OTHER: Pid = Pid(20);
+
+/// Another app of the fixture's bundle, with its windows.
+fn launch_other(rig: &mut Rig, windows: impl IntoIterator<Item = (u32, Rect)>) {
+    rig.world.apply(Event::AppLaunched {
+        app: AppInfo {
+            pid: OTHER,
+            bundle_id: Some("dev.meguri.fixture".into()),
+            name: "Other".into(),
+            policy: ActivationPolicy::Regular,
+            hidden: false,
+        },
+        initial: false,
+    });
+    rig.world.apply(Event::AppObserved {
+        pid: OTHER,
+        focused: None,
+    });
+    rig.add(windows.into_iter().map(|(id, frame)| ServerWindow {
+        pid: OTHER,
+        ..window(id, 0, None, frame)
+    }));
+}
+
+/// The pointer focusing a window of another app: the app comes to the front first,
+/// with the window it had when last there, and its focus is the pointer's only once
+/// the app tells which window is key.
+#[test]
+fn the_pointer_focusing_another_apps_window_is_reported_once_its_focus_is_known() {
+    let (mut rig, events) = reporting();
+    assert_eq!(observed(&mut rig, &events), []);
+    launch_other(
+        &mut rig,
+        [
+            (2, Rect::new(500.0, 30.0, 500.0, 300.0)),
+            (3, Rect::new(500.0, 330.0, 500.0, 300.0)),
+        ],
+    );
+    assert_eq!(
+        observed(&mut rig, &events),
+        [
+            CoreEvent::WindowOpen(WindowId(2)),
+            CoreEvent::WindowOpen(WindowId(3))
+        ]
+    );
+    // The other app's key window, from when it was last in front.
+    rig.world.apply(Event::FocusedWindowChanged {
+        pid: OTHER,
+        id: Some(WindowId(3)),
+    });
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+    );
+    let tile = |rig: &Rig, id: u32| {
+        let t = rig.tiler.tiling.targets().iter().find(|t| t.id.0 == id);
+        t.unwrap().frame
+    };
+    let over = tile(&rig, 2);
+    rig.follow(FollowSettings::default());
+    let y = over.origin.y + over.size.height / 2.0;
+    let x = over.origin.x + over.size.width / 2.0;
+    rig.point(y, &[(x, Some(2)), (x + 1.0, Some(2))]);
+    let asked: Vec<_> = rig.focuses.try_iter().collect();
+    assert_eq!(asked, [(OTHER, WindowId(2), false)]);
+    assert_eq!(rig.tiler.followed, Some(WindowId(2)));
+    assert_eq!(observed(&mut rig, &events), [], "until the focus comes");
+    rig.apply(Event::AppActivated(OTHER));
+    assert!(!rig.world.focus_confirmed());
+    assert_eq!(
+        observed(&mut rig, &events),
+        [],
+        "not the window the app had when last in front"
+    );
+    rig.world.apply(Event::FocusedWindowChanged {
+        pid: OTHER,
+        id: Some(WindowId(2)),
+    });
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(Some(WindowId(2)), 1)]
+    );
+    assert_eq!(rig.tiler.followed, None);
+}
+
+/// A focus reported for another window leaves the one the pointer asked for.
+#[test]
+fn another_focus_reported_keeps_the_window_the_pointer_asked_for() {
+    let (mut rig, events) = reporting();
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    observed(&mut rig, &events);
+    rig.tiler.followed = Some(WindowId(2));
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+    );
+    assert_eq!(rig.tiler.followed, Some(WindowId(2)));
+    rig.key(2);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(Some(WindowId(2)), 1)]
+    );
+    assert_eq!(rig.tiler.followed, None);
+}
+
+/// Without a focus thread, a focus that fails at once is not the pointer's.
+#[test]
+fn a_focus_the_pointer_asked_for_that_fails_at_once_is_forgotten() {
+    let mut rig = Rig::new();
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    rig.tiler.focuser = None;
+    rig.world.apply(Event::AppActivated(PID));
+    rig.key(1);
+    rig.follow(FollowSettings::default());
+    let actions = rig.point(300.0, &[(700.0, Some(2)), (701.0, Some(2))]);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::FocusFailed { id, .. } if *id == WindowId(2))),
+        "{actions:?}"
+    );
+    assert_eq!(rig.tiler.followed, None);
+}
+
+/// Pointer moves alone compare only the focus: what was seen is kept.
+#[test]
+fn pointer_moves_alone_compare_only_the_focus() {
+    let (mut rig, events) = reporting();
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    observed(&mut rig, &events);
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    rig.tiler.observe_pointer(&rig.world);
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+    );
+    rig.tiler.observe_pointer(&rig.world);
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), []);
+    assert_eq!(observed(&mut rig, &events), [], "nothing was forgotten");
+}
+
+fn display(id: u32, name: &str, x: f64) -> Display {
+    Display {
+        id: DisplayId(id),
+        monitor: Monitor::named(name),
+        name: name.to_owned(),
+        bounds: Rect::new(x, 0.0, 1000.0, 630.0),
+        visible: Rect::new(x, 30.0, 1000.0, 600.0),
+        current_space: Some(SpaceId(7 + u64::from(id))),
+        scale: 1.0,
+    }
+}
+
+#[test]
+fn displays_plugged_in_and_out_are_reported() {
+    let (mut rig, events) = reporting();
+    let first = rig.world.displays()[0].clone();
+    let second = display(2, "events-second", 1000.0);
+    observed(&mut rig, &events);
+    rig.apply(Event::DisplaysChanged(vec![first.clone(), second.clone()]));
+    let shown = rig.tiler.tiling.shown(second.monitor).unwrap();
+    assert_eq!(
+        observed(&mut rig, &events),
+        [
+            CoreEvent::MonitorAdded(second.monitor),
+            CoreEvent::WorkspaceActive(meguri_core::Workspace::numbered(shown)),
+        ]
+    );
+    // A special workspace on the second display, which then goes.
+    let focus_second = Command::FocusMonitor(meguri_core::MonitorRef::Named(
+        meguri_core::Label::new(&second.monitor.uuid()),
+    ));
+    rig.tiler.tiling.command(&rig.world, focus_second, None);
+    let special = meguri_core::Special::named("events-unplugged");
+    let toggle = Command::ToggleSpecial(special);
+    rig.tiler.tiling.command(&rig.world, toggle, None);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [
+            CoreEvent::MonitorFocused(second.monitor),
+            CoreEvent::WorkspaceSpecialActive(
+                Some(meguri_core::Workspace::special(special)),
+                second.monitor
+            ),
+        ]
+    );
+    let numbers = rig.tiler.tiling.numbers_for(&rig.world, second.monitor);
+    rig.apply(Event::DisplaysChanged(vec![first.clone()]));
+    let after = observed(&mut rig, &events);
+    let removed = crate::query::MonitorInfo {
+        display: second.clone(),
+        shown: Some(shown),
+        special: Some(special),
+        numbers,
+    };
+    assert_eq!(
+        after,
+        [
+            CoreEvent::WorkspaceSpecialActive(None, second.monitor),
+            CoreEvent::MonitorRemoved(removed),
+            CoreEvent::MonitorFocused(first.monitor),
+        ]
+    );
+    assert_eq!(observed(&mut rig, &events), []);
+    // Back in: its workspace comes back with it.
+    rig.apply(Event::DisplaysChanged(vec![first.clone(), second.clone()]));
+    assert_eq!(
+        observed(&mut rig, &events),
+        [
+            CoreEvent::MonitorAdded(second.monitor),
+            CoreEvent::WorkspaceActive(meguri_core::Workspace::numbered(shown)),
+        ]
+    );
+}
+
+/// A window first seen parked has the frame the snapshot gives it: its tile in the
+/// hidden workspace, not where it was parked.
+#[test]
+fn a_window_closed_while_parked_has_the_frame_it_would_show() {
+    let (mut rig, events) = reporting();
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    let go = Command::Workspace(meguri_core::WorkspaceRef::Number(4));
+    rig.tiler.tiling.command(&rig.world, go, None);
+    rig.tiler.tiling.update(&rig.world);
+    assert!(rig.tiler.tiling.is_parked(WindowId(2)));
+    let parked = Rect::new(-5000.0, 30.0, 500.0, 600.0);
+    rig.add([window(2, 0, None, parked)]);
+    assert_eq!(observed(&mut rig, &events), []);
+    let snapshot = crate::query::Snapshot::new(&rig.world, &rig.tiler.tiling, &rig.tiler.history);
+    let shown = snapshot.window(WindowId(2)).unwrap().clone();
+    assert_ne!(shown.frame, parked);
+    rig.apply(Event::Server {
+        notice: ServerNotice::Destroyed,
+        id: WindowId(2),
+    });
+    assert_eq!(observed(&mut rig, &events), [CoreEvent::WindowClose(shown)]);
+}
+
+/// A dock swapped: the display that went is told of, then the one that came, and
+/// only then where the focus went.
+#[test]
+fn a_display_swapped_for_another_is_told_of_before_the_focus_moves() {
+    let (mut rig, events) = reporting();
+    let first = rig.world.displays()[0].clone();
+    let second = display(2, "events-swap-a", 1000.0);
+    let third = display(3, "events-swap-b", 1000.0);
+    rig.apply(Event::DisplaysChanged(vec![first.clone(), second.clone()]));
+    observed(&mut rig, &events);
+    let focus_second = Command::FocusMonitor(meguri_core::MonitorRef::Named(
+        meguri_core::Label::new(&second.monitor.uuid()),
+    ));
+    rig.tiler.tiling.command(&rig.world, focus_second, None);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::MonitorFocused(second.monitor)]
+    );
+    rig.apply(Event::DisplaysChanged(vec![first.clone(), third.clone()]));
+    let after = observed(&mut rig, &events);
+    let removed = after.iter().find_map(|e| match e {
+        CoreEvent::MonitorRemoved(info) => Some(info.clone()),
+        _ => None,
+    });
+    let removed = removed.expect("the display that went");
+    assert_eq!(removed.display, second);
+    let shown = rig.tiler.tiling.shown(third.monitor).unwrap();
+    assert_eq!(
+        after,
+        [
+            CoreEvent::MonitorRemoved(removed),
+            CoreEvent::MonitorAdded(third.monitor),
+            CoreEvent::MonitorFocused(first.monitor),
+            CoreEvent::WorkspaceActive(meguri_core::Workspace::numbered(shown)),
+        ]
+    );
+}
+
+/// A display resized or moved, then unplugged, goes with what it was last.
+#[test]
+fn a_display_removed_after_it_changed_goes_with_what_it_was_last() {
+    let (mut rig, events) = reporting();
+    let first = rig.world.displays()[0].clone();
+    let second = display(2, "events-resized", 1000.0);
+    rig.apply(Event::DisplaysChanged(vec![first.clone(), second.clone()]));
+    observed(&mut rig, &events);
+    let resized = Display {
+        bounds: Rect::new(1200.0, 0.0, 1600.0, 930.0),
+        visible: Rect::new(1200.0, 30.0, 1600.0, 900.0),
+        name: "events-resized (moved)".to_owned(),
+        ..second.clone()
+    };
+    rig.apply(Event::DisplaysChanged(vec![first.clone(), resized.clone()]));
+    observed(&mut rig, &events);
+    rig.apply(Event::DisplaysChanged(vec![first.clone()]));
+    let after = observed(&mut rig, &events);
+    let removed = after.iter().find_map(|e| match e {
+        CoreEvent::MonitorRemoved(info) => Some(info.display.clone()),
+        _ => None,
+    });
+    assert_eq!(removed, Some(resized), "{after:?}");
+}
+
+/// A window moved silently to a hidden workspace, then closed, has the frame the
+/// snapshot gives it there.
+#[test]
+fn a_window_moved_away_then_closed_has_the_frame_it_would_show() {
+    let (mut rig, events) = reporting();
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    observed(&mut rig, &events);
+    let to = Command::MoveToWorkspace {
+        to: meguri_core::WorkspaceRef::Number(3),
+        follow: false,
+    };
+    rig.tiler.tiling.command(&rig.world, to, Some(WindowId(2)));
+    observed(&mut rig, &events);
+    assert!(rig.tiler.tiling.is_parked(WindowId(2)));
+    let snapshot = crate::query::Snapshot::new(&rig.world, &rig.tiler.tiling, &rig.tiler.history);
+    let shown = snapshot.window(WindowId(2)).unwrap().clone();
+    rig.add([window(2, 0, None, Rect::new(-5000.0, 30.0, 500.0, 600.0))]);
+    assert_eq!(observed(&mut rig, &events), []);
+    rig.apply(Event::Server {
+        notice: ServerNotice::Destroyed,
+        id: WindowId(2),
+    });
+    assert_eq!(observed(&mut rig, &events), [CoreEvent::WindowClose(shown)]);
+}
+
+/// An app in front with no tracked window (a launcher, an app not tiled) leaves no
+/// window focused, at once.
+#[test]
+fn an_untracked_app_in_front_is_reported_as_no_window_focused() {
+    let (mut rig, events) = reporting();
+    observed(&mut rig, &events);
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+    );
+    rig.apply(Event::AppActivated(Pid(99)));
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(None, 0)]
+    );
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    assert_eq!(
+        observed(&mut rig, &events),
+        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+    );
 }

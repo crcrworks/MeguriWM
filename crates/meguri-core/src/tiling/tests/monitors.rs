@@ -404,6 +404,47 @@ fn a_rule_binds_a_workspace_to_a_display_and_makes_it_shown_first() {
 }
 
 #[test]
+fn a_config_with_the_same_bindings_leaves_a_bound_workspace_where_it_was_moved() {
+    let (mut t, world) = two_displays();
+    let bound = vec![Binding {
+        workspace: Workspace::numbered(5),
+        monitor: MonitorRef::Named(Label::new("Lower")),
+        default: false,
+    }];
+    reconfigure(&mut t, |c| c.bindings = bound.clone());
+    t.update(&world);
+    t.command(&world, go(5), None);
+    assert_eq!(t.monitor_of(Workspace::numbered(5)), Some(lower()));
+    // A window keeps the workspace when it is no longer shown.
+    t.command(
+        &world,
+        move_to(WorkspaceRef::Number(5), false),
+        Some(WindowId(2)),
+    );
+    assert_eq!(on(&t, 2), Some(5));
+    let up = Command::MoveWorkspace {
+        workspace: None,
+        to: MonitorRef::Direction(Direction::Up),
+    };
+    t.command(&world, up, None);
+    assert_eq!(t.monitor_of(Workspace::numbered(5)), Some(upper()));
+    reconfigure(&mut t, |c| c.gaps = Gaps::even(5.0, 20.0));
+    t.update(&world);
+    assert_eq!(t.monitor_of(Workspace::numbered(5)), Some(upper()));
+    // Different bindings take it off the display it was moved to.
+    reconfigure(&mut t, |c| {
+        c.bindings.push(Binding {
+            workspace: Workspace::numbered(7),
+            monitor: MonitorRef::Named(Label::new("Upper")),
+            default: false,
+        })
+    });
+    t.update(&world);
+    assert_eq!(t.monitor_of(Workspace::numbered(5)), Some(lower()));
+    assert_eq!(on(&t, 2), Some(5));
+}
+
+#[test]
 fn r_selectors_count_the_numbers_the_display_can_show() {
     assert_eq!(
         WorkspaceRef::on_monitor("r~3"),
