@@ -2,8 +2,11 @@
 //! answers change.
 
 mod attrs;
+mod clip;
 mod drag;
+mod drag_clip;
 mod motion;
+mod plate;
 mod stand_ins;
 
 use super::*;
@@ -302,6 +305,7 @@ impl Companions for Rings {
             window: RING,
             drawn: FULL.size,
             by: 2.0,
+            radius: 9.0,
         })
     }
 

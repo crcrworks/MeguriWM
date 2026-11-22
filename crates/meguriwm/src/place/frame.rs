@@ -4,9 +4,10 @@
 use super::{
     Companions, EPSILON, HOLD, Paints, Placer, RESET_ATTEMPTS,
     attrs::Attrs,
-    motion::{Held, Moving},
+    clip::Episode,
+    motion::{Held, Moving, Pause},
     point_in, show_with,
-    stand_in::StandIns,
+    stand_in::{Fade, StandIns},
 };
 use crate::bridge::Request;
 use meguri_core::{Animation, Point, Rect, WindowId, border};
@@ -29,9 +30,19 @@ struct Cx<'a, C> {
     shown: &'a mut HashMap<WindowId, u32>,
     paints: &'a mut Paints,
     companions: &'a C,
+    episodes: &'a mut HashMap<WindowId, Episode>,
+    /// The bridge sets alphas: clipped stand-ins fade out with motions.
+    fades: bool,
 }
 
 impl<C: Companions> Cx<'_, C> {
+    /// The episode of `id`, stretched or not by how far its plate got.
+    fn episode(&mut self, id: WindowId) -> Option<Episode> {
+        let e = self.episodes.get_mut(&id)?;
+        e.refresh(self.stand_ins.plate_seen(id));
+        Some(*e)
+    }
+
     fn show(&mut self, window: u32, rect: Rect, alpha: Option<f32>) {
         self.updates.push(WindowUpdate {
             fit: Fit::Scale,
@@ -52,6 +63,12 @@ impl<C: Companions> Cx<'_, C> {
     /// Whether `id` is held still. Once there (`own` is its frame) after being let
     /// go of, and drawn, it is reset; [`HOLD`] after, whatever its app did.
     fn held(&mut self, id: WindowId, h: &mut Held, own: Option<Rect>, picturing: bool) -> bool {
+        if h.outline {
+            return self.held_outline(id, h, own);
+        }
+        if let Some(e) = self.episode(id) {
+            return self.held_clipped(id, h, own, e);
+        }
         let at = self.at;
         let there = own.is_some_and(|f| f.approx_eq(&h.rect, EPSILON));
         // Shown at its own frame and size by the last frame, which was answered.
@@ -98,15 +115,154 @@ impl<C: Companions> Cx<'_, C> {
         true
     }
 
+    /// [`Cx::held`] for a window a drag shows by its border alone: the window stays
+    /// as it is. Let go of without being sent (it is there), it is done with.
+    fn held_outline(&mut self, id: WindowId, h: &mut Held, own: Option<Rect>) -> bool {
+        if let Some(released) = h.released {
+            let there = own.is_some_and(|f| f.approx_eq(&h.rect, EPSILON));
+            if there || self.at >= released + HOLD {
+                self.resets.push(id);
+                return false;
+            }
+        }
+        let c = self.companions.companion(id);
+        let look = (h.rect, None, c);
+        if h.shown != Some(look) {
+            h.shown = Some(look);
+            if let Some(c) = c {
+                self.show(c.window, border::around(h.rect, c.drawn, c.by), None);
+                self.shown.insert(id, c.window);
+            }
+        }
+        true
+    }
+
+    /// [`Cx::held`] for a window shown clipped: there, it is reset in the frame its
+    /// stand-in goes with, once that is done with (drawn, and faded out).
+    fn held_clipped(&mut self, id: WindowId, h: &mut Held, own: Option<Rect>, e: Episode) -> bool {
+        let at = self.at;
+        let there = own.is_some_and(|f| f.approx_eq(&h.rect, EPSILON));
+        let fade = if e.fades && self.fades {
+            Fade::Over(None)
+        } else {
+            Fade::No
+        };
+        let seen = own.map(|f| f.size);
+        let covered = self
+            .stand_ins
+            .settle(id, seen, h.rect.size, fade, at, self.paints);
+        if let Some(released) = h.released {
+            let late = at >= released + HOLD;
+            if late || there && !covered {
+                if late && self.stand_ins.unpainted_clipped(id) {
+                    self.paints.unpainted += 1;
+                }
+                self.stand_ins.uncover(id);
+                self.resets.push(id);
+                return false;
+            }
+        }
+        let c = self.companions.companion(id);
+        let look = (h.rect, seen, c);
+        // Shifted against its left and top, unstretched, it is seen the same whatever
+        // size its app gives it. Otherwise it is shown again until it has the size its
+        // app was told ([`Episode::reshifts`]).
+        let same = h.shown.is_some_and(|(rect, size, companion)| {
+            rect == h.rect && companion == c && (size == seen || !e.shown_by_size())
+        }) && !e.reshifts(seen, at);
+        // A pause's resize moves it to where it is shown first: that changes nothing
+        // on screen, as it is shifted and cut there whatever its origin.
+        let move_to = match h.pause {
+            Some(Pause::Due(order)) => {
+                h.pause = Some(Pause::Moving(order));
+                Some((h.rect.origin.x, h.rect.origin.y))
+            }
+            _ => None,
+        };
+        // Stretched no longer (its plate is seen), or again (it has none).
+        if !same || h.fill != e.fill || self.stand_ins.unfills(id) || move_to.is_some() {
+            h.shown = Some(look);
+            h.fill = e.fill;
+            let alpha = h.faded.then_some(1.0);
+            self.updates
+                .push(e.window(id, h.rect, self.attrs.faded(id, alpha), move_to, None));
+            if let Some(c) = c {
+                self.show(c.window, border::around(h.rect, c.drawn, c.by), alpha);
+                self.shown.insert(id, c.window);
+            }
+        }
+        let sublevel = self.attrs.sublevel(id);
+        self.stand_ins
+            .frame_clipped(id, h.rect, sublevel, &e, at, self.updates, self.advanced);
+        true
+    }
+
+    /// [`Cx::moving`] for a window shown clipped: its stand-in is checked from the
+    /// first frame its app gave it its new size, and fades out over the rest of the
+    /// motion once it is drawn. One sliding out is reset as it ends, nowhere to be
+    /// seen.
+    fn moving_clipped(
+        &mut self,
+        id: WindowId,
+        m: &Moving,
+        e: Episode,
+        own: Option<Rect>,
+        animation: &Animation,
+        arrived: &mut Vec<(WindowId, Rect, bool)>,
+    ) -> bool {
+        let at = self.at;
+        if m.done(animation, at) {
+            if self.stand_ins.has(id) && !m.outgoing() {
+                arrived.push((id, m.motion.target(), m.faded));
+            } else {
+                self.resets.push(id);
+            }
+            return false;
+        }
+        let fade = if self.fades {
+            Fade::Over(Some(m.ends_at(animation)))
+        } else {
+            Fade::No
+        };
+        let target = m.motion.target().size;
+        self.stand_ins
+            .settle(id, own.map(|f| f.size), target, fade, at, self.paints);
+        let r = m.at(animation, at);
+        let alpha = m.alpha(at);
+        let alpha_shown = self.attrs.faded(id, alpha);
+        self.updates.push(e.window(id, r, alpha_shown, None, None));
+        let sublevel = self.attrs.sublevel(id);
+        self.stand_ins
+            .frame_clipped(id, r, sublevel, &e, at, self.updates, self.advanced);
+        if let Some(c) = self.companion(id, m) {
+            self.show(c.window, border::around(r, c.drawn, c.by), alpha);
+            self.shown.insert(id, c.window);
+        }
+        true
+    }
+
+    /// The companion a frame shows with `id`: also one ordered out, sliding.
+    fn companion(&self, id: WindowId, m: &Moving) -> Option<super::Companion> {
+        if m.slide.is_some() {
+            self.companions.any_companion(id)
+        } else {
+            self.companions.companion(id)
+        }
+    }
+
     /// Whether `id` is still on its way. One that gets there under its stand-in is
     /// `arrived`, to be held there as after a drag; others are reset.
     fn moving(
         &mut self,
         id: WindowId,
         m: &Moving,
+        own: Option<Rect>,
         animation: &Animation,
         arrived: &mut Vec<(WindowId, Rect, bool)>,
     ) -> bool {
+        if let Some(e) = self.episode(id) {
+            return self.moving_clipped(id, m, e, own, animation, arrived);
+        }
         let at = self.at;
         // A workspace's slide has no stand-in.
         let covered = m.slide.is_none() && self.stand_ins.has(id);
@@ -126,12 +282,7 @@ impl<C: Companions> Cx<'_, C> {
         if covered {
             self.stand_in(id, r, hide);
         }
-        let c = if m.slide.is_some() {
-            self.companions.any_companion(id)
-        } else {
-            self.companions.companion(id)
-        };
-        if let Some(c) = c {
+        if let Some(c) = self.companion(id, m) {
             self.show(c.window, border::around(r, c.drawn, c.by), alpha);
             self.shown.insert(id, c.window);
         }
@@ -156,6 +307,7 @@ impl Placer {
             return;
         }
         self.ticked();
+        self.stand_ins.tick(at);
         self.stand_ins.give_up_waiting(at);
         if self.frame.is_some() {
             self.stats.skipped += 1;
@@ -174,9 +326,18 @@ impl Placer {
             &mut updates,
             &mut advanced,
         );
-        // Only a window held, or on its way (not with a workspace), keeps its stand-in.
+        // Only a window held, or on its way (with a workspace only clipped), keeps its
+        // stand-in.
         self.stand_ins.retain(|id| {
-            self.held.contains_key(&id) || self.motions.get(&id).is_some_and(|m| m.slide.is_none())
+            self.held.contains_key(&id)
+                || self
+                    .motions
+                    .get(&id)
+                    .is_some_and(|m| m.slide.is_none() || self.episodes.contains_key(&id))
+        });
+        // An episode lasts until its window's reset (which also takes the clip off).
+        self.episodes.retain(|id, _| {
+            self.held.contains_key(id) || self.motions.contains_key(id) || self.resets.contains(id)
         });
         self.stand_ins.leave(&mut updates);
         self.reset_shown(&frame, companions, &mut updates);
@@ -251,12 +412,14 @@ impl Placer {
             shown: &mut self.companions,
             paints: &mut self.stats.paints,
             companions,
+            episodes: &mut self.episodes,
+            fades: self.fades,
         };
         self.held
             .retain(|id, h| cx.held(*id, h, frame(*id), picturing));
         let mut arrived = Vec::new();
         self.motions
-            .retain(|id, m| cx.moving(*id, m, animation, &mut arrived));
+            .retain(|id, m| cx.moving(*id, m, frame(*id), animation, &mut arrived));
         for (id, rect, faded) in arrived {
             self.held.insert(id, Held::new(rect, Some(at), faded));
         }
@@ -279,6 +442,8 @@ impl Placer {
             sublevel: None,
         };
         for id in self.resets.drain(..) {
+            // A reset takes the clip off too.
+            self.episodes.remove(&id);
             let later = frame(id).is_some_and(|f| companions.settle(id, f));
             updates.push(reset(id.0));
             if let Some(c) = self.companions.remove(&id) {
@@ -310,14 +475,32 @@ impl Placer {
                 .max(now.saturating_duration_since(f.sent));
         }
         let mut refused = Vec::new();
+        let mut unplated = Vec::new();
         let mut stayed = Vec::new();
+        let mut paused = Vec::new();
         for (u, &status) in updates.iter().zip(statuses) {
             let id = WindowId(u.window);
+            // Moved to where a drag's pause has it, for that pause's resize.
+            if status == MoveStatus::Moved
+                && let Some(to) = u.move_to
+                && let Some(h) = self.held.get_mut(&id)
+                && let Some(Pause::Moving(order)) = h.pause
+                && to == (order.frame.origin.x, order.frame.origin.y)
+            {
+                h.pause = None;
+                paused.push(order);
+            }
             match (u.show, status) {
                 // A stand-in that did not come leaves its window shown at a point.
                 (Show::Above { window, .. }, status) => {
                     if status != MoveStatus::Moved {
                         refused.push(WindowId(window));
+                    }
+                }
+                // A plate that did not come leaves its window stretched.
+                (Show::Below { window, .. }, status) => {
+                    if status != MoveStatus::Moved {
+                        unplated.push(WindowId(window));
                     }
                 }
                 // Destroyed once answered; one the bridge did not take away is
@@ -330,6 +513,8 @@ impl Placer {
                         self.resets.push(id);
                     } else if let Some(covered) = self.stand_ins.owner(u.window) {
                         refused.push(covered);
+                    } else if let Some(plated) = self.stand_ins.plate_owner(u.window) {
+                        unplated.push(plated);
                     }
                 }
                 (_, MoveStatus::Moved | MoveStatus::Refused) => {
@@ -346,7 +531,12 @@ impl Placer {
                 }
             }
         }
-        self.stand_ins.framed(batch, &refused, &stayed, now);
+        self.stand_ins
+            .framed(batch, &refused, &unplated, &stayed, now);
+        // After the stand-ins took this answer: a plate it saw unfilled holds no more.
+        for order in paused {
+            self.paused_moved(order, now);
+        }
         if statuses.len() < updates.len() {
             self.went_down();
         }

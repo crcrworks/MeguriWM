@@ -1,7 +1,7 @@
 mod harness;
 
 use crate::{
-    Anchor, BUILD_ID, Clip, Error, Fit, Move, MoveOptions, MoveStatus, Show, WindowUpdate,
+    Anchor, Axes, BUILD_ID, Clip, Error, Fit, Move, MoveOptions, MoveStatus, Show, WindowUpdate,
     artifacts::Artifacts, client::DockClient, native, protocol,
 };
 use MoveStatus::{Moved, NotApplied, Refused};
@@ -751,13 +751,13 @@ fn a_client_clips_managed_and_own_windows_and_releases_what_it_clipped() {
         update(
             &mut client,
             &[
-                shown(shifted(Anchor::default(), false)),
-                shown(shifted(corner, true)),
+                shown(shifted(Anchor::default(), Axes::NONE)),
+                shown(shifted(corner, Axes { x: true, y: true })),
                 below,
                 WindowUpdate {
                     fit: Fit::Shift {
                         anchor: corner,
-                        fill: false
+                        fill: Axes::NONE
                     },
                     ..fade(wid, 0.5)
                 },
@@ -807,6 +807,7 @@ fn the_payload_refuses_a_clip_without_a_rectangle_radius_scale_or_known_anchor()
         (rect, 0.0, 4.5, 0, 1),
         (rect, 0.0, f32::INFINITY, 0, 1),
         (rect, 0.0, 1.0, 4, 1),
+        (rect, 0.0, 1.0, 16, 1),
     ] {
         assert_eq!(
             status(clip, radius, scale, anchor),
@@ -819,6 +820,113 @@ fn the_payload_refuses_a_clip_without_a_rectangle_radius_scale_or_known_anchor()
     assert_eq!(
         host.raw_update(&[clip_entry(own.0, c, rect, 1.0, 2.0, 0), release]),
         [0, 0]
+    );
+}
+
+#[test]
+fn the_payload_takes_fill_only_with_the_axes_it_stretches() {
+    let host = Host::start();
+    let own = OwnWindow::new();
+    let mut raw = host.raw_managing(&[me()]);
+    let rect = [-150.0, -150.0, 2.0, 2.0];
+    let (shift, fill) = (
+        protocol::UPDATE_SHOW | protocol::UPDATE_TRANSLATE,
+        protocol::UPDATE_SHOW | protocol::UPDATE_TRANSLATE | protocol::UPDATE_FILL,
+    );
+    let (x, y) = (protocol::FILL_X, protocol::FILL_Y);
+    let status = |raw: &mut _, ops, anchor| {
+        let mut e = clip_entry(own.0, ops, rect, 0.0, 1.0, anchor);
+        for (i, v) in rect.iter().enumerate() {
+            e[28 + i * 8..36 + i * 8].copy_from_slice(&v.to_bits().to_be_bytes());
+        }
+        raw_update_on(raw, &[e])[0]
+    };
+    for (ops, anchor, expected) in [
+        (fill, x, 0),
+        (fill, y | protocol::ANCHOR_RIGHT, 0),
+        (fill, x | y | protocol::ANCHOR_BOTTOM, 0),
+        (shift, protocol::ANCHOR_RIGHT, 0),
+        // FILL without an axis, an axis without FILL, or a bit of nothing.
+        (fill, 0, 1),
+        (fill, protocol::ANCHOR_RIGHT, 1),
+        (shift, x, 1),
+        (shift, y, 1),
+        (fill, x | 16, 1),
+    ] {
+        assert_eq!(
+            status(&mut raw, ops, anchor),
+            expected,
+            "ops {ops:#x} anchor {anchor:#x}"
+        );
+    }
+    // Through the client, as the placer sends it.
+    let mut client = host.managing(&[me()]);
+    let mut shifted = |fill| {
+        update(
+            &mut client,
+            &[WindowUpdate {
+                fit: Fit::Shift {
+                    anchor: Anchor::default(),
+                    fill,
+                },
+                ..show_entry(own.0)
+            }],
+        )
+    };
+    assert_eq!(shifted(Axes { x: true, y: false }), [Moved]);
+    assert_eq!(shifted(Axes { x: false, y: true }), [Moved]);
+    assert_eq!(shifted(Axes::NONE), [Moved]);
+}
+
+fn show_entry(window: u32) -> WindowUpdate {
+    show(window, -150.0, 2.0)
+}
+
+/// The payload's transform for a window of `b` shown shifted onto `v`.
+fn translated(b: [f64; 2], v: [f64; 4], anchor: u32, fill: bool) -> [f64; 6] {
+    let out = Command::new(concat!(env!("OUT_DIR"), "/meguri-test-host"))
+        .arg("--translate")
+        .args(b.iter().chain(&v).map(|v| format!("{v:?}")))
+        .arg(anchor.to_string())
+        .arg(if fill { "1" } else { "0" })
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let v: Vec<f64> = String::from_utf8(out.stdout)
+        .unwrap()
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect();
+    v.try_into().unwrap()
+}
+
+#[test]
+fn fill_stretches_only_the_axes_it_names_and_never_shrinks() {
+    let (x, y) = (protocol::FILL_X, protocol::FILL_Y);
+    let v = [100.0, 50.0, 400.0, 300.0];
+    // Narrower and shorter: only the named axis is stretched, the other is 1:1
+    // against its anchor.
+    assert_eq!(
+        translated([200.0, 150.0], v, x, true),
+        [0.5, 0.0, 0.0, 1.0, -50.0, -50.0]
+    );
+    assert_eq!(
+        translated([200.0, 150.0], v, y | protocol::ANCHOR_RIGHT, true),
+        [1.0, 0.0, 0.0, 0.5, -300.0, -25.0]
+    );
+    assert_eq!(
+        translated([200.0, 150.0], v, x | y, true),
+        [0.5, 0.0, 0.0, 0.5, -50.0, -25.0]
+    );
+    // Wider on a named axis: never shrunk, at its anchor.
+    assert_eq!(
+        translated([600.0, 150.0], v, x | protocol::ANCHOR_RIGHT, true),
+        [1.0, 0.0, 0.0, 1.0, 100.0, -50.0]
+    );
+    // The axes are read only with FILL.
+    assert_eq!(
+        translated([200.0, 150.0], v, x | y, false),
+        [1.0, 0.0, 0.0, 1.0, -100.0, -50.0]
     );
 }
 

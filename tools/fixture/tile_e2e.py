@@ -12,7 +12,7 @@ of the test display to run them.
 
 Needs the Dock bridge of this build: `meguriwm dock inject`.
 Usage: tools/fixture/tile_e2e.py [--step-ms N] [--no-animations | --animations-off]
-                                 [--no-borders] [--focus] [--spring] [--log PATH]
+                                 [--no-borders] [--no-clip] [--focus] [--spring] [--log PATH]
 Build first: cargo build && tools/fixture/build.sh
 
 The steps are in tiling/scenarios.py, the checks they make in tiling/session.py.
@@ -45,6 +45,8 @@ def parse_args():
     parser.add_argument("--animations-off", action="store_true",
                         help="turn animations off in the config (drags keep transforms)")
     parser.add_argument("--no-borders", action="store_true", help="run meguriwm without them")
+    parser.add_argument("--no-clip", action="store_true",
+                        help="run meguriwm without global clip (legacy scaling)")
     parser.add_argument("--focus", action="store_true", help="also check focus commands")
     parser.add_argument("--spring", action="store_true",
                         help="move windows and switch workspaces along a spring")

@@ -2,7 +2,8 @@
 //! workspace slides), and held where a drag has them until they get there.
 
 use super::{
-    Companion, Companions, EPSILON, Placed, Placer, point_in, schedule::Order, show_with, showable,
+    Begin, Companion, Companions, DRAG_IDLE, DUE_TOLERANCE, EPSILON, Placed, Placer, clip,
+    point_in, schedule::Order, show_with, showable,
 };
 use crate::{bridge::Request, observe::app::AppHandle};
 use meguri_core::{
@@ -47,6 +48,10 @@ impl Moving {
 
     pub(super) fn done(&self, base: &Animation, now: Instant) -> bool {
         self.motion.done(&self.animation(base), now)
+    }
+
+    pub(super) fn ends_at(&self, base: &Animation) -> Instant {
+        self.motion.ends_at(&self.animation(base))
     }
 
     fn retarget(&mut self, base: &Animation, to: Rect, now: Instant) -> bool {
@@ -111,6 +116,21 @@ pub(super) struct Held {
     /// The bridge set its alpha (it slid with a fade before): frames show it, and
     /// its companion, with an alpha of 1 until its reset.
     pub(super) faded: bool,
+    /// Clipped, whether the last frame showed it stretched ([`super::clip::Episode::fill`]).
+    pub(super) fill: bool,
+    /// When a drag last moved it (its rectangle changed), and its app's process: a
+    /// drag that pauses for [`DRAG_IDLE`] has the app resize it there.
+    pub(super) moved_at: Option<Instant>,
+    pub(super) pid: Option<Pid>,
+    /// The rectangle a pause had its app give it last: once per pause.
+    pub(super) paused: Option<Rect>,
+    /// The resize of a pause, on its way: the window goes to the rectangle's origin
+    /// first, by a frame (its app keeps the origin it has, and would grow from there),
+    /// and its app is resized once that frame is answered.
+    pub(super) pause: Option<Pause>,
+    /// Shown by its border alone while the drag goes on ([`Placer::outline`]): the
+    /// window stays at its frame, as it is.
+    pub(super) outline: bool,
 }
 
 impl Held {
@@ -120,16 +140,62 @@ impl Held {
             released,
             shown: None,
             faded,
+            fill: false,
+            moved_at: None,
+            pid: None,
+            paused: None,
+            pause: None,
+            outline: false,
+        }
+    }
+
+    /// A drag moved it to `rect` now.
+    fn dragged(&mut self, rect: Rect, pid: Pid, now: Instant) {
+        self.rect = rect;
+        self.released = None;
+        self.moved_at = Some(now);
+        self.pid = Some(pid);
+    }
+
+    /// Whether a pause of the drag is to resize it: held by a drag that goes on, not
+    /// resized to this rectangle by an earlier pause.
+    pub(super) fn pauses(&self) -> bool {
+        self.released.is_none()
+            && !self.outline
+            && self.moved_at.is_some()
+            && self.pid.is_some()
+            && !self
+                .paused
+                .is_some_and(|r| r.approx_eq(&self.rect, EPSILON))
+    }
+
+    /// The drag moved on: a pause's resize not sent yet no longer goes, and a pause
+    /// at that rectangle again is to send it.
+    fn unpause(&mut self) {
+        if self.pause.take().is_some() {
+            self.paused = None;
         }
     }
 
     pub(super) fn at(&self, own: Option<Rect>) -> Rect {
+        if self.outline {
+            return own.unwrap_or(self.rect);
+        }
         match self.shown {
             Some((r, ..)) if r == point_in(self.rect) => self.rect,
             Some((r, ..)) => r,
             None => own.unwrap_or(self.rect),
         }
     }
+}
+
+/// How far the resize of a drag's pause got ([`Held::pause`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Pause {
+    /// The next frame moves the window.
+    Due(Order),
+    /// That frame is with the bridge.
+    Moving(Order),
 }
 
 /// The drag a pass shows: the window a move drag carries, the one it let go of, and
@@ -164,14 +230,26 @@ struct Outgoing {
 
 impl Outgoing {
     fn push(&mut self, s: &Order, show: Show) {
-        self.updates.push(WindowUpdate {
-            fit: Fit::Scale,
-            clip: Clip::Keep,
-            window: s.id.0,
-            move_to: s.origin(),
-            show,
-            sublevel: None,
-        });
+        self.push_with(s, show, Clip::Keep);
+    }
+
+    fn push_with(&mut self, s: &Order, show: Show, clip: Clip) {
+        self.push_update(
+            s,
+            WindowUpdate {
+                fit: Fit::Scale,
+                clip,
+                window: s.id.0,
+                move_to: s.origin(),
+                show,
+                sublevel: None,
+            },
+        );
+    }
+
+    /// `update` shows the window of `s`, which it moves.
+    fn push_update(&mut self, s: &Order, update: WindowUpdate) {
+        self.updates.push(update);
         self.orders.push(*s);
     }
 
@@ -213,6 +291,7 @@ impl Placer {
         self.animation = None;
         self.cut();
         self.stand_ins.drop_all();
+        self.episodes.clear();
         self.attrs.stop_fading();
     }
 
@@ -247,10 +326,19 @@ impl Placer {
     /// the frames): it is shown at the old scale until the next frame, so that frame
     /// should go out now rather than at the next display frame. That is how a drag's
     /// end lands, when the app resizes the window.
+    ///
+    /// Clipped and shifted against its left and top, it is seen the same at any size,
+    /// unless stretched; shown by its border alone, it is not shown at all.
     pub fn held_resized(&self, frame: impl Fn(WindowId) -> Option<Rect>) -> bool {
         self.held.iter().any(|(id, h)| {
-            h.shown
-                .is_some_and(|(_, size, _)| size != frame(*id).map(|f| f.size))
+            let by_size = self
+                .episodes
+                .get(id)
+                .is_none_or(|e| h.fill || e.anchor.right || e.anchor.bottom);
+            !h.outline
+                && by_size
+                && h.shown
+                    .is_some_and(|(_, size, _)| size != frame(*id).map(|f| f.size))
         })
     }
 
@@ -342,7 +430,14 @@ impl Placer {
     /// The window a move drag carries is held at its target too, and the others are
     /// held as for a resize drag: they close up where it was by their look, and
     /// their apps resize them once it is let go of.
-    pub(super) fn hold(&mut self, world: &World, targets: &[Target], drag: Drag, now: Instant) {
+    pub(super) fn hold(
+        &mut self,
+        world: &World,
+        targets: &[Target],
+        companions: &impl Companions,
+        drag: Drag,
+        now: Instant,
+    ) {
         let Drag {
             carried,
             dropped,
@@ -380,12 +475,81 @@ impl Placer {
             for (id, h) in &mut self.held {
                 if carried != Some(*id) {
                     h.released.get_or_insert(now);
+                    // The release sends what is left.
+                    h.pause = None;
                 }
             }
             return;
         }
+        // Only a resize drag is shown by borders alone.
+        let outline = self.clips && self.outline && carried.is_none();
         for t in targets {
-            self.hold_dragged(world, t, now);
+            self.hold_dragged(world, t, companions, outline, now);
+        }
+    }
+
+    /// The windows a drag holds that stayed there for [`DRAG_IDLE`] are resized there
+    /// once: moved to the rectangle's origin by the next frame (shown shifted against
+    /// the sides that stay and cut there, they look the same wherever their origin is),
+    /// and resized there through AX once that frame is answered, after they are
+    /// pictured, and once a growing one is shown unstretched ([`Placer::paused_moved`]).
+    /// Their app would otherwise grow them from the origin they have, which the screen
+    /// edge can cut. Their stand-ins cover them until drawn, and follow the drag
+    /// meanwhile.
+    pub(super) fn resize_paused(
+        &mut self,
+        world: &World,
+        companions: &impl Companions,
+        now: Instant,
+    ) {
+        let episodes = &self.episodes;
+        let due: Vec<WindowId> = self
+            .held
+            .iter_mut()
+            .filter(|(id, h)| {
+                episodes.contains_key(id)
+                    && h.pauses()
+                    && h.moved_at
+                        .is_some_and(|at| now + DUE_TOLERANCE >= at + DRAG_IDLE)
+            })
+            .filter_map(|(&id, h)| {
+                // Also when there is nothing to resize: the pause is over.
+                h.paused = Some(h.rect);
+                let own = world.window(id)?.frame;
+                let order = Order {
+                    pid: h.pid?,
+                    id,
+                    frame: h.rect,
+                    moved: false,
+                    resized: true,
+                    attempt: 0,
+                    paused: true,
+                };
+                // Not only by size: a pause's move whose resize the drag left behind
+                // leaves it at the size of an earlier pause, elsewhere.
+                let due = !own.approx_eq(&h.rect, EPSILON);
+                if due {
+                    h.pause = Some(Pause::Due(order));
+                }
+                due.then_some(id)
+            })
+            .collect();
+        for id in due {
+            if !self.stand_ins.has(id) {
+                let read_radius = companions.companion(id).is_none();
+                self.ask_clipped_cover(world, id, read_radius, true, now);
+            }
+            self.stand_ins.plate_patience_from(id, now);
+        }
+    }
+
+    /// The frame that moved the window of a pause's resize to its rectangle was
+    /// answered: the resize goes once nothing holds it back.
+    pub(super) fn paused_moved(&mut self, order: Order, now: Instant) {
+        if self.stand_ins.blocks(order.id, now) {
+            self.stand_ins.wait(order);
+        } else {
+            self.stand_ins.go(order);
         }
     }
 
@@ -430,16 +594,44 @@ impl Placer {
         }
     }
 
-    fn hold_dragged(&mut self, world: &World, t: &Target, now: Instant) {
+    fn hold_dragged(
+        &mut self,
+        world: &World,
+        t: &Target,
+        companions: &impl Companions,
+        outline: bool,
+        now: Instant,
+    ) {
         if let Some(h) = self.held.get_mut(&t.id) {
             // Held again once this drag moves it (its stand-in goes along); one
             // the last drag let go of goes on to its reset meanwhile. A resize
             // waiting for its old target no longer goes.
             if !h.rect.approx_eq(&t.frame, EPSILON) {
-                h.rect = t.frame;
-                h.released = None;
-                self.stand_ins.forget_wait(t.id);
+                let last = h.rect;
+                h.dragged(t.frame, t.pid, now);
+                h.unpause();
+                let outline = h.outline;
+                if self.stand_ins.forget_wait(t.id).is_some_and(|o| o.paused)
+                    && let Some(h) = self.held.get_mut(&t.id)
+                {
+                    h.paused = None;
+                }
                 self.stand_ins.unchecked(t.id);
+                if self.episodes.contains_key(&t.id) {
+                    self.retarget_episode(world, t.id, Some(last), t.frame, now);
+                } else if !outline
+                    && !self.stand_ins.has(t.id)
+                    // Of its size until now, the drag resizes it from here.
+                    && !self.begin_dragged(world, t, last, companions, now)
+                    && self.clips
+                    && world
+                        .window(t.id)
+                        .is_some_and(|w| clip::resizes(w.frame.size, t.frame.size))
+                    && self.room_for(2)
+                {
+                    // No room for its clips: scaled as without them.
+                    self.ask_cover(world, t.id, false, now);
+                }
             }
             return;
         }
@@ -462,12 +654,58 @@ impl Placer {
         }
         // Shown elsewhere, it is pictured so.
         let waits = !self.motions.contains_key(&t.id) && !self.resets.contains(&t.id);
+        let shown = match (self.animation, self.motions.get(&t.id)) {
+            (Some(animation), Some(m)) => m.at(&animation, now),
+            _ => frame,
+        };
+        // Shown where it is, the window stays there; one shown elsewhere is clipped
+        // where the drag has it rather than left where it was shown.
+        let outline = outline && !self.shown_elsewhere(t.id);
         self.show_held(t.id, t.frame, None);
-        self.ask_cover(world, t.id, waits, now);
+        if let Some(h) = self.held.get_mut(&t.id) {
+            h.dragged(t.frame, t.pid, now);
+            h.outline = outline;
+        }
+        if outline {
+            return;
+        }
+        if self.episodes.contains_key(&t.id) {
+            self.retarget_episode(world, t.id, Some(shown), t.frame, now);
+        } else if !self.clips {
+            self.ask_cover(world, t.id, waits, now);
+        } else if !self.begin_dragged(world, t, frame, companions, now)
+            && clip::resizes(frame.size, t.frame.size)
+            && self.room_for(2)
+        {
+            // No room for its clips: scaled as without them.
+            self.ask_cover(world, t.id, waits, now);
+        }
+    }
+
+    /// A window a drag resizes is shown clipped from `from`, where the drag had it
+    /// last (its frame at first): the sides that step leaves are its anchor, and an
+    /// axis it does not resize is decided later ([`clip::Episode::decide`]). Its plate
+    /// is asked for if it grows, but its picture only once the drag pauses or ends,
+    /// which the drag does not wait for.
+    fn begin_dragged(
+        &mut self,
+        world: &World,
+        t: &Target,
+        from: Rect,
+        companions: &impl Companions,
+        now: Instant,
+    ) -> bool {
+        let begin = Begin::Held { picture: false };
+        let companion = companions.companion(t.id);
+        self.start_episode(world, t.id, from, t.frame, companion, begin, now)
     }
 
     fn release_held(&mut self, id: WindowId, from: Rect, to: Rect, now: Instant) {
         let faded = self.held.remove(&id).is_some_and(|h| h.faded);
+        // On its way from now on, as a motion that began clipped.
+        if let Some(e) = self.episodes.get_mut(&id) {
+            e.animates = true;
+        }
         self.stand_ins.unchecked(id);
         self.motions.insert(
             id,
@@ -484,6 +722,10 @@ impl Placer {
             | self.held.get(&id).is_some_and(|h| h.faded);
         self.shows(id);
         self.held.insert(id, Held::new(rect, released, faded));
+        // Shown at the size its app is to give it from now on.
+        if let Some(e) = self.episodes.get_mut(&id) {
+            e.animates = false;
+        }
     }
 
     /// Ends the motions of windows that left the targets. A motion whose target
@@ -492,6 +734,7 @@ impl Placer {
     /// down) is not the window's yet: its motion keeps heading where the window is.
     pub(super) fn steer(
         &mut self,
+        world: &World,
         targets: &[Target],
         sends: &[Order],
         animation: &Animation,
@@ -500,6 +743,8 @@ impl Placer {
     ) {
         let resets = &mut self.resets;
         let stats = &mut self.stats;
+        let mut retargeted = Vec::new();
+        let at = |m: &Moving| m.at(animation, now);
         self.motions.retain(|id, motion| {
             let Some(t) = targets.iter().find(|t| t.id == *id) else {
                 resets.push(*id);
@@ -510,14 +755,19 @@ impl Placer {
                 return true;
             }
             let there = frame(*id).is_some_and(|f| f.approx_eq(&t.frame, EPSILON));
+            let from = at(motion);
             if there
                 && !sends.iter().any(|s| s.id == *id)
                 && motion.retarget(animation, t.frame, now)
             {
                 stats.retargeted += 1;
+                retargeted.push((*id, from, t.frame));
             }
             true
         });
+        for (id, from, to) in retargeted {
+            self.retarget_episode(world, id, Some(from), to, now);
+        }
     }
 
     /// A send of the same target again (the window did not stay there: the app
@@ -595,7 +845,8 @@ impl Placer {
         let unmoving =
             !self.moves() && s.resized && s.attempt == 1 && !self.motions.contains_key(&s.id);
         if !jump && room && showable(s.frame) {
-            self.land(world, s, unmoving, pass.follow, pass.now);
+            let companion = pass.companions.companion(s.id);
+            self.land(world, s, unmoving, pass.follow, companion, pass.now);
         }
         if self.held.contains_key(&s.id) {
             self.send_held(s, unmoving, pass, sent);
@@ -615,9 +866,16 @@ impl Placer {
     ) -> bool {
         let (world, animation, now) = (pass.world, &pass.animation, pass.now);
         if let Some(&slide) = self.slides.get(&s.id)
-            && let Some(show) = self.start_slide(world, s, slide, animation, now)
+            && let Some((from, to, alpha)) = self.start_slide(world, s, slide, animation, now)
         {
-            sent.push(s, show);
+            let companion = pass.companions.any_companion(s.id);
+            match self.slide_clipped(world, s.id, from, to, companion, now) {
+                Some(e) => sent.push_update(s, e.window(s.id, from, alpha, s.origin(), None)),
+                None => {
+                    let clip = self.unclip(s.id);
+                    sent.push_with(s, show_with(from, alpha), clip);
+                }
+            }
             return true;
         }
         // Sliding out already: moving it in its corner changes nothing on screen.
@@ -646,14 +904,56 @@ impl Placer {
         // Faded, at the alpha it rests at until the reset sets that.
         let faded = motion.is_some_and(|m| m.faded) || held.is_some_and(|h| h.faded);
         let alpha = faded.then(|| self.attrs.opacity(s.id));
-        sent.push(s, show_with(s.frame, alpha));
+        sent.push_with(s, show_with(s.frame, alpha), self.unclip(s.id));
         true
+    }
+
+    /// A window that slides from `from` to `to` (of one size) shown clipped at its own
+    /// size, if that is another (`docs/design/non-stretch-resize.md`, 3.1): coming in
+    /// to a tile of another size, or going out while its size changes. Its stand-in,
+    /// plate and resize go as on its way. `None` if it is shown scaled, which is then
+    /// at its own size, or without clips or room for them.
+    fn slide_clipped(
+        &mut self,
+        world: &World,
+        id: WindowId,
+        from: Rect,
+        to: Rect,
+        companion: Option<Companion>,
+        now: Instant,
+    ) -> Option<clip::Episode> {
+        let own = world.window(id)?.frame.size;
+        if !clip::resizes(own, from.size) {
+            return None;
+        }
+        if self.episodes.contains_key(&id) {
+            self.retarget_episode(world, id, Some(from), to, now);
+        } else if !self.start_episode(world, id, from, to, companion, Begin::OnWay, now) {
+            return None;
+        }
+        self.episode(id)
+    }
+
+    /// `id` is shown scaled from now on: its clip goes with that show.
+    fn unclip(&mut self, id: WindowId) -> Clip {
+        match self.episodes.remove(&id) {
+            Some(_) => Clip::Release,
+            None => Clip::Keep,
+        }
     }
 
     /// Shows `s` at its target until it gets there: at the end of a drag, and without
     /// motions when it is resized. A window a drag let go of goes there from where it
     /// is shown, with them.
-    fn land(&mut self, world: &World, s: &Order, unmoving: bool, follow: Follow, now: Instant) {
+    fn land(
+        &mut self,
+        world: &World,
+        s: &Order,
+        unmoving: bool,
+        follow: Follow,
+        companion: Option<Companion>,
+        now: Instant,
+    ) {
         if self.moves()
             && follow == Follow::No
             && s.attempt == 1
@@ -663,21 +963,88 @@ impl Placer {
         {
             let from = h.at(world.window(s.id).map(|w| w.frame));
             self.release_held(s.id, from, s.frame, now);
+            self.retarget_episode(world, s.id, Some(from), s.frame, now);
         }
         if follow != Follow::Release && !unmoving {
             return;
         }
+        let own = world.window(s.id).map(|w| w.frame);
         if let Some(h) = self.held.get_mut(&s.id) {
             h.rect = s.frame;
             if unmoving {
                 h.released = Some(now);
             }
+            let from = h.at(own);
+            let dragged = h.moved_at.is_some();
+            let clipped = self.episodes.contains_key(&s.id);
+            self.retarget_episode(world, s.id, Some(from), s.frame, now);
+            if s.resized && !self.stand_ins.has(s.id) {
+                if clipped {
+                    // Pictured before its resize, unless a pause of the drag was.
+                    if follow == Follow::Release {
+                        self.ask_clipped_cover(world, s.id, companion.is_none(), true, now);
+                        // Its plate was asked for as the drag began, which may be
+                        // long ago: it is waited for from now, as at a pause.
+                        self.stand_ins.plate_patience_from(s.id, now);
+                    }
+                } else if self.clips {
+                    // Shown by its border alone, or of its size until the drag's
+                    // last step; or held by an earlier resize without motions.
+                    let begin = if dragged {
+                        Begin::Held { picture: true }
+                    } else {
+                        Begin::Still
+                    };
+                    self.start_episode(world, s.id, from, s.frame, companion, begin, now);
+                }
+            }
         } else {
+            let from = own;
             self.show_held(s.id, s.frame, Some(now));
-            if unmoving && self.room_for(2) {
+            let begin = Begin::Still;
+            let clipped = unmoving
+                && from.is_some_and(|from| {
+                    self.start_episode(world, s.id, from, s.frame, companion, begin, now)
+                });
+            if unmoving && !clipped && self.room_for(2) {
                 self.ask_cover(world, s.id, false, now);
             }
         }
+    }
+
+    /// The episode of `id`, if it has one, heads for `to` now from `from`, where it
+    /// was shown last (which decides the anchor on axes resized for the first time).
+    /// One that grows on an axis for the first time and has no plate gets one:
+    /// stretched meanwhile if its app was not told a size yet, its resize waiting for
+    /// the plate then.
+    fn retarget_episode(
+        &mut self,
+        world: &World,
+        id: WindowId,
+        from: Option<Rect>,
+        to: Rect,
+        now: Instant,
+    ) {
+        let own = world.window(id).map(|w| w.frame.size);
+        let Some(e) = self.episodes.get_mut(&id) else {
+            return;
+        };
+        if let Some(from) = from {
+            e.decide(from, to);
+        }
+        let new = e.retarget(own, to);
+        let sees_first = e.sees_first(self.unmoving_shrink_waits);
+        // Told while stretched, it is stretched until this plate is seen (`refresh`):
+        // its next resize waits for it, as a first one does.
+        let holds = !e.told || e.stretched;
+        let plate = self.stand_ins.plate_seen(id);
+        // Its plate is one more window the bridge shows elsewhere.
+        if new.any() && plate.is_none() && self.stand_ins.enabled() && self.room_for(1) {
+            let sublevel = self.attrs.sublevel(id);
+            self.stand_ins.ask_plate(world, id, sublevel, holds, now);
+        }
+        self.episode(id);
+        self.stand_ins.retarget_clipped(id, sees_first);
     }
 
     /// A held window shown at its target already: the move changes nothing on screen.
@@ -697,12 +1064,15 @@ impl Placer {
             return;
         };
         let shown = h.at(own);
-        let changed = unmoving
-            && h.shown
-                .is_none_or(|(r, ..)| r != s.frame && r != point_in(s.frame));
+        // Shown by its border alone until now, the window is shown at its target.
+        let changed = std::mem::take(&mut h.outline)
+            || unmoving
+                && h.shown
+                    .is_none_or(|(r, ..)| r != s.frame && r != point_in(s.frame));
         h.rect = s.frame;
         let faded = h.faded;
-        if !s.resized && self.stand_ins.has(s.id) {
+        // A clipped stand-in covers a resize a pause of the drag sent until drawn.
+        if !s.resized && self.stand_ins.has(s.id) && !self.episodes.contains_key(&s.id) {
             self.stand_ins.uncover(s.id);
         }
         if !s.moved && !changed {
@@ -710,14 +1080,23 @@ impl Placer {
             self.resize_or_wait(s, pass.apps, now);
             return;
         }
-        let rect = if self.stand_ins.hidden(s.id) {
+        let episode = self.episode(s.id);
+        let rect = if episode.is_some() {
+            s.frame
+        } else if self.stand_ins.hidden(s.id) {
             point_in(s.frame)
         } else if self.stand_ins.has(s.id) && self.stand_ins.picturing(now) {
             shown
         } else {
             s.frame
         };
-        sent.push(s, show_with(rect, faded.then_some(rest)));
+        match &episode {
+            Some(e) => sent.push_update(
+                s,
+                e.window(s.id, rect, faded.then_some(rest), s.origin(), None),
+            ),
+            None => sent.push(s, show_with(rect, faded.then_some(rest))),
+        }
         if !changed {
             return;
         }
@@ -738,11 +1117,23 @@ impl Placer {
         }
         if let Some(h) = self.held.get_mut(&s.id) {
             h.shown = Some((rect, own.map(|f| f.size), c));
+            h.fill = episode.is_some_and(|e| e.fill);
         }
         if sent.room() {
             let sublevel = self.attrs.sublevel(s.id);
-            sent.along
-                .extend(self.stand_ins.follow(s.id, s.frame, sublevel));
+            let follow = match &episode {
+                Some(e) => self
+                    .stand_ins
+                    .follow_clipped(s.id, s.frame, sublevel, e, now),
+                None => self.stand_ins.follow(s.id, s.frame, sublevel),
+            };
+            sent.along.extend(follow);
+            if let Some(e) = &episode
+                && sent.room()
+            {
+                let plate = self.stand_ins.follow_plate(s.id, s.frame, sublevel, e);
+                sent.along.extend(plate);
+            }
         }
     }
 
@@ -794,11 +1185,24 @@ impl Placer {
             // Its frames show it again; a reset still owed would undo the first.
             self.shows(s.id);
         }
+        // Clipped, it is shown at its own size on its way, its app resizing it
+        // once its stand-in is pictured (or seen, if it shrinks).
+        let clipped = match from {
+            Some(from) if self.episodes.contains_key(&s.id) => {
+                self.retarget_episode(world, s.id, Some(from), s.frame, now);
+                true
+            }
+            Some(from) if s.resized => {
+                let companion = pass.companions.companion(s.id);
+                self.start_episode(world, s.id, from, s.frame, companion, Begin::OnWay, now)
+            }
+            _ => false,
+        };
         // Its app resizes it under a stand-in, which goes along: the scale its
         // frames show it with fits its old size or its new one, not both, and
         // the frame after its new size shows comes too late at times. The motion
         // does not wait for the stand-in.
-        if fresh && from.is_some() && s.resized && self.room_for(2) {
+        if !clipped && fresh && from.is_some() && s.resized && self.room_for(2) {
             self.ask_cover(world, s.id, false, now);
         }
         let Some(from) = from else {
@@ -813,6 +1217,10 @@ impl Placer {
         let alpha = self
             .attrs
             .faded(s.id, self.motions.get(&s.id).and_then(|m| m.alpha(now)));
+        if let Some(e) = self.episode(s.id) {
+            sent.push_update(s, e.window(s.id, from, alpha, s.origin(), None));
+            return;
+        }
         let rect = if self.stand_ins.hidden(s.id) {
             point_in(from)
         } else {
@@ -821,6 +1229,7 @@ impl Placer {
         sent.push(s, show_with(rect, alpha));
     }
 
+    /// Where the slide shows the window first and last, and at what alpha first.
     /// `None` when the slide does not apply (it goes the other way, or changes
     /// nothing the bridge can show) or there is no room for the window and its
     /// companion: the window is placed at once then.
@@ -831,7 +1240,7 @@ impl Placer {
         slide: Slide,
         base: &Animation,
         now: Instant,
-    ) -> Option<Show> {
+    ) -> Option<(Rect, Rect, Option<f32>)> {
         let fade = slide.fade && self.fades;
         let moves = Slide {
             fade: false,
@@ -890,6 +1299,6 @@ impl Placer {
         self.motions.insert(s.id, moving);
         self.shows(s.id);
         self.started(now);
-        Some(show_with(from, self.attrs.faded(s.id, moving.alpha(now))))
+        Some((from, to, self.attrs.faded(s.id, moving.alpha(now))))
     }
 }

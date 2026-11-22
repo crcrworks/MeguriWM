@@ -37,7 +37,7 @@
 mod fixture;
 
 use fixture::{Fixture, rect};
-use meguri_dock::{Anchor, Clip, DockClient, Fit, MoveStatus, Show, WindowUpdate};
+use meguri_dock::{Anchor, Axes, Clip, DockClient, Fit, MoveStatus, Show, WindowUpdate};
 use meguri_sys::{
     display, input,
     overlay::{self, Overlay, Overlays, outset},
@@ -648,10 +648,13 @@ const BOTTOM_RIGHT: Anchor = Anchor {
     bottom: true,
 };
 
-/// `window` shown at `v` at its own size, cut to `clip`.
+/// `window` shown at `v` at its own size, cut to `clip`; `fill` stretches both axes.
 fn shift(window: u32, v: CGRect, anchor: Anchor, fill: bool, clip: Clip) -> WindowUpdate {
     WindowUpdate {
-        fit: Fit::Shift { anchor, fill },
+        fit: Fit::Shift {
+            anchor,
+            fill: Axes { x: fill, y: fill },
+        },
         clip,
         ..WindowUpdate::shown(window, at(v))
     }
@@ -1179,7 +1182,9 @@ impl Run {
         let hit_before = skylight::window_at(self.cid, outside, me);
         self.c.check(
             hit_before != Some(wid),
-            &format!("7 SIGTERM: hit test outside clip misses fixture before SIGTERM ({hit_before:?})"),
+            &format!(
+                "7 SIGTERM: hit test outside clip misses fixture before SIGTERM ({hit_before:?})"
+            ),
         );
         println!("7 SIGTERM to Dock pid {}", dock.pid);
         // SAFETY: plain call, to the one process checked above.
@@ -1506,7 +1511,8 @@ fn main() {
     let scale = display_scale(display);
     let has_margin = b0_orig.origin.x >= d_bounds.origin.x + MARGIN
         && b0_orig.origin.y >= d_bounds.origin.y + MARGIN
-        && b0_orig.origin.x + b0_orig.size.width + MARGIN <= d_bounds.origin.x + d_bounds.size.width
+        && b0_orig.origin.x + b0_orig.size.width + MARGIN
+            <= d_bounds.origin.x + d_bounds.size.width
         && b0_orig.origin.y + b0_orig.size.height + MARGIN
             <= d_bounds.origin.y + d_bounds.size.height;
     let b0 = if has_margin {

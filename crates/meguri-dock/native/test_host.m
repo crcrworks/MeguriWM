@@ -21,6 +21,18 @@ int main(int argc, char **argv) {
                            rects[i].size.width, rects[i].size.height);
                 return 0;
             }
+            // --translate bw bh vx vy vw vh anchor fill: the payload's shifted transform,
+            // as a b c d tx ty.
+            if (argc == 10 && !strcmp(argv[1], "--translate")) {
+                double v[6];
+                for (int i = 0; i < 6; i++)
+                    v[i] = strtod(argv[i + 2], NULL);
+                CGAffineTransform t = mg_translated_transform(
+                    CGRectMake(0, 0, v[0], v[1]), v + 2, (uint32_t)strtoul(argv[8], NULL, 10),
+                    atoi(argv[9]) != 0);
+                printf("%.17g %.17g %.17g %.17g %.17g %.17g\n", t.a, t.b, t.c, t.d, t.tx, t.ty);
+                return 0;
+            }
             if (argc != 2)
                 return 2;
             if (!strcmp(argv[1], "--check-remote-pc")) {

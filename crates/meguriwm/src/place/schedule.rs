@@ -22,6 +22,9 @@ pub(super) struct Order {
     pub(super) moved: bool,
     pub(super) resized: bool,
     pub(super) attempt: u32,
+    /// No send of the schedule: a resize drag that pauses ([`super::DRAG_IDLE`]) has
+    /// the app resize the window where the drag holds it, once moved there.
+    pub(super) paused: bool,
 }
 
 impl Order {
@@ -125,6 +128,7 @@ impl Schedule {
                 moved,
                 resized,
                 attempt,
+                paused: false,
             });
         }
     }

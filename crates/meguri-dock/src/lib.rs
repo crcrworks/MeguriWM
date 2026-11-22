@@ -8,7 +8,8 @@ mod native_tests;
 mod protocol;
 
 pub use client::{
-    Anchor, Clip, DockClient, DockInfo, Fit, Move, MoveOptions, MoveStatus, Show, WindowUpdate,
+    Anchor, Axes, Clip, DockClient, DockInfo, Fit, Move, MoveOptions, MoveStatus, Show,
+    WindowUpdate,
 };
 pub use error::{Error, Result};
 pub use manager::{DockBridge, Preflight, PreparedInjection, SudoMode};

@@ -19,7 +19,7 @@ use std::{
 };
 
 /// The corner radius used when WindowServer does not give one (JankyBorders' 9).
-const FALLBACK_RADIUS: f64 = 9.0;
+pub(super) const FALLBACK_RADIUS: f64 = 9.0;
 
 /// The painter's WindowServer calls block while it is busy (in
 /// `tools/fixture/tile_e2e.py` making an overlay took up to 13 ms, reading a corner
@@ -229,9 +229,14 @@ impl Painter {
             color,
         };
         p.overlay.draw(p.ring(self.width));
-        let window = p.overlay.id();
+        let (window, radius) = (p.overlay.id(), p.radius);
         self.painted.insert(id, p);
-        Reply::Made { id, make, window }
+        Reply::Made {
+            id,
+            make,
+            window,
+            radius,
+        }
     }
 }
 

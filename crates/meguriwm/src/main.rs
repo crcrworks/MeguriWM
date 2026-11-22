@@ -61,6 +61,8 @@ fn run() -> Result<()> {
             redact: a.redact,
             no_animations: a.no_animations,
             no_borders: a.no_borders,
+            no_clip: a.no_clip,
+            drag_outline: a.drag_outline,
             state: a.state,
             no_restore: a.no_restore,
         })?,

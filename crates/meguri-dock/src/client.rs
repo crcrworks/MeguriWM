@@ -133,10 +133,25 @@ pub enum Fit {
     #[default]
     Scale,
     /// At its own size (a translation alone) against the anchored sides of the
-    /// rectangle; Dock reads the size as it commits. With `fill`, an axis on which the
-    /// window is smaller than the rectangle is stretched to it instead (never shrunk).
-    /// Needs [`DockInfo::can_clip`].
-    Shift { anchor: Anchor, fill: bool },
+    /// rectangle; Dock reads the size as it commits. On an axis of `fill` where the
+    /// window is smaller than the rectangle, it is stretched to it instead (never
+    /// shrunk). Needs [`DockInfo::can_clip`].
+    Shift { anchor: Anchor, fill: Axes },
+}
+
+/// The axes a [`Fit::Shift`] may stretch the window on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Axes {
+    pub x: bool,
+    pub y: bool,
+}
+
+impl Axes {
+    pub const NONE: Self = Self { x: false, y: false };
+
+    pub fn any(self) -> bool {
+        self.x || self.y
+    }
 }
 
 /// The sides a [`Fit::Shift`] keeps the window against: left and top when false.
@@ -601,18 +616,16 @@ fn encode_update(u: &WindowUpdate, body: &mut Vec<u8>) -> Result<()> {
     };
     let (fit, anchor) = match u.fit {
         Fit::Scale => (0, 0),
-        Fit::Shift { anchor, fill } => (
-            protocol::UPDATE_TRANSLATE | if fill { protocol::UPDATE_FILL } else { 0 },
-            if anchor.right {
-                protocol::ANCHOR_RIGHT
-            } else {
-                0
-            } | if anchor.bottom {
-                protocol::ANCHOR_BOTTOM
-            } else {
-                0
-            },
-        ),
+        Fit::Shift { anchor, fill } => {
+            let bit = |on: bool, bit: u32| if on { bit } else { 0 };
+            (
+                protocol::UPDATE_TRANSLATE | bit(fill.any(), protocol::UPDATE_FILL),
+                bit(anchor.right, protocol::ANCHOR_RIGHT)
+                    | bit(anchor.bottom, protocol::ANCHOR_BOTTOM)
+                    | bit(fill.x, protocol::FILL_X)
+                    | bit(fill.y, protocol::FILL_Y),
+            )
+        }
     };
     let (clip, [cx, cy, cw, ch], radius, scale) = match u.clip {
         Clip::Keep => (0, [0.0; 4], 0.0, 0.0),
@@ -702,7 +715,7 @@ mod tests {
             right: true,
             bottom: false,
         },
-        fill: true,
+        fill: Axes { x: true, y: false },
     };
 
     fn with(show: Show, fit: Fit, clip: Clip) -> WindowUpdate {
@@ -763,11 +776,11 @@ mod tests {
         assert_eq!(clip, [10.0, 20.0, 30.0, 40.0]);
         assert_eq!(f32_at(&b, 100), 12.0);
         assert_eq!(f32_at(&b, 104), 2.0);
-        assert_eq!(word(&b, 108), protocol::ANCHOR_RIGHT);
+        assert_eq!(word(&b, 108), protocol::ANCHOR_RIGHT | protocol::FILL_X);
 
         let shift = |right, bottom| Fit::Shift {
             anchor: Anchor { right, bottom },
-            fill: false,
+            fill: Axes::NONE,
         };
         let b = encoded(with(AT, shift(false, true), Clip::Release));
         assert_eq!(
@@ -781,6 +794,28 @@ mod tests {
             word(&b, 108),
             protocol::ANCHOR_RIGHT | protocol::ANCHOR_BOTTOM
         );
+        // FILL names the axes it stretches; none is no FILL at all.
+        for (fill, bits) in [
+            (Axes { x: false, y: true }, protocol::FILL_Y),
+            (
+                Axes { x: true, y: true },
+                protocol::FILL_X | protocol::FILL_Y,
+            ),
+        ] {
+            let b = encoded(with(
+                AT,
+                Fit::Shift {
+                    anchor: Anchor::default(),
+                    fill,
+                },
+                Clip::Keep,
+            ));
+            assert_eq!(
+                word(&b, 4),
+                protocol::UPDATE_SHOW | protocol::UPDATE_TRANSLATE | protocol::UPDATE_FILL
+            );
+            assert_eq!(word(&b, 108), bits);
+        }
 
         let b = encoded(WindowUpdate::shown(7, below(9)));
         assert_eq!(word(&b, 4), protocol::UPDATE_SHOW | protocol::UPDATE_BELOW);

@@ -104,14 +104,19 @@
 // Only with SHOW. With a RIGHT or BOTTOM anchor, read again after commit and redone if the
 // window's size changed in between.
 #define MG_UPDATE_TRANSLATE 4096u
-// With TRANSLATE: an axis where b is smaller than v is stretched to v (no anchor on it),
-// never shrunk. Only with TRANSLATE.
+// With TRANSLATE: on each axis the anchor names (MG_FILL_X, MG_FILL_Y, at least one), b
+// smaller than v is stretched to v (no anchor on it), never shrunk. Only with TRANSLATE.
+// Per axis, as a shrinking axis must never be stretched: an app that resizes the window
+// after Dock read it would have its new content stretched by the old factor.
 #define MG_UPDATE_FILL 8192u
 // Right below `above` (not 0) at its own level. Not with ABOVE, RESET, OUT, RAISE, GROUP or
 // SHADOW; own-process windows only.
 #define MG_UPDATE_BELOW 16384u
 #define MG_ANCHOR_RIGHT 1u
 #define MG_ANCHOR_BOTTOM 2u
+// In the anchor word: the axes FILL stretches. Set only with FILL.
+#define MG_FILL_X 4u
+#define MG_FILL_Y 8u
 #define MG_MAX_CLIPPED 256u
 // Steps per rounded corner: a clip region has at most 2 * MG_CLIP_MAX_ROWS + 1 rects.
 #define MG_CLIP_MAX_ROWS 64u

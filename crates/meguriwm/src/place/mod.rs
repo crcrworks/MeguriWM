@@ -2,6 +2,7 @@
 //! them, and shows them elsewhere by transforms while they animate or a drag has them.
 
 mod attrs;
+mod clip;
 mod frame;
 mod motion;
 mod schedule;
@@ -18,8 +19,9 @@ use crate::{
     observe::app::AppHandle,
 };
 use attrs::Attrs;
+use clip::Episode;
 use meguri_core::{Animation, Pid, Point, Rect, Size, Slide, Target, WindowId, World};
-use meguri_dock::{DockClient, Move, MoveStatus, Show, WindowUpdate};
+use meguri_dock::{DockClient, MAX_CLIPPED, Move, MoveStatus, Show, WindowUpdate};
 use motion::{Held, Moving};
 use schedule::{Order, Schedule};
 use stand_in::StandIns;
@@ -40,6 +42,10 @@ const HOLD: Duration = schedule::SETTLE;
 /// Beyond a frame at 144 Hz, with room ([`Placed::Slow`]).
 const SLOW: Duration = Duration::from_millis(10);
 const SLOW_RESIZE: Duration = Duration::from_millis(50);
+/// A drag whose windows stayed where it holds them this long has their apps resized
+/// there, once (`docs/design/non-stretch-resize.md`, 3.2): a drag sends nothing to
+/// the apps while it moves, which would make it heavy.
+pub(super) const DRAG_IDLE: Duration = Duration::from_millis(150);
 
 /// A window of this process that goes along with a placed window (its border).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +55,8 @@ pub struct Companion {
     /// on every side.
     pub drawn: Size,
     pub by: f64,
+    /// The corner radius of the window it goes around (points).
+    pub radius: f64,
 }
 
 pub trait Companions {
@@ -237,6 +245,12 @@ pub struct Placer {
     layers: bool,
     groups: bool,
     shades: bool,
+    /// Windows whose size changes are shown clipped at their own size, not scaled
+    /// ([`clip`]).
+    clips: bool,
+    /// Clipped, a resize drag shows only the borders where it has the windows, which
+    /// stay as they are until it ends.
+    outline: bool,
     regroup: bool,
     /// A pass is due at once (the bridge came back).
     kick: bool,
@@ -261,8 +275,15 @@ pub struct Placer {
     /// Companions of windows that were reset, until they are back around them.
     settling: HashMap<WindowId, u32>,
     stand_ins: StandIns,
+    /// The windows shown clipped while their size changes, until their reset.
+    episodes: HashMap<WindowId, Episode>,
+    /// [`clip::UNMOVING_SHRINK_WAITS_FOR_STAND_IN`], which tests change.
+    unmoving_shrink_waits: bool,
     #[cfg(test)]
     resizes: Vec<(WindowId, Rect)>,
+    /// Resizes of drags' pauses ([`Order::paused`]).
+    #[cfg(test)]
+    paused: Vec<(WindowId, Rect)>,
     /// The frame with the bridge.
     frame: Option<Sending>,
     last_tick: Option<Instant>,
@@ -279,15 +300,29 @@ pub struct Placer {
 
 impl Placer {
     /// `dock` must have passed [`bridge::check`], and, with an `animation`, be able
-    /// to update windows ([`meguri_dock::DockInfo::can_update`]).
-    pub fn new(dock: DockClient, animation: Option<Animation>) -> Self {
+    /// to update windows ([`meguri_dock::DockInfo::can_update`]). `no_clip` shows
+    /// resizes scaled, as without [`meguri_dock::DockInfo::can_clip`]. `drag_outline`
+    /// shows only the borders while a resize drag goes on, when clipping.
+    pub fn new(
+        dock: DockClient,
+        animation: Option<Animation>,
+        no_clip: bool,
+        drag_outline: bool,
+    ) -> Self {
         let hello = dock.hello();
+        if !hello.can_clip() && !no_clip && hello.can_update() {
+            eprintln!(
+                "meguriwm: the Dock bridge cannot clip windows (capability bit 7); using scaled resizes"
+            );
+        }
         Self {
             raises: hello.can_update(),
             fades: hello.can_fade(),
             layers: hello.can_layer(),
             groups: hello.can_group(),
             shades: hello.can_shade(),
+            clips: hello.can_clip() && !no_clip,
+            outline: drag_outline,
             ..Self::with_link(Link::Ready(dock), animation)
         }
     }
@@ -301,6 +336,8 @@ impl Placer {
             layers: true,
             groups: true,
             shades: true,
+            clips: false,
+            outline: false,
             regroup: false,
             kick: false,
             managed: None,
@@ -318,8 +355,12 @@ impl Placer {
             companions: HashMap::new(),
             settling: HashMap::new(),
             stand_ins: StandIns::default(),
+            episodes: HashMap::new(),
+            unmoving_shrink_waits: clip::UNMOVING_SHRINK_WAITS_FOR_STAND_IN,
             #[cfg(test)]
             resizes: Vec::new(),
+            #[cfg(test)]
+            paused: Vec::new(),
             frame: None,
             last_tick: None,
             slow: Vec::new(),
@@ -336,6 +377,18 @@ impl Placer {
     #[cfg(test)]
     pub(crate) fn linked(bridge: mpsc::Sender<Request>) -> Self {
         Self::with_link(Link::Running(bridge), None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_clips(mut self, clips: bool) -> Self {
+        self.clips = clips;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_outline(mut self, outline: bool) -> Self {
+        self.outline = outline;
+        self
     }
 
     pub fn start(&mut self, inbox: Arc<Inbox>) -> std::io::Result<()> {
@@ -370,7 +423,9 @@ impl Placer {
         let (mut shown, mut resets) = (0, 0);
         for u in updates {
             match u.show {
-                Show::At { .. } | Show::Faded { .. } | Show::Above { .. } => shown += 1,
+                Show::At { .. } | Show::Faded { .. } | Show::Above { .. } | Show::Below { .. } => {
+                    shown += 1
+                }
                 Show::Reset => resets += 1,
                 _ => {}
             }
@@ -471,8 +526,11 @@ impl Placer {
                     dropped,
                     shown: shows_drag,
                 };
-                self.hold(world, targets, drag, now);
-                self.steer(targets, &sends, &animation, now, frame);
+                self.hold(world, targets, companions, drag, now);
+                if shows_drag {
+                    self.resize_paused(world, companions, now);
+                }
+                self.steer(world, targets, &sends, &animation, now, frame);
                 let mut pass = motion::Pass {
                     world,
                     apps,
@@ -538,23 +596,43 @@ impl Placer {
 
     fn resize(&mut self, s: &Order, apps: &HashMap<Pid, AppHandle>, now: Instant) {
         #[cfg(test)]
-        if s.resized {
+        if s.resized && s.paused {
+            self.paused.push((s.id, s.frame));
+        } else if s.resized {
             self.resizes.push((s.id, s.frame));
+        }
+        if s.resized
+            && let Some(e) = self.episodes.get_mut(&s.id)
+        {
+            e.refresh(self.stand_ins.plate_seen(s.id));
+            e.tell(s.frame.size, now);
         }
         if s.resized
             && let Some(app) = apps.get(&s.pid)
         {
             app.resize(s.id, s.frame);
+            // Also a pause's: the app reports the latest frame it was given.
             self.schedule.resize_requested(s.id, s.frame, now);
         }
     }
 
-    /// A window let go of, or on its way, is resized only once its stand-in hides it.
+    /// The episode of `id`, stretched or not by how far its plate got.
+    fn episode(&mut self, id: WindowId) -> Option<Episode> {
+        let e = self.episodes.get_mut(&id)?;
+        e.refresh(self.stand_ins.plate_seen(id));
+        Some(*e)
+    }
+
+    /// A window let go of, or on its way, is resized only once its stand-in hides it
+    /// (or, clipped, has its picture or is seen, and its plate is seen while it is
+    /// stretched).
     fn resize_or_wait(&mut self, s: &Order, apps: &HashMap<Pid, AppHandle>, now: Instant) {
         let waits = s.resized
             && (self.held.get(&s.id).is_some_and(|h| h.released.is_some())
-                || self.motions.get(&s.id).is_some_and(|m| m.slide.is_none()))
-            && self.stand_ins.blocks(s.id);
+                || self.motions.get(&s.id).is_some_and(|m| m.slide.is_none())
+                // A slide shown clipped.
+                || self.episodes.contains_key(&s.id))
+            && self.stand_ins.blocks(s.id, now);
         if waits {
             self.stand_ins.wait(*s);
         } else {
@@ -564,7 +642,15 @@ impl Placer {
 
     pub fn resize_unblocked(&mut self, apps: &HashMap<Pid, AppHandle>, now: Instant) {
         for s in self.stand_ins.take_unblocked() {
-            if self.schedule.is_target(s.id, s.frame) {
+            // A drag's pause: only while the drag still holds the window there.
+            let current = if s.paused {
+                self.held
+                    .get(&s.id)
+                    .is_some_and(|h| h.released.is_none() && h.rect.approx_eq(&s.frame, EPSILON))
+            } else {
+                self.schedule.is_target(s.id, s.frame)
+            };
+            if current {
                 self.resize(&s, apps, now);
             }
         }
@@ -614,7 +700,59 @@ impl Placer {
         self.companions.clear();
         self.settling.clear();
         self.stand_ins.drop_all();
+        self.episodes.clear();
         self.frame = None;
+    }
+
+    /// Starts showing `id` clipped from `from` to `to` while its size changes, asking
+    /// for a stand-in (and a plate if it grows) when covers are enabled; a drag asks
+    /// only for the plate. Returns false (falling back to scaled showing) without a
+    /// bridge that clips, when size is unchanged, under a scaled stand-in, or without
+    /// room for its clips, stand-in or plate.
+    #[allow(clippy::too_many_arguments)]
+    fn start_episode(
+        &mut self,
+        world: &World,
+        id: WindowId,
+        from: Rect,
+        to: Rect,
+        companion: Option<Companion>,
+        begin: Begin,
+        now: Instant,
+    ) -> bool {
+        if !self.clips {
+            return false;
+        }
+        if self.episodes.contains_key(&id) {
+            return true;
+        }
+        let Some(own) = world.window(id).map(|w| w.frame) else {
+            return false;
+        };
+        let radius = companion.map_or(clip::FALLBACK_RADIUS, |c| c.radius);
+        let scale = crate::border::scale_at(world, own);
+        let e = Episode::new(from, own.size, to, radius, scale, self.moves());
+        let e = match begin {
+            Begin::OnWay => e,
+            Begin::Held { .. } => e.held(self.moves()),
+            Begin::Still => e.held(self.moves()).still(),
+        };
+        let covers = usize::from(self.stand_ins.enabled());
+        // The window, its stand-in, and its plate if it grows.
+        let slots = 1 + covers + covers * usize::from(e.grows.any());
+        if !clip::resizes(own.size, to.size)
+            || !showable(from)
+            || self.stand_ins.has(id)
+            // The window, and its stand-in and plate with covers, for every episode.
+            || (self.episodes.len() + 1) * (1 + 2 * covers) > MAX_CLIPPED
+            || !self.room_for(slots)
+        {
+            return false;
+        }
+        self.episodes.insert(id, e);
+        let picture = !matches!(begin, Begin::Held { picture: false });
+        self.ask_clipped_cover(world, id, companion.is_none(), picture, now);
+        true
     }
 
     /// Resizes the windows that moved only after the move: one that did not keeps its old
@@ -752,7 +890,14 @@ impl Placer {
         if self.kick {
             return Some(now);
         }
-        self.schedule.wake()
+        let paused = self
+            .held
+            .iter()
+            .filter(|(id, h)| self.episodes.contains_key(id) && h.pauses())
+            .filter_map(|(_, h)| h.moved_at)
+            .map(|at| at + DRAG_IDLE)
+            .min();
+        self.schedule.wake().into_iter().chain(paused).min()
     }
 
     pub fn due(&self, now: Instant) -> bool {
@@ -764,6 +909,16 @@ impl Placer {
         self.frame_deadline()
             .is_some_and(|at| at <= now + DUE_TOLERANCE)
     }
+}
+
+/// How an episode begins: on its way (a motion), held where a drag has its window
+/// (pictured at once as it lets go, or only once it pauses), or held at its target by
+/// a resize without motions ([`Episode::still`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Begin {
+    OnWay,
+    Held { picture: bool },
+    Still,
 }
 
 fn showable(r: Rect) -> bool {

@@ -18,6 +18,32 @@ def _drag_owner(s, name, kind, n, mark, where):
             f"began {began and began[1]}, ended {ended and ended[1]}, {where}")
 
 
+def _kept_while_dragged(s, during, before, target):
+    """Whether a window a drag shows elsewhere kept its frame. Clipped, a pause of the
+    drag has its app resize it where the drag has it: moved there by meguriwm first
+    (its look does not change), then resized by its app, so it may be at its frame,
+    at the drag's target, or at the target's origin with its old size in between."""
+    if same(during, before):
+        return True
+    if not s.clipping or during is None or before is None:
+        return False
+    return same(during, target) or same(during, (*target[:2], *before[2:]))
+
+
+def _shown_at(s, n, seen, target):
+    """Whether fixture window `n`, seen so (`look`), is shown at `target` by a drag:
+    there, or, clipped, at its own size against a corner of it (cut there; its app not
+    yet resized by the drag's pause), or covered there by its stand-in."""
+    if seen and same(seen[0], target):
+        return True
+    if not s.clipping or not seen:
+        return False
+    rect, size = seen
+    unscaled = same(rect[2:], size)
+    return ((unscaled and s._anchored(target, rect))
+            or s.covered_clipped(s.wid(n), target))
+
+
 def drag(s, name, n, corner, by, expected):
     """Option + right drag: drags fixture window `n` from a point in its `corner`
     quadrant ((-1 or 1, -1 or 1): left or right, top or bottom) by `by` points, in
@@ -58,11 +84,12 @@ def drag(s, name, n, corner, by, expected):
         else:
             looks = {m: look(s.wid(m)) for m in expected}
             s.check(f"{name}: the windows keep their frames while dragged",
-                    all(same(during[m], before[m]) for m in expected)
+                    all(_kept_while_dragged(s, during[m], before[m], expected[m])
+                        for m in expected)
                     and s.placed_nothing(mark),
-                    f"{during} != {before}")
+                    f"{during} != {before}" + (f" nor {expected}" if s.clipping else ""))
             s.check(f"{name}: and are shown at their targets",
-                    all(looks[m] and same(looks[m][0], expected[m]) for m in expected),
+                    all(_shown_at(s, m, looks[m], expected[m]) for m in expected),
                     "; ".join(f"{m} at {looks[m] and looks[m][0]}" for m in expected))
             s.follow_a_while(name, expected)
     s.command(f"drag right release {px + by[0]} {py + by[1]}")

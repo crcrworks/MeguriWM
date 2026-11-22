@@ -1,8 +1,10 @@
 #pragma once
-// The rects of a clip region with rounded corners, shared by the payload and the test host
-// (which checks them without SkyLight).
+// The rects of a clip region with rounded corners and the translation of a shifted window,
+// shared by the payload and the test host (which checks them without SkyLight).
 #include "protocol.h"
+#include <CoreGraphics/CGAffineTransform.h>
 #include <CoreGraphics/CGGeometry.h>
+#include <stdbool.h>
 #include <math.h>
 
 // To the nearest device pixel: WindowServer widens a fractional rect to the pixels it
@@ -76,4 +78,23 @@ static inline uint32_t mg_clip_rects(CGRect clip, double radius, double scale,
                              bottom - from_off, out + count);
     }
     return count;
+}
+
+// The visual rect `v` (x, y, w, h) shown by a translation alone, the window (bounds `b`) at
+// its own size against the anchored sides. On an axis `anchor` names with MG_FILL_X or
+// MG_FILL_Y (only when `fill`), a window smaller than `v` is stretched to it instead.
+static inline CGAffineTransform mg_translated_transform(CGRect b, const double v[4],
+                                                        uint32_t anchor, bool fill) {
+    double bw = b.size.width, bh = b.size.height, sx = 1, sy = 1, x0, y0;
+    if (fill && (anchor & MG_FILL_X) && bw < v[2]) {
+        sx = bw / v[2];
+        x0 = v[0];
+    } else
+        x0 = (anchor & MG_ANCHOR_RIGHT) ? v[0] + v[2] - bw : v[0];
+    if (fill && (anchor & MG_FILL_Y) && bh < v[3]) {
+        sy = bh / v[3];
+        y0 = v[1];
+    } else
+        y0 = (anchor & MG_ANCHOR_BOTTOM) ? v[1] + v[3] - bh : v[1];
+    return (CGAffineTransform){sx, 0, 0, sy, -x0 * sx, -y0 * sy};
 }

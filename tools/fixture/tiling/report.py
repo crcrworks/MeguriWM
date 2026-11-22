@@ -8,7 +8,9 @@ from .harness import FRAME_BUDGET_MS, bounds, debug_windows, owner, window_frame
 ANIM = re.compile(
     r"^\s+anim motions=(\d+) retargets=(\d+) frames=(\d+) skipped=(\d+) "
     r"slowest=([\d.]+)ms took=([\d.]+)ms moving=[\d.]+ms ticks=\d+ gap=[\d.]+ms "
-    r"idle=\d+\(held=\d+ covers=\d+ leaving=\d+\)( cut)?$", re.M)
+    r"idle=\d+\(held=\d+ covers=\d+ leaving=\d+\)"
+    r"(?: paint=new:\d+,old:\d+,blank:\d+,unsure:\d+ unpainted=(\d+) waited=([\d.]+)ms)?"
+    r"( cut)?$", re.M)
 
 
 def after_exit(s):
@@ -23,6 +25,13 @@ def after_exit(s):
                  if c.get("missing", 0) > 2 or c.get("hidden without a stand-in")}
         s.check("moving borders stay around their windows",
                 not worst, "; ".join(f"{step} {n}: {c}" for (step, n), c in worst.items()))
+    if s.clipping:
+        s.check("clipped windows were never scaled down or stretched on non-growing axes",
+                not s.stretched,
+                "; ".join(f"{step}: {bad[:2]}" for step, bad in s.stretched.items()))
+        s.check("clipped windows were never hidden at 1pt",
+                not s.hidden_clipped,
+                ", ".join(f"{step} {count}" for step, count in s.hidden_clipped.items()))
     others_before = s.other_frames_before()
     others_after = window_frames(debug_windows())
     fixture_pid = s.fx.pid if s.fx else None
@@ -66,15 +75,16 @@ def from_output(s):
     s.check("no move refused, not applied or failed before the fixture exits",
             not re.search(r"^\s+move! ", before_teardown, re.M))
     anims = ANIM.findall(text)
+    motion_anims = [a for a in anims if int(a[0]) > 0]
     if s.args.no_animations or s.args.animations_off:
-        s.check("nothing animated", not anims)
+        s.check("nothing animated", not motion_anims)
     if s.args.no_animations:
         s.check("no window was ever shown away from its bounds", not s.away, ", ".join(s.away))
     elif s.args.animations_off:
         still = [n for n in s.away if n not in s.dragged]
         s.check("only drags showed windows away from their bounds", not still, ", ".join(still))
     else:
-        s.check("windows animated", anims, f"{len(anims)} animations")
+        s.check("windows animated", motion_anims, f"{len(motion_anims)} animations")
         unseen = [n for n in s.moving if n not in s.away]
         s.check("every step that moves tiles showed them on their way, away from their bounds",
                 not unseen, ", ".join(unseen))
@@ -125,10 +135,15 @@ def print_results(s, figures):
     if anims:
         frames = sum(int(a[2]) for a in anims)
         skipped = sum(int(a[3]) for a in anims)
+        unpainted = sum(int(a[6]) for a in anims if a[6])
+        waited = [float(a[7]) for a in anims if a[7]]
         print(f"animations: {len(anims)} runs, {sum(int(a[0]) for a in anims)} motions, "
-              f"{sum(int(a[1]) for a in anims)} retargets, {frames} frames, {skipped} skipped")
+              f"{sum(int(a[1]) for a in anims)} retargets, {frames} frames, {skipped} skipped, "
+              f"unpainted={unpainted}")
         print(_summary("animation run (first motion to last reset)", [float(a[5]) for a in anims]))
         print(_summary("slowest frame round trip per run", [float(a[4]) for a in anims]))
+        if waited:
+            print(_summary("paint wait per run", waited))
         print(f"steps where a window was seen on its way: {len(s.away)} of {len(s.moving)} moving")
     if s.covered:
         print("samples hidden under a stand-in: " + _counts(s.covered))

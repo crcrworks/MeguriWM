@@ -632,7 +632,11 @@ static bool update_values_valid(const uint8_t *e, uint32_t op) {
               scale >= 1 && scale <= 4))
             return false;
     }
-    return !(mg_u32(e + AT_ANCHOR) & ~(MG_ANCHOR_RIGHT | MG_ANCHOR_BOTTOM));
+    uint32_t anchor = mg_u32(e + AT_ANCHOR), fills = anchor & (MG_FILL_X | MG_FILL_Y);
+    if (anchor & ~(MG_ANCHOR_RIGHT | MG_ANCHOR_BOTTOM | MG_FILL_X | MG_FILL_Y))
+        return false;
+    // FILL names the axes it stretches, and only FILL does.
+    return (op & MG_UPDATE_FILL) ? fills != 0 : fills == 0;
 }
 // Whether this client may apply the entry to its window: one of a managed process, or
 // one it changed and gives back.
@@ -765,25 +769,12 @@ static CGAffineTransform shown_transform(CGRect bounds, const uint8_t *visual) {
     double sy = bounds.size.height / mg_f64(visual + 24);
     return (CGAffineTransform){sx, 0, 0, sy, -mg_f64(visual) * sx, -mg_f64(visual + 8) * sy};
 }
-// The visual rectangle by a translation alone, the window at its own size against the
-// anchored sides; with `fill`, an axis on which the window is smaller is stretched to the
-// rectangle instead.
+// The visual rectangle by a translation alone (mg_translated_transform).
 static CGAffineTransform translated_transform(CGRect bounds, const uint8_t *visual,
                                               uint32_t anchor, bool fill) {
-    double vx = mg_f64(visual), vy = mg_f64(visual + 8), vw = mg_f64(visual + 16),
-           vh = mg_f64(visual + 24), bw = bounds.size.width, bh = bounds.size.height;
-    double sx = 1, sy = 1, x0, y0;
-    if (fill && bw < vw) {
-        sx = bw / vw;
-        x0 = vx;
-    } else
-        x0 = (anchor & MG_ANCHOR_RIGHT) ? vx + vw - bw : vx;
-    if (fill && bh < vh) {
-        sy = bh / vh;
-        y0 = vy;
-    } else
-        y0 = (anchor & MG_ANCHOR_BOTTOM) ? vy + vh - bh : vy;
-    return (CGAffineTransform){sx, 0, 0, sy, -x0 * sx, -y0 * sy};
+    double v[4] = {mg_f64(visual), mg_f64(visual + 8), mg_f64(visual + 16),
+                   mg_f64(visual + 24)};
+    return mg_translated_transform(bounds, v, anchor, fill);
 }
 static CGAffineTransform entry_transform(const uint8_t *e, CGRect bounds) {
     uint32_t op = mg_u32(e + AT_OPS);

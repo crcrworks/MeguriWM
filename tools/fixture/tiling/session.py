@@ -16,6 +16,13 @@ from .harness import (BUNDLE, LOOK_S, MEGURIWM, SETTLE_S, STATE, Fixture, Lines,
 PLACE = re.compile(r"^\s+place ")
 
 
+def _plate(seen):
+    """Whether a window of meguriwm seen so (`look`) is a background plate: one point of
+    one colour, scaled to where a clipped window is shown."""
+    _, (bw, bh) = seen
+    return bw <= 2 and bh <= 2
+
+
 class Session:
     def __init__(self, args, config):
         self.args = args
@@ -23,6 +30,7 @@ class Session:
         # Windows move with motions; drags are shown by transforms.
         self.motions = not args.no_animations and not args.animations_off
         self.transforms = not args.no_animations
+        self.clipping = self.transforms and not args.no_clip
         self.border = 0 if args.no_borders else BORDER
         self.checks, self.skips = [], []
         # Whether windows resized at the end of a drag get stand-ins: meguriwm says so
@@ -42,6 +50,8 @@ class Session:
         # still shown at the old scale, and of a window hidden under its stand-in (see
         # `layout`).
         self.rescaled, self.covered = {}, {}
+        # Clip-mode invariants (§4.4) on non-drag steps: unexpected scaling and 1pt hides.
+        self.stretched, self.hidden_clipped = {}, {}
         self.mine = []
         # Fixture windows not on screen (minimized or parked).
         self.hidden = set()
@@ -67,7 +77,8 @@ class Session:
              "--config", str(config), "--state", str(STATE), "--no-restore",
              "--no-keys", "--commands-stdin", "--redact"]
             + (["--no-animations"] if args.no_animations else [])
-            + (["--no-borders"] if args.no_borders else []),
+            + (["--no-borders"] if args.no_borders else [])
+            + (["--no-clip"] if args.no_clip else []),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -156,7 +167,67 @@ class Session:
                 return px, py
         return None
 
-    def follow(self, name, n):
+    @staticmethod
+    def _anchored(inner, outer, eps=2.0):
+        """Whether `inner` aligns with `outer` on left, centre, or right (and top,
+        centre, or bottom): the invariant of `Fit::Shift` (with or without `FILL`) and
+        `Clip::To`."""
+        ix, iy, iw, ih = inner
+        ox, oy, ow, oh = outer
+        x_ok = (abs(ix - ox) <= eps
+                or abs((ix + iw) - (ox + ow)) <= eps
+                or abs((ix + iw / 2) - (ox + ow / 2)) <= eps)
+        y_ok = (abs(iy - oy) <= eps
+                or abs((iy + ih) - (oy + oh)) <= eps
+                or abs((iy + ih / 2) - (oy + oh / 2)) <= eps)
+        return x_ok and y_ok
+
+    def covered_clipped(self, wid, target):
+        """Whether a stand-in of meguriwm right above `wid` (it and the border, in
+        either order) is shown against a corner of `target`, at its own size: a window
+        shifted against its right or bottom is shown off its target by the bridge from
+        its app's resize until meguriwm's next frame, and its stand-in, seen over it
+        before it is resized, covers it meanwhile."""
+        order = on_screen()
+        if wid not in order:
+            return False
+        i = order.index(wid)
+        tx, ty, tw, th = target
+        for o in order[max(0, i - 2):i]:
+            if not self.theirs(o) or (got := look(o)) is None or _plate(got):
+                continue
+            (x, y, w, h), size = got
+            border = (abs(w - tw - 2 * self.border) <= 0.5 and abs(h - th - 2 * self.border) <= 0.5)
+            unscaled = abs(w - size[0]) <= 0.5 and abs(h - size[1]) <= 0.5
+            x_ok = abs(x - tx) <= 1 or abs(x + w - tx - tw) <= 1
+            y_ok = abs(y - ty) <= 1 or abs(y + h - ty - th) <= 1
+            if not border and unscaled and x_ok and y_ok:
+                return True
+        return False
+
+    def _check_clip_transform(self, name, n, frame, t, seen_rect, target):
+        """Records any forbidden scaling or 1pt hide during a non-drag clip episode."""
+        if not self.clipping or name in self.dragged:
+            return
+        a, _, _, d, _, _ = t
+        _, _, sw, sh = seen_rect
+        if sw <= 10 and sh <= 10:
+            self.hidden_clipped[name] = self.hidden_clipped.get(name, 0) + 1
+            return
+        bad = []
+        if a > 1.01:
+            bad.append(f"a={a:.3f}>1")
+        if d > 1.01:
+            bad.append(f"d={d:.3f}>1")
+        if target is not None:
+            if a < 0.99 and frame[2] >= target[2] - 1.5:
+                bad.append(f"a={a:.3f}<1 on non-growing x ({frame[2]:.0f}>={target[2]:.0f})")
+            if d < 0.99 and frame[3] >= target[3] - 1.5:
+                bad.append(f"d={d:.3f}<1 on non-growing y ({frame[3]:.0f}>={target[3]:.0f})")
+        if bad:
+            self.stretched.setdefault(name, []).append(f"{n}: {', '.join(bad)}")
+
+    def follow(self, name, n, target=None):
         """Samples the border of fixture window `n` once while it is shown elsewhere.
         Counts apart the samples where the window's buffer had another size than the
         border was drawn for: the app resized it on the way, and the ring's corners for
@@ -171,6 +242,7 @@ class Session:
         if seen is None or frame is None or natural(t, frame) or bounds(wid) != frame:
             return False
         (sx, sy, sw, sh), size = seen
+        self._check_clip_transform(name, n, frame, t, (sx, sy, sw, sh), target)
         hidden = sw <= 10 and sh <= 10
         if hidden:
             cover = self.stand_in_of(wid, (sx, sy, sw, sh))
@@ -178,6 +250,9 @@ class Session:
                 sx, sy, sw, sh = cover
             else:
                 hidden = None
+        # Drags show windows clipped too: at their own size, cut where the drag has
+        # them, which their borders go around.
+        clipped = self.clipping and not hidden
         found = None
         for refresh in (False, True):
             if refresh:
@@ -185,7 +260,7 @@ class Session:
                 self.overlays.update(self.mine)
             for o in self.mine:
                 got = look(o)
-                if got is None:
+                if got is None or _plate(got):
                     continue
                 (ox, oy, ow, oh), (bw, bh) = got
                 # The window it frames: the border reaches BORDER of its own points out.
@@ -196,6 +271,25 @@ class Session:
                     break
             if found:
                 break
+        if found is None and clipped:
+            # While clipped, `look(wid)` is the unclipped shifted window, whereas its
+            # border wraps the clipped rect r(t) right above `wid` (or above S_old).
+            # The plate is right below `wid`, never above.
+            order = on_screen()
+            if wid in order:
+                i = order.index(wid)
+                above = [o for o in order[max(0, i - 2):i] if self.theirs(o)]
+                self.overlays.update(above)
+                for o in above:
+                    got = look(o)
+                    if got is None or _plate(got):
+                        continue
+                    (ox, oy, ow, oh), (bw, bh) = got
+                    fx, fy = ox + BORDER * ow / bw, oy + BORDER * oh / bh
+                    fw, fh = ow * (bw - 2 * BORDER) / bw, oh * (bh - 2 * BORDER) / bh
+                    if self._anchored((fx, fy, fw, fh), (sx, sy, sw, sh)):
+                        found = (bw - 2 * BORDER, bh - 2 * BORDER)
+                        break
         # A frame landing between the reads compares two frames: skip the sample.
         if transform(wid) != t:
             return True
@@ -289,9 +383,25 @@ class Session:
                 for n in expected:
                     if expected[n] is None:
                         continue
-                    seen = look(self.wid(n), elsewhere=True)
+                    wid = self.wid(n)
+                    frame = bounds(wid)
+                    t = transform(wid)
+                    seen = look(wid, elsewhere=True)
+                    if seen and self.clipping and name not in self.dragged:
+                        if frame is not None and t is not None:
+                            self._check_clip_transform(name, n, frame, t, seen[0], expected[n])
+                        if seen[0][2] <= 10 and seen[0][3] <= 10:
+                            astray.append(f"{n} hidden at 1pt")
+                        elif not self._anchored(expected[n], seen[0]):
+                            if self.covered_clipped(wid, expected[n]):
+                                self.covered[name] = self.covered.get(name, 0) + 1
+                            else:
+                                astray.append(f"{n} at {tuple(round(v) for v in seen[0])}")
+                        if sample:
+                            self.follow(name, n, expected[n])
+                        continue
                     if seen and at_point_in(seen[0], expected[n]):
-                        if not self.stand_in_over(self.wid(n), seen[0], expected[n]):
+                        if not self.stand_in_over(wid, seen[0], expected[n]):
                             astray.append(f"{n} hidden without a stand-in over it")
                         self.covered[name] = self.covered.get(name, 0) + 1
                         continue
@@ -301,9 +411,9 @@ class Session:
                         else:
                             astray.append(f"{n} at {tuple(round(v) for v in seen[0])}")
                     if seen and sample:
-                        self.follow(name, n)
+                        self.follow(name, n, expected[n])
             elif sample:
-                seen = [self.follow(name, n) for n in expected]
+                seen = [self.follow(name, n, expected[n]) for n in expected]
                 if any(seen) and name not in self.away:
                     self.away.append(name)
             elif any(shown_elsewhere(self.wid(n)) for n in expected):

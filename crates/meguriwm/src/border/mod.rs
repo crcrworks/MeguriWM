@@ -67,12 +67,14 @@ pub(crate) enum Op {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reply {
+    /// `radius`: the window's corner radius (points) as WindowServer gives it.
     Made {
         id: WindowId,
         make: u64,
         window: u32,
+        radius: f64,
     },
     Failed {
         id: WindowId,
@@ -123,6 +125,8 @@ struct Border {
     shown: bool,
     fade: Fade,
     sent: [u8; 4],
+    /// The painter's [`painter::FALLBACK_RADIUS`] until it reads the window's.
+    radius: f64,
 }
 
 impl Borders {
@@ -277,6 +281,7 @@ impl Borders {
                 shown: false,
                 fade,
                 sent: color.quantized(),
+                radius: painter::FALLBACK_RADIUS,
             },
         );
         true
@@ -324,11 +329,17 @@ impl Borders {
     /// earlier [`Op::Make`] of a window made again for a display of another scale.
     pub fn answer(&mut self, reply: Reply) {
         match reply {
-            Reply::Made { id, make, window } => {
+            Reply::Made {
+                id,
+                make,
+                window,
+                radius,
+            } => {
                 if let Some(b) = self.borders.get_mut(&id)
                     && b.make == make
                 {
                     b.window = Some(window);
+                    b.radius = radius;
                     self.ungrouped.push(id);
                 }
             }
@@ -475,6 +486,7 @@ impl Companions for Borders {
             window,
             drawn: b.around.size,
             by: self.style.width,
+            radius: b.radius,
         })
     }
 
@@ -641,6 +653,7 @@ mod tests {
                 id: ID,
                 make,
                 window,
+                radius: 9.0,
             });
         }
     }
@@ -703,6 +716,19 @@ mod tests {
         assert_eq!(rig.pass(SHOWN), []);
         assert_eq!(rig.pass(PARKED), [Op::Hide { id: ID }]);
         assert_eq!(raises(&rig.pass(SHOWN)), [(0, true, true)], "again");
+    }
+
+    #[test]
+    fn a_companion_has_the_corner_radius_its_painter_read() {
+        let mut rig = Rig::new();
+        rig.pass(SHOWN);
+        rig.b.answer(Reply::Made {
+            id: ID,
+            make: 0,
+            window: 100,
+            radius: 16.0,
+        });
+        assert_eq!(rig.b.any_companion(ID).map(|c| c.radius), Some(16.0));
     }
 
     #[test]

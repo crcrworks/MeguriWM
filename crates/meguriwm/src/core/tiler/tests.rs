@@ -193,6 +193,7 @@ fn borders_are_grouped_once_made_and_again_once_the_bridge_is_back() {
         id: WindowId(1),
         make: 0,
         window: 100,
+        radius: 9.0,
     });
     assert_eq!(pass(&mut rig, &mut borders), [(100, 1)]);
     assert_eq!(pass(&mut rig, &mut borders), []);

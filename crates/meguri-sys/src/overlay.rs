@@ -128,6 +128,7 @@ pub struct Pixels {
     width: usize,
     height: usize,
     row: usize,
+    info: u32,
 }
 
 impl Pixels {
@@ -139,11 +140,13 @@ impl Pixels {
         let data = CGDataProvider::data(CGImage::data_provider(image).as_deref())?;
         let (width, height) = (CGImage::width(image), CGImage::height(image));
         let row = CGImage::bytes_per_row(image);
+        let info = CGImage::bitmap_info(image).0;
         (row >= width * 4 && data.len() >= row * height).then_some(Self {
             data,
             width,
             height,
             row,
+            info,
         })
     }
 
@@ -153,6 +156,11 @@ impl Pixels {
 
     pub fn height(&self) -> usize {
         self.height
+    }
+
+    /// The picture's `CGBitmapInfo`: where each component is among a pixel's bytes.
+    pub fn bitmap_info(&self) -> u32 {
+        self.info
     }
 
     /// From the top left.

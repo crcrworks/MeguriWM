@@ -373,27 +373,51 @@ impl Host {
     /// The statuses of an UPDATE of `entries`, sent on a connection of its own (which
     /// manages nothing).
     pub(super) fn raw_update(&self, entries: &[Vec<u8>]) -> Vec<u32> {
-        let mut body = [0, 0, 0, 0].to_vec();
-        body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
-        body.extend(entries.iter().flatten());
+        raw_update_on(&mut self.raw(), entries)
+    }
+
+    /// A connection of its own that manages `pids`, for [`raw_update_on`].
+    pub(super) fn raw_managing(&self, pids: &[i32]) -> UnixStream {
         let mut s = self.raw();
+        let mut body = (pids.len() as u32).to_be_bytes().to_vec();
+        for pid in pids {
+            body.extend_from_slice(&(*pid as u32).to_be_bytes());
+        }
         s.write_all(&protocol::request_with_body(
-            protocol::UPDATE,
-            5,
+            protocol::MANAGE,
+            4,
             body.len(),
         ))
         .unwrap();
         s.write_all(&body).unwrap();
         let mut header = [0; protocol::HEADER_SIZE];
         s.read_exact(&mut header).unwrap();
-        let length = 4 + entries.len() * 4;
-        protocol::response_header(&header, protocol::UPDATE, 5, length).unwrap();
-        let mut reply = vec![0; length];
-        s.read_exact(&mut reply).unwrap();
-        let word = |i: usize| u32::from_be_bytes(reply[i..i + 4].try_into().unwrap());
-        assert_eq!(word(0) as usize, entries.len());
-        (0..entries.len()).map(|i| word(4 + i * 4)).collect()
+        protocol::response_header(&header, protocol::MANAGE, 4, 0).unwrap();
+        s
     }
+}
+
+/// The statuses of an UPDATE of `entries` on `s`.
+pub(super) fn raw_update_on(s: &mut UnixStream, entries: &[Vec<u8>]) -> Vec<u32> {
+    let mut body = [0, 0, 0, 0].to_vec();
+    body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    body.extend(entries.iter().flatten());
+    s.write_all(&protocol::request_with_body(
+        protocol::UPDATE,
+        5,
+        body.len(),
+    ))
+    .unwrap();
+    s.write_all(&body).unwrap();
+    let mut header = [0; protocol::HEADER_SIZE];
+    s.read_exact(&mut header).unwrap();
+    let length = 4 + entries.len() * 4;
+    protocol::response_header(&header, protocol::UPDATE, 5, length).unwrap();
+    let mut reply = vec![0; length];
+    s.read_exact(&mut reply).unwrap();
+    let word = |i: usize| u32::from_be_bytes(reply[i..i + 4].try_into().unwrap());
+    assert_eq!(word(0) as usize, entries.len());
+    (0..entries.len()).map(|i| word(4 + i * 4)).collect()
 }
 
 /// The payload's clip rects for `clip` with `radius` and `scale`, as `[x, y, w, h]`.
