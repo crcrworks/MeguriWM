@@ -1,8 +1,9 @@
-//! `sys.cpu` / `sys.memory` / `sys.disk` / `sys.gpu`: none of these have a
-//! change notification, so each runs a sampler thread at utility QoS that
-//! reads on a fixed period and emits only when the value changed. Memory, disk
-//! and GPU emit their first value before `start_*` returns; CPU needs two
-//! readings, so its first arrives `CPU_SOON` later. Periods come from
+//! `sys.cpu` / `sys.memory` / `sys.disk` / `sys.gpu` / `sys.network`: none of
+//! these have a change notification, so each runs a sampler thread at utility
+//! QoS that reads on a fixed period and emits only when the value changed.
+//! Memory, disk and GPU emit their first value before `start_*` returns; CPU
+//! and network are rates of two readings, so their first arrives `CPU_SOON` /
+//! `NETWORK_SOON` later. Periods come from
 //! `bar.config({ intervals = ... })` and change without a restart.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -12,11 +13,15 @@ use std::time::{Duration, Instant};
 
 use super::Emit;
 use super::cf::{self, CFTypeRef, CfOwned};
-use crate::model::{CpuData, DiskData, GpuData, MemoryData, MemoryPressure, ProviderEvent};
+use crate::model::{
+    CpuData, DiskData, GpuData, MemoryData, MemoryPressure, NetworkData, ProviderEvent,
+};
 
 /// CPU load is a difference of two readings, so the first one (and a retry
 /// when `host_statistics` had nothing new) waits this long instead of a period.
 pub const CPU_SOON: Duration = Duration::from_millis(250);
+/// Like [`CPU_SOON`], for the first network rate and after the interface changed.
+pub const NETWORK_SOON: Duration = Duration::from_millis(500);
 
 type MachPort = u32;
 type KernReturn = c_int;
@@ -289,6 +294,18 @@ pub fn start_gpu(emit: Emit, period: Duration) -> Sampler {
     )
 }
 
+pub fn start_network(emit: Emit, period: Duration) -> Sampler {
+    let mut net = NetworkSampler::new();
+    Sampler::spawn(
+        "meguribar-network",
+        emit,
+        period,
+        Some(NETWORK_SOON),
+        None,
+        move || net.sample().map(ProviderEvent::Network),
+    )
+}
+
 // --- CPU -------------------------------------------------------------------
 
 pub(super) struct CpuSampler {
@@ -539,6 +556,193 @@ fn read_gpu(service: IoObject) -> Option<GpuData> {
     })
 }
 
+// --- network ---------------------------------------------------------------
+
+/// The primary interface is looked up again at the first reading this long
+/// after the last lookup; a switch (Wi-Fi to Ethernet, a VPN coming up) shows
+/// that much later at most, plus one period.
+const PRIMARY_RECHECK: Duration = Duration::from_secs(5);
+
+#[link(name = "SystemConfiguration", kind = "framework")]
+unsafe extern "C" {
+    fn SCDynamicStoreCreate(
+        allocator: CFTypeRef,
+        name: CFTypeRef,
+        callout: *const c_void,
+        context: *mut c_void,
+    ) -> CFTypeRef;
+    fn SCDynamicStoreCopyValue(store: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+}
+
+/// A configd session, used only for lookups (no callout, no run loop).
+struct Store(CfOwned);
+
+// SAFETY: an `SCDynamicStore` without a callout may be used from any thread,
+// and the sampler uses it from one at a time.
+unsafe impl Send for Store {}
+
+impl Store {
+    fn new() -> Option<Self> {
+        let name = cf::cfstr("meguribar");
+        // SAFETY: valid name; null callout and context; Create rule.
+        unsafe {
+            CfOwned::from_create(SCDynamicStoreCreate(
+                std::ptr::null(),
+                name.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            ))
+        }
+        .map(Self)
+    }
+
+    /// The interface of the default route, IPv4 first; `None` when offline.
+    fn primary_interface(&self) -> Option<String> {
+        ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6"]
+            .into_iter()
+            .find_map(|key| {
+                let key = cf::cfstr(key);
+                // SAFETY: live store and key; Copy rule.
+                let v = unsafe {
+                    CfOwned::from_create(SCDynamicStoreCopyValue(self.0.as_ptr(), key.as_ptr()))
+                }?;
+                // SAFETY: `v` is a live CF object, checked to be a dictionary.
+                unsafe {
+                    if cf::CFGetTypeID(v.as_ptr()) != cf::CFDictionaryGetTypeID() {
+                        return None;
+                    }
+                    cf::string_from_cf(cf::dict_get(v.as_ptr(), "PrimaryInterface"))
+                }
+                .filter(|s| !s.is_empty())
+            })
+    }
+}
+
+struct Iface {
+    name: String,
+    index: u32,
+}
+
+/// Byte rates of the primary interface. Counting only it keeps a VPN's
+/// traffic from showing twice (once on `utun`, once on the link under it).
+pub(super) struct NetworkSampler {
+    /// `None` if configd could not be reached; tried again at each lookup.
+    store: Option<Store>,
+    iface: Option<Iface>,
+    looked_up_at: Option<Instant>,
+    /// When the counters were read, and `(received, sent)`.
+    prev: Option<(Instant, u64, u64)>,
+}
+
+impl NetworkSampler {
+    pub(super) fn new() -> Self {
+        let mut s = Self {
+            store: None,
+            iface: None,
+            looked_up_at: None,
+            prev: None,
+        };
+        let _ = s.sample();
+        s
+    }
+
+    /// `Some(None)` while offline; `None` when this is the first reading of an
+    /// interface, so there is no rate yet.
+    pub(super) fn sample(&mut self) -> Option<Option<NetworkData>> {
+        if self
+            .looked_up_at
+            .is_none_or(|t| t.elapsed() >= PRIMARY_RECHECK)
+        {
+            self.look_up();
+        }
+        let mut bytes = self.iface.as_ref().and_then(|i| if_bytes(i.index));
+        if self.iface.is_some() && bytes.is_none() {
+            // Gone since the last lookup: find the one in its place now.
+            self.iface = None;
+            self.look_up();
+            bytes = self.iface.as_ref().and_then(|i| if_bytes(i.index));
+        }
+        // After the lookup, whose IPC time must not count as traffic time.
+        let now = Instant::now();
+        let (Some(iface), Some((rx, tx))) = (&self.iface, bytes) else {
+            self.prev = None;
+            return Some(None);
+        };
+        let (down, up) = rates(self.prev.replace((now, rx, tx))?, (now, rx, tx))?;
+        Some(Some(NetworkData {
+            interface: iface.name.clone(),
+            up,
+            down,
+            received: rx,
+            sent: tx,
+        }))
+    }
+
+    /// Picks up the current primary interface; a new one starts without a
+    /// previous reading.
+    fn look_up(&mut self) {
+        self.looked_up_at = Some(Instant::now());
+        if self.store.is_none() {
+            self.store = Store::new();
+        }
+        let name = self.store.as_ref().and_then(Store::primary_interface);
+        if name.as_deref() == self.iface.as_ref().map(|i| i.name.as_str()) {
+            return;
+        }
+        self.prev = None;
+        self.iface = name.and_then(|name| {
+            let c = std::ffi::CString::new(name.as_str()).ok()?;
+            // SAFETY: NUL-terminated name.
+            let index = unsafe { libc::if_nametoindex(c.as_ptr()) };
+            (index != 0).then_some(Iface { name, index })
+        });
+    }
+}
+
+/// `(down, up)` in bytes per second between two `(at, received, sent)`
+/// readings; `None` when no time passed or a counter went back (the interface
+/// was reset).
+pub(super) fn rates(prev: (Instant, u64, u64), now: (Instant, u64, u64)) -> Option<(f64, f64)> {
+    let secs = now.0.checked_duration_since(prev.0)?.as_secs_f64();
+    if secs <= 0.0 {
+        return None;
+    }
+    let down = now.1.checked_sub(prev.1)?;
+    let up = now.2.checked_sub(prev.2)?;
+    Some((down as f64 / secs, up as f64 / secs))
+}
+
+/// `(received, sent)` byte counters of interface `index`, as `netstat -ib`
+/// reads them. The routing socket's `RTM_IFINFO2` (`NET_RT_IFLIST2`) and
+/// `getifaddrs` give unprivileged callers counts rounded to 1 KiB and, for
+/// received bytes, cut to 32 bits.
+fn if_bytes(index: u32) -> Option<(u64, u64)> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_LINK,
+        libc::NETLINK_GENERIC,
+        libc::IFMIB_IFDATA,
+        index as c_int,
+        libc::IFDATA_GENERAL,
+    ];
+    // SAFETY: zeroed `ifmibdata` is a valid out buffer.
+    let mut d: libc::ifmibdata = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::ifmibdata>();
+    // SAFETY: `d` is writable for `len` bytes.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            (&raw mut d).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == size_of::<libc::ifmibdata>())
+        .then_some((d.ifmd_data.ifi_ibytes, d.ifmd_data.ifi_obytes))
+}
+
 // --- sysctl ----------------------------------------------------------------
 
 /// Types whose every bit pattern is valid, so the kernel may fill them.
@@ -587,6 +791,12 @@ pub(super) fn memory_for_test(
         ..VmStatistics64::default()
     };
     memory_from_vm(&vm, page, total, 0, 0, MemoryPressure::Normal)
+}
+
+#[cfg(test)]
+pub(super) fn loopback_bytes() -> Option<(u64, u64)> {
+    // SAFETY: NUL-terminated name.
+    if_bytes(unsafe { libc::if_nametoindex(c"lo0".as_ptr()) })
 }
 
 #[cfg(test)]

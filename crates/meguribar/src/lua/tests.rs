@@ -2216,11 +2216,69 @@ fn restarted_cpu_reads_nil_until_its_first_sample() {
     assert!(t.iter().any(|t| t.starts_with("c- ")), "{t:?}");
 }
 
+const NETWORK: &str = r#"
+local w = bar.widget({
+  per_monitor = false,
+  subscribe = { "sys.network" },
+  render = function(ctx)
+    local n = ctx.sys.network
+    if not n then return bar.text("net -") end
+    return bar.text(string.format("%s u%.0f d%.0f s%d r%d", n.interface, n.up, n.down,
+      math.tointeger(n.sent), math.tointeger(n.received)))
+  end,
+})
+bar.layout(function() return { left = w } end)
+"#;
+
+#[test]
+fn network_reaches_ctx_sys_and_reads_nil_after_a_restart() {
+    let (mut e, host, path) = engine_with(NETWORK, vec![monitor("A", true)]);
+    assert_eq!(e.active_providers(), &set(&[ProviderKind::Network]));
+    assert!(texts(&last(&host), "A").contains(&"net -".to_owned()));
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Network(Some(
+        NetworkData {
+            interface: "en0".into(),
+            up: 1500.4,
+            down: 2_000_000.0,
+            sent: 10,
+            received: 20,
+        },
+    ))));
+    let t = texts(&last(&host), "A");
+    assert!(
+        t.contains(&"en0 u1500 d2000000 s10 r20".to_owned()),
+        "{t:?}"
+    );
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Network(None)));
+    assert!(texts(&last(&host), "A").contains(&"net -".to_owned()));
+
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Network(Some(
+        NetworkData {
+            interface: "en0".into(),
+            ..NetworkData::default()
+        },
+    ))));
+    write(&path, V2);
+    e.handle(LuaMsg::Reload);
+    assert!(!e.active_providers().contains(&ProviderKind::Network));
+    // One sent just before the provider stopped is dropped.
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Network(Some(
+        NetworkData {
+            interface: "late".into(),
+            ..NetworkData::default()
+        },
+    ))));
+    write(&path, NETWORK);
+    e.handle(LuaMsg::Reload);
+    let t = texts(&last(&host), "A");
+    assert!(t.contains(&"net -".to_owned()), "{t:?}");
+}
+
 #[test]
 fn intervals_are_read_clamped_and_sent_before_providers() {
     let (mut e, host, path) = engine_with(
         &format!(
-            "bar.config({{ intervals = {{ cpu = 1000, disk = 5.5, gpu = 1, memory = 1e12, net = 3 }} }})\n{STATS}"
+            "bar.config({{ intervals = {{ cpu = 1000, disk = 5.5, gpu = 1, memory = 1e12, network = 500, net = 3 }} }})\n{STATS}"
         ),
         vec![monitor("A", true)],
     );
@@ -2229,6 +2287,7 @@ fn intervals_are_read_clamped_and_sent_before_providers() {
         memory_ms: StatsIntervals::MAX_MS,
         gpu_ms: StatsIntervals::MIN_MS,
         disk_ms: StatsIntervals::MIN_MS,
+        network_ms: 500,
     };
     assert_eq!(host.log().intervals, vec![want]);
     assert!(

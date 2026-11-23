@@ -58,7 +58,7 @@ const MAX_ROUNDS: usize = 8;
 /// The watchdog checks the clock every this many VM instructions.
 const HOOK_EVERY: u32 = 10_000;
 
-pub(super) const PROVIDER_EVENTS: [(ProviderKind, &str); 9] = [
+pub(super) const PROVIDER_EVENTS: [(ProviderKind, &str); 10] = [
     (ProviderKind::ClockSecond, "sys.clock.second"),
     (ProviderKind::ClockMinute, "sys.clock.minute"),
     (ProviderKind::Battery, "sys.battery"),
@@ -68,6 +68,7 @@ pub(super) const PROVIDER_EVENTS: [(ProviderKind, &str); 9] = [
     (ProviderKind::Memory, "sys.memory"),
     (ProviderKind::Disk, "sys.disk"),
     (ProviderKind::Gpu, "sys.gpu"),
+    (ProviderKind::Network, "sys.network"),
 ];
 
 /// `*` matches any run of characters and `?` one; a pattern without either
@@ -1580,10 +1581,11 @@ impl Engine {
             .map(State::providers)
             .unwrap_or_default();
         if now != self.providers {
-            // CPU's first reading comes later; until then a restarted one must
-            // read as nil, not as the value from before it stopped.
-            if !now.contains(&ProviderKind::Cpu)
-                && self.sys.cpu.take().is_some()
+            // CPU's and network's first readings come later; until then a
+            // restarted one must read as nil, not as the value from before it stopped.
+            let cpu = !now.contains(&ProviderKind::Cpu) && self.sys.cpu.take().is_some();
+            let net = !now.contains(&ProviderKind::Network) && self.sys.network.take().is_some();
+            if (cpu || net)
                 && let Some(s) = self.state.as_mut()
             {
                 s.invalidate_sys();
@@ -1696,6 +1698,16 @@ impl Engine {
     }
 
     fn provider(&mut self, e: ProviderEvent) {
+        // Sent just before its provider stopped: kept, it would show again
+        // after a restart until the first new reading, which comes late.
+        let late = match e {
+            ProviderEvent::Cpu(_) => Some(ProviderKind::Cpu),
+            ProviderEvent::Network(_) => Some(ProviderKind::Network),
+            _ => None,
+        };
+        if late.is_some_and(|k| !self.providers.contains(&k)) {
+            return;
+        }
         let name = match e {
             ProviderEvent::ClockSecond(c) => {
                 self.sys.clock = c;
@@ -1736,6 +1748,10 @@ impl Engine {
             ProviderEvent::Gpu(g) => {
                 self.sys.gpu = g;
                 "sys.gpu"
+            }
+            ProviderEvent::Network(n) => {
+                self.sys.network = n;
+                "sys.network"
             }
         };
         let env = env!(self);

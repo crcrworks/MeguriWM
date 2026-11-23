@@ -33,6 +33,7 @@ unsafe extern "C" {
 
     pub fn CFArrayGetCount(array: CFTypeRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(array: CFTypeRef, idx: CFIndex) -> CFTypeRef;
+    pub fn CFDictionaryGetTypeID() -> CFTypeID;
     pub fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
 
     pub fn CFNumberGetTypeID() -> CFTypeID;

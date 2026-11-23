@@ -587,7 +587,7 @@ pub(super) fn apply_config(t: &Table, c: &mut BarConfig) -> mlua::Result<Vec<Str
     Ok(unknown)
 }
 
-/// `intervals = { cpu = ms, memory = ms, gpu = ms, disk = ms }`, clamped to
+/// `intervals = { cpu = ms, memory = ms, gpu = ms, disk = ms, network = ms }`, clamped to
 /// [`StatsIntervals::MIN_MS`]..=[`StatsIntervals::MAX_MS`].
 fn interval_fields(
     t: &Table,
@@ -598,7 +598,7 @@ fn interval_fields(
         let (k, _) = pair?;
         match &k {
             Value::String(s)
-                if ["cpu", "memory", "gpu", "disk"].contains(&s.to_str()?.as_ref()) => {}
+                if ["cpu", "memory", "gpu", "disk", "network"].contains(&s.to_str()?.as_ref()) => {}
             other => unknown.push(format!(
                 "bar.config: unknown key intervals.{}",
                 other.to_string()?
@@ -610,6 +610,7 @@ fn interval_fields(
         ("memory", &mut iv.memory_ms),
         ("gpu", &mut iv.gpu_ms),
         ("disk", &mut iv.disk_ms),
+        ("network", &mut iv.network_ms),
     ] {
         match t.raw_get::<Value>(key)? {
             Value::Nil => {}
@@ -997,7 +998,7 @@ pub(super) fn wm_value(
 }
 
 pub(super) fn sys_value(lua: &Lua, s: &SysState) -> mlua::Result<Table> {
-    let t = lua.create_table_with_capacity(0, 9)?;
+    let t = lua.create_table_with_capacity(0, 10)?;
     let c = &s.clock;
     let clock = lua.create_table_with_capacity(0, 8)?;
     clock.raw_set("unix", c.unix)?;
@@ -1072,6 +1073,15 @@ pub(super) fn sys_value(lua: &Lua, s: &SysState) -> mlua::Result<Table> {
         gt.raw_set("memory_used", g.memory_used)?;
         gt.raw_set("memory_allocated", g.memory_allocated)?;
         t.raw_set("gpu", gt)?;
+    }
+    if let Some(n) = &s.network {
+        let nt = lua.create_table_with_capacity(0, 5)?;
+        nt.raw_set("interface", n.interface.as_str())?;
+        nt.raw_set("up", n.up)?;
+        nt.raw_set("down", n.down)?;
+        nt.raw_set("sent", n.sent)?;
+        nt.raw_set("received", n.received)?;
+        t.raw_set("network", nt)?;
     }
     Ok(t)
 }

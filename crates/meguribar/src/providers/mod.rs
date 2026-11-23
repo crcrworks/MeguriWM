@@ -84,6 +84,7 @@ pub struct ProviderManager {
     memory: Option<stats::Sampler>,
     disk: Option<stats::Sampler>,
     gpu: Option<stats::Sampler>,
+    network: Option<stats::Sampler>,
     intervals: StatsIntervals,
 }
 
@@ -110,11 +111,12 @@ impl ProviderManager {
             memory: None,
             disk: None,
             gpu: None,
+            network: None,
             intervals: StatsIntervals::default(),
         }
     }
 
-    /// Starts newly requested providers (each but `Cpu` emits its initial value
+    /// Starts newly requested providers (each but `Cpu` and `Network` emits its initial value
     /// before this returns) and stops every provider not in `active`.
     pub fn set_active(&mut self, active: HashSet<ProviderKind>) {
         let want = |k| active.contains(&k);
@@ -154,6 +156,9 @@ impl ProviderManager {
         toggle(&mut self.gpu, want(ProviderKind::Gpu), || {
             stats::start_gpu(Arc::clone(emit), ms(iv.gpu_ms))
         });
+        toggle(&mut self.network, want(ProviderKind::Network), || {
+            stats::start_network(Arc::clone(emit), ms(iv.network_ms))
+        });
     }
 
     /// Sampling periods for the polled providers: running ones switch at once,
@@ -165,6 +170,7 @@ impl ProviderManager {
             (&self.memory, intervals.memory_ms),
             (&self.disk, intervals.disk_ms),
             (&self.gpu, intervals.gpu_ms),
+            (&self.network, intervals.network_ms),
         ] {
             if let Some(s) = slot {
                 s.set_period(ms(period));
@@ -183,6 +189,7 @@ impl ProviderManager {
             (ProviderKind::Memory, self.memory.is_some()),
             (ProviderKind::Disk, self.disk.is_some()),
             (ProviderKind::Gpu, self.gpu.is_some()),
+            (ProviderKind::Network, self.network.is_some()),
         ]
         .into_iter()
         .filter_map(|(k, on)| on.then_some(k))
@@ -249,5 +256,6 @@ fn apply_event(state: &mut SysState, event: &ProviderEvent) {
         ProviderEvent::Memory(m) => state.memory = Some(*m),
         ProviderEvent::Disk(d) => state.disk = *d,
         ProviderEvent::Gpu(g) => state.gpu = *g,
+        ProviderEvent::Network(n) => state.network = n.clone(),
     }
 }

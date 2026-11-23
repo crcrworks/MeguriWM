@@ -370,6 +370,7 @@ pub struct StatsIntervals {
     pub memory_ms: u32,
     pub gpu_ms: u32,
     pub disk_ms: u32,
+    pub network_ms: u32,
 }
 
 impl StatsIntervals {
@@ -385,6 +386,7 @@ impl Default for StatsIntervals {
             memory_ms: 2000,
             gpu_ms: 2000,
             disk_ms: 10_000,
+            network_ms: 2000,
         }
     }
 }
@@ -793,6 +795,7 @@ pub enum ProviderKind {
     Memory,
     Disk,
     Gpu,
+    Network,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -904,6 +907,21 @@ pub struct GpuData {
     pub memory_allocated: Option<u64>,
 }
 
+/// Traffic of the interface the default route uses.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NetworkData {
+    /// BSD name, such as `en0`.
+    pub interface: String,
+    /// Bytes per second sent since the previous reading.
+    pub up: f64,
+    /// Bytes per second received since the previous reading.
+    pub down: f64,
+    /// Bytes sent since the interface's counters started (boot, for built-in ones).
+    pub sent: u64,
+    /// Bytes received since the interface's counters started.
+    pub received: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SysState {
     pub clock: ClockData,
@@ -915,6 +933,7 @@ pub struct SysState {
     pub memory: Option<MemoryData>,
     pub disk: Option<DiskData>,
     pub gpu: Option<GpuData>,
+    pub network: Option<NetworkData>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -932,6 +951,8 @@ pub enum ProviderEvent {
     Disk(Option<DiskData>),
     /// `None` when no GPU reports statistics.
     Gpu(Option<GpuData>),
+    /// `None` while there is no default route.
+    Network(Option<NetworkData>),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

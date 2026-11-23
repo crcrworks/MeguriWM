@@ -840,6 +840,80 @@ fn gpu_smoke() {
 }
 
 #[test]
+fn loopback_counters_count_local_traffic() {
+    use std::io::{Read, Write};
+    let (rx0, tx0) = stats::loopback_bytes().expect("lo0 counters");
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (mut s, _) = l.accept().unwrap();
+    // Read while writing: 1MiB is more than the socket buffers hold.
+    let reader = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).unwrap();
+        got.len()
+    });
+    let data = vec![0u8; 1 << 20];
+    c.write_all(&data).unwrap();
+    drop(c);
+    assert_eq!(reader.join().unwrap(), data.len());
+    let (rx1, tx1) = stats::loopback_bytes().unwrap();
+    // On loopback every byte sent is also received.
+    assert!(
+        rx1 - rx0 >= 1 << 20 && tx1 - tx0 >= 1 << 20,
+        "{rx0} {rx1} {tx0} {tx1}"
+    );
+}
+
+#[test]
+fn network_rates_are_per_second_and_skip_resets() {
+    let t0 = std::time::Instant::now();
+    let t1 = t0 + Duration::from_millis(500);
+    assert_eq!(
+        stats::rates((t0, 1000, 2000), (t1, 1500, 2100)),
+        Some((1000.0, 200.0))
+    );
+    assert_eq!(
+        stats::rates((t0, 0, 0), (t0, 10, 10)),
+        None,
+        "no time passed"
+    );
+    assert_eq!(
+        stats::rates((t0, 1000, 0), (t1, 10, 10)),
+        None,
+        "received went back"
+    );
+    assert_eq!(
+        stats::rates((t0, 0, 1000), (t1, 10, 10)),
+        None,
+        "sent went back"
+    );
+    assert_eq!(
+        stats::rates((t1, 0, 0), (t0, 10, 10)),
+        None,
+        "clock went back"
+    );
+}
+
+#[test]
+fn network_first_rate_arrives_soon_then_stops() {
+    let (mut mgr, rx) = manager();
+    mgr.set_active(HashSet::from([ProviderKind::Network]));
+    // Offline machines get `None` at once; otherwise the first rate after `NETWORK_SOON`.
+    let ProviderEvent::Network(n) = rx.recv_timeout(Duration::from_millis(1500)).unwrap() else {
+        panic!("expected network event");
+    };
+    if let Some(n) = &n {
+        assert!(!n.interface.is_empty(), "{n:?}");
+        assert!(n.up >= 0.0 && n.down >= 0.0, "{n:?}");
+        assert!(n.received > 0 || n.sent > 0, "{n:?}");
+    }
+    assert_eq!(mgr.snapshot().network, n);
+    mgr.set_active(HashSet::new());
+    while rx.try_recv().is_ok() {}
+    assert!(rx.recv_timeout(Duration::from_millis(2500)).is_err());
+}
+
+#[test]
 fn manager_toggles_providers_lazily() {
     let (mut mgr, rx) = manager();
     assert!(mgr.active().is_empty());
@@ -875,6 +949,7 @@ fn manager_toggles_providers_lazily() {
             ProviderEvent::Memory(_) => ProviderKind::Memory,
             ProviderEvent::Disk(_) => ProviderKind::Disk,
             ProviderEvent::Gpu(_) => ProviderKind::Gpu,
+            ProviderEvent::Network(_) => ProviderKind::Network,
         })
         .collect();
     assert_eq!(kinds, all);
