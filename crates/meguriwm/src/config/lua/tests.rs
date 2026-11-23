@@ -1,5 +1,5 @@
 use super::*;
-use meguri_core::Monitor;
+use meguri_core::{Color, Gradient, Monitor, window_rule::BorderColor};
 
 #[derive(Default)]
 struct Recorder {
@@ -230,7 +230,6 @@ fn window_rules_add_to_one_of_the_same_name_and_report_what_is_wrong() {
     let none = &notices[NO_EFFECT];
     for n in [
         "opacity of hl.window_rule",
-        "border_color of hl.window_rule",
         "the xwayland match of hl.window_rule (no window has it)",
     ] {
         assert!(none.contains(n), "{n:?} in {none:?}");
@@ -248,6 +247,83 @@ fn window_rules_add_to_one_of_the_same_name_and_report_what_is_wrong() {
     config.fire(0);
     assert_eq!(*host.reconfigures.borrow(), 1);
     config.window_rules(|rules| assert!(!rules[0].enabled));
+}
+
+#[test]
+fn border_colors_and_sizes_of_window_rules_read_as_hyprland_s() {
+    let solid = |c| Some(Gradient::solid(Color::argb(c)));
+    let both = |active, inactive| Dynamic::BorderColor(BorderColor { active, inactive });
+    let red_blue = Some(Gradient::new(
+        &[Color::argb(0xffff0000), Color::argb(0xff0000ff)],
+        45.0,
+    ));
+    for (effect, dynamics) in [
+        (
+            r#"border_color = "rgb(ff0000) rgb(880808)""#,
+            vec![both(solid(0xffff0000), solid(0xff880808))],
+        ),
+        (
+            r#"border_color = "rgb(ff0000)""#,
+            vec![both(solid(0xffff0000), None)],
+        ),
+        (
+            r#"border_color = { colors = { "rgb(ff0000)", "rgb(0000ff)" }, angle = 45 }"#,
+            vec![both(red_blue, None)],
+        ),
+        (
+            r#"border_color = "rgb(ff0000) rgb(0000ff) 45deg rgb(880808)""#,
+            vec![both(red_blue, solid(0xff880808))],
+        ),
+        (
+            r#"border_color = "rgb(ff0000) 45deg""#,
+            vec![both(
+                Some(Gradient::new(&[Color::argb(0xffff0000)], 45.0)),
+                None,
+            )],
+        ),
+        ("border_size = 0", vec![Dynamic::BorderSize(0)]),
+        ("border_size = 3", vec![Dynamic::BorderSize(3)]),
+    ] {
+        let (config, _) = load(&format!(
+            "hl.window_rule({{ match = {{ class = \"a\" }}, {effect} }})"
+        ));
+        assert_errors(&config, &[]);
+        config.window_rules(|rules| assert_eq!(rules[0].rule.dynamics, dynamics, "{effect}"));
+    }
+    let (config, _) = load(
+        r#"
+        hl.window_rule({ match = { class = "a" }, border_color = "rgb(ff0000) nope" })
+        hl.window_rule({ match = { class = "a" }, border_color = "xdeg" })
+        hl.window_rule({ match = { class = "a" }, border_color = "rgb(ff0000) deg日x" })
+        hl.window_rule({ match = { class = "a" }, border_color = true })
+        hl.window_rule({ match = { class = "a" }, border_size = "x" })
+        hl.window_rule({ match = { class = "a" }, border_size = 2 })
+        hl.window_rule({ match = { class = "a" }, border_color = { colors = {
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 } } })
+        hl.window_rule({ match = { class = "a" },
+                         border_color = { colors = { "rgb(ff0000)" }, whole_monitor = true } })
+        "#,
+    );
+    assert_errors(
+        &config,
+        &[
+            "hl.window_rule: field 'border_color': \"nope\" is not a colour",
+            "hl.window_rule: field 'border_color': \"xdeg\" is not an angle",
+            "hl.window_rule: field 'border_color': \"deg日x\" is not an angle",
+            "hl.window_rule: field 'border_color'",
+            "hl.window_rule: field 'border_size'",
+            "hl.window_rule: field 'border_color': more than 10 colours",
+        ],
+    );
+    assert!(
+        notices(&config)[NO_EFFECT].contains("whole_monitor of border_color of hl.window_rule")
+    );
+    assert!(
+        notices(&config)[NO_EFFECT]
+            .iter()
+            .any(|n| n.starts_with("the width of border_size")),
+        "a width other than 0 is not used"
+    );
 }
 
 #[test]

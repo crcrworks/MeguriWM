@@ -285,6 +285,14 @@ impl border::Placement for BorderView<'_> {
         let own = self.world.window(id).map(|w| w.frame.size);
         self.tiler.placer.held_shown(id, own)
     }
+
+    fn rule(
+        &self,
+        id: WindowId,
+        focused: Option<WindowId>,
+    ) -> Option<meguri_core::window_rule::BorderColor> {
+        self.tiler.tiling.border(self.world, id, focused)
+    }
 }
 
 fn layer(tiling: &Tiling, id: WindowId) -> Layer {

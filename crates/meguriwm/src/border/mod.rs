@@ -13,7 +13,7 @@ use crate::{
 };
 use meguri_core::{
     Animation, BorderAngle, Fade, Glow, Look, Manage, Pid, Rect, Size, Style, Window, WindowId,
-    World, border::QuantizedLook,
+    World, border::QuantizedLook, window_rule::BorderColor,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -126,6 +126,11 @@ pub trait Placement {
     fn shown(&self, _id: WindowId) -> Option<(Size, Option<Size>)> {
         None
     }
+    /// What its window rules give it, `focused` being the window their `focus` matches:
+    /// `None` for no border, else its colours over the style's.
+    fn rule(&self, _id: WindowId, _focused: Option<WindowId>) -> Option<BorderColor> {
+        Some(BorderColor::default())
+    }
 }
 
 pub struct Borders {
@@ -161,6 +166,12 @@ struct Border {
     sent: QuantizedLook,
     /// The painter's [`painter::FALLBACK_RADIUS`] until it reads the window's.
     radius: f64,
+    /// Whether its window was focused the last time it showed: a turn of
+    /// `borderangle` is for the focus coming, not for a rule changing the colours.
+    active: bool,
+    /// Ordered out by a window rule. No companion then: a slide's alphas would bring
+    /// it back as it ends, and nothing would order it out again.
+    ruled_out: bool,
 }
 
 impl Borders {
@@ -239,7 +250,9 @@ impl Borders {
             alive
         });
         self.failed.retain(|id| world.window(*id).is_some());
-        let focused = world.focused_window();
+        // The window a rule's `focus` matches (opacity takes the same), so that a rule
+        // for focused windows and the colour of the active side go together.
+        let focused = world.focused_toplevel();
         let layered = placement.dock_layered();
         for w in world.windows() {
             let id = w.id;
@@ -250,8 +263,18 @@ impl Borders {
                 self.hide(id);
                 continue;
             }
+            let Some(rule) = placement.rule(id, focused) else {
+                self.hide(id);
+                if let Some(b) = self.borders.get_mut(&id) {
+                    b.ruled_out = true;
+                }
+                continue;
+            };
             let active = focused == Some(id);
-            let goal = self.style.look(active);
+            let mut goal = self.style.look(active);
+            if let Some(g) = if active { rule.active } else { rule.inactive } {
+                goal.border = g;
+            }
             let away = placement.away(id);
             let makes = self.makes;
             if !self.keep_or_make(w, scale_at(world, w.frame), away, goal, now) {
@@ -262,9 +285,11 @@ impl Borders {
             let Some(b) = self.borders.get_mut(&id) else {
                 continue;
             };
+            b.ruled_out = false;
+            b.fade.set(&self.style.fade, goal, now);
             // As Hyprland's `onWindowMap` and `onWindowFocus`: a turn for each new
             // border, and for one focused (the painter lets one under way run on).
-            let refocused = b.fade.set(&self.style.fade, goal, now) && active;
+            let refocused = active && !std::mem::replace(&mut b.active, active);
             if (made || refocused) && self.style.angle.is_some_and(|a| !a.looping) {
                 self.ops.push(Op::Spin { id });
             }
@@ -346,6 +371,8 @@ impl Borders {
                 fade,
                 sent: color.quantized(),
                 radius: painter::FALLBACK_RADIUS,
+                active: false,
+                ruled_out: false,
             },
         );
         true
@@ -581,7 +608,7 @@ impl Companions for Borders {
     }
 
     fn any_companion(&self, id: WindowId) -> Option<Companion> {
-        let b = self.borders.get(&id)?;
+        let b = self.borders.get(&id).filter(|b| !b.ruled_out)?;
         let window = b.window?;
         (b.around.size.width > 0.0 && b.around.size.height > 0.0).then_some(Companion {
             window,
@@ -635,12 +662,13 @@ mod tests {
     const NEW: Rect = Rect::new(300.0, 30.0, 300.0, 400.0);
 
     /// One window in scope and managed, as the placer and the layout have it.
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy)]
     struct View {
         away: bool,
         parked: bool,
         sublevel: i32,
         layered: bool,
+        rule: Option<BorderColor>,
     }
 
     impl Placement for View {
@@ -659,6 +687,9 @@ mod tests {
         fn dock_layered(&self) -> bool {
             self.layered
         }
+        fn rule(&self, _: WindowId, _: Option<WindowId>) -> Option<BorderColor> {
+            self.rule
+        }
     }
 
     const SHOWN: View = View {
@@ -666,6 +697,10 @@ mod tests {
         parked: false,
         sublevel: 0,
         layered: false,
+        rule: Some(BorderColor {
+            active: None,
+            inactive: None,
+        }),
     };
     const AWAY: View = View {
         away: true,
@@ -828,6 +863,39 @@ mod tests {
         assert_eq!(rig.pass(SHOWN), []);
         assert_eq!(rig.pass(PARKED), [Op::Hide { id: ID }]);
         assert_eq!(raises(&rig.pass(SHOWN)), [(0, true, true)], "again");
+    }
+
+    #[test]
+    fn a_window_rule_takes_the_border_away_or_gives_it_its_colours() {
+        let red = meguri_core::Gradient::solid(meguri_core::Color::argb(0xffff0000));
+        let none = View {
+            rule: None,
+            ..SHOWN
+        };
+        let colored = |active, inactive| View {
+            rule: Some(BorderColor { active, inactive }),
+            ..SHOWN
+        };
+        let mut rig = Rig::new();
+        assert_eq!(rig.pass(none), [], "none made");
+        let made = rig.pass(colored(None, Some(red)));
+        let Op::Make { color, .. } = made[0] else {
+            panic!("{made:?}");
+        };
+        assert_eq!(color.border, red, "the window is not focused");
+        rig.made(0, 100);
+        assert_eq!(rig.pass(none), [Op::Hide { id: ID }]);
+        assert!(rig.b.companion(ID).is_none());
+        // Unlike a parked one, a slide must not take it along.
+        assert!(rig.b.any_companion(ID).is_none());
+        assert_eq!(raises(&rig.pass(SHOWN)), [(0, true, true)]);
+        let recolored = rig.pass(colored(Some(red), Some(red)));
+        assert!(
+            recolored
+                .iter()
+                .any(|op| matches!(op, Op::Recolor { color, .. } if color.border == red)),
+            "{recolored:?}"
+        );
     }
 
     #[test]
@@ -1114,6 +1182,19 @@ mod tests {
                 .count();
             assert_eq!(n, spins, "{ops:?}");
             assert_eq!(rig.pass(SHOWN), [], "once");
+            let red = meguri_core::Gradient::solid(meguri_core::Color::argb(0xffff0000));
+            let ruled = View {
+                rule: Some(BorderColor {
+                    active: Some(red),
+                    inactive: None,
+                }),
+                ..SHOWN
+            };
+            let ops = rig.pass(ruled);
+            assert!(
+                !ops.iter().any(|op| matches!(op, Op::Spin { .. })),
+                "a rule's colour is no focus: {ops:?}"
+            );
         }
     }
 

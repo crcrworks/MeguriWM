@@ -65,6 +65,7 @@ pub struct Tiling {
     scope: Scope,
     settings: Settings,
     config: TilingConfig,
+    says: rules::Says,
     /// Kept apart from the configuration, which a reload replaces: reservations come
     /// from IPC clients, not from it. Shared with [`Tiling::surfaces`] iterators.
     reserved: Arc<ReservedMap>,
@@ -127,6 +128,7 @@ impl Tiling {
             scope,
             settings,
             config: TilingConfig::default(),
+            says: rules::Says::default(),
             reserved: Arc::default(),
             rules: Rules::default(),
             trees: BTreeMap::new(),
@@ -170,6 +172,7 @@ impl Tiling {
         if self.config.bindings != config.bindings {
             self.rebind = true;
         }
+        self.says = rules::Says::of(&config.window_rules);
         self.config = config;
     }
 

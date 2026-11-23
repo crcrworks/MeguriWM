@@ -3,6 +3,8 @@
 use super::dispatch::workspace;
 use super::userdata::{WindowRuleUd, WorkspaceRuleUd};
 use super::*;
+use crate::config::value::parse_color;
+use meguri_core::{Color, Gradient, border::MAX_STOPS, window_rule::BorderColor};
 
 const WORKSPACE_RULE_FIELDS: [(&str, value::Kind); 15] = {
     use value::Kind;
@@ -184,9 +186,10 @@ pub(super) fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Val
 }
 
 /// The effects of `hl.window_rule` other than those MeguriWM acts on (`float`,
-/// `tile`, `pin`, `center`, `workspace`, `move`, `size`, `no_shadow` and `dim_around`),
-/// with their kinds, as Hyprland's `WINDOW_RULE_EFFECT_DESCS`.
-const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 51] = {
+/// `tile`, `pin`, `center`, `workspace`, `move`, `size`, `no_shadow`, `dim_around`,
+/// `border_size` and `border_color`), with their kinds, as Hyprland's
+/// `WINDOW_RULE_EFFECT_DESCS`.
+const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 49] = {
     use value::Kind;
     const STR: Kind = Kind::Str { choices: &[] };
     const INT: Kind = Kind::Int {
@@ -220,7 +223,6 @@ const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 51] = {
                 names: &[],
             },
         ),
-        ("border_size", INT),
         (
             "rounding_power",
             Kind::Float {
@@ -249,7 +251,6 @@ const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 51] = {
         // Expression vec2s, read by `expression_vec2`.
         ("max_size", STR),
         ("min_size", STR),
-        ("border_color", Kind::Gradient),
         ("persistent_size", Kind::Bool),
         ("allows_input", Kind::Bool),
         ("decorate", Kind::Bool),
@@ -507,6 +508,31 @@ pub(super) fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value>
                 }
                 continue;
             }
+            "border_size" => {
+                match value::parse(BORDER_SIZE, &v) {
+                    Ok(value::Value::Int(n)) => {
+                        if n > 0 {
+                            notice(
+                                lua,
+                                NO_EFFECT,
+                                "the width of border_size of hl.window_rule \
+                                 (general.border_size is used)",
+                            );
+                        }
+                        dynamics.push(Dynamic::BorderSize(n));
+                    }
+                    Ok(_) => {}
+                    Err(e) => error(lua, format!("hl.window_rule: field '{key}': {e}")),
+                }
+                continue;
+            }
+            "border_color" => {
+                match border_color(lua, &v) {
+                    Ok(c) => dynamics.push(Dynamic::BorderColor(c)),
+                    Err(e) => error(lua, format!("hl.window_rule: field '{key}': {e}")),
+                }
+                continue;
+            }
             "float" | "tile" | "pin" | "center" => {
                 value::parse(value::Kind::Bool, &v).map(|parsed| {
                     let value::Value::Bool(b) = parsed else {
@@ -533,20 +559,14 @@ pub(super) fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value>
                     error(lua, format!("hl.window_rule: unknown field '{key}'"));
                     continue;
                 };
-                // A colour gradient Lua does not read goes to Hyprland's old syntax.
-                let legacy = name == "border_color" && matches!(v, Value::String(_));
                 let parsed = if matches!(name, "max_size" | "min_size") {
                     expression_vec2(&v).map(drop)
                 } else {
                     value::parse(kind, &v).map(drop)
                 };
-                match parsed {
-                    Err(_) if legacy => {}
-                    Err(e) => {
-                        error(lua, format!("hl.window_rule: field '{key}': {e}"));
-                        continue;
-                    }
-                    Ok(_) => {}
+                if let Err(e) = parsed {
+                    error(lua, format!("hl.window_rule: field '{key}': {e}"));
+                    continue;
                 }
                 notice(lua, NO_EFFECT, format!("{name} of hl.window_rule"));
                 continue;
@@ -593,4 +613,100 @@ pub(super) fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value>
         host.reconfigure();
     }
     Ok(Value::UserData(lua.create_userdata(WindowRuleUd(index))?))
+}
+
+const BORDER_SIZE: value::Kind = value::Kind::Int {
+    min: None,
+    max: None,
+    names: &[],
+};
+
+/// As Hyprland's: a colour or a gradient table gives the active side only; any other
+/// string is read in the old syntax ([`legacy_border_color`]).
+fn border_color(lua: &Lua, v: &Value) -> Result<BorderColor, String> {
+    if let Value::Table(t) = v
+        && t.raw_get::<Value>("whole_monitor")
+            .is_ok_and(|w| matches!(w, Value::Boolean(true)))
+    {
+        notice(
+            lua,
+            NO_EFFECT,
+            "whole_monitor of border_color of hl.window_rule",
+        );
+    }
+    match value::parse(value::Kind::Gradient, v) {
+        // Hyprland reads it again as a string, which takes 10 at most.
+        Ok(value::Value::Gradient { colors, .. }) if colors.len() > MAX_STOPS => {
+            Err(format!("more than {MAX_STOPS} colours in one gradient"))
+        }
+        Ok(value::Value::Gradient { colors, angle }) => Ok(BorderColor {
+            active: Some(gradient(&colors, angle)),
+            inactive: None,
+        }),
+        Ok(_) => Ok(BorderColor::default()),
+        Err(e) => match v {
+            Value::String(s) => legacy_border_color(lua, &s.to_string_lossy()),
+            _ => Err(e),
+        },
+    }
+}
+
+/// Hyprland's `parseBorderColorRule`: two colours are the active and the inactive one;
+/// else the colours up to the first `Ndeg` (its angle) are the active gradient, and the
+/// rest the inactive one.
+fn legacy_border_color(lua: &Lua, text: &str) -> Result<BorderColor, String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let color = |t: &str| parse_color(t).ok_or_else(|| format!("\"{t}\" is not a colour"));
+    if let [a, b] = tokens[..]
+        && !b.contains("deg")
+        && a != "whole_monitor"
+        && b != "whole_monitor"
+    {
+        return Ok(BorderColor {
+            active: Some(gradient(&[color(a)?], 0.0)),
+            inactive: Some(gradient(&[color(b)?], 0.0)),
+        });
+    }
+    let mut sides: [(Vec<u32>, f64); 2] = Default::default();
+    let mut active = true;
+    for t in tokens {
+        if t == "whole_monitor" {
+            notice(
+                lua,
+                NO_EFFECT,
+                "whole_monitor of border_color of hl.window_rule",
+            );
+            continue;
+        }
+        let side = &mut sides[usize::from(!active)];
+        if t.contains("deg") {
+            // As Hyprland, all but the last 3 bytes, wherever `deg` is; `get`, as they
+            // may end within a character.
+            side.1 = t
+                .get(..t.len() - 3)
+                .and_then(|n| n.parse::<i64>().ok())
+                .ok_or_else(|| format!("\"{t}\" is not an angle"))? as f64;
+            active = false;
+        } else {
+            side.0.push(color(t)?);
+        }
+    }
+    if sides.iter().any(|(c, _)| c.len() > MAX_STOPS) {
+        return Err(format!(
+            "\"{text}\" has more than {MAX_STOPS} colours in one gradient"
+        ));
+    }
+    if sides.iter().all(|(c, _)| c.is_empty()) {
+        return Err(format!("\"{text}\" has no colours"));
+    }
+    let [a, i] = sides.map(|(c, angle)| (!c.is_empty()).then(|| gradient(&c, angle)));
+    Ok(BorderColor {
+        active: a,
+        inactive: i,
+    })
+}
+
+fn gradient(argb: &[u32], angle: f64) -> Gradient {
+    let colors: Vec<Color> = argb.iter().map(|&c| Color::argb(c)).collect();
+    Gradient::new(&colors, angle)
 }

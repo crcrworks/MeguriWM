@@ -1,6 +1,7 @@
 //! What MeguriWM lacks still parses and matches as Hyprland's would with none of it: no
 //! groups, tags or X11 clients, and a window in native full screen is not managed.
 
+use crate::border::Gradient;
 use crate::geometry::{Point, Rect, Size};
 use crate::rule::{Facts, Filter};
 use crate::tiling::WorkspaceRef;
@@ -159,12 +160,26 @@ pub enum Static {
 
 /// A dynamic effect of a rule, as written: one matched again whenever what its
 /// window is matched against changes, as Hyprland's are.
+/// Kept `Copy`, as [`Gradient`] is, though `BorderColor` makes it large: a config has
+/// few rules.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dynamic {
     NoShadow(bool),
     /// Hyprland's `dim_around`: everything behind the window is dimmed by
     /// `decoration.dim_around` while it shows.
     DimAround(bool),
+    /// `border_size`: 0 or less takes the border away. The width itself stays
+    /// `general.border_size`.
+    BorderSize(i64),
+    BorderColor(BorderColor),
+}
+
+/// The colours of `border_color` for each side it gives, over `general.col.*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BorderColor {
+    pub active: Option<Gradient>,
+    pub inactive: Option<Gradient>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -182,16 +197,61 @@ impl WindowRule {
 
 pub fn no_shadow(rules: &[WindowRule], w: &Subject) -> Option<bool> {
     last_said(rules, w, |d| match d {
-        Dynamic::NoShadow(b) => Some(b),
+        Dynamic::NoShadow(b) => Some(*b),
         _ => None,
     })
 }
 
 pub fn dim_around(rules: &[WindowRule], w: &Subject) -> Option<bool> {
     last_said(rules, w, |d| match d {
-        Dynamic::DimAround(b) => Some(b),
+        Dynamic::DimAround(b) => Some(*b),
         _ => None,
     })
+}
+
+/// The border of `w` as its rules have it: `None` with none, else its colours. As
+/// Hyprland's `WindowRuleApplicator`: each side is that of the last rule giving it, and
+/// a rule whose match has `focus` gives the side it matches even when it wrote only the
+/// other.
+pub fn border(rules: &[WindowRule], w: &Subject) -> Option<BorderColor> {
+    let mut size = None;
+    let mut color = BorderColor::default();
+    for rule in rules {
+        let says = rule
+            .dynamics
+            .iter()
+            .any(|d| matches!(d, Dynamic::BorderSize(_) | Dynamic::BorderColor(_)));
+        // Matched only for a rule that says: matching is the cost.
+        if !says || !rule.matcher.matches(w) {
+            continue;
+        }
+        let focus = rule.matcher.props().iter().find_map(|p| match p {
+            Prop::Focus(b) => Some(*b),
+            _ => None,
+        });
+        for d in &rule.dynamics {
+            match *d {
+                Dynamic::BorderSize(n) => size = Some(n),
+                Dynamic::BorderColor(ref c) => {
+                    let c = match focus {
+                        Some(true) => BorderColor {
+                            active: c.active.or(c.inactive),
+                            ..*c
+                        },
+                        Some(false) => BorderColor {
+                            inactive: c.inactive.or(c.active),
+                            ..*c
+                        },
+                        None => *c,
+                    };
+                    color.active = c.active.or(color.active);
+                    color.inactive = c.inactive.or(color.inactive);
+                }
+                _ => {}
+            }
+        }
+    }
+    size.is_none_or(|n| n > 0).then_some(color)
 }
 
 /// What the last rule matching `w` that says anything through `say` says: the last
@@ -199,11 +259,11 @@ pub fn dim_around(rules: &[WindowRule], w: &Subject) -> Option<bool> {
 fn last_said(
     rules: &[WindowRule],
     w: &Subject,
-    say: impl Fn(Dynamic) -> Option<bool>,
+    say: impl Fn(&Dynamic) -> Option<bool>,
 ) -> Option<bool> {
     let mut out = None;
     for rule in rules {
-        let said = rule.dynamics.iter().rev().find_map(|&d| say(d));
+        let said = rule.dynamics.iter().rev().find_map(&say);
         // Matched only for a rule that says: matching is the cost.
         if let Some(b) = said
             && rule.matcher.matches(w)
@@ -923,6 +983,60 @@ mod tests {
         );
         assert_eq!(no_shadow(&rules, &subject("b", "")), None);
         assert_eq!(dim_around(&rules[1..], &subject("c", "")), None);
+    }
+
+    #[test]
+    fn each_side_of_a_border_is_that_of_the_last_rule_giving_it() {
+        let red = Gradient::solid(crate::Color::argb(0xffff0000));
+        let blue = Gradient::solid(crate::Color::argb(0xff0000ff));
+        let says = |class: &str, dynamics| WindowRule {
+            dynamics,
+            ..rule(class, Vec::new())
+        };
+        let color = |active, inactive| Dynamic::BorderColor(BorderColor { active, inactive });
+        let rules = [
+            says(".*", vec![color(Some(red), Some(red))]),
+            says("a", vec![color(Some(blue), None)]),
+            says("b", vec![Dynamic::BorderSize(0)]),
+            says("c", vec![Dynamic::BorderSize(0), Dynamic::BorderSize(2)]),
+            rule("d", vec![Static::Float(true)]),
+        ];
+        let both = |active, inactive| Some(BorderColor { active, inactive });
+        assert_eq!(
+            border(&rules, &subject("a", "")),
+            both(Some(blue), Some(red))
+        );
+        assert_eq!(border(&rules, &subject("b", "")), None);
+        assert_eq!(
+            border(&rules, &subject("c", "")),
+            both(Some(red), Some(red)),
+            "the last effect"
+        );
+        assert_eq!(border(&rules[1..], &subject("d", "")), both(None, None));
+    }
+
+    #[test]
+    fn a_border_colour_goes_to_the_side_its_focus_matches() {
+        let red = Gradient::solid(crate::Color::argb(0xffff0000));
+        let rule = |focus: bool, active, inactive| {
+            let mut matcher = Match::default();
+            matcher.set(Prop::Class(Pattern::new("a")));
+            matcher.set(Prop::Focus(focus));
+            WindowRule {
+                matcher,
+                statics: Vec::new(),
+                dynamics: vec![Dynamic::BorderColor(BorderColor { active, inactive })],
+            }
+        };
+        let focused = Subject {
+            focused: true,
+            ..subject("a", "")
+        };
+        let side = |rules: &[WindowRule], w: &Subject| border(rules, w).unwrap();
+        let s = side(&[rule(true, None, Some(red))], &focused);
+        assert_eq!((s.active, s.inactive), (Some(red), Some(red)));
+        let s = side(&[rule(false, Some(red), None)], &subject("a", ""));
+        assert_eq!((s.active, s.inactive), (Some(red), Some(red)));
     }
 
     #[test]

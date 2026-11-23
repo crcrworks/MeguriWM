@@ -11,7 +11,7 @@
 | 項目 | 値 | 出典 |
 |---|---|---|
 | 幅 | **1pt**（`general:border_size`）。ウィンドウの外側に描く | Hyprland `src/config/ConfigValues.cpp` |
-| 色 | フォーカスのあるウィンドウは **0xffffffff**（`col.active_border`）、ほかは **0xff444444**（`col.inactive_border`） | 同上 |
+| 色 | フォーカスのあるウィンドウは **0xffffffff**（`col.active_border`）、ほかは **0xff444444**（`col.inactive_border`）。フォーカスはトップレベルのウィンドウで見る（シートやポップオーバーを開いている間も、親がアクティブ）。ウィンドウルールの `focus` と同じ見方で、ルールの色と側が合う | 同上 |
 | 色の変化 | **800ms**、曲線 `default`。`border` のアニメーションは `global` を継承する | `AnimationTree.cpp` |
 | 色の混ぜ方 | 色は OkLab で、alpha は線形に混ぜる | `gradient.glsl`（`okLabAToSrgb(mix(...))`） |
 | 新しいボーダー | 透明（0x00000000）から目標の色へ、同じ 800ms で現れる | Hyprland のグラデーションの初期値 |
@@ -74,7 +74,7 @@ WindowServer の呼び出しは、WindowServer が忙しい間（ウィンドウ
 
 ### 作る・重ねる
 
-1. ボーダーを持つのは、配置の対象のアプリのウィンドウで、タイルか浮動に分類されたものだけである。最小化、非表示、ネイティブのフルスクリーン、画面外になったウィンドウと、ワークスペースで画面の隅に置いたウィンドウ（[workspace.md](workspace.md#切り替え)）のボーダーは、alpha を 0 にして画面から外す（order out）。戻れば、alpha を 1 に戻して、また重ねる。alpha を 0 にするのは、下の ordering group のためである。
+1. ボーダーを持つのは、配置の対象のアプリのウィンドウで、タイルか浮動に分類されたもののうち、ウィンドウルールの `border_size` が 0 以下でないものだけである。ルールでボーダーを消したウィンドウのボーダーも、下と同じく画面から外す。ただし、ワークスペースのスライドには付いていかせない（スライドの終わりに alpha が 1 に戻り、グループのオーバーレイとして画面に戻されうるため）。最小化、非表示、ネイティブのフルスクリーン、画面外になったウィンドウと、ワークスペースで画面の隅に置いたウィンドウ（[workspace.md](workspace.md#切り替え)）のボーダーは、alpha を 0 にして画面から外す（order out）。戻れば、alpha を 1 に戻して、また重ねる。alpha を 0 にするのは、下の ordering group のためである。
 2. 新しいウィンドウには、オーバーレイを作る。frame はウィンドウの frame を幅だけ広げたもので、画面に出さない（order out の）まま作り、角丸の半径を読んで、輪を描く。
    - tags は、bit 1 と bit 9（イベントを通す）で、JankyBorders と同じである。クリックは下のウィンドウに届く。影は、JankyBorders と同じく `com.apple.WindowShadowDensity` を 0 にして消す（`SLSWindowSetShadowProperties`）。輪以外の画素は透明である。
    - bit 3 は付けない。最初の版は「影なし」として bit 3 も付けていたが、そうすると bit 9 があってもボーダーがクリックを受け取り、ボーダーのあるウィンドウをマウスで操作できなくなった（2026-11-15、全アプリを対象にして見つかった）。
@@ -461,5 +461,5 @@ macOS 26.2、`tools/fixture/with_virtual_display.py` の仮想ディスプレイ
 - **ウィンドウが開いた直後、コアの問い合わせが遅くなる。** 上の「コスト」を参照。
 - **画素は読み戻せない。** 輪の色や形は、描いた値と WindowServer の frame・重ね順で確かめ、自動の試験では画面の画素は見ていない。2026-11-20 の調査では、一時的な道具で、ScreenCaptureKit から仮想ディスプレイを撮った。
 - **フェードは、途中で目標が変わると Hyprland と違う。** 上の「見た目」を参照。
-- **グループ・ロックの色はない。** 色と幅は Lua の設定の `general.col.active_border`・`general.col.inactive_border`・`general.border_size` で決め、フェードの時間は `border` のアニメーションで決める（[config.md](config.md#設定値)）。グラデーション・`borderangle`・`glow` は Core Animation のオーバーレイでだけ効き、CPU のオーバーレイでは最初の色だけを使う。幅はリロードでは変わらず、再起動が要る。glow（有効・広がり・強さ・色）はリロードで変わる。
+- **グループ・ロックの色はない。** 色と幅は Lua の設定の `general.col.active_border`・`general.col.inactive_border`・`general.border_size` で決め、フェードの時間は `border` のアニメーションで決める（[config.md](config.md#設定値)）。ウィンドウルールの `border_color` でウィンドウごとの色を、`border_size` を 0 以下にしてボーダーを消すことを決められる（[config.md](config.md#ウィンドウルール)）。幅はウィンドウごとには変えられない。グラデーション・`borderangle`・`glow` は Core Animation のオーバーレイでだけ効き、CPU のオーバーレイでは最初の色だけを使う。幅はリロードでは変わらず、再起動が要る。glow（有効・広がり・強さ・色）はリロードで変わる。
 - **Core Animation のボーダーは実機の画面で確かめていない。** 単体テストで、レイヤーの作成・見た目の変更・回転・変形・片付けを WindowServer に対して通したが、グラデーションの向き（Hyprland の角度と同じ向きか）、glow の見え方、プールから借りたボーダーが前のウィンドウの ordering group に付いていかないことは、E2E と目視で確かめる必要がある。

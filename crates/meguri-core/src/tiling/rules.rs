@@ -11,6 +11,30 @@ use crate::window_rule::{self, Scene, Statics, Subject};
 use crate::world::{Manage, World};
 use std::collections::BTreeMap;
 
+/// Which dynamic effects the window rules have, read once a configuration: without
+/// a rule saying one, no window is matched for it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Says {
+    no_shadow: bool,
+    dim_around: bool,
+    border: bool,
+}
+
+impl Says {
+    pub(super) fn of(rules: &[window_rule::WindowRule]) -> Self {
+        use window_rule::Dynamic;
+        let mut says = Self::default();
+        for d in rules.iter().flat_map(|r| &r.dynamics) {
+            match d {
+                Dynamic::NoShadow(_) => says.no_shadow = true,
+                Dynamic::DimAround(_) => says.dim_around = true,
+                Dynamic::BorderSize(_) | Dynamic::BorderColor(_) => says.border = true,
+            }
+        }
+        says
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Rules {
     /// The title each managed window had when it was first seen.
@@ -88,14 +112,18 @@ impl Tiling {
 
     /// A window rule ranks above a workspace rule, as in Hyprland.
     pub fn no_shadow(&self, world: &World, id: WindowId, focused: Option<WindowId>) -> bool {
-        let dynamic = self.has_dynamic_rules();
+        let dynamic = self.says.no_shadow;
         let Some(ws) = self
             .workspace_of(id)
             .filter(|_| dynamic || !self.config.shadow_rules.is_empty())
         else {
             return false;
         };
-        if dynamic && let Some(b) = self.said(world, id, ws, focused, window_rule::no_shadow) {
+        if dynamic
+            && let Some(b) = self
+                .said(world, id, Some(ws), focused, window_rule::no_shadow)
+                .flatten()
+        {
             return b;
         }
         rule::no_shadow(&self.config.shadow_rules, &self.facts(ws))
@@ -108,35 +136,50 @@ impl Tiling {
             return false;
         }
         self.workspace_of(id)
-            .and_then(|ws| self.said(world, id, ws, focused, window_rule::dim_around))
+            .and_then(|ws| self.said(world, id, Some(ws), focused, window_rule::dim_around))
+            .flatten()
             .unwrap_or(false)
     }
 
     /// Whether any window rule says `dim_around`: without one, no window is looked at.
     pub fn dims_around(&self) -> bool {
-        self.config.window_rules.iter().any(|r| {
-            r.dynamics
-                .iter()
-                .any(|d| matches!(d, window_rule::Dynamic::DimAround(_)))
-        })
+        self.says.dim_around
     }
 
-    fn has_dynamic_rules(&self) -> bool {
-        self.config
-            .window_rules
-            .iter()
-            .any(|r| !r.dynamics.is_empty())
-    }
-
-    /// What the window rules say of the window through `say`.
-    fn said(
+    /// The window's border by the window rules: `None` for none (`border_size` 0 or
+    /// less), else the colours they give it. One not yet in a workspace (a new window
+    /// waiting for the layout, every window while displays settle) is matched too, so
+    /// that it does not get a border first; a `workspace` match holds for it only once
+    /// it is in one.
+    pub fn border(
         &self,
         world: &World,
         id: WindowId,
-        ws: Workspace,
         focused: Option<WindowId>,
-        say: fn(&[window_rule::WindowRule], &Subject) -> Option<bool>,
-    ) -> Option<bool> {
+    ) -> Option<window_rule::BorderColor> {
+        let none = Some(window_rule::BorderColor::default());
+        if !self.says.border {
+            return none;
+        }
+        self.said(
+            world,
+            id,
+            self.workspace_of(id),
+            focused,
+            window_rule::border,
+        )
+        .unwrap_or(none)
+    }
+
+    /// What the window rules say of the window through `say`.
+    fn said<T>(
+        &self,
+        world: &World,
+        id: WindowId,
+        ws: Option<Workspace>,
+        focused: Option<WindowId>,
+        say: fn(&[window_rule::WindowRule], &Subject) -> T,
+    ) -> Option<T> {
         let w = world.window(id)?;
         let app = world.app(w.pid)?;
         let title = w.title.as_deref().unwrap_or_default();
@@ -147,9 +190,9 @@ impl Tiling {
             floating: self.floating.contains_key(&id),
             pinned: self.pinned.contains(&id),
             focused: focused == Some(id),
-            workspace: Some(self.facts(ws)),
+            workspace: ws.map(|ws| self.facts(ws)),
         };
-        say(&self.config.window_rules, &subject)
+        Some(say(&self.config.window_rules, &subject))
     }
 
     /// Not those of the session taken up, which go back to where they were.
