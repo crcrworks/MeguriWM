@@ -359,7 +359,7 @@ impl Tiling {
         let (Some(a), Some(b)) = (Self::display(world, from), Self::display(world, to)) else {
             return;
         };
-        let (a, b, visible) = (a.bounds.origin, b.bounds.origin, b.visible);
+        let (a, b, visible) = (a.bounds.origin, b.bounds.origin, self.free_area(b));
         let floats: Vec<WindowId> = self
             .floating
             .iter()
@@ -466,7 +466,7 @@ impl Tiling {
                 };
                 let (a, b) = (a.bounds.origin, b.bounds.origin);
                 let frame = w.frame.offset(b.x - a.x, b.y - a.y);
-                let visible = Self::display(world, home).map_or(frame, |d| d.visible);
+                let visible = Self::display(world, home).map_or(frame, |d| self.free_area(d));
                 self.resize_floating(id, kept_in(frame, visible));
                 continue;
             }
@@ -641,6 +641,7 @@ impl Tiling {
             b.bounds.origin.x - a.bounds.origin.x,
             b.bounds.origin.y - a.bounds.origin.y,
         );
-        self.resize_floating(id, kept_in(frame, b.visible));
+        let free = self.free_area(b);
+        self.resize_floating(id, kept_in(frame, free));
     }
 }

@@ -1,3 +1,4 @@
+use super::reserve::{Insets, ReservedMap, WorkArea, work_area};
 use super::types::{PointerSource, Scope, Shift, Switch, Target, Workspace};
 use super::{Pointer, Tiling};
 use crate::event::{Display, Monitor, Pid, WindowId};
@@ -5,6 +6,7 @@ use crate::geometry::{Point, Rect};
 use crate::rule::{Facts, Screens};
 use crate::workspace::Special;
 use crate::world::{Manage, World};
+use std::sync::Arc;
 
 impl Tiling {
     /// Without one, a new window splits the last window in layout order when no
@@ -238,14 +240,44 @@ impl Tiling {
         displays: &'a [Display],
     ) -> impl Iterator<Item = (&'a Display, Rect)> + Clone + use<'a> {
         let area = self.settings.area;
-        displays.iter().filter_map(move |d| {
-            let area = match area {
-                Some(a) if d.bounds.contains(a.center()) => a,
-                Some(_) => return None,
-                None => d.visible,
-            };
-            Some((d, area))
+        let reserved = Arc::clone(&self.reserved);
+        displays
+            .iter()
+            .filter_map(move |d| Some((d, laid_area(d, area, &reserved)?.rect)))
+    }
+
+    pub fn reserved(&self) -> &ReservedMap {
+        &self.reserved
+    }
+
+    /// Replaces every reservation. True when the work area of a display laid out
+    /// changed: then [`Tiling::update`] lays the windows out again in it.
+    pub fn set_reserved(&mut self, world: &World, reserved: ReservedMap) -> bool {
+        if *self.reserved == reserved {
+            return false;
+        }
+        let old = Arc::clone(&self.reserved);
+        self.reserved = Arc::new(reserved);
+        world.displays().iter().any(|d| {
+            let before = laid_area(d, self.settings.area, &old).map(|a| a.rect);
+            before != self.work_area_of_display(d).map(|a| a.rect)
         })
+    }
+
+    /// Where windows are laid out on `monitor`: none when it is not connected (or
+    /// not the display of [`super::Settings::area`]).
+    pub fn work_area(&self, world: &World, monitor: Monitor) -> Option<WorkArea> {
+        Self::display(world, monitor).and_then(|d| self.work_area_of_display(d))
+    }
+
+    pub fn work_area_of_display(&self, display: &Display) -> Option<WorkArea> {
+        laid_area(display, self.settings.area, &self.reserved)
+    }
+
+    /// The visible frame of `display` less what is reserved, whatever
+    /// [`super::Settings::area`] is: floating windows are kept in it.
+    pub(super) fn free_area(&self, display: &Display) -> Rect {
+        work_area(display, self.reserved.of(display.monitor)).rect
     }
 
     pub(super) fn area_of(&self, world: &World, monitor: Monitor) -> Option<Rect> {
@@ -265,5 +297,20 @@ impl Tiling {
             .map(|t| t.frame)
             .or_else(|| world.window(id).map(|w| w.frame))
             .unwrap_or_default()
+    }
+}
+
+/// [`super::Settings::area`], for development and tests, takes the place of the
+/// reservations on the display that contains its centre.
+fn laid_area(d: &Display, area: Option<Rect>, reserved: &ReservedMap) -> Option<WorkArea> {
+    match area {
+        Some(a) if d.bounds.contains(a.center()) => Some(WorkArea {
+            rect: a,
+            os_reserved: Insets::between(d.bounds, d.visible),
+            ipc_reserved: Insets::between(d.bounds, a),
+            clamped: false,
+        }),
+        Some(_) => None,
+        None => Some(work_area(d, reserved.of(d.monitor))),
     }
 }

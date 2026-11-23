@@ -209,6 +209,7 @@ mod tests {
             visible,
             current_space: Some(SpaceId(1)),
             scale: 1.0,
+            fullscreen_space: false,
         }
     }
 

@@ -489,6 +489,7 @@ pub fn command_label(command: Command) -> String {
             )
         }
         Command::Resize { x, y } => format!("resize{x:+}{y:+}"),
+        Command::FocusWindow(id) => format!("focuswindow-{id}"),
     }
 }
 

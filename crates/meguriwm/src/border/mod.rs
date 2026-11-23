@@ -685,6 +685,7 @@ mod tests {
             visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
             current_space: Some(SpaceId(3)),
             scale,
+            fullscreen_space: false,
         }
     }
 
@@ -1141,7 +1142,7 @@ mod tests {
         rig.b.update(&rig.world, &SHOWN, &[], t0 + ms(50));
         assert_eq!(
             alphas(rig.sent()),
-            [],
+            [0u8; 0],
             "drew the fade from before the frame"
         );
         rig.b.tick(t0 + ms(116));

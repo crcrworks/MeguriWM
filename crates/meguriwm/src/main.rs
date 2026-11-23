@@ -9,6 +9,8 @@ mod cover;
 mod debug;
 mod decor;
 mod input;
+mod ipc;
+mod msg;
 mod observe;
 mod place;
 mod query;
@@ -66,7 +68,9 @@ fn run() -> Result<()> {
             drag_outline: a.drag_outline,
             state: a.state,
             no_restore: a.no_restore,
+            socket: a.socket,
         })?,
+        Command::Msg(args) => std::process::exit(msg::run(args)),
         Command::Service { command } => service::run(command)?,
         Command::Config {
             command: ConfigCommand::Check { config },

@@ -568,4 +568,51 @@ impl Tiling {
             effect => effect,
         }
     }
+
+    /// Shows the workspace of `id` where it is (closing a special workspace open over
+    /// it), then focuses it.
+    pub(super) fn focus_window(&mut self, world: &World, id: WindowId) -> Effect {
+        let Some(w) = world.window(id) else {
+            return Effect::None;
+        };
+        if !self.in_scope(world, w.pid) {
+            return Effect::None;
+        }
+        let Some(ws) = self.workspace_of(id) else {
+            return Effect::None;
+        };
+        let Some(m) = self.monitor_of(ws) else {
+            return Effect::None;
+        };
+        if self.area_of(world, m).is_none() {
+            return Effect::None;
+        }
+        let across = self.focused != Some(m);
+        self.focused = Some(m);
+        self.recent.insert(ws, id);
+        let pinned = self.pinned.contains(&id);
+        let mut switched = false;
+        if !pinned && !self.is_shown(ws) {
+            let effect = match ws {
+                Workspace::Number(_) => self.show_numbered(world, ws, false),
+                Workspace::Special(_) => self.open(world, ws, m),
+            };
+            switched = !matches!(effect, Effect::None);
+        }
+        if !pinned
+            && ws.number().is_some()
+            && let Some(s) = self.open_special(m)
+        {
+            self.hide_special(m, s);
+            switched = true;
+        }
+        if across || switched {
+            self.warp_to_window(id, false);
+        }
+        if switched {
+            Effect::Switched(Some(id))
+        } else {
+            Effect::Focus(id)
+        }
+    }
 }

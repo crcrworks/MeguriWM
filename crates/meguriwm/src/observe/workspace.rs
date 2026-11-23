@@ -6,7 +6,10 @@ use block2::RcBlock;
 use meguri_core::{
     ActivationPolicy, AppInfo, Display, DisplayId, Event, Monitor, Pid, Rect, SpaceId,
 };
-use meguri_sys::{display, skylight::ConnectionId};
+use meguri_sys::{
+    display,
+    skylight::{self, ConnectionId},
+};
 use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy,
@@ -273,6 +276,9 @@ fn displays(mtm: MainThreadMarker, cid: ConnectionId) -> Vec<Display> {
                 visible,
                 current_space: d.current_space.map(SpaceId),
                 scale: screen.map_or(1.0, |(_, _, scale, _)| *scale),
+                fullscreen_space: d
+                    .current_space
+                    .is_some_and(|sid| skylight::space_is_fullscreen(cid, sid)),
             }
         })
         .collect()

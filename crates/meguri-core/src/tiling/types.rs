@@ -7,8 +7,8 @@ use crate::layout::{Direction, Gaps};
 pub use crate::monitor::MonitorRef;
 use crate::rule::{GapRule, ShadowRule};
 use crate::window_rule::WindowRule;
-use crate::workspace::Special;
 pub use crate::workspace::Workspace;
+use crate::workspace::{COUNT, Special};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -154,6 +154,9 @@ pub enum Command {
         x: i32,
         y: i32,
     },
+    /// Hyprland's `focuswindow`: shows the workspace of the window if it is hidden.
+    /// Nothing for a window away (minimized, hidden, on another Space) or not managed.
+    FocusWindow(WindowId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +179,64 @@ pub enum WorkspaceRef {
     Special(Special),
 }
 
+/// What [`WorkspaceRef::parse`] makes of a selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceParse {
+    Ok(WorkspaceRef),
+    /// A selector of Hyprland's MeguriWM does not have (a number past
+    /// [`COUNT`], a name).
+    Unsupported,
+    Invalid(String),
+}
+
 impl WorkspaceRef {
+    /// The longest name of a special workspace a selector may give, in bytes: names
+    /// are interned for the life of the process.
+    pub const MAX_SPECIAL_NAME: usize = 64;
+
+    /// Hyprland's workspace selectors: `1` to [`COUNT`], `+N`, `-N`, `r+N`, `r-N`,
+    /// `r~N`, `special` and `special:<name>`.
+    pub fn parse(text: &str) -> WorkspaceParse {
+        let s = text.trim();
+        if s == Special::DEFAULT {
+            return WorkspaceParse::Ok(Self::Special(Special::named(s)));
+        }
+        if let Some(name) = s.strip_prefix("special:") {
+            if name.is_empty() {
+                return WorkspaceParse::Invalid("Invalid workspace".into());
+            }
+            if name.len() > Self::MAX_SPECIAL_NAME {
+                return WorkspaceParse::Invalid(format!(
+                    "Special workspace name longer than {} bytes",
+                    Self::MAX_SPECIAL_NAME
+                ));
+            }
+            return WorkspaceParse::Ok(Self::Special(Special::named(name)));
+        }
+        if let Some(on) = Self::on_monitor(s) {
+            return WorkspaceParse::Ok(on);
+        }
+        if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-'))
+            && let Ok(n) = rest.parse::<u32>()
+        {
+            let n = i8::try_from(n).unwrap_or(i8::MAX);
+            return WorkspaceParse::Ok(Self::Relative(if s.starts_with('-') { -n } else { n }));
+        }
+        match s.parse::<i64>() {
+            Ok(n) => Self::number(n),
+            Err(_) => WorkspaceParse::Unsupported,
+        }
+    }
+
+    /// Above [`COUNT`] is a workspace of Hyprland's that MeguriWM does not have.
+    pub fn number(n: i64) -> WorkspaceParse {
+        match u8::try_from(n) {
+            Ok(n) if (1..=COUNT).contains(&n) => WorkspaceParse::Ok(Self::Number(n)),
+            _ if n > i64::from(COUNT) => WorkspaceParse::Unsupported,
+            _ => WorkspaceParse::Invalid(format!("Invalid workspace {n}")),
+        }
+    }
+
     pub fn on_monitor(text: &str) -> Option<Self> {
         let rest = text.strip_prefix('r')?;
         let saturate = |n: i64| n.clamp(i64::from(i8::MIN), i64::from(i8::MAX)) as i8;

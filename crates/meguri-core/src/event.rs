@@ -144,6 +144,8 @@ pub struct Display {
     pub visible: Rect,
     pub current_space: Option<SpaceId>,
     pub scale: f64,
+    /// The current Space is a native fullscreen one.
+    pub fullscreen_space: bool,
 }
 
 /// Kind of a WindowServer connection notification (`SLSRegisterConnectionNotifyProc`).

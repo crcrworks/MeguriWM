@@ -11,3 +11,4 @@ publish = false
 meguri-core = { path = "crates/meguri-core" }
 meguri-sys = { path = "crates/meguri-sys" }
 meguri-dock = { path = "crates/meguri-dock" }
+meguri-ipc = { path = "crates/meguri-ipc" }

@@ -133,7 +133,11 @@ impl Tiler {
             .or(world.displays().first())
             .map(|d| Place {
                 display: d.id.0,
-                area: d.visible,
+                // Clear of what a bar reserves, as the windows are.
+                area: tiling.work_area_of_display(d).map_or_else(
+                    || meguri_core::work_area(d, tiling.reserved().of(d.monitor)).rect,
+                    |a| a.rect,
+                ),
                 scale: d.scale,
                 space: d.current_space.map(|s| s.0),
             });

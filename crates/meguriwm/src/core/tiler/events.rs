@@ -1,7 +1,10 @@
 //! What changed since the last batch, told as Hyprland's events are (the config's
-//! `hl.on`). Each batch compares what it left with what the one before left.
+//! `hl.on`) and as the IPC server's are. Each batch compares what it left with what
+//! the one before left.
 
-use crate::query::{MonitorInfo, WindowInfo};
+mod wire;
+
+use crate::query::{FrontmostAppInfo, MonitorInfo, WindowInfo};
 use meguri_core::{
     Monitor, Rect, Special, Target, Tiling, WindowId, Workspace, World, class_of,
     workspace::display_at,
@@ -14,19 +17,60 @@ pub enum CoreEvent {
     MonitorAdded(Monitor),
     /// What the display was when last laid out: the core no longer has it, and the
     /// config's `monitor.removed` still reads its fields.
-    MonitorRemoved(MonitorInfo),
-    WindowOpen(WindowId),
+    MonitorRemoved(Box<MonitorInfo>),
+    /// A monitor laid out whose bounds, visible frame, work area, scale or Space
+    /// (or whether that is a fullscreen one) changed.
+    MonitorChanged(Box<MonitorInfo>),
+    WindowOpen(WindowInfo),
     /// What the window was when last seen: the config's `window.close` still reads
     /// its `class` and `title`.
     WindowClose(WindowInfo),
     /// Minimized, its app hidden or gone to another Space (`true`), or back (`false`).
     WindowMinimize(WindowId, bool),
-    WindowMoveToWorkspace(WindowId, Workspace),
-    WindowPin(WindowId),
+    /// With the monitor of the workspace it went to.
+    WindowMoveToWorkspace(WindowId, Workspace, Option<Monitor>),
+    /// Pinned (`true`) or not.
+    WindowPin(WindowId, bool),
+    /// Floating (`true`) or tiled. Not told while the window is away.
+    WindowFloat(WindowId, bool),
+    /// Native fullscreen (`true`) or not, with its monitor.
+    WindowFullscreen(WindowId, bool, Option<Monitor>),
+    WindowTitle(WindowId, String),
     /// The focused window, with Hyprland's reason bits (0, or [`FOLLOWED_MOUSE`]).
-    WindowActive(Option<WindowId>, u32),
-    WorkspaceActive(Workspace),
+    WindowActive(Option<WindowInfo>, u32),
+    /// The numbered workspace shown on a monitor.
+    WorkspaceActive(Workspace, Monitor),
     WorkspaceSpecialActive(Option<Workspace>, Monitor),
+    /// The workspaces, their monitors or how many windows each has changed: what
+    /// they are now is the observer's.
+    WorkspaceChanged,
+    /// The regular app in front, managed or not.
+    AppActive(Option<FrontmostAppInfo>),
+}
+
+impl CoreEvent {
+    /// Whether the IPC server needs it also with nobody subscribed: it follows
+    /// the displays to resolve monitor selectors and reservations.
+    pub fn tracked_by_ipc(&self) -> bool {
+        matches!(
+            self,
+            Self::MonitorAdded(_) | Self::MonitorRemoved(_) | Self::MonitorChanged(_)
+        )
+    }
+
+    /// Whether the config's `hl.on` is told of it: the others are the IPC server's
+    /// only, and need not wake the config thread.
+    pub fn reaches_config(&self) -> bool {
+        !matches!(
+            self,
+            Self::MonitorChanged(_)
+                | Self::WindowFloat(..)
+                | Self::WindowFullscreen(..)
+                | Self::WindowTitle(..)
+                | Self::WorkspaceChanged
+                | Self::AppActive(_)
+        )
+    }
 }
 
 /// Hyprland's reason bit for a focus the pointer gave.
@@ -36,6 +80,24 @@ struct Seen {
     info: WindowInfo,
     parked: bool,
     mark: bool,
+}
+
+/// A workspace as last seen, and how many windows it has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkspaceSeen {
+    workspace: Workspace,
+    monitor: Monitor,
+    windows: u32,
+    last_window: Option<WindowId>,
+}
+
+impl WorkspaceSeen {
+    /// What [`CoreEvent::WorkspaceChanged`] is told for: not the window focused last.
+    fn same(&self, other: &Self) -> bool {
+        self.workspace == other.workspace
+            && self.monitor == other.monitor
+            && self.windows == other.windows
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -62,6 +124,10 @@ pub(super) struct Observer {
     /// told of with what it was.
     monitors: Vec<MonitorInfo>,
     opened: Vec<WindowId>,
+    /// The workspaces as the tiling has them, in its order.
+    workspaces: Vec<WorkspaceSeen>,
+    workspaces_before: Vec<WorkspaceSeen>,
+    frontmost_app: Option<FrontmostAppInfo>,
     pub(super) events: Vec<CoreEvent>,
 }
 
@@ -84,15 +150,35 @@ impl Observer {
         let report = std::mem::replace(&mut self.baseline, true);
         self.workspaces(world, tiling, report);
         self.windows(world, tiling, report);
+        self.window_counts(tiling, report);
+        self.app(world, tiling, report);
         self.focus(world, tiling, followed_mouse, report);
     }
 
     /// After a batch of pointer moves alone, which change no window nor workspace:
-    /// only the focus is compared, and what was seen is kept.
+    /// only the focus is compared, and what was seen is kept. The app in front is
+    /// too: an app activated changes nothing else.
     pub(super) fn observe_pointer(&mut self, world: &World, tiling: &Tiling, followed_mouse: bool) {
         self.monitor_focus(tiling);
         if self.baseline {
+            self.app(world, tiling, true);
             self.focus(world, tiling, followed_mouse, true);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn window(&self, id: WindowId) -> Option<&WindowInfo> {
+        self.windows.get(&id).map(|s| &s.info)
+    }
+
+    fn app(&mut self, world: &World, tiling: &Tiling, report: bool) {
+        if FrontmostAppInfo::is(self.frontmost_app.as_ref(), world, tiling) {
+            return;
+        }
+        self.frontmost_app = FrontmostAppInfo::of(world, tiling);
+        if report {
+            self.events
+                .push(CoreEvent::AppActive(self.frontmost_app.clone()));
         }
     }
 
@@ -120,7 +206,10 @@ impl Observer {
             .filter(|id| self.windows.contains_key(id));
         if std::mem::replace(&mut self.focused, focused) != focused && report {
             let reason = if followed_mouse { FOLLOWED_MOUSE } else { 0 };
-            self.events.push(CoreEvent::WindowActive(focused, reason));
+            let info = focused
+                .and_then(|id| self.windows.get(&id))
+                .map(|s| s.info.clone());
+            self.events.push(CoreEvent::WindowActive(info, reason));
         }
     }
 
@@ -130,13 +219,15 @@ impl Observer {
             self.windows.clear();
             self.focused = None;
             self.shown.clear();
+            self.workspaces.clear();
+            self.frontmost_app = None;
         }
     }
 
     /// The removed monitors, then the added ones, then the monitor's focus, then
     /// the workspaces shown: a focus never goes to a monitor not yet added.
     fn workspaces(&mut self, world: &World, tiling: &Tiling, report: bool) {
-        self.refresh_displays(world);
+        self.refresh_displays(world, tiling, report);
         std::mem::swap(&mut self.shown, &mut self.shown_before);
         self.shown.clear();
         self.shown.extend(tiling.monitors().map(|monitor| Shown {
@@ -162,8 +253,10 @@ impl Observer {
             if let Some(n) = now.number
                 && before.and_then(|b| b.number) != Some(n)
             {
-                self.events
-                    .push(CoreEvent::WorkspaceActive(Workspace::numbered(n)));
+                self.events.push(CoreEvent::WorkspaceActive(
+                    Workspace::numbered(n),
+                    now.monitor,
+                ));
             }
             if before.and_then(|b| b.special) != now.special {
                 self.events.push(CoreEvent::WorkspaceSpecialActive(
@@ -174,14 +267,26 @@ impl Observer {
         }
     }
 
-    /// A display resized, moved or renamed: compared only, unless it changed.
-    fn refresh_displays(&mut self, world: &World) {
+    /// A display resized, moved, renamed, gone to another Space, or given another
+    /// work area: compared only, unless it changed. What each shows is kept up to
+    /// date too, but is told of by the workspaces' events.
+    fn refresh_displays(&mut self, world: &World, tiling: &Tiling, report: bool) {
         let displays = world.displays();
         for info in &mut self.monitors {
+            let mut changed = false;
             if let Some(d) = displays.iter().find(|d| d.monitor == info.display.monitor)
                 && *d != info.display
             {
                 info.display.clone_from(d);
+                changed = true;
+            }
+            changed |= info.set_area(tiling.work_area_of_display(&info.display));
+            let monitor = info.display.monitor;
+            info.shown = tiling.shown(monitor);
+            info.special = tiling.open_special(monitor);
+            if changed && report {
+                self.events
+                    .push(CoreEvent::MonitorChanged(Box::new(info.clone())));
             }
         }
     }
@@ -207,7 +312,7 @@ impl Observer {
                 if let Some(mut info) = info {
                     info.shown = before.number;
                     info.special = before.special;
-                    self.events.push(CoreEvent::MonitorRemoved(info));
+                    self.events.push(CoreEvent::MonitorRemoved(Box::new(info)));
                 }
             }
             for now in &self.shown {
@@ -220,13 +325,43 @@ impl Observer {
         self.monitors.clear();
         for now in &self.shown {
             if let Some(d) = displays.iter().find(|d| d.monitor == now.monitor) {
-                self.monitors.push(MonitorInfo {
-                    display: d.clone(),
-                    shown: now.number,
-                    special: now.special,
-                    numbers: tiling.numbers_for(world, now.monitor),
-                });
+                self.monitors
+                    .push(MonitorInfo::laid_out(d.clone(), world, tiling));
             }
+        }
+    }
+
+    /// After the windows: the workspaces the tiling has, with how many of them each
+    /// has.
+    fn window_counts(&mut self, tiling: &Tiling, report: bool) {
+        std::mem::swap(&mut self.workspaces, &mut self.workspaces_before);
+        self.workspaces.clear();
+        self.workspaces
+            .extend(tiling.workspaces().map(|(workspace, monitor)| {
+                WorkspaceSeen {
+                    workspace,
+                    monitor,
+                    windows: 0,
+                    last_window: tiling
+                        .recent(workspace)
+                        .filter(|id| self.windows.contains_key(id)),
+                }
+            }));
+        for seen in self.windows.values() {
+            if let Some(ws) = seen.info.workspace
+                && let Some(entry) = self.workspaces.iter_mut().find(|e| e.workspace == ws)
+            {
+                entry.windows += 1;
+            }
+        }
+        let same = self.workspaces.len() == self.workspaces_before.len()
+            && self
+                .workspaces
+                .iter()
+                .zip(&self.workspaces_before)
+                .all(|(now, before)| now.same(before));
+        if !same && report {
+            self.events.push(CoreEvent::WorkspaceChanged);
         }
     }
 
@@ -296,6 +431,15 @@ impl Observer {
                 continue;
             };
             seen.mark = mark;
+            let frame = if !parked {
+                w.frame
+            } else if !seen.parked {
+                unparked_frame(w.id, w.frame)
+            } else {
+                seen.info.frame
+            };
+            let monitor = monitor_at(frame);
+            let fullscreen = w.fullscreen();
             let info = &mut seen.info;
             if report {
                 if info.mapped != mapped {
@@ -303,27 +447,36 @@ impl Observer {
                 }
                 if info.workspace != Some(workspace) {
                     self.events
-                        .push(CoreEvent::WindowMoveToWorkspace(w.id, workspace));
+                        .push(CoreEvent::WindowMoveToWorkspace(w.id, workspace, monitor));
                 }
                 if info.pinned != pinned {
-                    self.events.push(CoreEvent::WindowPin(w.id));
+                    self.events.push(CoreEvent::WindowPin(w.id, pinned));
+                }
+                // Compared with what was last seen, not with before it went
+                // away: a state taken while it was away says it was not floating.
+                if mapped && info.floating != floating {
+                    self.events.push(CoreEvent::WindowFloat(w.id, floating));
+                }
+                if info.fullscreen != fullscreen {
+                    self.events
+                        .push(CoreEvent::WindowFullscreen(w.id, fullscreen, monitor));
+                }
+                if info.title != title {
+                    self.events
+                        .push(CoreEvent::WindowTitle(w.id, title.to_owned()));
                 }
             }
             if info.title != title {
                 title.clone_into(&mut info.title);
             }
-            if !parked {
-                info.frame = w.frame;
-            } else if !seen.parked {
-                info.frame = unparked_frame(w.id, w.frame);
-            }
+            info.frame = frame;
             seen.parked = parked;
             info.workspace = Some(workspace);
-            info.monitor = monitor_at(info.frame);
+            info.monitor = monitor;
             info.floating = floating;
             info.pinned = pinned;
             info.mapped = mapped;
-            info.fullscreen = w.fullscreen();
+            info.fullscreen = fullscreen;
         }
         let first = self.events.len();
         for (_, seen) in self.windows.extract_if(|_, seen| seen.mark != mark) {
@@ -336,7 +489,12 @@ impl Observer {
             _ => WindowId(0),
         });
         self.opened.sort_unstable();
-        self.events
-            .extend(self.opened.drain(..).map(CoreEvent::WindowOpen));
+        let windows = &self.windows;
+        self.events.extend(
+            self.opened
+                .drain(..)
+                .filter_map(|id| windows.get(&id))
+                .map(|seen| CoreEvent::WindowOpen(seen.info.clone())),
+        );
     }
 }

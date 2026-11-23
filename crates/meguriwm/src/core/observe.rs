@@ -660,6 +660,7 @@ mod tests {
             visible: Rect::new(0.0, 0.0, 800.0, 600.0),
             current_space: None,
             scale: 1.0,
+            fullscreen_space: false,
         };
         let t = Instant::now();
         let later = t + Duration::from_secs(1);

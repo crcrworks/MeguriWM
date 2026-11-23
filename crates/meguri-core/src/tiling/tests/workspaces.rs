@@ -383,3 +383,35 @@ fn a_floating_window_shown_again_before_it_reaches_its_corner_still_comes_back()
     put(&mut world, 1, FIXED, Rect::new(50.0, 60.0, 300.0, 200.0));
     assert_eq!(frames(&mut t, &world), []);
 }
+
+#[test]
+fn workspace_selectors_parse_as_hyprland_s() {
+    use WorkspaceParse::{Invalid, Ok, Unsupported};
+    let ok = |text: &str, to: WorkspaceRef| assert_eq!(WorkspaceRef::parse(text), Ok(to), "{text}");
+    ok("1", WorkspaceRef::Number(1));
+    ok(" 10 ", WorkspaceRef::Number(10));
+    ok("+2", WorkspaceRef::Relative(2));
+    ok("-3", WorkspaceRef::Relative(-3));
+    ok("+0", WorkspaceRef::Relative(0));
+    ok("+999", WorkspaceRef::Relative(i8::MAX));
+    ok("r+1", WorkspaceRef::OnMonitor(1));
+    ok("r-2", WorkspaceRef::OnMonitor(-2));
+    ok("r~3", WorkspaceRef::OnMonitorAt(3));
+    ok("special", WorkspaceRef::Special(Special::named("special")));
+    ok("special:magic", WorkspaceRef::Special(magic()));
+    for text in [
+        "11", "42", "name:web", "e+1", "m+1", "previous", "1.5", "", "r",
+    ] {
+        assert_eq!(WorkspaceRef::parse(text), Unsupported, "{text}");
+    }
+    for text in ["0", "special:"] {
+        assert!(matches!(WorkspaceRef::parse(text), Invalid(_)), "{text}");
+    }
+    let long = format!("special:{}", "x".repeat(WorkspaceRef::MAX_SPECIAL_NAME + 1));
+    assert!(matches!(WorkspaceRef::parse(&long), Invalid(_)));
+    let longest = format!("special:{}", "y".repeat(WorkspaceRef::MAX_SPECIAL_NAME));
+    assert!(matches!(WorkspaceRef::parse(&longest), Ok(_)));
+    assert_eq!(WorkspaceRef::number(3), Ok(WorkspaceRef::Number(3)));
+    assert_eq!(WorkspaceRef::number(11), Unsupported);
+    assert!(matches!(WorkspaceRef::number(-1), Invalid(_)));
+}

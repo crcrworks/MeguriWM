@@ -4,7 +4,7 @@ use super::keymap::Tap;
 use super::lua::{Config, Host};
 use super::{Overrides, Settings, locate, read, report, settings::resolve};
 use crate::{
-    core::{CoreEvent, Inbox},
+    core::{CoreEvent, Inbox, IpcFeed, IpcSink},
     decor::Hud,
     query::Snapshot,
     run::warn,
@@ -13,7 +13,7 @@ use meguri_core::{Command, Point};
 use meguri_sys::{display::Hardware, input::Modifiers};
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     rc::Rc,
     sync::{Arc, Mutex, mpsc},
@@ -29,6 +29,15 @@ pub enum Msg {
     Exec(String),
     Reload,
     Submap(String),
+    /// From the IPC server: `""` or `"reset"` leaves the submap. Answered with
+    /// [`IpcFeed::SubmapReply`] carrying `token`, an error for a submap the config
+    /// does not have; on success after the [`IpcFeed::Submap`] it caused.
+    SetSubmap {
+        token: u64,
+        name: String,
+    },
+    /// The IPC server started: the submap and the reloads are told to it.
+    AttachIpc(IpcSink),
     /// What changed in a core batch (the config's `hl.on`).
     CoreEvent(CoreEvent),
     Report(String),
@@ -83,6 +92,8 @@ struct Thread {
     rebind: Cell<bool>,
     reconfigure: Cell<bool>,
     hud: Arc<Hud>,
+    ipc: RefCell<Option<IpcSink>>,
+    socket: RefCell<Option<PathBuf>>,
 }
 
 impl Thread {
@@ -118,7 +129,7 @@ impl Host for Thread {
     }
 
     fn exec(&self, cmd: &str) -> Result<(), String> {
-        exec(cmd, &self.env.borrow())
+        exec(cmd, self.socket.borrow().as_deref(), &self.env.borrow())
     }
 
     fn set_env(&self, name: &str, value: &str) {
@@ -170,11 +181,15 @@ impl Host for Thread {
 /// is in (a few milliseconds).
 const QUERY_WAIT: Duration = Duration::from_millis(250);
 
-fn exec(cmd: &str, env: &[(String, String)]) -> Result<(), String> {
+/// `socket` goes first, so that the config's `hl.env` can still set another.
+fn exec(cmd: &str, socket: Option<&Path>, env: &[(String, String)]) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    let mut child = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(cmd)
+    let mut command = std::process::Command::new("/bin/sh");
+    command.arg("-c").arg(cmd);
+    if let Some(socket) = socket {
+        command.env(meguri_ipc::SOCKET_ENV, socket);
+    }
+    let mut child = command
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -198,6 +213,11 @@ struct Loaded {
     /// The files of the config written: the main one and those it loaded with
     /// `require`, also when the built-in config stands in for it.
     files: Vec<PathBuf>,
+    /// What was wrong with the config the user wrote, also when the built-in
+    /// one stands in for it.
+    errors: Vec<String>,
+    /// The built-in config stands in for the user's.
+    fell_back: bool,
 }
 
 struct Runner {
@@ -238,6 +258,8 @@ impl Runner {
                 .binds
                 .is_empty()
         });
+        let mut fell_back = false;
+        let mut own_errors = None;
         if !errors.is_empty() && !bound {
             let notices = config
                 .as_ref()
@@ -250,18 +272,23 @@ impl Runner {
             let fallback = read(None, &self.dir)?;
             let built_in =
                 Config::load(&fallback, host).map_err(|e| format!("built-in config: {e}"))?;
-            errors = built_in.errors();
+            own_errors = Some(std::mem::replace(&mut errors, built_in.errors()));
             deprecated = Vec::new();
             config = Some(built_in);
+            fell_back = true;
         }
         let config = config.expect("a config or the built-in one");
         let (settings, notices) = resolve(&config, self.overrides);
         report(&errors, &notices, &deprecated);
+        // The user's errors are what a reload reports, not the built-in config's.
+        let errors = own_errors.unwrap_or(errors);
         Ok(Loaded {
             config,
             generation: self.generation,
             settings,
             files,
+            errors,
+            fell_back,
         })
     }
 
@@ -322,7 +349,7 @@ impl Runner {
 
     fn reload(&mut self, current: &mut Loaded, first: &Settings) {
         current.config.emit("config.unload", ());
-        match self.load(false) {
+        let (errors, fell_back) = match self.load(false) {
             Ok(new) => {
                 restart_notes(first, &current.settings, &new.settings);
                 *current = new;
@@ -330,15 +357,23 @@ impl Runner {
                 if let Some(inbox) = &*self.host.inbox.borrow() {
                     inbox.configure(current.settings.clone());
                 }
+                (current.errors.clone(), current.fell_back)
             }
             // The files watched stay as the config kept has them (the watch opens a
             // file replaced again by itself).
             Err(e) => {
                 warn(format_args!("config: {e}"));
                 warn(format_args!("config: keeping the config loaded before"));
+                (vec![e], false)
             }
-        }
+        };
         current.config.emit("config.reloaded", ());
+        if let Some(ipc) = &*self.host.ipc.borrow() {
+            ipc.send(IpcFeed::ConfigReloaded {
+                ok: errors.is_empty() && !fell_back,
+                errors,
+            });
+        }
     }
 }
 
@@ -369,11 +404,14 @@ fn restart_later(first: &Settings, before: &Settings, new: &Settings) -> Vec<&'s
 }
 
 /// Returns once the first load is done, with its settings.
-/// `hud`: where `hl.notification.create` puts its notifications.
+/// `hud`: where `hl.notification.create` puts its notifications. `socket`: the
+/// IPC server's, given as `MEGURIWM_SOCKET` to what `exec` starts, already
+/// during the first load.
 pub fn start(
     explicit: Option<PathBuf>,
     overrides: Overrides,
     hud: Arc<Hud>,
+    socket: Option<PathBuf>,
 ) -> Result<Handle, String> {
     let (path, dir) = locate(explicit)?;
     match &path {
@@ -400,6 +438,8 @@ pub fn start(
                 rebind: Cell::new(false),
                 reconfigure: Cell::new(false),
                 hud,
+                ipc: RefCell::new(None),
+                socket: RefCell::new(socket),
             });
             let watch_tx = thread_tx.clone();
             let watch = match super::watch::Watch::spawn(move || {
@@ -478,7 +518,11 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
             Some(Msg::Exec(cmd)) => {
                 if cmd.is_empty() {
                     warn(format_args!("config: exec_cmd: Invalid process string"));
-                } else if let Err(e) = exec(&cmd, &runner.host.env.borrow()) {
+                } else if let Err(e) = exec(
+                    &cmd,
+                    runner.host.socket.borrow().as_deref(),
+                    &runner.host.env.borrow(),
+                ) {
                     warn(format_args!(
                         "config: exec_cmd: failed to start {cmd:?}: {e}"
                     ));
@@ -498,7 +542,28 @@ fn run(runner: &mut Runner, loaded: &mut Loaded, first: &Settings, rx: &mpsc::Re
                 }
                 runner.reload(loaded, first);
             }
-            Some(Msg::Submap(name)) => loaded.config.emit("keybinds.submap", name.as_str()),
+            Some(Msg::Submap(name)) => {
+                loaded.config.emit("keybinds.submap", name.as_str());
+                if let Some(ipc) = &*runner.host.ipc.borrow() {
+                    ipc.send(IpcFeed::Submap(name));
+                }
+            }
+            Some(Msg::SetSubmap { token, name }) => {
+                let name = if name == "reset" { "" } else { name.as_str() };
+                // Told here rather than through `Msg::Submap`, so that the IPC
+                // server sees the submap change before the answer.
+                let result = runner.host.tap().set_submap(name);
+                if result.is_ok() {
+                    loaded.config.emit("keybinds.submap", name);
+                }
+                if let Some(ipc) = &*runner.host.ipc.borrow() {
+                    if result.is_ok() {
+                        ipc.send(IpcFeed::Submap(name.to_owned()));
+                    }
+                    ipc.send(IpcFeed::SubmapReply { token, result });
+                }
+            }
+            Some(Msg::AttachIpc(ipc)) => *runner.host.ipc.borrow_mut() = Some(ipc),
             Some(Msg::CoreEvent(event)) if !attached => early_events.push(event),
             Some(Msg::CoreEvent(event)) => loaded.config.core_event(event),
             Some(Msg::Report(message)) => warn(format_args!("config: {message}")),
@@ -552,11 +617,20 @@ mod tests {
 
     /// A runner for `source` in a directory of its own, named after `name`.
     fn runner(name: &str, source: &str) -> (PathBuf, Rc<Thread>, Runner) {
+        let (dir, host, runner, _mail) = runner_with_mail(name, source);
+        (dir, host, runner)
+    }
+
+    /// With what the config thread sends itself.
+    fn runner_with_mail(
+        name: &str,
+        source: &str,
+    ) -> (PathBuf, Rc<Thread>, Runner, mpsc::Receiver<Msg>) {
         let dir = std::env::temp_dir().join(format!("meguriwm-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("meguriwm.lua");
         std::fs::write(&path, source).unwrap();
-        let (tx, _rx) = mpsc::channel();
+        let (tx, mail) = mpsc::channel();
         let host = Rc::new(Thread {
             tx,
             tap: Arc::new(Mutex::new(Tap::default())),
@@ -566,6 +640,8 @@ mod tests {
             rebind: Cell::new(false),
             reconfigure: Cell::new(false),
             hud: Arc::new(Hud::new()),
+            ipc: RefCell::new(None),
+            socket: RefCell::new(None),
         });
         let runner = Runner {
             path: Some(path),
@@ -575,7 +651,7 @@ mod tests {
             watch: None,
             generation: 0,
         };
-        (dir, host, runner)
+        (dir, host, runner, mail)
     }
 
     /// Records what the config thread sends to the core.
@@ -598,6 +674,22 @@ mod tests {
         }
 
         fn quit(&self, _: i32) {}
+    }
+
+    fn info(id: meguri_core::WindowId) -> crate::query::WindowInfo {
+        crate::query::WindowInfo {
+            id,
+            pid: meguri_core::Pid(1),
+            class: String::new(),
+            title: String::new(),
+            frame: meguri_core::Rect::new(0.0, 0.0, 100.0, 100.0),
+            workspace: None,
+            monitor: None,
+            floating: false,
+            pinned: false,
+            mapped: true,
+            fullscreen: false,
+        }
     }
 
     /// Runs `msgs` through [`run`] until they are all handled.
@@ -654,6 +746,7 @@ mod tests {
             Some(path.clone()),
             Overrides::default(),
             Arc::new(Hud::new()),
+            None,
         )
         .unwrap();
         let binds = || handle.tap.lock().unwrap().keymap.binds.len();
@@ -745,8 +838,8 @@ mod tests {
             &mut loaded,
             &first,
             vec![
-                Msg::CoreEvent(CoreEvent::WindowOpen(id)),
-                Msg::CoreEvent(CoreEvent::WindowPin(id)),
+                Msg::CoreEvent(CoreEvent::WindowOpen(info(id))),
+                Msg::CoreEvent(CoreEvent::WindowPin(id, true)),
                 Msg::Attach(core.clone()),
             ],
         );
@@ -759,6 +852,169 @@ mod tests {
             .config
             .eval(r#"assert(table.concat(seen, " ") == "open pin", "in the order they came")"#)
             .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn ipc() -> (IpcSink, mpsc::Receiver<IpcFeed>) {
+        let (tx, rx) = mpsc::channel();
+        (IpcSink::new(tx, Arc::new(|| {})), rx)
+    }
+
+    #[test]
+    fn the_ipc_server_sets_the_submap_and_is_told_of_it() {
+        let (dir, host, mut runner, mail) = runner_with_mail(
+            "ipc-submap",
+            r#"
+            hl.define_submap("resize", function()
+                hl.bind("Escape", hl.dsp.submap("reset"))
+            end)
+            "#,
+        );
+        let mut loaded = runner.load(false).unwrap();
+        runner.install(&loaded);
+        let first = loaded.settings.clone();
+        let (sink, feed) = ipc();
+        let set = |token: u64, name: &str| Msg::SetSubmap {
+            token,
+            name: name.into(),
+        };
+        let mut handle = |msgs: Vec<Msg>| run_all(&mut runner, &mut loaded, &first, msgs);
+        handle(vec![Msg::AttachIpc(sink), set(1, "resize"), set(2, "nope")]);
+        // The change goes first, then its answer.
+        assert_eq!(feed.try_recv().unwrap(), IpcFeed::Submap("resize".into()));
+        assert_eq!(
+            feed.try_recv().unwrap(),
+            IpcFeed::SubmapReply {
+                token: 1,
+                result: Ok(())
+            }
+        );
+        let IpcFeed::SubmapReply {
+            token: 2,
+            result: Err(_),
+        } = feed.try_recv().unwrap()
+        else {
+            panic!("no such submap");
+        };
+        assert_eq!(host.tap().submap, "resize");
+        handle(vec![set(3, "reset")]);
+        assert_eq!(host.tap().submap, "");
+        assert_eq!(feed.try_recv().unwrap(), IpcFeed::Submap(String::new()));
+        assert_eq!(
+            feed.try_recv().unwrap(),
+            IpcFeed::SubmapReply {
+                token: 3,
+                result: Ok(())
+            }
+        );
+        assert!(
+            mail.try_iter().all(|m| !matches!(m, Msg::Submap(_))),
+            "told once, not again through the config thread's own mail"
+        );
+        assert!(feed.try_recv().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reloads_are_told_to_the_ipc_server_with_their_errors() {
+        let (dir, host, mut runner) = runner("ipc-reload", "hl.bind('SUPER + h', hl.dsp.no_op())");
+        let path = runner.path.clone().unwrap();
+        let mut loaded = runner.load(false).unwrap();
+        runner.install(&loaded);
+        let first = loaded.settings.clone();
+        let (sink, feed) = ipc();
+        *host.ipc.borrow_mut() = Some(sink);
+        runner.reload(&mut loaded, &first);
+        assert_eq!(
+            feed.try_recv().unwrap(),
+            IpcFeed::ConfigReloaded {
+                ok: true,
+                errors: Vec::new()
+            }
+        );
+        std::fs::write(&path, "hl.bind(").unwrap();
+        runner.reload(&mut loaded, &first);
+        let IpcFeed::ConfigReloaded { ok, errors } = feed.try_recv().unwrap() else {
+            panic!("not a reload");
+        };
+        assert!(!ok);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        // Errors and no binding: the built-in config stands in, and the reload
+        // still reports what was wrong with the user's.
+        std::fs::write(&path, "error('meguri-fell-back')").unwrap();
+        runner.reload(&mut loaded, &first);
+        let IpcFeed::ConfigReloaded { ok, errors } = feed.try_recv().unwrap() else {
+            panic!("not a reload");
+        };
+        assert!(loaded.fell_back);
+        assert!(!ok);
+        assert!(
+            errors.iter().any(|e| e.contains("meguri-fell-back")),
+            "{errors:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_exec_starts_is_given_the_socket_unless_the_config_sets_another() {
+        let dir = std::env::temp_dir().join(format!("meguriwm-exec-socket-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("ipc.sock");
+        let read = |name: &str, env: &[(String, String)]| {
+            let out = dir.join(name);
+            let cmd = format!("printf %s \"$MEGURIWM_SOCKET\" > '{}'", out.display());
+            exec(&cmd, Some(&socket), env).unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&out)
+                    && !text.is_empty()
+                {
+                    return text;
+                }
+                assert!(Instant::now() < until, "{name} was not written");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert_eq!(read("given", &[]), socket.display().to_string());
+        let mine = [("MEGURIWM_SOCKET".to_owned(), "/tmp/mine.sock".to_owned())];
+        assert_eq!(read("overridden", &mine), "/tmp/mine.sock");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_the_first_load_execs_is_already_given_the_socket() {
+        let dir = std::env::temp_dir().join(format!("meguriwm-first-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("ipc.sock");
+        let out = dir.join("socket.txt");
+        let path = dir.join("meguriwm.lua");
+        std::fs::write(
+            &path,
+            format!(
+                "hl.bind('SUPER + h', hl.dsp.no_op())\n\
+                 hl.exec_cmd([[printf %s \"$MEGURIWM_SOCKET\" > '{}']])\n",
+                out.display()
+            ),
+        )
+        .unwrap();
+        let _handle = start(
+            Some(path),
+            Overrides::default(),
+            Arc::new(Hud::new()),
+            Some(socket.clone()),
+        )
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let text = loop {
+            if let Ok(text) = std::fs::read_to_string(&out)
+                && !text.is_empty()
+            {
+                break text;
+            }
+            assert!(Instant::now() < until, "the exec did not run");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(text, socket.display().to_string());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -91,6 +91,7 @@ fn on_display(frames: &[(WindowId, Rect)]) -> World {
         visible: Rect::new(0.0, 0.0, 1100.0, 500.0),
         current_space: Some(SpaceId(1)),
         scale: 1.0,
+        fullscreen_space: false,
     }]));
     w
 }

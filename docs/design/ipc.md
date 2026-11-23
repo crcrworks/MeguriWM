@@ -122,7 +122,19 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 ```
 
 - `seq`: MeguriWM 起動中単調増加する 64-bit 連番（**コアスレッドで発番**）。フィルタにより接続へ届かないイベントがあるため、クライアント側で「`seq` が飛んだこと」を欠落判定に使ってはならない（欠落時はサーバーが必ず `ipc.resync` を送る）。
-- バッチ内の順序は既存 `Observer` の順（モニタ削除 → モニタ追加 → モニタフォーカス → ワークスペース → ウィンドウ `close` → `open` → 属性変化 → `window.active`）を仕様とする（[events.rs](../../crates/meguriwm/src/core/tiler/events.rs#L136-L137)）。
+- **コア外のイベント**（`keybinds.submap`, `config.reloaded`, `ipc.resync`, `wm.shutdown`）は自前の `seq` を持たず、IPC サーバーがその時点までに見た最新のコア `seq`（`last_seq`）をそのまま付ける。したがってこれらは直前のイベントと同じ `seq` になりうる（単調非減少）。厳密に増加するのはコアイベントの `seq` だけである。また `subscribe(initial_state = true)` の保留バッファ整理（§5.3 の `drop_through(S)`）の対象外で、`seq <= S` でも破棄しない（`state` にはこれらの通知内容が含まれないため）。
+- バッチ内の順序は既存 `Observer` の順を仕様とする（[events.rs](../../crates/meguriwm/src/core/tiler/events.rs)）:
+  1. `monitor.changed`
+  2. `monitor.removed`
+  3. `monitor.added`
+  4. `monitor.focused`
+  5. `workspace.active` / `workspace.special_active`
+  6. ウィンドウ属性変化（`window.title`, `window.move_to_workspace`, `window.minimize`, `window.float`, `window.pin`, `window.fullscreen`）
+  7. `window.close`
+  8. `window.open`
+  9. `workspace.changed`
+  10. `app.active`
+  11. `window.active`
 - システムイベント（`state.reset`, `ipc.resync`, `wm.shutdown`）はフィルタ設定に関わらず全購読接続へ配信する。
 
 ### 4.2 ハンドシェイク（`hello`）
@@ -242,6 +254,7 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 ```
 
 - `wait`（任意、既定 `false`）: `false` なら検証通過＆コアへの投入完了時点で `{ "queued": true }` を即返却。`true` ならコアの該当バッチ処理完了を待って `{ "effect": "none"|"focus"|"relayout"|"switched", "seq": 1044 }` を返す（CLI での結果確認用）。
+  - コアを経由しないディスパッチャでは `wait` の意味が異なる。`reload_config` と `notify` は `wait: true` でも完了を待たず、投入した時点で `{ "effect": "none", "seq": <最新のコア seq> }` を即返す（リロード結果は `config.reloaded` イベントで知る）。`submap` は Config スレッドが切替を適用した時点で返る（存在しない名前ならその時点で `not_found`）。
 - **read-your-writes**: コアの `Inbox` に入る操作については、`dispatch` の直後に同一接続で送った `query.*` がその `dispatch` の結果を含むことを保証する（ただし `ready == false` またはディスプレイ再構成 settling 中はコア側でコマンドが延期される。[core/mod.rs](../../crates/meguriwm/src/core/mod.rs#L447-L453)）。
 
 #### v1 対応ディスパッチャと宛先
@@ -294,8 +307,8 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 
 1. `meguri-ipc` がリクエストを受領した時点で、当該接続を「**初期同期待ち（pending）**」状態にし、フィルタを登録しつつコアへ 1 件の状態クエリ（in-flight 統合済み）を依頼する。
 2. コアからの応答を待つ間に FIFO 経由で届いたバッチイベントは、当該接続の**一時保留バッファ**へ積む（ソケットにはまだ書かない）。
-3. コアから `StateReply { seq: S, state, ready }` が同一 FIFO 経由で届いたら、保留バッファ内のイベントのうち **`seq <= S`** のものをすべて破棄する。
-4. 先に `subscribe` のレスポンス（`seq: S, state, ready`）を書き出し、続けて残った保留バッファ（すべて `seq > S`）を書き出して通常購読状態へ移行する。
+3. コアから `StateReply { seq: S, state, ready }` が同一 FIFO 経由で届いたら、保留バッファ内の**コアイベント**のうち **`seq <= S`** のものをすべて破棄する（`drop_through(S)`）。コア外のイベント（§4.1、`keybinds.submap` など）は `seq <= S` でも残す。
+4. 先に `subscribe` のレスポンス（`seq: S, state, ready`）を書き出し、続けて残った保留バッファ（コアイベントはすべて `seq > S`）を書き出して通常購読状態へ移行する。クライアント（`meguri_ipc::Client::subscribe`）も、レスポンスより前に受け取って自前で保留していたバッチに同じ整理を行う。
 5. もし `ready == false`（起動直後の初期同期前）だった場合、コアが初回同期・初回配置を終えた時点（`Tiler::on_start`）で FIFO に **`state.reset`**（完全な状態＋`seq`）を流し、クライアントが空状態のまま固定される問題を防ぐ。
 
 ### 5.4 予約領域（`reserve.set` / `reserve.clear`）
@@ -362,7 +375,7 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 | `window.fullscreen` | **新規追加** | `{ id, fullscreen, monitor }` | 補助イベント（ネイティブフルスクリーン検知は `monitor.changed` の `fullscreen_space` と AppKit 側 `FullScreenAuxiliary` を正とする） |
 | `app.active` | **新規追加** | `{ app }` (`FrontmostApp` DTO) | 管理外アプリを含む前面 Regular アプリ変化 |
 | `keybinds.submap` | 既存 `config::Msg::Submap` を転送 | `{ name }` | 通常時は `""` |
-| `config.reloaded` | 既存リロード完了を転送 | `{ ok, errors }` | リロード失敗時も発火するため成否を明示 |
+| `config.reloaded` | 既存リロード完了を転送 | `{ ok, errors }` | リロード失敗時も発火するため成否を明示。`ok` はリロードが成功し、組み込み設定へのフォールバックが起きず、`errors` が 0 件のときだけ `true` |
 | `state.reset` | **新規（`on_start` 起点）** | `query.state` と同形式 | 初期同期完了時に全購読者へ配信 |
 | `ipc.resync` | IPC サーバー内部 | `{ reason, seq }` | キュー溢れ時。クライアントは `query.state` を再実行 |
 | `wm.shutdown` | `Core::quit` 起点（ベストエフォート） | `{}` | 配送保証なし。クライアントはソケット EOF を切断の正とする |

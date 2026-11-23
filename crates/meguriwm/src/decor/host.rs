@@ -45,8 +45,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// `NSStatusWindowLevel`: over the apps' windows and their floating panels.
-const HUD_LEVEL: i32 = 25;
+/// One over `NSStatusWindowLevel` (25), where a bar sits: over the apps' windows,
+/// their floating panels, and the bar.
+const HUD_LEVEL: i32 = 26;
 /// The notifications' background: dark and translucent over a blur.
 const HUD_BACKGROUND: [f64; 4] = [0.08, 0.08, 0.09, 0.72];
 const HUD_BLUR: f64 = 20.0;

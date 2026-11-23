@@ -6,6 +6,7 @@ mod drag;
 mod layout;
 mod monitors;
 mod pinned;
+mod reserve;
 mod rules;
 mod session;
 mod special;
@@ -49,6 +50,7 @@ pub(super) fn display(id: u32, monitor: &str, name: &str, bounds: Rect, space: u
         ),
         current_space: Some(SpaceId(space)),
         scale: 1.0,
+        fullscreen_space: false,
     }
 }
 

@@ -351,3 +351,116 @@ fn a_tile_floats_at_the_size_it_was_resized_to_before_it_got_there() {
         [(1, VISIBLE), (2, Rect::new(578.0, 205.0, 350.0, 250.0))]
     );
 }
+
+fn focus_window(id: u32) -> Command {
+    Command::FocusWindow(WindowId(id))
+}
+
+#[test]
+fn focusing_a_window_shown_only_focuses_it() {
+    let mut world = world();
+    let mut t = started(&mut world);
+    open(&mut world, 2, 10, STANDARD);
+    t.update(&world);
+    assert_eq!(
+        t.command(&world, focus_window(2), None),
+        Effect::Focus(WindowId(2))
+    );
+    assert_eq!(
+        t.command(&world, focus_window(1), Some(WindowId(2))),
+        Effect::Focus(WindowId(1))
+    );
+    assert!(t.take_switches().is_empty());
+}
+
+#[test]
+fn focusing_a_window_of_a_hidden_workspace_shows_it() {
+    let mut world = world();
+    let mut t = started(&mut world);
+    open(&mut world, 2, 10, STANDARD);
+    open(&mut world, 3, 10, STANDARD);
+    t.update(&world);
+    t.command(&world, silently(2), Some(WindowId(3)));
+    t.command(&world, silently(2), Some(WindowId(2)));
+    t.update(&world);
+    t.take_switches();
+    assert!(t.is_parked(WindowId(3)));
+    assert_eq!(
+        t.command(&world, focus_window(3), None),
+        Effect::Switched(Some(WindowId(3)))
+    );
+    assert_eq!(shown(&t), 2);
+    assert_eq!(
+        t.take_switches(),
+        [Switch::Shown(main(), Workspace::numbered(2))]
+    );
+    t.update(&world);
+    assert!(!t.is_parked(WindowId(3)));
+    assert_eq!(t.recent(Workspace::numbered(2)), Some(WindowId(3)));
+}
+
+#[test]
+fn focusing_a_window_of_a_closed_special_workspace_opens_it() {
+    let mut world = world();
+    let mut t = started(&mut world);
+    t.command(&world, toggle(), None);
+    open(&mut world, 2, 10, STANDARD);
+    t.update(&world);
+    t.command(&world, toggle(), None);
+    t.update(&world);
+    t.take_switches();
+    assert!(t.is_parked(WindowId(2)));
+    assert_eq!(
+        t.command(&world, focus_window(2), None),
+        Effect::Switched(Some(WindowId(2)))
+    );
+    assert_eq!(t.open_special(main()), Some(magic()));
+    assert_eq!(t.take_switches(), [Switch::Shown(main(), scratch())]);
+}
+
+#[test]
+fn focusing_a_window_under_a_special_workspace_closes_it() {
+    let mut world = world();
+    let mut t = started(&mut world);
+    t.command(&world, toggle(), None);
+    open(&mut world, 2, 10, STANDARD);
+    t.update(&world);
+    t.take_switches();
+    assert!(t.under_special(WindowId(1)));
+    assert_eq!(
+        t.command(&world, focus_window(1), None),
+        Effect::Switched(Some(WindowId(1)))
+    );
+    assert_eq!(t.open_special(main()), None);
+    assert_eq!(t.take_switches(), [Switch::Closed(main(), scratch())]);
+}
+
+#[test]
+fn focusing_a_window_away_or_unknown_does_nothing() {
+    let mut world = world();
+    let mut t = started(&mut world);
+    open(&mut world, 2, 10, STANDARD);
+    t.update(&world);
+    open(&mut world, 2, 10, STANDARD | WindowTags::MINIATURIZED);
+    t.update(&world);
+    assert!(t.is_away(WindowId(2)));
+    assert_eq!(t.command(&world, focus_window(2), None), Effect::None);
+    assert_eq!(t.command(&world, focus_window(99), None), Effect::None);
+    open(&mut world, 9, 20, STANDARD);
+    t.update(&world);
+    assert_eq!(t.command(&world, focus_window(9), None), Effect::None);
+    assert_eq!(shown(&t), 1);
+    assert!(t.take_switches().is_empty());
+}
+
+#[test]
+fn focusing_a_window_on_another_display_focuses_that_display() {
+    let (mut t, world) = two_displays();
+    assert_eq!(t.focused_monitor(), Some(upper()));
+    assert_eq!(
+        t.command(&world, focus_window(2), None),
+        Effect::Focus(WindowId(2))
+    );
+    assert_eq!(t.focused_monitor(), Some(lower()));
+    assert!(t.take_switches().is_empty());
+}

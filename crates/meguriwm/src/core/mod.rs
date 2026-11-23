@@ -2,10 +2,12 @@
 //! calls AX, so no app can stall it.
 
 mod inbox;
+mod ipc;
 mod observe;
 mod tiler;
 
 pub use inbox::{Action, BatchStats, Call, Drag, Inbox, Outcome, Output};
+pub use ipc::{IpcFeed, IpcSink};
 pub use tiler::{CoreEvent, Handles, Tiler};
 
 use crate::{
@@ -20,6 +22,7 @@ use crate::{
     query::Snapshot,
 };
 use inbox::{Input, Move, Source, Stamped};
+use ipc::{Dispatched, Waits};
 use meguri_core::{Change, Command, Pid, Style, WindowId, World};
 use meguri_sys::{
     overlay,
@@ -57,6 +60,8 @@ struct Core {
     clock: Option<Clock>,
     settling: Settling,
     output: Box<dyn Output>,
+    /// The commands of the waited IPC dispatches.
+    waits: Waits,
 }
 
 /// The inputs of one batch, sorted by what handles them.
@@ -71,6 +76,8 @@ struct Batch {
     restack: Vec<WindowId>,
     quit: Option<i32>,
     queries: Vec<mpsc::Sender<Arc<Snapshot>>>,
+    ipc_states: Vec<u64>,
+    dispatched: Vec<Dispatched>,
 }
 
 /// When a batch was taken, and of what.
@@ -147,6 +154,7 @@ fn run(
         covers: None,
         clock: None,
         output,
+        waits: Waits::default(),
     }));
     // SAFETY: the core lives for the rest of the process; it is never freed.
     let Some(waker) = (unsafe { Waker::install(core.cast(), perform) }) else {
@@ -321,7 +329,27 @@ impl Core {
         }
         match input {
             Input::Event(event) => self.take_event(event, inbox, now, batch),
-            Input::Command { command, subject } => batch.commands.push((command, subject)),
+            Input::Command { command, subject } => {
+                self.waits.sent(None);
+                batch.commands.push((command, subject));
+            }
+            Input::IpcDispatch {
+                token,
+                command,
+                subject,
+                wait,
+            } => {
+                self.waits.sent(wait.then_some(token));
+                batch.commands.push((command, subject));
+            }
+            Input::IpcState(token) => batch.ipc_states.push(token),
+            Input::SetReserved(reserved) => {
+                if let Some(tiler) = &mut self.tiler
+                    && tiler.tiling.set_reserved(&self.world, reserved)
+                {
+                    tiler.lay_out_again();
+                }
+            }
             Input::DisplaysChanging => self.displays_changing(now, &mut batch.actions),
             Input::Drag(drag) => batch.drags.push(drag),
             Input::Pointer { at: to, under } => batch.moves.push((at, to, under)),
@@ -362,6 +390,13 @@ impl Core {
         }
     }
 
+    /// After the batch's events, on the same feed: what the IPC server asked of it.
+    fn answer_ipc(&self, states: Vec<u64>, dispatched: Vec<Dispatched>) {
+        if let Some(tiler) = &self.tiler {
+            tiler.answer_ipc(&self.world, states, dispatched);
+        }
+    }
+
     fn bridge_reply(&mut self, reply: crate::bridge::Reply, actions: &mut Vec<Action>) {
         let Some(tiler) = &mut self.tiler else {
             return;
@@ -391,6 +426,14 @@ impl Core {
         let commands = std::mem::take(&mut batch.commands);
         let drags = std::mem::take(&mut batch.drags);
         let layout = self.tile(&batch.changes, commands, drags, &mut batch.actions);
+        if let Some(tiler) = &self.tiler {
+            let (world, tiling) = (&self.world, &tiler.tiling);
+            self.waits.ran(&batch.actions, |token, command, effect| {
+                batch
+                    .dispatched
+                    .push(Dispatched::new(world, tiling, token, command, effect));
+            });
+        }
         let live = self.live();
         if let Some(tiler) = &mut self.tiler {
             if layout.is_some() {
@@ -422,6 +465,7 @@ impl Core {
             }
         }
         self.answer(batch.queries);
+        self.answer_ipc(batch.ipc_states, batch.dispatched);
         if let Some(code) = batch.quit {
             self.quit(code, &mut batch.actions);
         }
@@ -443,7 +487,12 @@ impl Core {
         drags: Vec<Drag>,
         actions: &mut Vec<Action>,
     ) -> Option<Duration> {
-        let tiler = self.tiler.as_mut()?;
+        let Some(tiler) = self.tiler.as_mut() else {
+            // The IPC sink is the tiler's: a core that does not tile has none to
+            // answer on, and the server times waited dispatches out itself.
+            self.waits.dropped(commands.len());
+            return None;
+        };
         if !self.world.is_synced() {
             tiler.defer(commands, None);
             return None;
@@ -537,6 +586,10 @@ impl Core {
     fn quit(&mut self, code: i32, actions: &mut Vec<Action>) {
         if let Some(tiler) = &mut self.tiler {
             actions.push(Action::Unparked(tiler.stop(&self.world, code)));
+            // Best effort: the socket closing is what tells the clients.
+            if let Some(ipc) = &tiler.ipc {
+                ipc.send(IpcFeed::Shutdown);
+            }
         }
     }
 

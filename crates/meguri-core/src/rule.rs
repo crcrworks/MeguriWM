@@ -548,6 +548,7 @@ mod tests {
             visible: Rect::new(x, 30.0, 1000.0, 570.0),
             current_space: None,
             scale: 1.0,
+            fullscreen_space: false,
         };
         vec![
             Screen::new(display(1, "BUILT-IN-UUID", "Built-in Retina Display", 0.0)),

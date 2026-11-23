@@ -106,7 +106,7 @@ impl Tiling {
             };
             let w = world.window(subject).map_or(frame, |w| w.frame);
             let from = self.floats.resized.get(&subject).map_or(w, |r| r.frame);
-            let v = outset(d.visible, -self.settings.border);
+            let v = outset(self.free_area(d), -self.settings.border);
             let mut to = from;
             match dir {
                 Direction::Left => to.origin.x = v.origin.x,

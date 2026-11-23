@@ -2,6 +2,7 @@
 
 use super::userdata::DspUd;
 use super::*;
+use meguri_core::WorkspaceParse;
 
 pub(super) type Factory = fn(&Lua, MultiValue) -> mlua::Result<Value>;
 
@@ -137,46 +138,17 @@ pub(super) fn workspace(v: &Value) -> Result<Option<WorkspaceRef>, String> {
     if let Some(ws) = objects::workspace_of_object(v) {
         return Ok(Some(ws));
     }
-    // Above COUNT is a workspace of Hyprland's that MeguriWM does not have.
-    let number = |n: i64| match u8::try_from(n) {
-        Ok(n) if (1..=COUNT).contains(&n) => Ok(Some(WorkspaceRef::Number(n))),
-        _ if n > i64::from(COUNT) => Ok(None),
-        _ => Err(format!("Invalid workspace {n}")),
+    // `None`: a workspace of Hyprland's that MeguriWM does not have.
+    let parsed = match v {
+        Value::Integer(i) => WorkspaceRef::number(*i),
+        Value::Number(n) => WorkspaceRef::number(n.trunc() as i64),
+        Value::String(s) => WorkspaceRef::parse(&s.to_string_lossy()),
+        _ => return Err("Invalid workspace".into()),
     };
-    match v {
-        Value::Integer(i) => number(*i),
-        Value::Number(n) => number(n.trunc() as i64),
-        Value::String(s) => {
-            let s = s.to_string_lossy();
-            let s = s.trim();
-            if s == Special::DEFAULT {
-                return Ok(Some(WorkspaceRef::Special(Special::named(s))));
-            }
-            if let Some(name) = s.strip_prefix("special:") {
-                if name.is_empty() {
-                    return Err("Invalid workspace".into());
-                }
-                return Ok(Some(WorkspaceRef::Special(Special::named(name))));
-            }
-            if let Some(on) = WorkspaceRef::on_monitor(s) {
-                return Ok(Some(on));
-            }
-            if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-'))
-                && let Ok(n) = rest.parse::<u32>()
-            {
-                let n = i8::try_from(n).unwrap_or(i8::MAX);
-                return Ok(Some(WorkspaceRef::Relative(if s.starts_with('-') {
-                    -n
-                } else {
-                    n
-                })));
-            }
-            match s.parse::<i64>() {
-                Ok(n) => number(n),
-                Err(_) => Ok(None),
-            }
-        }
-        _ => Err("Invalid workspace".into()),
+    match parsed {
+        WorkspaceParse::Ok(ws) => Ok(Some(ws)),
+        WorkspaceParse::Unsupported => Ok(None),
+        WorkspaceParse::Invalid(e) => Err(e),
     }
 }
 

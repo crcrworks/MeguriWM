@@ -11,6 +11,7 @@ mod focus;
 mod monitor;
 mod navigate;
 mod query;
+mod reserve;
 mod rules;
 mod session;
 mod types;
@@ -19,10 +20,13 @@ mod workspaces;
 #[cfg(test)]
 mod tests;
 
+pub use reserve::{
+    Insets, MIN_HEIGHT, MIN_WIDTH, MonitorReserve, ReservedMap, WorkArea, work_area,
+};
 pub use rules::class_of;
 pub use types::{
     Binding, Command, Effect, Grab, MonitorSettings, PointerSource, Scope, Settings, Shift,
-    SpecialSettings, Switch, Target, TilingConfig, Toggle, WorkspaceRef,
+    SpecialSettings, Switch, Target, TilingConfig, Toggle, WorkspaceParse, WorkspaceRef,
 };
 pub use workspaces::resolve_workspace;
 
@@ -41,6 +45,7 @@ use crate::rule::Screen;
 use crate::workspace::{Special, Workspace, hidden};
 use crate::world::World;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[derive(Debug, Default)]
 struct Tree {
@@ -60,6 +65,9 @@ pub struct Tiling {
     scope: Scope,
     settings: Settings,
     config: TilingConfig,
+    /// Kept apart from the configuration, which a reload replaces: reservations come
+    /// from IPC clients, not from it. Shared with [`Tiling::surfaces`] iterators.
+    reserved: Arc<ReservedMap>,
     rules: Rules,
     trees: BTreeMap<Workspace, Tree>,
     placed: BTreeMap<WindowId, Workspace>,
@@ -112,6 +120,7 @@ impl Tiling {
             scope,
             settings,
             config: TilingConfig::default(),
+            reserved: Arc::default(),
             rules: Rules::default(),
             trees: BTreeMap::new(),
             placed: BTreeMap::new(),
@@ -508,6 +517,7 @@ impl Tiling {
                 return self.move_workspace_to(world, workspace, to, subject);
             }
             Command::SwapMonitors(a, b) => return self.swap_monitors(world, a, b, subject),
+            Command::FocusWindow(id) => return self.focus_window(world, id),
             _ => {}
         }
         // The focused window left on another display than the focused one (the
@@ -581,7 +591,8 @@ impl Tiling {
             | Command::ToggleSpecial(_)
             | Command::FocusMonitor(_)
             | Command::MoveWorkspace { .. }
-            | Command::SwapMonitors(..) => unreachable!("handled above"),
+            | Command::SwapMonitors(..)
+            | Command::FocusWindow(_) => unreachable!("handled above"),
         }
     }
 }

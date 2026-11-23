@@ -92,6 +92,7 @@ unsafe extern "C" {
         clear_tags: *mut u64,
     ) -> Option<NonNull<CFArray>>;
     fn SLSManagedDisplayGetCurrentSpace(cid: ConnectionId, display_uuid: &CFString) -> u64;
+    fn SLSSpaceGetType(cid: ConnectionId, sid: u64) -> i32;
     fn SLSGetWindowTransform(cid: ConnectionId, wid: u32, transform: *mut CGAffineTransform)
     -> i32;
     fn SLSCopySpacesForWindows(
@@ -396,6 +397,15 @@ pub fn current_space(cid: ConnectionId, display_uuid: &CFString) -> Option<u64> 
     // SAFETY: plain C call on a live CFString.
     let id = unsafe { SLSManagedDisplayGetCurrentSpace(cid, display_uuid) };
     (id != 0).then_some(id)
+}
+
+/// `kCGSSpaceFullscreen`: a Space a window was made native fullscreen in.
+const SPACE_FULLSCREEN: i32 = 4;
+
+/// Whether `sid` is a native fullscreen Space (`SLSSpaceGetType`; a user Space is 0).
+pub fn space_is_fullscreen(cid: ConnectionId, sid: u64) -> bool {
+    // SAFETY: plain C call; an unknown id gives a type that is not fullscreen.
+    unsafe { SLSSpaceGetType(cid, sid) == SPACE_FULLSCREEN }
 }
 
 #[cfg(test)]

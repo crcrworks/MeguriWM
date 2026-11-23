@@ -31,9 +31,9 @@ pub use rule::{Facts, Filter, GapRule, ShadowRule, StyleRule};
 pub use stacking::{Layer, Stacked, floats_to_raise, in_front_at};
 pub use switch::Slide;
 pub use tiling::{
-    Binding, Command, Effect, Grab, MonitorSettings, PointerSource, Scope, Settings, Shift,
-    SpecialSettings, Switch, Target, Tiling, TilingConfig, Toggle, WorkspaceRef, class_of,
-    resolve_workspace,
+    Binding, Command, Effect, Grab, Insets, MonitorReserve, MonitorSettings, PointerSource,
+    ReservedMap, Scope, Settings, Shift, SpecialSettings, Switch, Target, Tiling, TilingConfig,
+    Toggle, WorkArea, WorkspaceParse, WorkspaceRef, class_of, resolve_workspace, work_area,
 };
 pub use window_rule::WindowRule;
 pub use workspace::{Label, Special, Workspace};

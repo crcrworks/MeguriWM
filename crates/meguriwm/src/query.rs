@@ -1,10 +1,10 @@
 //! The core makes a [`Snapshot`] only when the config thread asks for one.
 
 use meguri_core::{
-    Display, Monitor, Pid, Rect, Special, Tiling, WindowId, Workspace, World, class_of,
-    workspace::display_at,
+    ActivationPolicy, Display, Insets, Monitor, Pid, Rect, Special, Tiling, WindowId, WorkArea,
+    Workspace, World, class_of, workspace::display_at,
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowInfo {
@@ -37,6 +37,109 @@ pub struct MonitorInfo {
     pub shown: Option<u8>,
     pub special: Option<Special>,
     pub numbers: Vec<u8>,
+    /// Where windows are laid out: the visible frame less what is reserved.
+    pub effective_visible: Rect,
+    /// The visible frame from the bounds (the menu bar, the Dock).
+    pub os_reserved: Insets,
+    /// The work area from the bounds.
+    pub ipc_reserved: Insets,
+    /// A reservation gave way to keep the smallest work area.
+    pub clamped: bool,
+    /// The display's UUID, kept so as not to look it up each time it is told.
+    pub uuid: Arc<str>,
+}
+
+impl MonitorInfo {
+    /// `display` as nothing is laid out on it: its work area is its visible frame.
+    pub fn of_display(display: Display) -> Self {
+        let os = Insets::between(display.bounds, display.visible);
+        Self {
+            uuid: display.monitor.uuid(),
+            effective_visible: display.visible,
+            os_reserved: os,
+            ipc_reserved: os,
+            clamped: false,
+            display,
+            shown: None,
+            special: None,
+            numbers: Vec::new(),
+        }
+    }
+
+    /// `display` as `tiling` lays it out.
+    pub fn laid_out(display: Display, world: &World, tiling: &Tiling) -> Self {
+        let monitor = display.monitor;
+        let mut info = Self::of_display(display);
+        info.set_area(tiling.work_area_of_display(&info.display));
+        info.shown = tiling.shown(monitor);
+        info.special = tiling.open_special(monitor);
+        info.numbers = tiling.numbers_for(world, monitor);
+        info
+    }
+
+    /// Takes `area`, or the visible frame without one. Whether that changed it.
+    pub fn set_area(&mut self, area: Option<WorkArea>) -> bool {
+        let d = &self.display;
+        let area = area.unwrap_or_else(|| {
+            let os = Insets::between(d.bounds, d.visible);
+            WorkArea {
+                rect: d.visible,
+                os_reserved: os,
+                ipc_reserved: os,
+                clamped: false,
+            }
+        });
+        let changed = self.effective_visible != area.rect
+            || self.os_reserved != area.os_reserved
+            || self.ipc_reserved != area.ipc_reserved
+            || self.clamped != area.clamped;
+        self.effective_visible = area.rect;
+        self.os_reserved = area.os_reserved;
+        self.ipc_reserved = area.ipc_reserved;
+        self.clamped = area.clamped;
+        changed
+    }
+}
+
+/// The app in front, among the regular ones, managed or not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontmostAppInfo {
+    pub pid: Pid,
+    pub bundle_id: Option<String>,
+    pub name: String,
+    /// In the scope of the tiling.
+    pub managed: bool,
+}
+
+impl FrontmostAppInfo {
+    pub fn of(world: &World, tiling: &Tiling) -> Option<Self> {
+        let pid = world.frontmost()?;
+        let app = &world.app(pid)?.info;
+        (app.policy == ActivationPolicy::Regular).then(|| Self {
+            pid,
+            bundle_id: app.bundle_id.clone(),
+            name: app.name.clone(),
+            managed: tiling.in_scope(world, pid),
+        })
+    }
+
+    /// Whether `self` is what [`FrontmostAppInfo::of`] gives, without allocating.
+    pub fn is(this: Option<&Self>, world: &World, tiling: &Tiling) -> bool {
+        let now = world
+            .frontmost()
+            .and_then(|pid| world.app(pid))
+            .filter(|a| a.info.policy == ActivationPolicy::Regular);
+        match (this, now) {
+            (None, None) => true,
+            (Some(seen), Some(app)) => {
+                seen.pid == app.info.pid
+                    && seen.bundle_id == app.info.bundle_id
+                    && seen.name == app.info.name
+                    && seen.managed == tiling.in_scope(world, app.info.pid)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -126,12 +229,7 @@ impl Snapshot {
             .collect();
         let monitors = laid_out
             .iter()
-            .map(|d| MonitorInfo {
-                display: (*d).clone(),
-                shown: tiling.shown(d.monitor),
-                special: tiling.open_special(d.monitor),
-                numbers: tiling.numbers_for(world, d.monitor),
-            })
+            .map(|d| MonitorInfo::laid_out((*d).clone(), world, tiling))
             .collect();
         let focused_window = tiling.focused_window(world).filter(|&id| has(id));
         Self {
@@ -150,12 +248,7 @@ impl Snapshot {
             monitors: world
                 .displays()
                 .iter()
-                .map(|d| MonitorInfo {
-                    display: d.clone(),
-                    shown: None,
-                    special: None,
-                    numbers: Vec::new(),
-                })
+                .map(|d| MonitorInfo::of_display(d.clone()))
                 .collect(),
             ..Self::default()
         }
@@ -255,6 +348,7 @@ mod tests {
             visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
             current_space: Some(SpaceId(7)),
             scale: 2.0,
+            fullscreen_space: false,
         }]));
         world.apply(Event::AppLaunched {
             app: AppInfo {

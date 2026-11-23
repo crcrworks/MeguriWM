@@ -1,0 +1,11 @@
+[package]
+name = "meguri-ipc"
+description = "Wire protocol, socket paths, NDJSON framing, and a blocking client for MeguriWM's external IPC"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

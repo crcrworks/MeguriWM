@@ -11,7 +11,10 @@ mod tests;
 pub use events::CoreEvent;
 pub(super) use pointer::Focuser;
 
-use super::inbox::{Action, Drag};
+use super::{
+    inbox::{Action, Drag},
+    ipc::{IpcFeed, IpcSink},
+};
 use crate::{
     border::Borders,
     config,
@@ -82,6 +85,15 @@ pub struct Tiler {
     /// Called with what changed after each batch (the config's `hl.on`). Only the
     /// tests leave it unset, and then only the monitor's focus is followed.
     pub on_event: Option<Box<dyn Fn(CoreEvent) + Send>>,
+    /// Where the events of each batch go numbered, and the answers to the IPC
+    /// server's queries; set before the core starts.
+    pub ipc: Option<IpcSink>,
+    /// The number of the last event told to the IPC server.
+    seq: u64,
+    /// The windows were laid out once.
+    ready: bool,
+    /// The IPC server is yet to be told so ([`IpcFeed::Ready`]).
+    ready_owed: bool,
     /// The dims and where the notifications go are shown through it; without it
     /// (the tests), nothing is.
     pub decorations: Option<Decorations>,
@@ -166,6 +178,10 @@ impl Tiler {
             followed: None,
             on_start: None,
             on_event: None,
+            ipc: None,
+            seq: 0,
+            ready: false,
+            ready_owed: false,
             decorations: None,
             dim: decor::Dim::default(),
             decorated: None,
@@ -239,7 +255,7 @@ impl Tiler {
 
     fn observe(&mut self, world: &World, full: bool) {
         self.history.observe(world, &self.tiling);
-        let compare = self.on_event.is_some();
+        let compare = self.on_event.is_some() || self.ipc.is_some();
         let followed_mouse = compare
             && self
                 .followed
@@ -251,16 +267,93 @@ impl Tiler {
             self.observer
                 .observe_pointer(world, &self.tiling, followed_mouse);
         }
-        for event in self.observer.events.drain(..) {
-            if let CoreEvent::WindowActive(Some(id), _) = event
-                && self.followed == Some(id)
+        // Taken out to be read along with the observer, then given back to keep
+        // its room.
+        let mut events = std::mem::take(&mut self.observer.events);
+        let mut items = Vec::new();
+        // Nobody subscribed: the events are numbered, so `seq` goes on, but no
+        // DTO is built for them, but for the displays the server follows.
+        let wanted = self.ipc.as_ref().is_some_and(IpcSink::has_subscribers);
+        for event in events.drain(..) {
+            if let CoreEvent::WindowActive(Some(info), _) = &event
+                && self.followed == Some(info.id)
             {
                 self.followed = None;
+            }
+            if self.ipc.is_some() {
+                self.seq += 1;
+                if wanted || event.tracked_by_ipc() {
+                    let wire = self.observer.wire_event(&event, world, &self.tiling);
+                    items.extend(wire.map(|e| (self.seq, e)));
+                }
             }
             if let Some(notify) = &self.on_event {
                 notify(event);
             }
         }
+        self.observer.events = events;
+        let Some(ipc) = &self.ipc else {
+            self.ready_owed = false;
+            return;
+        };
+        if let (Some(first), Some(last)) = (items.first(), items.last()) {
+            let (seq_from, seq_to) = (first.0, last.0);
+            ipc.send(IpcFeed::Batch {
+                seq_from,
+                seq_to,
+                events: items,
+            });
+        }
+        if std::mem::take(&mut self.ready_owed) {
+            let state = self.ipc_state(world);
+            ipc.send(IpcFeed::Ready {
+                seq: self.seq,
+                state,
+            });
+        }
+    }
+
+    /// After the batch's events, on the same feed: the states the IPC server asked
+    /// for and the dispatches it waited for, numbered as the batch's last event.
+    pub(super) fn answer_ipc(
+        &self,
+        world: &World,
+        states: Vec<u64>,
+        dispatched: Vec<super::ipc::Dispatched>,
+    ) {
+        let Some(ipc) = &self.ipc else {
+            return;
+        };
+        let seq = self.seq;
+        if !states.is_empty() {
+            let state = self.ipc_state(world);
+            for token in states {
+                ipc.send(IpcFeed::StateReply {
+                    token,
+                    seq,
+                    ready: state.ready,
+                    state: state.clone(),
+                });
+            }
+        }
+        for d in dispatched {
+            ipc.send(IpcFeed::DispatchReply {
+                token: d.token,
+                seq,
+                effect: d.effect,
+                ok: d.error.is_none(),
+                error: d.error,
+            });
+        }
+    }
+
+    /// What the observer saw at the end of the last batch, numbered as its last
+    /// event. The IPC server fills in the submap.
+    pub(super) fn ipc_state(&self, world: &World) -> meguri_ipc::StateDto {
+        let mut state = self.observer.ipc_state(world, &self.tiling, "");
+        state.ready = self.ready;
+        state.seq = self.seq;
+        state
     }
 
     pub(super) fn update_keys(&self, world: &World) {
@@ -638,6 +731,9 @@ impl Tiler {
     pub(super) fn laid_out(&mut self, world: &World, quitting: bool) {
         if let Some(start) = self.on_start.take() {
             start();
+        }
+        if !std::mem::replace(&mut self.ready, true) {
+            self.ready_owed = true;
         }
         if !quitting && let Some(saver) = self.saver.as_mut() {
             saver.update(&self.tiling, world);

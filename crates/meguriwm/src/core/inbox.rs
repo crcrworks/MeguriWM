@@ -4,7 +4,7 @@ use crate::{
     border, bridge, config, cover, observe::runloop::Mailbox, place::Placed, query::Snapshot,
 };
 use meguri_core::{
-    Change, Command, Effect, Event, Grab, Pid, Point, Rect, Switch, WindowId, World,
+    Change, Command, Effect, Event, Grab, Pid, Point, Rect, ReservedMap, Switch, WindowId, World,
 };
 use std::{
     sync::{Arc, mpsc},
@@ -53,6 +53,18 @@ pub(super) enum Input {
     Configure(Box<config::Settings>),
     /// Answered at the end of the batch, after the commands sent before it.
     Query(mpsc::Sender<Arc<Snapshot>>),
+    /// What the IPC clients reserve, merged.
+    SetReserved(ReservedMap),
+    /// Answered on the IPC feed once the batch is observed.
+    IpcState(u64),
+    /// A command from the IPC server. With `wait`, answered on the IPC feed once it
+    /// ran and its batch is observed.
+    IpcDispatch {
+        token: u64,
+        command: Command,
+        subject: Option<WindowId>,
+        wait: bool,
+    },
 }
 
 /// Points are global top-left.
@@ -136,6 +148,35 @@ impl Inbox {
     /// commands of the config among them) have been handled.
     pub fn query(&self, reply: mpsc::Sender<Arc<Snapshot>>) {
         self.platform(Input::Query(reply));
+    }
+
+    /// Lays the windows out again in what is left, if that changed.
+    pub fn set_reserved(&self, reserved: ReservedMap) {
+        self.platform(Input::SetReserved(reserved));
+    }
+
+    /// [`super::IpcFeed::StateReply`] with `token` follows the events of the batch
+    /// this is handled in, on the same feed.
+    pub fn ipc_state(&self, token: u64) {
+        self.platform(Input::IpcState(token));
+    }
+
+    /// As [`Inbox::command`]. With `wait`, [`super::IpcFeed::DispatchReply`] with
+    /// `token` follows the events of the batch the command ran in (later than this
+    /// one's while the core waits for the initial sync or the displays to settle).
+    pub fn ipc_dispatch(
+        &self,
+        token: u64,
+        command: Command,
+        subject: Option<WindowId>,
+        wait: bool,
+    ) {
+        self.platform(Input::IpcDispatch {
+            token,
+            command,
+            subject,
+            wait,
+        });
     }
 
     pub fn quit(&self, code: i32) {

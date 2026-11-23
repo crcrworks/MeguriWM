@@ -396,6 +396,7 @@ mod tests {
             visible: Rect::new(x, 0.0, 1008.0, 400.0),
             current_space: None,
             scale: 1.0,
+            fullscreen_space: false,
         };
         b.displays = vec![display(1, 0.0), display(2, 1008.0)];
         let sends = b.pass(0, &[target(A, RIGHT)], false);

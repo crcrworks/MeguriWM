@@ -7,19 +7,28 @@ use crate::{
     config,
     core::{self, Handles, Tiler},
     debug::{self, Printer},
-    decor::{Decorations, Hud},
-    input,
+    decor::{
+        Decorations, Hud,
+        hud::{self, Spec},
+    },
+    input, ipc,
     observe::{server, workspace},
     place::Placer,
     session::{self, Saver},
 };
-use meguri_core::{Pid, Point, Rect, Scope, Settings, Tiling};
+use meguri_core::{Command, Pid, Point, Rect, ReservedMap, Scope, Settings, Tiling, WindowId};
 use meguri_dock::{BUILD_ID, DockBridge, DockClient, Error, Preflight, Result, SudoMode};
+use meguri_ipc::ErrorCode;
 use meguri_sys::{ax, signal::Termination, skylight};
 use objc2::MainThreadMarker;
 use std::{
     io::Write as _,
-    sync::atomic::{AtomicBool, Ordering},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -35,6 +44,7 @@ pub const STOP_PATIENCE: Duration = Duration::from_secs(3);
 pub fn exit(code: i32) -> ! {
     static EXITING: AtomicBool = AtomicBool::new(false);
     if !EXITING.swap(true, Ordering::SeqCst) {
+        ipc::cleanup_socket();
         std::process::exit(code);
     }
     loop {
@@ -68,6 +78,8 @@ pub struct Options {
     pub drag_outline: bool,
     pub state: Option<std::path::PathBuf>,
     pub no_restore: bool,
+    /// The IPC socket, instead of $MEGURIWM_SOCKET or the per-user default.
+    pub socket: Option<PathBuf>,
 }
 
 pub fn run(options: Options) -> Result<()> {
@@ -99,6 +111,9 @@ pub fn run(options: Options) -> Result<()> {
         }));
     }
     let hud = std::sync::Arc::new(Hud::new());
+    // Known before the config loads: what its top level `exec`s already gets
+    // `MEGURIWM_SOCKET`.
+    let socket_path = meguri_ipc::resolve_socket_path(options.socket.as_deref());
     let config = config::start(
         options.config.clone(),
         config::Overrides {
@@ -106,6 +121,7 @@ pub fn run(options: Options) -> Result<()> {
             no_borders: options.no_borders,
         },
         hud.clone(),
+        Some(socket_path.clone()),
     )
     .map_err(|e| Error::Precondition(format!("config: {e}")))?;
     let settings = config.settings.clone();
@@ -169,15 +185,35 @@ pub fn run(options: Options) -> Result<()> {
     } = handles;
     tiler.warps = options.pointer.is_none();
     // Drawn on this thread once `workspace::run` runs its run loop.
-    tiler.decorations = Some(Decorations::start(mtm, hud));
+    tiler.decorations = Some(Decorations::start(mtm, hud.clone()));
     let started = config.tx.clone();
     tiler.on_start = Some(Box::new(move || {
         let _ = started.send(config::Msg::Started);
     }));
     let events = config.tx.clone();
     tiler.on_event = Some(Box::new(move |event| {
-        let _ = events.send(config::Msg::CoreEvent(event));
+        if event.reaches_config() {
+            let _ = events.send(config::Msg::CoreEvent(event));
+        }
     }));
+    let core_slot = Arc::new(OnceLock::new());
+    let pending_reserved = Arc::new(Mutex::new(None));
+    // Bound to the end of `run`, which never returns: dropping it stops the server.
+    let mut _server = ipc::spawn(
+        socket_path,
+        Box::new(IpcBackend {
+            inbox: core_slot.clone(),
+            pending_reserved: pending_reserved.clone(),
+            config: config.tx.clone(),
+            hud: hud.clone(),
+        }),
+        String::new(),
+    )
+    .map_err(|e| Error::Precondition(format!("IPC server: {e}")))?;
+    _server.keep_until_exit();
+    let sink = _server.sink();
+    tiler.ipc = Some(sink.clone());
+    let _ = config.tx.send(config::Msg::AttachIpc(sink));
     if let Some(path) = state {
         match Saver::spawn(path) {
             Ok(saver) => tiler.saver = Some(saver),
@@ -198,6 +234,14 @@ pub fn run(options: Options) -> Result<()> {
         .map_err(|e| Error::Precondition(format!("taking termination signals: {e}")))?;
     let inbox = core::tile(cid, tiler, screen, settings, Box::new(printer))
         .map_err(|e| Error::Precondition(format!("core thread: {e}")))?;
+    let _ = core_slot.set(inbox.clone());
+    if let Some(reserved) = pending_reserved
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        inbox.set_reserved(reserved);
+    }
     let stopper = inbox.clone();
     thread::Builder::new()
         .name("meguri-signals".into())
@@ -237,6 +281,106 @@ pub fn run(options: Options) -> Result<()> {
             .map_err(|e| Error::Precondition(format!("command input: {e}")))?;
     }
     workspace::run(mtm, cid, inbox)
+}
+
+/// What the IPC server reaches: the core once it is attached, the config thread
+/// and the HUD.
+struct IpcBackend {
+    inbox: Arc<OnceLock<Arc<core::Inbox>>>,
+    pending_reserved: Arc<Mutex<Option<ReservedMap>>>,
+    config: mpsc::Sender<config::Msg>,
+    hud: Arc<Hud>,
+}
+
+/// How long an IPC notification shows without `duration_ms`.
+const NOTIFY_DURATION: Duration = Duration::from_secs(5);
+
+impl IpcBackend {
+    fn core(&self) -> std::result::Result<&core::Inbox, (ErrorCode, String)> {
+        self.inbox
+            .get()
+            .map(|i| &**i)
+            .ok_or_else(|| (ErrorCode::Starting, "the core is not attached yet".into()))
+    }
+
+    fn config(&self, msg: config::Msg) -> std::result::Result<(), (ErrorCode, String)> {
+        self.config
+            .send(msg)
+            .map_err(|_| (ErrorCode::ShuttingDown, "the config thread is gone".into()))
+    }
+}
+
+impl ipc::Backend for IpcBackend {
+    fn request_state(&self, token: u64) -> std::result::Result<(), (ErrorCode, String)> {
+        self.core()?.ipc_state(token);
+        Ok(())
+    }
+
+    fn dispatch_core(
+        &self,
+        token: u64,
+        command: Command,
+        subject: Option<WindowId>,
+        wait: bool,
+    ) -> std::result::Result<(), (ErrorCode, String)> {
+        self.core()?.ipc_dispatch(token, command, subject, wait);
+        Ok(())
+    }
+
+    fn set_reserved(&self, reserved: ReservedMap) {
+        let mut pending = self
+            .pending_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(core) = self.core() {
+            *pending = None;
+            core.set_reserved(reserved);
+        } else {
+            *pending = Some(reserved);
+        }
+    }
+
+    fn set_submap(&self, token: u64, name: String) -> std::result::Result<(), (ErrorCode, String)> {
+        self.config(config::Msg::SetSubmap { token, name })
+    }
+
+    fn reload_config(&self) -> std::result::Result<(), (ErrorCode, String)> {
+        self.config(config::Msg::Reload)
+    }
+
+    fn notify(
+        &self,
+        text: String,
+        color: Option<u32>,
+        duration_ms: Option<u64>,
+        icon: Option<i32>,
+    ) -> std::result::Result<(), (ErrorCode, String)> {
+        let icon = match icon {
+            None => hud::NO_ICON,
+            Some(i) => u8::try_from(i)
+                .ok()
+                .filter(|i| *i <= hud::NO_ICON)
+                .ok_or_else(|| {
+                    (
+                        ErrorCode::InvalidArgs,
+                        format!("icon {i} is not one of 0 to {}", hud::NO_ICON),
+                    )
+                })?,
+        };
+        let timeout = duration_ms.map_or(NOTIFY_DURATION, Duration::from_millis);
+        self.hud.stack().create(
+            Spec {
+                text,
+                timeout,
+                icon,
+                color: color.unwrap_or(0),
+                font_size: hud::FONT_SIZE,
+            },
+            std::time::Instant::now(),
+        );
+        self.hud.changed();
+        Ok(())
+    }
 }
 
 pub fn connect_dock(sudo: SudoMode) -> Result<DockClient> {

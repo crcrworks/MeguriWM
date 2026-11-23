@@ -411,8 +411,9 @@ fn monitor_field(lua: &Lua, v: &Snapshot, info: &MonitorInfo, key: &str) -> mlua
         "mirrors" => Value::Table(lua.create_table()?),
         "focused" => Value::Boolean(v.focused_monitor == Some(d.monitor)),
         "cm" => "srgb".into_lua(lua)?,
+        // What bars reserve too, as the windows are laid out.
         "reserved" => {
-            let (b, s) = (d.bounds, d.visible);
+            let (b, s) = (d.bounds, info.effective_visible);
             let t = lua.create_table()?;
             t.raw_set("top", s.origin.y - b.origin.y)?;
             t.raw_set("right", b.max_x() - s.max_x())?;

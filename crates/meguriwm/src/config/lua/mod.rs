@@ -582,10 +582,10 @@ impl Config {
             CoreEvent::MonitorAdded(m) => self.emit("monitor.added", MonitorUd(m)),
             CoreEvent::MonitorRemoved(info) => {
                 let m = info.display.monitor;
-                let _held = Holding::new(&self.lua, |s| &mut s.removed_monitor, info);
+                let _held = Holding::new(&self.lua, |s| &mut s.removed_monitor, *info);
                 self.emit("monitor.removed", MonitorUd(m));
             }
-            CoreEvent::WindowOpen(id) => self.emit("window.open", WindowUd(id)),
+            CoreEvent::WindowOpen(info) => self.emit("window.open", WindowUd(info.id)),
             CoreEvent::WindowClose(info) => {
                 let id = info.id;
                 let _held = Holding::new(&self.lua, |s| &mut s.closed_window, info);
@@ -594,18 +594,29 @@ impl Config {
             CoreEvent::WindowMinimize(id, minimized) => {
                 self.emit("window.minimize", (WindowUd(id), minimized));
             }
-            CoreEvent::WindowMoveToWorkspace(id, ws) => {
+            CoreEvent::WindowMoveToWorkspace(id, ws, _) => {
                 self.emit("window.move_to_workspace", (WindowUd(id), WorkspaceUd(ws)));
             }
-            CoreEvent::WindowPin(id) => self.emit("window.pin", WindowUd(id)),
-            CoreEvent::WindowActive(id, reason) => {
-                self.emit("window.active", (id.map(WindowUd), i64::from(reason)));
+            CoreEvent::WindowPin(id, _) => self.emit("window.pin", WindowUd(id)),
+            CoreEvent::WindowActive(info, reason) => {
+                self.emit(
+                    "window.active",
+                    (info.map(|i| WindowUd(i.id)), i64::from(reason)),
+                );
             }
-            CoreEvent::WorkspaceActive(ws) => self.emit("workspace.active", WorkspaceUd(ws)),
+            CoreEvent::WorkspaceActive(ws, _) => self.emit("workspace.active", WorkspaceUd(ws)),
             CoreEvent::WorkspaceSpecialActive(ws, m) => self.emit(
                 "workspace.special_active",
                 (ws.map(WorkspaceUd), MonitorUd(m)),
             ),
+            // Hyprland's `hl.on` has no such events, or has them quiet
+            // (`window.title`, `window.fullscreen`): the IPC server's only.
+            CoreEvent::MonitorChanged(_)
+            | CoreEvent::WindowFloat(..)
+            | CoreEvent::WindowFullscreen(..)
+            | CoreEvent::WindowTitle(..)
+            | CoreEvent::WorkspaceChanged
+            | CoreEvent::AppActive(_) => {}
         }
     }
 

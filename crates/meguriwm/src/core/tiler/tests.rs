@@ -7,7 +7,7 @@ use meguri_core::{
 };
 use meguri_core::{FollowSettings, Rect, TilingConfig, WindowRule, window_rule};
 use meguri_dock::{Clip, Fit, Show, WindowUpdate};
-use std::sync::mpsc;
+use std::sync::{Arc, atomic::Ordering, mpsc};
 
 const STANDARD: u64 = WindowTags::DOCUMENT | WindowTags::TILE_CAPABLE;
 const PID: Pid = Pid(10);
@@ -46,6 +46,7 @@ impl Rig {
             visible: Rect::new(0.0, 30.0, 1000.0, 600.0),
             current_space: Some(SpaceId(7)),
             scale: 1.0,
+            fullscreen_space: false,
         }]));
         world.apply(Event::AppLaunched {
             app: AppInfo {
@@ -572,7 +573,7 @@ fn windows_get_the_sublevels_of_their_layers() {
 fn a_window_picked_up_is_raised_again_once_it_is_focused() {
     let mut rig = Rig::new();
     let id = WindowId(1);
-    let raised = |rig: &Rig| {
+    let raised = |rig: &Rig| -> Vec<u32> {
         shows(&rig.updates(), |u| {
             (u.show == Show::Raise).then_some(u.window)
         })
@@ -587,16 +588,16 @@ fn a_window_picked_up_is_raised_again_once_it_is_focused() {
     rig.tiler.focused(id, &());
     assert_eq!(raised(&rig), [1]);
     rig.tiler.focused(id, &());
-    assert_eq!(raised(&rig), []);
+    assert!(raised(&rig).is_empty());
     // Not once another focus was asked for, nor once it is let go of.
     rig.tiler.reraise = Some(id);
     rig.tiler.focus(&rig.world, id, &mut Vec::new());
     rig.tiler.focused(id, &());
-    assert_eq!(raised(&rig), []);
+    assert!(raised(&rig).is_empty());
     rig.tiler.reraise = Some(id);
     rig.tiler.end_drag(&rig.world, &mut Vec::new());
     rig.tiler.focused(id, &());
-    assert_eq!(raised(&rig), []);
+    assert!(raised(&rig).is_empty());
 }
 
 #[test]
@@ -643,10 +644,23 @@ fn reporting() -> (Rig, mpsc::Receiver<CoreEvent>) {
     (rig, events)
 }
 
+/// What the config is told of: the events for IPC alone are left out.
 fn observed(rig: &mut Rig, events: &mpsc::Receiver<CoreEvent>) -> Vec<CoreEvent> {
+    observed_all(rig, events)
+        .into_iter()
+        .filter(CoreEvent::reaches_config)
+        .collect()
+}
+
+fn observed_all(rig: &mut Rig, events: &mpsc::Receiver<CoreEvent>) -> Vec<CoreEvent> {
     rig.tiler.tiling.update(&rig.world);
     rig.tiler.observe_focus(&rig.world);
     events.try_iter().collect()
+}
+
+/// Window `id` as the observer last saw it.
+fn info(rig: &Rig, id: u32) -> crate::query::WindowInfo {
+    rig.tiler.observer.window(WindowId(id)).unwrap().clone()
 }
 
 #[test]
@@ -667,7 +681,7 @@ fn windows_opened_and_closed_are_reported_with_what_they_were() {
     rig.add([titled]);
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowOpen(WindowId(2))]
+        [CoreEvent::WindowOpen(info(&rig, 2))]
     );
     rig.apply(Event::Server {
         notice: ServerNotice::Destroyed,
@@ -717,7 +731,8 @@ fn hiding_moving_and_pinning_windows_is_reported() {
         observed(&mut rig, &events),
         [CoreEvent::WindowMoveToWorkspace(
             WindowId(2),
-            meguri_core::Workspace::numbered(3)
+            meguri_core::Workspace::numbered(3),
+            Some(Monitor::named("1"))
         )]
     );
     // Only a floating window is pinned, as in Hyprland.
@@ -730,7 +745,7 @@ fn hiding_moving_and_pinning_windows_is_reported() {
     rig.tiler.tiling.command(&rig.world, pin, Some(WindowId(1)));
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowPin(WindowId(1))]
+        [CoreEvent::WindowPin(WindowId(1), true)]
     );
 }
 
@@ -743,7 +758,7 @@ fn the_focus_is_reported_with_whether_the_pointer_gave_it() {
     rig.key(1);
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+        [CoreEvent::WindowActive(Some(info(&rig, 1)), 0)]
     );
     rig.follow(FollowSettings::default());
     rig.point(300.0, &[(700.0, Some(2)), (701.0, Some(2))]);
@@ -752,12 +767,12 @@ fn the_focus_is_reported_with_whether_the_pointer_gave_it() {
     rig.key(2);
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowActive(Some(WindowId(2)), 1)]
+        [CoreEvent::WindowActive(Some(info(&rig, 2)), 1)]
     );
     rig.key(1);
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+        [CoreEvent::WindowActive(Some(info(&rig, 1)), 0)]
     );
 }
 
@@ -771,7 +786,8 @@ fn workspaces_shown_and_special_ones_opened_are_reported() {
     assert_eq!(
         observed(&mut rig, &events),
         [CoreEvent::WorkspaceActive(
-            meguri_core::Workspace::numbered(4)
+            meguri_core::Workspace::numbered(4),
+            monitor
         )]
     );
     let special = meguri_core::Special::named("events-scratch");
@@ -866,8 +882,8 @@ fn the_pointer_focusing_another_apps_window_is_reported_once_its_focus_is_known(
     assert_eq!(
         observed(&mut rig, &events),
         [
-            CoreEvent::WindowOpen(WindowId(2)),
-            CoreEvent::WindowOpen(WindowId(3))
+            CoreEvent::WindowOpen(info(&rig, 2)),
+            CoreEvent::WindowOpen(info(&rig, 3))
         ]
     );
     // The other app's key window, from when it was last in front.
@@ -879,7 +895,7 @@ fn the_pointer_focusing_another_apps_window_is_reported_once_its_focus_is_known(
     rig.key(1);
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+        [CoreEvent::WindowActive(Some(info(&rig, 1)), 0)]
     );
     let tile = |rig: &Rig, id: u32| {
         let t = rig.tiler.tiling.targets().iter().find(|t| t.id.0 == id);
@@ -907,7 +923,7 @@ fn the_pointer_focusing_another_apps_window_is_reported_once_its_focus_is_known(
     });
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowActive(Some(WindowId(2)), 1)]
+        [CoreEvent::WindowActive(Some(info(&rig, 2)), 1)]
     );
     assert_eq!(rig.tiler.followed, None);
 }
@@ -923,13 +939,13 @@ fn another_focus_reported_keeps_the_window_the_pointer_asked_for() {
     rig.key(1);
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+        [CoreEvent::WindowActive(Some(info(&rig, 1)), 0)]
     );
     assert_eq!(rig.tiler.followed, Some(WindowId(2)));
     rig.key(2);
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowActive(Some(WindowId(2)), 1)]
+        [CoreEvent::WindowActive(Some(info(&rig, 2)), 1)]
     );
     assert_eq!(rig.tiler.followed, None);
 }
@@ -964,7 +980,16 @@ fn pointer_moves_alone_compare_only_the_focus() {
     rig.tiler.observe_pointer(&rig.world);
     assert_eq!(
         events.try_iter().collect::<Vec<_>>(),
-        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+        [
+            CoreEvent::AppActive(Some(crate::query::FrontmostAppInfo {
+                pid: PID,
+                bundle_id: Some("dev.meguri.fixture".into()),
+                name: "Fixture".into(),
+                managed: true,
+            })),
+            CoreEvent::WindowActive(Some(info(&rig, 1)), 0)
+        ],
+        "the app in front too, which no change tells of"
     );
     rig.tiler.observe_pointer(&rig.world);
     assert_eq!(events.try_iter().collect::<Vec<_>>(), []);
@@ -980,6 +1005,7 @@ fn display(id: u32, name: &str, x: f64) -> Display {
         visible: Rect::new(x, 30.0, 1000.0, 600.0),
         current_space: Some(SpaceId(7 + u64::from(id))),
         scale: 1.0,
+        fullscreen_space: false,
     }
 }
 
@@ -995,7 +1021,7 @@ fn displays_plugged_in_and_out_are_reported() {
         observed(&mut rig, &events),
         [
             CoreEvent::MonitorAdded(second.monitor),
-            CoreEvent::WorkspaceActive(meguri_core::Workspace::numbered(shown)),
+            CoreEvent::WorkspaceActive(meguri_core::Workspace::numbered(shown), second.monitor),
         ]
     );
     // A special workspace on the second display, which then goes.
@@ -1019,17 +1045,15 @@ fn displays_plugged_in_and_out_are_reported() {
     let numbers = rig.tiler.tiling.numbers_for(&rig.world, second.monitor);
     rig.apply(Event::DisplaysChanged(vec![first.clone()]));
     let after = observed(&mut rig, &events);
-    let removed = crate::query::MonitorInfo {
-        display: second.clone(),
-        shown: Some(shown),
-        special: Some(special),
-        numbers,
-    };
+    let mut removed = crate::query::MonitorInfo::of_display(second.clone());
+    removed.shown = Some(shown);
+    removed.special = Some(special);
+    removed.numbers = numbers;
     assert_eq!(
         after,
         [
             CoreEvent::WorkspaceSpecialActive(None, second.monitor),
-            CoreEvent::MonitorRemoved(removed),
+            CoreEvent::MonitorRemoved(Box::new(removed)),
             CoreEvent::MonitorFocused(first.monitor),
         ]
     );
@@ -1040,7 +1064,7 @@ fn displays_plugged_in_and_out_are_reported() {
         observed(&mut rig, &events),
         [
             CoreEvent::MonitorAdded(second.monitor),
-            CoreEvent::WorkspaceActive(meguri_core::Workspace::numbered(shown)),
+            CoreEvent::WorkspaceActive(meguri_core::Workspace::numbered(shown), second.monitor),
         ]
     );
 }
@@ -1101,7 +1125,7 @@ fn a_display_swapped_for_another_is_told_of_before_the_focus_moves() {
             CoreEvent::MonitorRemoved(removed),
             CoreEvent::MonitorAdded(third.monitor),
             CoreEvent::MonitorFocused(first.monitor),
-            CoreEvent::WorkspaceActive(meguri_core::Workspace::numbered(shown)),
+            CoreEvent::WorkspaceActive(meguri_core::Workspace::numbered(shown), third.monitor),
         ]
     );
 }
@@ -1166,7 +1190,7 @@ fn an_untracked_app_in_front_is_reported_as_no_window_focused() {
     rig.key(1);
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+        [CoreEvent::WindowActive(Some(info(&rig, 1)), 0)]
     );
     rig.apply(Event::AppActivated(Pid(99)));
     assert_eq!(
@@ -1177,7 +1201,7 @@ fn an_untracked_app_in_front_is_reported_as_no_window_focused() {
     rig.key(1);
     assert_eq!(
         observed(&mut rig, &events),
-        [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+        [CoreEvent::WindowActive(Some(info(&rig, 1)), 0)]
     );
 }
 
@@ -1320,4 +1344,379 @@ fn the_dim_of_a_special_workspace_blurs_without_a_tint_and_stays_on_its_space() 
         None,
         "the display went to another Space, a fullscreen app's"
     );
+}
+
+/// A reporting rig whose events are also fed to an IPC server, with how many times
+/// the server was woken.
+fn feeding() -> (
+    Rig,
+    mpsc::Receiver<CoreEvent>,
+    mpsc::Receiver<IpcFeed>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let (rig, events) = reporting();
+    let mut rig = rig;
+    let (tx, feed) = mpsc::channel();
+    let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wakes = woken.clone();
+    rig.tiler.ipc = Some(IpcSink::new(
+        tx,
+        Arc::new(move || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        }),
+    ));
+    (rig, events, feed, woken)
+}
+
+fn batch_of(feed: &mpsc::Receiver<IpcFeed>) -> Vec<IpcFeed> {
+    feed.try_iter().collect()
+}
+
+fn reserve_top(top: f64) -> meguri_core::ReservedMap {
+    let mut map = meguri_core::ReservedMap::default();
+    map.reserve_global(meguri_core::MonitorReserve {
+        visible: meguri_core::Insets::new(top, 0.0, 0.0, 0.0),
+        ..meguri_core::MonitorReserve::default()
+    });
+    map
+}
+
+#[test]
+fn each_batch_is_fed_numbered_and_a_state_asked_for_follows_it() {
+    let (mut rig, events, feed, woken) = feeding();
+    observed_all(&mut rig, &events);
+    assert!(
+        batch_of(&feed).is_empty(),
+        "the first batch is the baseline"
+    );
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    observed_all(&mut rig, &events);
+    rig.tiler.answer_ipc(&rig.world, vec![5], Vec::new());
+    let fed = batch_of(&feed);
+    let [
+        IpcFeed::Batch {
+            seq_from,
+            seq_to,
+            events: items,
+        },
+        IpcFeed::StateReply {
+            token: 5,
+            seq,
+            ready: false,
+            state,
+        },
+    ] = fed.as_slice()
+    else {
+        panic!("{fed:?}");
+    };
+    assert_eq!(woken.load(Ordering::Relaxed), 2, "woken for each message");
+    assert_eq!(*seq_from, 1);
+    assert_eq!(
+        items.iter().map(|i| i.0).collect::<Vec<_>>(),
+        (*seq_from..=*seq_to).collect::<Vec<_>>()
+    );
+    let names: Vec<&str> = items.iter().map(|i| i.1.name()).collect();
+    assert_eq!(names, ["window.open", "workspace.changed"]);
+    let meguri_ipc::Event::WindowOpen(open) = &items[0].1 else {
+        panic!("{:?}", items[0]);
+    };
+    assert_eq!((open.window.id, open.window.workspace.as_str()), (2, "1"));
+    assert_eq!(*seq, *seq_to, "the state is as of the last event");
+    assert_eq!(state.seq, *seq);
+    assert!(state.windows.iter().any(|w| w.id == 2));
+    // The next batch goes on from there.
+    rig.apply(Event::Server {
+        notice: ServerNotice::Destroyed,
+        id: WindowId(2),
+    });
+    observed_all(&mut rig, &events);
+    let fed = batch_of(&feed);
+    let [IpcFeed::Batch { seq_from: next, .. }] = fed.as_slice() else {
+        panic!("{fed:?}");
+    };
+    assert_eq!(*next, seq_to + 1);
+}
+
+#[test]
+fn the_first_layout_is_fed_as_ready_once() {
+    let (mut rig, events, feed, _) = feeding();
+    rig.tiler.laid_out(&rig.world, false);
+    observed_all(&mut rig, &events);
+    let fed = batch_of(&feed);
+    let [IpcFeed::Ready { seq, state }] = fed.as_slice() else {
+        panic!("{fed:?}");
+    };
+    assert!(state.ready);
+    assert_eq!(state.seq, *seq);
+    assert_eq!(state.windows.len(), 1, "with what the baseline saw");
+    rig.tiler.laid_out(&rig.world, false);
+    observed_all(&mut rig, &events);
+    assert!(batch_of(&feed).is_empty());
+    rig.tiler.answer_ipc(&rig.world, vec![1], Vec::new());
+    assert!(matches!(
+        batch_of(&feed).as_slice(),
+        [IpcFeed::StateReply { ready: true, .. }]
+    ));
+}
+
+#[test]
+fn the_state_fed_is_what_the_observer_saw() {
+    let (mut rig, events, feed, _) = feeding();
+    let mut titled = window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0));
+    titled.title = Some("Notes".into());
+    rig.add([titled]);
+    rig.apply(Event::AppActivated(PID));
+    rig.key(2);
+    observed_all(&mut rig, &events);
+    let state = rig.tiler.ipc_state(&rig.world);
+    assert!(batch_of(&feed).is_empty());
+    assert_eq!(
+        state.windows.iter().map(|w| w.id).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let two = &state.windows[1];
+    assert_eq!(two.title, "Notes");
+    assert_eq!(two.class, "dev.meguri.fixture");
+    assert!(two.focused && !state.windows[0].focused);
+    assert_eq!(two.monitor, "1");
+    assert_eq!(state.focused_window, Some(2));
+    assert_eq!(state.focused_monitor.as_deref(), Some("1"));
+    let [monitor] = state.monitors.as_slice() else {
+        panic!("{:?}", state.monitors);
+    };
+    assert_eq!(monitor.uuid, "1");
+    assert!(monitor.focused && monitor.primary && !monitor.clamped);
+    assert_eq!(monitor.shown, "1");
+    assert_eq!(monitor.current_space, 7);
+    assert_eq!(monitor.visible, monitor.effective_visible);
+    assert_eq!(monitor.os_reserved.top, 30.0);
+    assert_eq!(monitor.numbers.len(), 10);
+    let one = state.workspaces.iter().find(|w| w.id == "1").unwrap();
+    assert_eq!(one.window_count, 2);
+    assert!(one.shown && one.focused);
+    assert_eq!(one.number, Some(1));
+    let app = state.frontmost_app.unwrap();
+    assert_eq!(
+        (app.pid, app.name.as_str(), app.managed),
+        (PID.0, "Fixture", true)
+    );
+    assert_eq!(state.submap, "");
+}
+
+#[test]
+fn titles_floating_fullscreen_window_counts_and_the_app_in_front_are_reported() {
+    let (mut rig, events) = reporting();
+    let monitor = Some(Monitor::named("1"));
+    let frame = Rect::new(500.0, 30.0, 500.0, 600.0);
+    observed_all(&mut rig, &events);
+    rig.add([window(2, 0, None, frame)]);
+    assert_eq!(
+        observed_all(&mut rig, &events),
+        [
+            CoreEvent::WindowOpen(info(&rig, 2)),
+            CoreEvent::WorkspaceChanged
+        ]
+    );
+    let mut titled = window(2, 0, None, frame);
+    titled.title = Some("Renamed".into());
+    rig.add([titled.clone()]);
+    assert_eq!(
+        observed_all(&mut rig, &events),
+        [CoreEvent::WindowTitle(WindowId(2), "Renamed".into())]
+    );
+    let float = Command::Float(Toggle::On);
+    rig.tiler
+        .tiling
+        .command(&rig.world, float, Some(WindowId(2)));
+    assert_eq!(
+        observed_all(&mut rig, &events),
+        [CoreEvent::WindowFloat(WindowId(2), true)]
+    );
+    rig.add([ServerWindow {
+        tags: WindowTags(STANDARD | WindowTags::FULL_SCREEN),
+        ..titled.clone()
+    }]);
+    let told = observed_all(&mut rig, &events);
+    assert!(
+        told.contains(&CoreEvent::WindowFullscreen(WindowId(2), true, monitor)),
+        "{told:?}"
+    );
+    assert!(
+        !told.iter().any(|e| matches!(e, CoreEvent::WindowFloat(..))),
+        "away, it is not told as tiled: {told:?}"
+    );
+    rig.add([titled]);
+    let told = observed_all(&mut rig, &events);
+    assert!(told.contains(&CoreEvent::WindowFullscreen(WindowId(2), false, monitor)));
+    assert!(
+        told.contains(&CoreEvent::WindowFloat(WindowId(2), true)),
+        "back, it is told as floating again: {told:?}"
+    );
+    let to = Command::MoveToWorkspace {
+        to: meguri_core::WorkspaceRef::Number(3),
+        follow: false,
+    };
+    rig.tiler.tiling.command(&rig.world, to, Some(WindowId(2)));
+    assert_eq!(
+        observed_all(&mut rig, &events),
+        [
+            CoreEvent::WindowMoveToWorkspace(
+                WindowId(2),
+                meguri_core::Workspace::numbered(3),
+                monitor
+            ),
+            CoreEvent::WorkspaceChanged
+        ]
+    );
+    rig.apply(Event::AppActivated(PID));
+    let told = observed_all(&mut rig, &events);
+    assert!(
+        matches!(told.as_slice(), [CoreEvent::AppActive(Some(app))] if app.pid == PID && app.managed),
+        "{told:?}"
+    );
+    rig.apply(Event::AppActivated(Pid(99)));
+    assert_eq!(
+        observed_all(&mut rig, &events),
+        [CoreEvent::AppActive(None)],
+        "an app the world does not know"
+    );
+}
+
+#[test]
+fn a_floating_window_restored_is_told_floating_after_a_state_taken_while_away() {
+    let (mut rig, events, feed, _) = feeding();
+    let frame = Rect::new(500.0, 30.0, 500.0, 600.0);
+    observed_all(&mut rig, &events);
+    rig.add([window(2, 0, None, frame)]);
+    observed_all(&mut rig, &events);
+    rig.tiler
+        .tiling
+        .command(&rig.world, Command::Float(Toggle::On), Some(WindowId(2)));
+    observed_all(&mut rig, &events);
+    let floating = |rig: &Rig| {
+        let state = rig.tiler.ipc_state(&rig.world);
+        state.windows.iter().find(|w| w.id == 2).map(|w| w.floating)
+    };
+    assert_eq!(floating(&rig), Some(true));
+    rig.add([ServerWindow {
+        tags: WindowTags(STANDARD | WindowTags::MINIATURIZED),
+        on_screen: false,
+        ..window(2, 0, None, frame)
+    }]);
+    let told = observed_all(&mut rig, &events);
+    assert!(told.contains(&CoreEvent::WindowMinimize(WindowId(2), true)));
+    assert!(!told.iter().any(|e| matches!(e, CoreEvent::WindowFloat(..))));
+    // A client starting from this state reads it as not floating.
+    assert_eq!(floating(&rig), Some(false));
+    batch_of(&feed);
+    rig.add([window(2, 0, None, frame)]);
+    let told = observed_all(&mut rig, &events);
+    assert!(told.contains(&CoreEvent::WindowMinimize(WindowId(2), false)));
+    assert!(
+        told.contains(&CoreEvent::WindowFloat(WindowId(2), true)),
+        "{told:?}"
+    );
+    let fed = batch_of(&feed);
+    let floated = fed.iter().any(|f| match f {
+        IpcFeed::Batch { events, .. } => events.iter().any(
+            |(_, e)| matches!(e, meguri_ipc::Event::WindowFloat(f) if f.id == 2 && f.floating),
+        ),
+        _ => false,
+    });
+    assert!(floated, "{fed:?}");
+    assert_eq!(floating(&rig), Some(true));
+}
+
+#[test]
+fn without_subscribers_events_are_numbered_but_not_fed_and_ready_still_is() {
+    let (mut rig, events, feed, _) = feeding();
+    let subscribed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    rig.tiler.ipc = Some(IpcSink::with_subscribers(
+        tx,
+        Arc::new(|| {}),
+        subscribed.clone(),
+    ));
+    drop(feed);
+    let feed = rx;
+    observed_all(&mut rig, &events);
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    rig.tiler.laid_out(&rig.world, false);
+    observed_all(&mut rig, &events);
+    let fed = batch_of(&feed);
+    let [IpcFeed::Ready { seq, state }] = fed.as_slice() else {
+        panic!("{fed:?}");
+    };
+    assert_eq!(*seq, 2, "window.open and workspace.changed were numbered");
+    assert!(state.ready);
+    assert_eq!(state.seq, 2);
+    // The displays are still fed: the server follows them.
+    assert!(rig.tiler.tiling.set_reserved(&rig.world, reserve_top(40.0)));
+    observed_all(&mut rig, &events);
+    let fed = batch_of(&feed);
+    let [
+        IpcFeed::Batch {
+            seq_to: reserved_to,
+            events: items,
+            ..
+        },
+    ] = fed.as_slice()
+    else {
+        panic!("{fed:?}");
+    };
+    let reserved_to = *reserved_to;
+    assert!(
+        items
+            .iter()
+            .all(|(_, e)| matches!(e, meguri_ipc::Event::MonitorChanged(_))),
+        "{items:?}"
+    );
+    subscribed.store(true, Ordering::Release);
+    rig.apply(Event::Server {
+        notice: ServerNotice::Destroyed,
+        id: WindowId(2),
+    });
+    observed_all(&mut rig, &events);
+    let fed = batch_of(&feed);
+    let [IpcFeed::Batch { seq_from, .. }] = fed.as_slice() else {
+        panic!("{fed:?}");
+    };
+    assert!(
+        *seq_from > reserved_to,
+        "numbered on, the events not fed counted: {seq_from}"
+    );
+}
+
+#[test]
+fn a_display_changed_or_reserved_from_is_reported_with_its_work_area() {
+    let (mut rig, events) = reporting();
+    observed_all(&mut rig, &events);
+    assert!(rig.tiler.tiling.set_reserved(&rig.world, reserve_top(40.0)));
+    let told = observed_all(&mut rig, &events);
+    let [CoreEvent::MonitorChanged(info)] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    assert_eq!(info.effective_visible, Rect::new(0.0, 70.0, 1000.0, 560.0));
+    assert_eq!(info.ipc_reserved.top, 70.0);
+    assert_eq!(info.os_reserved.top, 30.0);
+    assert!(!info.clamped);
+    assert_eq!(observed_all(&mut rig, &events), [], "told once");
+    let mut scaled = rig.world.displays()[0].clone();
+    scaled.scale = 2.0;
+    scaled.fullscreen_space = true;
+    rig.apply(Event::DisplaysChanged(vec![scaled.clone()]));
+    let told = observed_all(&mut rig, &events);
+    let [CoreEvent::MonitorChanged(info)] = told.as_slice() else {
+        panic!("{told:?}");
+    };
+    assert_eq!(info.display, scaled);
+    assert_eq!(info.effective_visible.origin.y, 70.0, "still reserved");
+}
+
+#[test]
+fn notifications_go_clear_of_what_is_reserved() {
+    let mut rig = Rig::new();
+    rig.tiler.tiling.set_reserved(&rig.world, reserve_top(40.0));
+    let hud = rig.tiler.scene(&rig.world, 0).hud.unwrap();
+    assert_eq!(hud.area, Rect::new(0.0, 70.0, 1000.0, 560.0));
 }

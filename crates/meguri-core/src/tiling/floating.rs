@@ -202,7 +202,7 @@ impl Tiling {
             size.height,
         );
         match display_at(world.displays(), tile) {
-            Some(d) => kept_in(frame, d.visible),
+            Some(d) => kept_in(frame, self.free_area(d)),
             None => frame,
         }
     }
@@ -232,7 +232,7 @@ impl Tiling {
             .resized
             .get(&subject)
             .map_or(w.frame, |r| r.frame);
-        let frame = grown(from, dx, dy, display.visible);
+        let frame = grown(from, dx, dy, self.free_area(display));
         if frame == from {
             return Effect::None;
         }

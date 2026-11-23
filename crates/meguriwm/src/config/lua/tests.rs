@@ -700,6 +700,11 @@ fn require_resolves_from_the_config_directory_and_protects_the_caller() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Window `id` of [`state`].
+fn window_of(id: u32) -> WindowInfo {
+    state().window(meguri_core::WindowId(id)).unwrap().clone()
+}
+
 fn state() -> Snapshot {
     use crate::query::{MonitorInfo, WindowInfo, WorkspaceInfo};
     use meguri_core::{Display, DisplayId, Monitor, Pid, Rect, Special, WindowId, Workspace};
@@ -715,6 +720,7 @@ fn state() -> Snapshot {
         visible: Rect::new(x, 25.0, 1000.0, 700.0),
         current_space: None,
         scale: 2.0,
+        fullscreen_space: false,
     };
     let window = |id: u32, class: &str, title: &str, ws, monitor, floating, mapped| WindowInfo {
         id: WindowId(id),
@@ -755,16 +761,16 @@ fn state() -> Snapshot {
         ],
         monitors: vec![
             MonitorInfo {
-                display: display(1, a, "Built-in", 0.0),
                 shown: Some(1),
                 special: Some(Special::named("scratch")),
                 numbers: vec![1, 3, 4],
+                ..MonitorInfo::of_display(display(1, a, "Built-in", 0.0))
             },
             MonitorInfo {
-                display: display(2, b, "DELL U2720Q", 1000.0),
                 shown: Some(2),
                 special: None,
                 numbers: vec![2],
+                ..MonitorInfo::of_display(display(2, b, "DELL U2720Q", 1000.0))
             },
         ],
         focused_window: Some(WindowId(2)),
@@ -995,12 +1001,21 @@ fn core_events_reach_their_subscribers_with_hyprland_arguments() {
     let scratch = Workspace::special(Special::named("scratch"));
     let events = [
         CoreEvent::MonitorFocused(Monitor::named("BBBB-2")),
-        CoreEvent::WindowOpen(WindowId(1)),
+        CoreEvent::WindowOpen(window_of(1)),
         CoreEvent::WindowClose(gone),
         CoreEvent::WindowMinimize(WindowId(4), true),
-        CoreEvent::WindowMoveToWorkspace(WindowId(3), Workspace::numbered(2)),
-        CoreEvent::WindowPin(WindowId(2)),
-        CoreEvent::WorkspaceActive(Workspace::numbered(1)),
+        CoreEvent::WindowMoveToWorkspace(
+            WindowId(3),
+            Workspace::numbered(2),
+            Some(Monitor::named("BBBB-2")),
+        ),
+        CoreEvent::WindowPin(WindowId(2), true),
+        CoreEvent::WorkspaceActive(Workspace::numbered(1), Monitor::named("AAAA-1")),
+        // The IPC server's alone: no handler is called for them.
+        CoreEvent::WindowTitle(WindowId(2), "Renamed".into()),
+        CoreEvent::WindowFloat(WindowId(2), true),
+        CoreEvent::WorkspaceChanged,
+        CoreEvent::AppActive(None),
     ];
     for event in events {
         config.core_event(event);
@@ -1022,7 +1037,7 @@ fn core_events_reach_their_subscribers_with_hyprland_arguments() {
             "#,
         )
         .unwrap();
-    config.core_event(CoreEvent::WindowActive(Some(WindowId(2)), 1));
+    config.core_event(CoreEvent::WindowActive(Some(window_of(2)), 1));
     config
         .eval(r#"assert(log.active[1] == "Apple" and math.type(log.active[2]) == "integer" and log.active[2] == 1)"#)
         .unwrap();
@@ -1086,7 +1101,7 @@ fn an_event_subscriber_reconfigures() {
     );
     assert_errors(&config, &[]);
     assert_eq!(*host.reconfigures.borrow(), 0);
-    config.core_event(CoreEvent::WindowActive(Some(meguri_core::WindowId(1)), 0));
+    config.core_event(CoreEvent::WindowActive(Some(window_of(1)), 0));
     assert_eq!(*host.reconfigures.borrow(), 1);
     config.core_event(CoreEvent::WindowActive(None, 0));
     assert_eq!(
@@ -1129,7 +1144,7 @@ fn displays_added_and_removed_reach_their_subscribers() {
     gone.display.monitor = Monitor::named("CCCC-3");
     gone.display.name = "LG UltraFine".into();
     gone.display.bounds.origin.x = 2000.0;
-    config.core_event(CoreEvent::MonitorRemoved(gone));
+    config.core_event(CoreEvent::MonitorRemoved(Box::new(gone)));
     config
         .eval(
             r#"
@@ -1158,7 +1173,7 @@ fn a_monitor_removed_subscriber_that_fails_lets_the_display_go() {
     assert_errors(&config, &[]);
     let mut gone = state().monitors.remove(1);
     gone.display.monitor = Monitor::named("CCCC-3");
-    config.core_event(CoreEvent::MonitorRemoved(gone));
+    config.core_event(CoreEvent::MonitorRemoved(Box::new(gone)));
     config
         .eval(r#"assert(seen == "DELL U2720Q" and removed.name == nil and tostring(removed) == "HL.Monitor(expired)")"#)
         .unwrap();
@@ -1418,4 +1433,28 @@ fn dim_around_is_a_dynamic_effect_of_window_rules() {
         "{:?}",
         notices(&config)
     );
+}
+
+#[test]
+fn a_monitor_reserves_what_bars_reserve_too() {
+    let mut state = state();
+    let m = &mut state.monitors[0];
+    let v = m.display.visible;
+    m.effective_visible = meguri_core::Rect::new(
+        v.origin.x,
+        v.origin.y + 40.0,
+        v.size.width,
+        v.size.height - 40.0,
+    );
+    let (config, _) = load_with(
+        r#"
+        local m = hl.get_active_monitor()
+        reserved = m.reserved
+        "#,
+        state,
+    );
+    assert_errors(&config, &[]);
+    config
+        .eval("assert(reserved.top == 65 and reserved.bottom == 75 and reserved.left == 0)")
+        .unwrap();
 }

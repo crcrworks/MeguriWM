@@ -45,6 +45,8 @@ pub enum Command {
         #[command(subcommand)]
         command: DockCommand,
     },
+    /// Talk to a running MeguriWM over its IPC socket.
+    Msg(crate::msg::MsgArgs),
 }
 
 const RUN_ABOUT: &str = "\
@@ -166,6 +168,9 @@ pub struct RunArgs {
     /// Hide window titles and app names in what is printed.
     #[arg(long)]
     pub redact: bool,
+    /// The IPC socket, instead of $MEGURIWM_SOCKET or the per-user default.
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
