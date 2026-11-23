@@ -4,7 +4,7 @@ use super::Tiling;
 use super::types::{Effect, Toggle};
 use crate::event::{Display, WindowId, WindowTags};
 use crate::geometry::{Rect, Size};
-use crate::workspace::{display_at, hidden, park};
+use crate::workspace::{display_at, hidden, lift, park};
 use crate::world::{Manage, Window, World};
 use std::collections::{BTreeMap, HashMap};
 
@@ -135,17 +135,24 @@ pub(super) fn kept_in(frame: Rect, visible: Rect) -> Rect {
 }
 
 /// Apps move a window parked by WindowServer up until its title bar is on the screen
-/// (AppKit, 31 points for the fixture's), keeping it a point across; that stands.
+/// (AppKit, 31 points for the fixture's), keeping it a point across; that stands, and
+/// is noted in `lifts` so that it is parked there from the start the next time.
 pub(super) fn parked(
+    id: WindowId,
     frame: Rect,
     display: &Display,
     displays: &[Display],
     others: &[Rect],
+    lifts: &mut BTreeMap<WindowId, f64>,
 ) -> Rect {
     if hidden(frame, displays) {
+        if let Some(l) = lift(display, frame) {
+            lifts.insert(id, l);
+        }
         frame
     } else {
-        park(display, frame.size, others)
+        let lift = lifts.get(&id).copied().unwrap_or(0.0);
+        park(display, frame.size, others, lift)
     }
 }
 

@@ -97,6 +97,9 @@ pub struct Tiling {
     saved: Saved,
     warp: Option<Warp>,
     parked: BTreeSet<WindowId>,
+    /// How much higher than a bottom corner each window's app lifted it when parked
+    /// ([`crate::workspace::lift`]).
+    lifts: BTreeMap<WindowId, f64>,
     switches: Vec<Switch>,
     shifts: Vec<Shift>,
     targets: Vec<Target>,
@@ -145,6 +148,7 @@ impl Tiling {
             saved: Saved::default(),
             warp: None,
             parked: BTreeSet::new(),
+            lifts: BTreeMap::new(),
             switches: Vec::new(),
             shifts: Vec::new(),
             targets: Vec::new(),
@@ -336,6 +340,7 @@ impl Tiling {
     fn lay_out(&mut self, world: &World) {
         self.targets.clear();
         self.parked.clear();
+        self.lifts.retain(|id, _| world.window(*id).is_some());
         let displays = world.displays();
         let carried = self.carried(world);
         let mut back = Vec::new();
@@ -377,7 +382,14 @@ impl Tiling {
                         self.targets.push(Target {
                             id,
                             pid: w.pid,
-                            frame: parked(w.frame, d, displays, &self.scratch.others),
+                            frame: parked(
+                                id,
+                                w.frame,
+                                d,
+                                displays,
+                                &self.scratch.others,
+                                &mut self.lifts,
+                            ),
                         });
                         self.parked.insert(id);
                     }
@@ -442,7 +454,14 @@ impl Tiling {
                 self.targets.push(Target {
                     id,
                     pid: w.pid,
-                    frame: parked(w.frame, d, displays, &self.scratch.others),
+                    frame: parked(
+                        id,
+                        w.frame,
+                        d,
+                        displays,
+                        &self.scratch.others,
+                        &mut self.lifts,
+                    ),
                 });
                 self.parked.insert(id);
             }

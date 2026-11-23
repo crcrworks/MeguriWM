@@ -48,6 +48,32 @@ fn a_hidden_workspace_parks_its_windows_and_new_ones_join_the_shown_one() {
 }
 
 #[test]
+fn a_window_its_app_lifted_in_its_corner_parks_there_the_next_time() {
+    let mut world = world();
+    let mut t = tiling();
+    open(&mut world, 1, 10, STANDARD);
+    open(&mut world, 2, 10, STANDARD);
+    let first = sorted(frames(&mut t, &world));
+    t.command(&world, go(2), None);
+    assert_eq!(sorted(frames(&mut t, &world)), [(1, PARKED), (2, PARKED)]);
+    let lifted = Rect::new(999.0, 598.0, 300.0, 200.0);
+    put(&mut world, 1, STANDARD, lifted);
+    t.update(&world);
+    t.command(&world, go(1), None);
+    assert_eq!(sorted(frames(&mut t, &world)), first);
+    for &(id, frame) in &first {
+        put(&mut world, id, STANDARD, frame);
+    }
+    t.command(&world, go(2), None);
+    // Already as high as its app wants it: it is not lifted again as it slides out.
+    let origins: Vec<_> = sorted(frames(&mut t, &world))
+        .into_iter()
+        .map(|(id, r)| (id, r.origin))
+        .collect();
+    assert_eq!(origins, [(1, lifted.origin), (2, PARKED.origin)]);
+}
+
+#[test]
 fn focus_moves_with_the_switch_only_if_its_window_is_hidden() {
     let mut world = world();
     let mut t = tiling();

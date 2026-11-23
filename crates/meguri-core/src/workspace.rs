@@ -112,11 +112,15 @@ const HIDDEN_WITHIN: f64 = 3.0;
 /// In the bottom-right corner of the display's bounds, not its visible frame (a Dock at the
 /// side would leave a strip on screen). Where that reaches onto `others`, the place reaching
 /// least onto them: bottom-left, then beside the display right and left, below the menu bar.
-pub fn park(display: &Display, size: Size, others: &[Rect]) -> Rect {
+///
+/// In a bottom corner it is `lift` points higher: as much as its app lifted it there
+/// before ([`lift`]). Lifted after the move, the window would show that much higher
+/// for a frame while it slides out, as WindowServer shifts its transform along.
+pub fn park(display: &Display, size: Size, others: &[Rect], lift: f64) -> Rect {
     let bounds = display.bounds;
     let right = bounds.max_x() - REVEAL;
     let left = bounds.origin.x - size.width + REVEAL;
-    let bottom = bounds.max_y() - REVEAL;
+    let bottom = bounds.max_y() - REVEAL - lift;
     let top = display.visible.origin.y;
     let mut best = Rect::new(right, bottom, size.width, size.height);
     let overlap = |r: &Rect| others.iter().map(|o| o.intersection(r).area()).sum::<f64>();
@@ -133,6 +137,23 @@ pub fn park(display: &Display, size: Size, others: &[Rect]) -> Rect {
         }
     }
     best
+}
+
+/// How much higher than a bottom corner of `display` the parked `frame` is: apps lift a
+/// window parked there until its title bar is on the screen (AppKit's, 31 points for the
+/// fixture's), keeping it a point across. `None` for one elsewhere.
+pub fn lift(display: &Display, frame: Rect) -> Option<f64> {
+    let bounds = display.bounds;
+    let size = frame.size;
+    let right = bounds.max_x() - REVEAL;
+    let left = bounds.origin.x - size.width + REVEAL;
+    let in_column = [right, left]
+        .iter()
+        .any(|x| (frame.origin.x - x).abs() <= HIDDEN_WITHIN);
+    let lift = bounds.max_y() - REVEAL - frame.origin.y;
+    // Beside the display below the menu bar is not a bottom corner.
+    let low = frame.origin.y > display.visible.origin.y;
+    (in_column && low && lift > 0.0 && lift < size.height).then_some(lift)
 }
 
 /// Never with no display known.
@@ -221,7 +242,7 @@ mod tests {
     #[test]
     fn a_window_parks_with_its_top_left_point_in_the_bottom_right_corner() {
         assert_eq!(
-            park(&screen(), SIZE, &[]),
+            park(&screen(), SIZE, &[], 0.0),
             Rect::new(999.0, 799.0, 200.0, 100.0)
         );
     }
@@ -230,7 +251,7 @@ mod tests {
     fn a_display_on_the_right_sends_it_to_the_bottom_left_corner() {
         let right = Rect::new(1000.0, 0.0, 1000.0, 800.0);
         assert_eq!(
-            park(&screen(), SIZE, &[right]),
+            park(&screen(), SIZE, &[right], 0.0),
             Rect::new(-199.0, 799.0, 200.0, 100.0)
         );
     }
@@ -240,7 +261,7 @@ mod tests {
         // Both bottom corners reach down to 899, onto the display below.
         let below = Rect::new(0.0, 800.0, 1000.0, 800.0);
         assert_eq!(
-            park(&screen(), SIZE, &[below]),
+            park(&screen(), SIZE, &[below], 0.0),
             Rect::new(999.0, 30.0, 200.0, 100.0)
         );
     }
@@ -250,8 +271,8 @@ mod tests {
         // The Dock takes 70 points on the right: the visible frame ends at 930.
         let docked = display(BOUNDS, Rect::new(0.0, 25.0, 930.0, 775.0));
         let below = Rect::new(0.0, 800.0, 1000.0, 800.0);
-        let corner = park(&docked, SIZE, &[]);
-        let beside = park(&docked, SIZE, &[below]);
+        let corner = park(&docked, SIZE, &[], 0.0);
+        let beside = park(&docked, SIZE, &[below], 0.0);
         assert_eq!(corner, Rect::new(999.0, 799.0, 200.0, 100.0));
         assert_eq!(beside, Rect::new(999.0, 25.0, 200.0, 100.0));
         for parked in [corner, beside] {
@@ -262,10 +283,33 @@ mod tests {
     }
 
     #[test]
+    fn a_window_lifted_in_a_bottom_corner_parks_as_high_the_next_time() {
+        let screen = screen();
+        let lifted = Rect::new(999.0, 768.0, 200.0, 100.0);
+        assert_eq!(lift(&screen, lifted), Some(31.0));
+        assert_eq!(park(&screen, SIZE, &[], 31.0), lifted);
+        assert_eq!(
+            lift(&screen, Rect::new(-199.0, 768.0, 200.0, 100.0)),
+            Some(31.0)
+        );
+        // In its corner, beside the top, or on the screen: no lift.
+        assert_eq!(lift(&screen, park(&screen, SIZE, &[], 0.0)), None);
+        assert_eq!(lift(&screen, Rect::new(999.0, 30.0, 200.0, 900.0)), None);
+        assert_eq!(lift(&screen, Rect::new(500.0, 768.0, 200.0, 100.0)), None);
+        // Beside the top, it is not lowered by a lift either.
+        let below = Rect::new(0.0, 800.0, 1000.0, 800.0);
+        assert_eq!(
+            park(&screen, SIZE, &[below], 31.0),
+            Rect::new(999.0, 30.0, 200.0, 100.0)
+        );
+        assert!(hidden(lifted, std::slice::from_ref(&screen)));
+    }
+
+    #[test]
     fn parked_windows_are_hidden_and_others_are_not() {
         let screen = [screen()];
         for corner in [
-            park(&screen[0], SIZE, &[]),
+            park(&screen[0], SIZE, &[], 0.0),
             Rect::new(-199.0, 799.0, 200.0, 100.0),
             Rect::new(999.0, 30.0, 200.0, 100.0),
         ] {
