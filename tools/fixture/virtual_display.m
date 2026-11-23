@@ -53,7 +53,10 @@ static CGVirtualDisplay *create_display(unsigned int width, unsigned int height)
     descriptor.queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
     descriptor.vendorID = 0x4d57;
     descriptor.productID = 1;
-    descriptor.serialNumber = (unsigned int)getpid();
+    // A per-run serial makes macOS register a brand-new monitor every run: it keeps an ICC
+    // profile and a windowserver.displays entry for each one forever, and colorsyncd then
+    // burns CPU over hundreds of them, stuttering the whole screen.
+    descriptor.serialNumber = 1;
     descriptor.serialNum = descriptor.serialNumber;
     descriptor.maxPixelsWide = width;
     descriptor.maxPixelsHigh = height;
