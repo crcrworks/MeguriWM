@@ -24,6 +24,11 @@ pub(super) const PAINT_PATIENCE: Duration = Duration::from_millis(200);
 /// brought it was answered: one never on screen before shows about 14 ms (2 frames at
 /// 144 Hz) after (`docs/development/animation.md`). A shrinking window on its way is
 /// resized only then, as its app could otherwise leave a hole around it.
+///
+/// Pooled CA plates (`cover.rs`) showed within 1 display frame (`0.026 ms` median,
+/// 5/5 reps) in the §5 #4 probe (`docs/design/gpu-decorations.md`), while CPU fallback
+/// plates can still take 2 frames; keep `SEEN_FRAMES = 2` until end-to-end latency
+/// tuning on real windows confirms 1 frame is safe on both paths.
 pub(super) const SEEN_FRAMES: u32 = 2;
 /// How long a clipped stand-in fades out over its window once that is drawn, at most
 /// what is left of the motion ([`MIN_CROSSFADE`] at least).

@@ -1,15 +1,19 @@
 //! Borders around the windows of the apps in scope, as Hyprland draws them
 //! ([`meguri_core::border`]): an overlay per window ([`meguri_sys::overlay`]),
-//! ordered right above it at its level and sublevel.
+//! ordered right above it at its level and sublevel. Core Animation overlays where
+//! they work, kept in a pool for the next window ([`pool`]), with gradients, a turning
+//! `borderangle` and a glow; CPU ones, a solid ring of the first colour, otherwise.
 
 mod painter;
+mod pool;
 
 use crate::{
     core::Inbox,
     place::{Companion, Companions},
 };
 use meguri_core::{
-    Animation, Color, Fade, Manage, Pid, Rect, Size, Style, Window, WindowId, World,
+    Animation, BorderAngle, Fade, Glow, Look, Manage, Pid, Rect, Size, Style, Window, WindowId,
+    World, border::QuantizedLook,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -18,6 +22,8 @@ use std::{
 };
 
 const EPSILON: f64 = 0.5;
+/// Threshold for sending a new [`Op::Fit`] while Dock scales a Core Animation border.
+const FIT_EPSILON: f64 = 0.1;
 /// How long fades may stop before the core ticks them itself (the display link
 /// stops while its display sleeps).
 const TICK_SLACK: Duration = Duration::from_millis(50);
@@ -29,7 +35,7 @@ pub(crate) enum Op {
         make: u64,
         frame: Rect,
         scale: f64,
-        color: Color,
+        color: Look,
     },
     Raise {
         id: WindowId,
@@ -48,12 +54,21 @@ pub(crate) enum Op {
     Place {
         id: WindowId,
         frame: Rect,
-        color: Color,
+        color: Look,
         settle: bool,
     },
     Recolor {
         id: WindowId,
-        color: Color,
+        color: Look,
+    },
+    /// A turn of its gradient, as its window is focused (`borderangle` once).
+    Spin {
+        id: WindowId,
+    },
+    /// How every gradient turns, and how the glow lights the windows, from now on.
+    Restyle {
+        angle: Option<BorderAngle>,
+        glow: Glow,
     },
     /// Keeps its frame: the bridge shows it scaled from that frame, and the window
     /// from `window`. Reshaping it instead took WindowServer up to 500 ms while apps
@@ -61,6 +76,14 @@ pub(crate) enum Op {
     Curve {
         id: WindowId,
         window: Size,
+    },
+    /// Core Animation borders only: Dock scales the overlay to `outset(shown, width)`;
+    /// redraw the ring and inner glow compensated in overlay-local coordinates so every
+    /// edge stays `width` wide with screen-space corner radii `corners`.
+    Fit {
+        id: WindowId,
+        shown: Size,
+        corners: Size,
     },
     Release {
         id: WindowId,
@@ -83,6 +106,8 @@ pub enum Reply {
     Settled {
         id: WindowId,
     },
+    /// The painter fell back from Core Animation to CPU overlays.
+    CpuFallback,
 }
 
 /// What the layout and the placer say of the windows, for their borders.
@@ -96,12 +121,19 @@ pub trait Placement {
     /// Whether the bridge layers shown companions along with their windows
     /// (`Placer::layer`).
     fn dock_layered(&self) -> bool;
+    /// When `id` is held elsewhere by the placer (e.g. an unanimated resize), its
+    /// visual size and the window size Dock scales it from (`None` when clipped).
+    fn shown(&self, _id: WindowId) -> Option<(Size, Option<Size>)> {
+        None
+    }
 }
 
 pub struct Borders {
     painter: Option<mpsc::Sender<Vec<Op>>>,
     ops: Vec<Op>,
     style: Style,
+    /// Whether the painter uses Core Animation overlays (compensating scale in place).
+    ca: bool,
     borders: HashMap<WindowId, Border>,
     failed: HashSet<WindowId>,
     warned: bool,
@@ -119,12 +151,14 @@ struct Border {
     /// `around`'s size, unless the window was resized while the placer showed it
     /// elsewhere.
     curved: Size,
+    /// Last `(shown, corners)` sent via [`Op::Fit`] while Dock scales a CA border.
+    fitted: Option<(Size, Size)>,
     scale: f64,
     level: i32,
     sublevel: i32,
     shown: bool,
     fade: Fade,
-    sent: [u8; 4],
+    sent: QuantizedLook,
     /// The painter's [`painter::FALLBACK_RADIUS`] until it reads the window's.
     radius: f64,
 }
@@ -133,23 +167,30 @@ impl Borders {
     pub fn spawn(style: Style, inbox: Arc<Inbox>) -> std::io::Result<Self> {
         Ok(Self::painting_to(
             style,
-            painter::spawn(style.width, inbox)?,
+            painter::ca_enabled(),
+            painter::spawn(style, inbox)?,
         ))
     }
 
     #[cfg(test)]
     pub(crate) fn detached() -> (Self, mpsc::Receiver<Vec<Op>>) {
+        Self::detached_with_ca(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached_with_ca(ca: bool) -> (Self, mpsc::Receiver<Vec<Op>>) {
         let (tx, rx) = mpsc::channel();
-        let mut borders = Self::painting_to(Style::default(), tx);
+        let mut borders = Self::painting_to(Style::default(), ca, tx);
         borders.stop_fading();
         (borders, rx)
     }
 
-    fn painting_to(style: Style, painter: mpsc::Sender<Vec<Op>>) -> Self {
+    fn painting_to(style: Style, ca: bool, painter: mpsc::Sender<Vec<Op>>) -> Self {
         Self {
             painter: Some(painter),
             ops: Vec::new(),
             style,
+            ca,
             borders: HashMap::new(),
             failed: HashSet::new(),
             warned: false,
@@ -159,10 +200,21 @@ impl Borders {
         }
     }
 
-    pub fn set_colors(&mut self, active: Color, inactive: Color, fade: Animation) {
-        self.style.active = active;
-        self.style.inactive = inactive;
-        self.style.fade = fade;
+    /// The colours, the fade, `borderangle` and the glow; the width stays as it
+    /// started (it sizes the overlays). The glow is within the window, so it can change
+    /// at once: its colours with each border's look, the rest by [`Op::Restyle`].
+    pub fn set_style(&mut self, style: Style) {
+        let reach = |g: &Glow| (g.enabled, g.range, g.render_power);
+        if style.angle != self.style.angle || reach(&style.glow) != reach(&self.style.glow) {
+            self.ops.push(Op::Restyle {
+                angle: style.angle,
+                glow: style.glow,
+            });
+        }
+        self.style = Style {
+            width: self.style.width,
+            ..style
+        };
     }
 
     pub fn stop_fading(&mut self) {
@@ -198,20 +250,31 @@ impl Borders {
                 self.hide(id);
                 continue;
             }
-            let goal = if focused == Some(id) {
-                self.style.active
-            } else {
-                self.style.inactive
-            };
+            let active = focused == Some(id);
+            let goal = self.style.look(active);
             let away = placement.away(id);
+            let makes = self.makes;
             if !self.keep_or_make(w, scale_at(world, w.frame), away, goal, now) {
                 continue;
             }
+            let made = self.makes != makes;
+            let ca = self.ca;
             let Some(b) = self.borders.get_mut(&id) else {
                 continue;
             };
-            b.fade.set(&self.style.fade, goal, now);
-            b.follow(id, w.frame, away, &self.style.fade, now, &mut self.ops);
+            // As Hyprland's `onWindowMap` and `onWindowFocus`: a turn for each new
+            // border, and for one focused (the painter lets one under way run on).
+            let refocused = b.fade.set(&self.style.fade, goal, now) && active;
+            if (made || refocused) && self.style.angle.is_some_and(|a| !a.looping) {
+                self.ops.push(Op::Spin { id });
+            }
+            b.follow(id, w.frame, away, ca, &self.style.fade, now, &mut self.ops);
+            if away
+                && ca
+                && let Some((shown, scaled)) = placement.shown(id)
+            {
+                b.fit(id, shown, scaled, &mut self.ops);
+            }
             let sublevel = placement.sublevel(id);
             b.stack(
                 id,
@@ -243,7 +306,7 @@ impl Borders {
         w: &Window,
         scale: f64,
         away: bool,
-        goal: Color,
+        goal: Look,
         now: Instant,
     ) -> bool {
         let id = w.id;
@@ -257,7 +320,7 @@ impl Borders {
         if self.failed.contains(&id) {
             return false;
         }
-        let fade = Fade::new(Color::TRANSPARENT, goal, now);
+        let fade = Fade::new(Look::TRANSPARENT, goal, now);
         let color = fade.at(&self.style.fade, now);
         let make = self.makes;
         self.makes += 1;
@@ -275,6 +338,7 @@ impl Borders {
                 window: None,
                 around: w.frame,
                 curved: w.frame.size,
+                fitted: None,
                 scale,
                 level: 0,
                 sublevel: 0,
@@ -354,6 +418,9 @@ impl Borders {
                 }
             }
             Reply::Settled { .. } => {}
+            Reply::CpuFallback => {
+                self.ca = false;
+            }
         }
     }
 
@@ -398,27 +465,60 @@ impl Borders {
 }
 
 impl Border {
-    /// Follows the window's frame; shown elsewhere, only its size, for its corners.
+    /// Follows the window's frame; shown elsewhere, only its size, for its corners
+    /// (on CPU borders; CA borders update via [`Border::fit`]).
+    #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
         id: WindowId,
         frame: Rect,
         away: bool,
+        ca: bool,
         fade: &Animation,
         now: Instant,
         ops: &mut Vec<Op>,
     ) {
         if away {
-            if !self.curved.approx_eq(&frame.size, EPSILON) {
+            if !ca && !self.curved.approx_eq(&frame.size, EPSILON) {
                 self.curved = frame.size;
                 ops.push(Op::Curve {
                     id,
                     window: frame.size,
                 });
             }
-        } else if !self.around.approx_eq(&frame, EPSILON) {
+        } else if !self.around.approx_eq(&frame, EPSILON) || self.fitted.is_some() {
             ops.push(self.place(id, frame, fade, now, false));
         }
+    }
+
+    fn fit(&mut self, id: WindowId, shown: Size, scaled_window: Option<Size>, ops: &mut Vec<Op>) {
+        let corners = match scaled_window {
+            Some(w) if w.width > 0.0 && w.height > 0.0 => Size {
+                width: self.radius * shown.width / w.width,
+                height: self.radius * shown.height / w.height,
+            },
+            _ => Size {
+                width: self.radius,
+                height: self.radius,
+            },
+        };
+        let rest_corners = Size {
+            width: self.radius,
+            height: self.radius,
+        };
+        if self.fitted.is_none()
+            && shown.approx_eq(&self.around.size, FIT_EPSILON)
+            && corners.approx_eq(&rest_corners, FIT_EPSILON)
+        {
+            return;
+        }
+        if self.fitted.is_some_and(|(s, c)| {
+            s.approx_eq(&shown, FIT_EPSILON) && c.approx_eq(&corners, FIT_EPSILON)
+        }) {
+            return;
+        }
+        self.fitted = Some((shown, corners));
+        ops.push(Op::Fit { id, shown, corners });
     }
 
     fn place(
@@ -431,6 +531,7 @@ impl Border {
     ) -> Op {
         self.around = frame;
         self.curved = frame.size;
+        self.fitted = None;
         let color = self.fade.at(fade, now);
         self.sent = color.quantized();
         Op::Place {
@@ -487,7 +588,17 @@ impl Companions for Borders {
             drawn: b.around.size,
             by: self.style.width,
             radius: b.radius,
+            unstretched: self.ca,
         })
+    }
+
+    fn fit(&mut self, id: WindowId, shown: Size, scaled_window: Option<Size>) {
+        if !self.ca {
+            return;
+        }
+        if let Some(b) = self.borders.get_mut(&id) {
+            b.fit(id, shown, scaled_window, &mut self.ops);
+        }
     }
 
     fn settle(&mut self, id: WindowId, frame: Rect) -> bool {
@@ -872,18 +983,151 @@ mod tests {
         assert!(rig.b.failed.is_empty());
     }
 
+    fn focus(world: &mut World) {
+        world.apply(Event::AppActivated(PID));
+        world.apply(Event::FocusedWindowChanged {
+            pid: PID,
+            id: Some(ID),
+        });
+    }
+
+    #[test]
+    fn a_glowing_border_reaches_out_only_by_its_width() {
+        let mut rig = Rig::new();
+        rig.b.set_style(Style {
+            glow: Glow {
+                enabled: true,
+                range: 30.0,
+                ..Glow::default()
+            },
+            ..rig.b.style
+        });
+        rig.pass(SHOWN);
+        rig.made(0, 100);
+        let c = rig.b.companion(ID).unwrap();
+        // The glow is within the window: the ring stays at its edge, over nothing
+        // of its neighbours.
+        assert_eq!((c.by, c.drawn), (rig.b.style.width, OLD.size));
+        let shown = Rect::new(0.0, 30.0, 300.0, 200.0);
+        let at = meguri_core::border::around(shown, c.drawn, c.by);
+        // Scaled as the whole overlay is: `drawn + 2 by` to `shown + 2 by'`.
+        let k = shown.size.width / c.drawn.width;
+        assert!((at.size.width - (c.drawn.width + 2.0 * c.by) * k).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_restyle_keeps_the_width_and_takes_the_glow_at_once() {
+        let mut rig = Rig::new();
+        let style = Style {
+            width: 5.0,
+            angle: Some(BorderAngle {
+                duration: Duration::from_secs(2),
+                looping: true,
+            }),
+            glow: Glow {
+                enabled: true,
+                range: 30.0,
+                active: meguri_core::Color::argb(0xffff0000),
+                ..Glow::default()
+            },
+            ..Style::default()
+        };
+        rig.b.set_style(style);
+        assert_eq!(rig.b.style.width, 1.0);
+        assert_eq!(rig.b.style.glow, style.glow);
+        assert_eq!(rig.b.style.angle, style.angle);
+        rig.b.flush();
+        assert_eq!(
+            rig.sent(),
+            [Op::Restyle {
+                angle: style.angle,
+                glow: style.glow
+            }]
+        );
+        rig.b.set_style(style);
+        rig.b.flush();
+        assert_eq!(rig.sent(), [], "the same angle and glow");
+        // Its colours go with each border's look; its reach, and turning it off, by a
+        // restyle.
+        let recolored = Style {
+            glow: Glow {
+                inactive: meguri_core::Color::argb(0xff00ff00),
+                ..style.glow
+            },
+            ..style
+        };
+        rig.b.set_style(recolored);
+        rig.b.flush();
+        assert_eq!(rig.sent(), []);
+        for glow in [
+            Glow {
+                range: 12.0,
+                ..recolored.glow
+            },
+            Glow {
+                enabled: false,
+                range: 12.0,
+                ..recolored.glow
+            },
+        ] {
+            rig.b.set_style(Style { glow, ..recolored });
+            rig.b.flush();
+            assert_eq!(
+                rig.sent(),
+                [Op::Restyle {
+                    angle: style.angle,
+                    glow
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_focused_border_turns_once_unless_it_loops() {
+        for (looping, spins) in [(false, 1), (true, 0)] {
+            let mut rig = Rig::new();
+            rig.b.set_style(Style {
+                angle: Some(BorderAngle {
+                    duration: Duration::from_secs(1),
+                    looping,
+                }),
+                fade: Animation {
+                    duration: Duration::ZERO,
+                    ..Animation::default()
+                },
+                ..Style::default()
+            });
+            let made = rig.pass(SHOWN);
+            let n = made
+                .iter()
+                .filter(|op| matches!(op, Op::Spin { id: ID }))
+                .count();
+            assert_eq!(n, spins, "a new border turns as it shows: {made:?}");
+            rig.made(0, 100);
+            rig.pass(SHOWN);
+            focus(&mut rig.world);
+            let ops = rig.pass(SHOWN);
+            let n = ops
+                .iter()
+                .filter(|op| matches!(op, Op::Spin { id: ID }))
+                .count();
+            assert_eq!(n, spins, "{ops:?}");
+            assert_eq!(rig.pass(SHOWN), [], "once");
+        }
+    }
+
     #[test]
     fn a_pass_between_frames_does_not_take_a_fade_back() {
         let mut rig = Rig::new();
         let style = Style::default();
-        rig.b.set_colors(style.active, style.inactive, style.fade);
+        rig.b.set_style(style);
         let t0 = Instant::now();
         let ms = Duration::from_millis;
         let alphas = |ops: Vec<Op>| -> Vec<u8> {
             ops.iter()
                 .filter_map(|op| match op {
                     Op::Make { color, .. } | Op::Recolor { color, .. } => {
-                        Some(color.quantized()[3])
+                        Some(color.border.first().quantized()[3])
                     }
                     _ => None,
                 })
@@ -906,5 +1150,50 @@ mod tests {
             next.iter().all(|&a| a >= frame[0]),
             "{frame:?} then {next:?}"
         );
+    }
+
+    #[test]
+    fn ca_borders_keep_outset_frame_and_emit_fit_only_when_resized() {
+        let (b, rx) = Borders::detached_with_ca(true);
+        let mut rig = Rig {
+            b,
+            rx,
+            world: world(),
+        };
+        rig.pass(SHOWN);
+        rig.made(0, 100);
+        let c = rig.b.companion(ID).expect("a companion");
+        assert!(c.unstretched);
+        let grown = Rect::new(0.0, 30.0, 1200.0, 400.0);
+        // Constant `by` outset (not stretched by `grown / drawn`).
+        assert_eq!(c.frame(grown), meguri_core::border::outset(grown, c.by));
+
+        // Pure translation at natural size emits no Op::Fit.
+        rig.b.fit(ID, OLD.size, None);
+        rig.b.tick(Instant::now());
+        assert_eq!(rig.sent(), []);
+
+        // Resized clipped episode emits Op::Fit with circular corner radius (9, 9).
+        rig.b.fit(ID, grown.size, None);
+        rig.b.tick(Instant::now());
+        assert_eq!(
+            rig.sent(),
+            [Op::Fit {
+                id: ID,
+                shown: grown.size,
+                corners: Size {
+                    width: 9.0,
+                    height: 9.0,
+                },
+            }]
+        );
+        // Same size again is deduplicated.
+        rig.b.fit(ID, grown.size, None);
+        rig.b.tick(Instant::now());
+        assert_eq!(rig.sent(), []);
+
+        // Returning to non-away even at the original frame resets fitted state via Op::Place.
+        let back = rig.pass(SHOWN);
+        assert_eq!(places(&back), [(OLD, false)]);
     }
 }

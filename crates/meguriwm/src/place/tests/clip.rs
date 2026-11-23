@@ -566,6 +566,7 @@ impl Companions for Rounded {
             drawn: FULL.size,
             by: 2.0,
             radius: 12.0,
+            unstretched: false,
         })
     }
 

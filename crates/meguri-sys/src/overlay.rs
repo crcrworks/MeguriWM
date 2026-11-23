@@ -3,6 +3,12 @@
 //! ([`Overlays::hold_updates`]) holds back nothing else. When the process exits,
 //! WindowServer destroys them with the connection.
 
+pub mod border;
+mod ca;
+pub mod capture;
+
+pub use ca::{CaOverlay, ca_supported, ca_transaction};
+
 use crate::skylight::ConnectionId;
 use objc2_core_foundation::{
     CFArray, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGAffineTransform,
@@ -25,6 +31,16 @@ static OVERLAY_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn lock_overlays() -> MutexGuard<'static, ()> {
     OVERLAY_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Non-blocking variant for the main thread so it never stalls `NSApplication`
+/// notifications or Core Animation completion blocks while a worker holds the lock.
+pub fn try_lock_overlays() -> Option<MutexGuard<'static, ()>> {
+    match OVERLAY_LOCK.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// `SLSSetWindowTags`, as JankyBorders: bit 1 floats it above normal windows' handling,
@@ -223,6 +239,26 @@ impl Overlays {
     /// A new overlay at `frame` (global top-left points), ordered out and blank.
     /// `scale` is the backing scale of the display it is on.
     pub fn create(&self, frame: CGRect, scale: f64) -> Option<Overlay> {
+        let wid = self.new_window(frame, scale)?;
+        // SAFETY: a window of our own connection; the context is owned (+1).
+        let context = unsafe { SLWindowContextCreate(self.cid, wid, std::ptr::null()) };
+        let Some(context) = context else {
+            // SAFETY: our own window.
+            unsafe { SLSReleaseWindow(self.cid, wid) };
+            return None;
+        };
+        Some(Overlay {
+            cid: self.cid,
+            wid,
+            // SAFETY: owned (+1) by the create call.
+            context: ManuallyDrop::new(unsafe { CFRetained::from_raw(context) }),
+            frame,
+        })
+    }
+
+    /// An empty window of our own at `frame`, ordered out, as every overlay starts:
+    /// see-through, events passing through it, without a shadow.
+    fn new_window(&self, frame: CGRect, scale: f64) -> Option<u32> {
         let region = Region::new(CGRect::new(CGPoint::ZERO, frame.size))?;
         let mut wid = 0;
         // SAFETY: a window of our own connection; valid pointers.
@@ -239,26 +275,14 @@ impl Overlays {
         if created != 0 || wid == 0 {
             return None;
         }
-        // SAFETY: as above; the context is owned (+1).
-        let context = unsafe {
+        // SAFETY: as above.
+        unsafe {
             SLSSetWindowResolution(self.cid, wid, scale);
             SLSSetWindowOpacity(self.cid, wid, false);
             SLSSetWindowTags(self.cid, wid, &TAGS, 64);
             SLSWindowSetShadowProperties(wid, no_shadow().as_opaque());
-            SLWindowContextCreate(self.cid, wid, std::ptr::null())
-        };
-        let Some(context) = context else {
-            // SAFETY: our own window.
-            unsafe { SLSReleaseWindow(self.cid, wid) };
-            return None;
-        };
-        Some(Overlay {
-            cid: self.cid,
-            wid,
-            // SAFETY: owned (+1) by the create call.
-            context: ManuallyDrop::new(unsafe { CFRetained::from_raw(context) }),
-            frame,
-        })
+        }
+        Some(wid)
     }
 
     pub fn transaction(&self) -> Option<Transaction> {

@@ -1,15 +1,16 @@
 //! The settings the core takes, resolved from the loaded config.
 
 use super::lua::{Config, Notices};
+pub use crate::decor::Dim;
 use meguri_core::{
-    Animation, Binding, Color, Filter, FollowMouse, FollowSettings, GapRule, Gaps, MonitorRef,
-    MonitorSettings, ShadowRule, Sides, SpecialSettings, Style, StyleRule, WindowRule, Workspace,
-    switch, workspace,
+    Animation, Binding, BorderAngle, Color, Filter, FollowMouse, FollowSettings, GapRule, Gaps,
+    Glow, Gradient, MonitorRef, MonitorSettings, ShadowRule, Sides, SpecialSettings, Style,
+    StyleRule, WindowRule, Workspace, switch, workspace,
 };
 use meguri_sys::input::Modifiers;
 use std::time::Duration;
 
-pub(super) const USED: [&str; 29] = [
+pub(super) const USED: [&str; 37] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -17,6 +18,11 @@ pub(super) const USED: [&str; 29] = [
     "general.border_size",
     "general.col.active_border",
     "general.col.inactive_border",
+    "decoration.glow.enabled",
+    "decoration.glow.range",
+    "decoration.glow.render_power",
+    "decoration.glow.color",
+    "decoration.glow.color_inactive",
     "decoration.active_opacity",
     "decoration.inactive_opacity",
     "decoration.shadow.enabled",
@@ -39,6 +45,9 @@ pub(super) const USED: [&str; 29] = [
     "cursor.no_warps",
     "cursor.warp_on_change_workspace",
     "cursor.warp_on_monitor_change",
+    "decoration.dim_special",
+    "decoration.dim_around",
+    "decoration.blur.special",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +69,7 @@ pub struct Settings {
     pub bindings: Vec<Binding>,
     pub opacity: Opacity,
     pub shadows: Shadows,
+    pub dim: Dim,
 }
 
 /// Which windows have their shadow: all, unless `decoration.shadow.enabled` is false,
@@ -113,6 +123,23 @@ fn sides([top, right, bottom, left]: [i64; 4]) -> Sides {
 pub(super) fn resolve(config: &Config, overrides: Overrides) -> (Settings, Notices) {
     let mut notices = config.notices(&USED);
     let settings = settings(config, overrides, &mut notices);
+    // `blur.enabled` gates the blur under the dim of a special workspace, and with
+    // that blurred, its size is the blur's.
+    let (special, blurs) = config.with(|store, _| {
+        let special = store.bool("decoration.blur.special");
+        (special, special && store.bool("decoration.blur.enabled"))
+    });
+    if let Some(unused) = notices.get_mut(super::lua::NO_EFFECT) {
+        if special {
+            unused.remove("decoration.blur.enabled");
+        }
+        if blurs {
+            unused.remove("decoration.blur.size");
+        }
+        if unused.is_empty() {
+            notices.remove(super::lua::NO_EFFECT);
+        }
+    }
     (settings, notices)
 }
 
@@ -209,15 +236,36 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 .or_default()
                 .insert(what);
         };
-        let mut color = |key: &str| {
+        let gradient = |key: &str| {
             let (colors, angle) = store.gradient(key);
-            if colors.len() > 1 || angle != 0.0 {
+            let colors: Vec<Color> = colors.iter().map(|&c| Color::argb(c)).collect();
+            Gradient::new(&colors, angle)
+        };
+        let active = gradient("general.col.active_border");
+        let inactive = gradient("general.col.inactive_border");
+        // The glow has one colour; `color_inactive` the config did not set (its
+        // default -1, stored as 0xffffffff, is also white) takes `color`, as Hyprland's
+        // `setByUser`.
+        let mut glow_color = |key: &str| {
+            let (colors, _) = store.gradient(key);
+            if colors.len() > 1 {
                 note(format!("{key} as a gradient (its first colour is used)"));
             }
-            Color::argb(colors[0])
+            colors[0]
         };
-        let active = color("general.col.active_border");
-        let inactive = color("general.col.inactive_border");
+        let glow_active = glow_color("decoration.glow.color");
+        let glow_inactive = if store.is_set("decoration.glow.color_inactive") {
+            glow_color("decoration.glow.color_inactive")
+        } else {
+            glow_active
+        };
+        let glow = Glow {
+            enabled: store.bool("decoration.glow.enabled"),
+            range: store.int("decoration.glow.range").max(0) as f64,
+            render_power: store.int("decoration.glow.render_power").clamp(1, 4) as u8,
+            active: Color::argb(glow_active),
+            inactive: Color::argb(glow_inactive),
+        };
         let layout = store.str("general.layout");
         if layout != "dwindle" {
             note(format!(
@@ -228,6 +276,14 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
         let leaf = |name: &str| anims.animation(name);
         let moves = leaf("windowsMove");
         let fades = leaf("border");
+        // Hyprland's `borderangle`: a turn per `speed` (in 100 ms), once as a window is
+        // focused, or for ever with the `loop` style.
+        let angle = leaf("borderangle")
+            .filter(|a| animate && !a.duration.is_zero())
+            .map(|a| BorderAngle {
+                duration: a.duration,
+                looping: anims.style("borderangle") == "loop",
+            });
         let switching = |name: &str| {
             leaf(name).map(|animation| switch::Leaf {
                 animation,
@@ -263,6 +319,35 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             active: opacity("decoration.active_opacity"),
             inactive: opacity("decoration.inactive_opacity"),
         };
+        // As the opacities: one that is not a number dims nothing.
+        let mut dim = |key: &str| {
+            let v = store.float(key);
+            if v.is_finite() {
+                v.clamp(0.0, 1.0) as f32
+            } else {
+                note(format!("{key} = {v} (not a number: nothing is dimmed)"));
+                0.0
+            }
+        };
+        // Hyprland blurs under the dim of a special workspace only with
+        // `decoration.blur.special` (and blur on); the dim of `dim_around` never.
+        let blurs = store.bool("decoration.blur.special") && store.bool("decoration.blur.enabled");
+        let blur = if blurs {
+            store.int("decoration.blur.size").max(0) as f64
+        } else {
+            0.0
+        };
+        let fade = |leaf: &Option<switch::Leaf>| {
+            leaf.as_ref()
+                .map_or(Duration::ZERO, |l| l.animation.duration)
+        };
+        let dim = Dim {
+            special: dim("decoration.dim_special"),
+            around: dim("decoration.dim_around"),
+            blur,
+            fade_in: fade(&workspaces.special_in),
+            fade_out: fade(&workspaces.special_out),
+        };
         let mode = FollowMouse::from_number(store.int("input.follow_mouse"));
         if mode == FollowMouse::Separate {
             note("input.follow_mouse = 3 (a click still focuses, as macOS has it)".into());
@@ -282,6 +367,8 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                     duration: Duration::ZERO,
                     ..Animation::default()
                 }),
+                angle,
+                glow,
             }),
             // Windows that do not move with motions still follow drags by transforms
             // (the app resizes once, as the drag ends), and the switches and fades
@@ -329,6 +416,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 enabled: store.bool("decoration.shadow.enabled"),
                 rules: shadow_rules,
             },
+            dim,
         }
     })
 }
@@ -398,6 +486,11 @@ mod tests {
                 bindings: Vec::new(),
                 opacity: Opacity::default(),
                 shadows: Shadows::default(),
+                dim: Dim {
+                    fade_in: Animation::default().duration,
+                    fade_out: Animation::default().duration,
+                    ..Dim::default()
+                },
             }
         );
 
@@ -463,6 +556,129 @@ mod tests {
                 .iter()
                 .any(|n| n.starts_with("decoration.inactive_opacity")),
             "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn dims_go_as_decoration_says_and_are_no_longer_noticed() {
+        let (s, notices) = settings_of("");
+        assert_eq!(s.dim.special, 0.2);
+        assert_eq!(s.dim.around, 0.4);
+        assert_eq!(s.dim.blur, 0.0, "blur.special is off by default");
+        let (s, notices_set) = settings_of(
+            r#"hl.config({ decoration = { dim_special = 0.5, dim_around = 0.0,
+                blur = { special = true, size = 12 } } })
+            hl.window_rule({ match = { class = "a" }, dim_around = true })"#,
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(notices_set.is_empty(), "{notices_set:?}");
+        assert_eq!(s.dim.special, 0.5);
+        assert_eq!(s.dim.around, 0.0);
+        assert_eq!(s.dim.blur, 12.0);
+        assert_eq!(s.window_rules.len(), 1, "a rule with only dim_around acts");
+        assert_eq!(s.window_rules[0].dynamics, [Dynamic::DimAround(true)]);
+        let (s, notices) = settings_of(
+            "hl.config({ decoration = { blur = { special = true, enabled = false } } })",
+        );
+        assert_eq!(s.dim.blur, 0.0, "no blur with blur off");
+        assert!(
+            notices.is_empty(),
+            "blur.enabled gates blur.special: {notices:?}"
+        );
+        let (_, notices) =
+            settings_of("hl.config({ decoration = { blur = { enabled = false } } })");
+        assert!(
+            notices[NO_EFFECT].contains("decoration.blur.enabled"),
+            "nothing to gate without blur.special: {notices:?}"
+        );
+        let (s, notices) = settings_of("hl.config({ decoration = { dim_special = 0/0 } })");
+        assert_eq!(s.dim.special, 0.0);
+        assert!(
+            notices[NO_EFFECT]
+                .iter()
+                .any(|n| n.starts_with("decoration.dim_special")),
+            "{notices:?}"
+        );
+        let (s, _) = settings_of("hl.config({ animations = { enabled = false } })");
+        assert_eq!(s.dim.fade_in, Duration::ZERO, "no fades without animations");
+        let (s, _) = settings_of(
+            r#"hl.animation({ leaf = "specialWorkspaceIn", enabled = true, speed = 2, bezier = "linear" })"#,
+        );
+        assert_eq!(s.dim.fade_in, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn borders_take_gradients_a_turning_angle_and_a_glow() {
+        let (s, notices) = settings_of(
+            r#"hl.config({
+                general = { col = {
+                    active_border = { colors = { "rgba(33ccffee)", "rgba(00ff99ee)" }, angle = 45 },
+                    inactive_border = "rgba(595959aa)",
+                } },
+                decoration = { glow = { enabled = true, range = 20, render_power = 2,
+                    color = "rgb(ff0000)" } },
+            })
+            hl.animation({ leaf = "borderangle", enabled = true, speed = 50, bezier = "linear", style = "loop" })"#,
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        let border = s.border.unwrap();
+        assert_eq!(
+            border.active,
+            Gradient::new(&[Color::argb(0xee33ccff), Color::argb(0xee00ff99)], 45.0)
+        );
+        assert_eq!(border.inactive, Gradient::solid(Color::argb(0xaa595959)));
+        assert_eq!(
+            border.angle,
+            Some(BorderAngle {
+                duration: Duration::from_secs(5),
+                looping: true,
+            })
+        );
+        assert_eq!(
+            border.glow,
+            Glow {
+                enabled: true,
+                range: 20.0,
+                render_power: 2,
+                active: Color::argb(0xffff0000),
+                inactive: Color::argb(0xffff0000),
+            },
+            "color_inactive unset takes color"
+        );
+        let (s, notices) = settings_of(
+            r#"hl.config({ decoration = { glow = { color_inactive = "rgb(00ff00)",
+                color = { colors = { "rgb(0000ff)", "rgb(ff0000)" } } } } })
+            hl.animation({ leaf = "borderangle", enabled = true, speed = 10, bezier = "linear" })"#,
+        );
+        let border = s.border.unwrap();
+        assert_eq!(border.glow.inactive, Color::argb(0xff00ff00));
+        assert_eq!(border.glow.active, Color::argb(0xff0000ff));
+        assert_eq!(border.angle.map(|a| a.looping), Some(false), "once");
+        // Explicit white is white, not `color`; left unset it is `color`.
+        for (inactive, want) in [("0xffffffff", 0xffffffff), ("\"rgb(ffffff)\"", 0xffffffff)] {
+            let (s, _) = settings_of(&format!(
+                r#"hl.config({{ decoration = {{ glow = {{ color = "rgb(ff0000)",
+                    color_inactive = {inactive} }} }} }})"#
+            ));
+            let glow = s.border.unwrap().glow;
+            assert_eq!(glow.inactive, Color::argb(want), "{inactive}");
+            assert_eq!(glow.active, Color::argb(0xffff0000));
+        }
+        let (s, _) =
+            settings_of(r#"hl.config({ decoration = { glow = { color = "rgb(ff0000)" } } })"#);
+        assert_eq!(s.border.unwrap().glow.inactive, Color::argb(0xffff0000));
+        assert_eq!(
+            notices[NO_EFFECT].iter().collect::<Vec<_>>(),
+            ["decoration.glow.color as a gradient (its first colour is used)"]
+        );
+        let (s, _) = settings_of(
+            r#"hl.config({ animations = { enabled = false } })
+            hl.animation({ leaf = "borderangle", enabled = true, speed = 10, bezier = "linear" })"#,
+        );
+        assert_eq!(
+            s.border.unwrap().angle,
+            None,
+            "no turning without animations"
         );
     }
 
@@ -581,7 +797,10 @@ mod tests {
         assert_eq!(s.gaps.inner, sides([1, 2, 3, 4]));
         let border = s.border.unwrap();
         assert_eq!(border.width, 2.0);
-        assert_eq!(border.active, Color::argb(0xffff0000));
+        assert_eq!(
+            border.active,
+            Gradient::new(&[Color::argb(0xffff0000), Color::argb(0xff00ff00)], 45.0)
+        );
         assert_eq!(border.fade.duration, Duration::ZERO);
         assert_eq!(s.animation.unwrap().duration, Duration::from_millis(300));
         assert!(!s.autoreload);
@@ -596,7 +815,7 @@ mod tests {
                 float_switch: 2,
             }
         );
-        assert_eq!(notices[NO_EFFECT].len(), 2, "{notices:?}");
+        assert_eq!(notices[NO_EFFECT].len(), 1, "{notices:?}");
         let (s, notices) = settings_of("hl.config({ input = { follow_mouse = 3 } })");
         assert_eq!(s.follow.mode, FollowMouse::Separate);
         assert_eq!(notices[NO_EFFECT].len(), 1, "{notices:?}");

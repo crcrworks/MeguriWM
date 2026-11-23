@@ -2,7 +2,7 @@ use crate::{
     animation::Animation,
     geometry::{Rect, Size},
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// An sRGB colour with alpha, each component in 0..=1.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,34 +104,248 @@ fn from_linear(c: f64) -> f64 {
     }
 }
 
+/// Hyprland's `CGradientValueData` holds at most 10 colours.
+pub const MAX_STOPS: usize = 10;
+
+/// A border's colours, evenly spaced along `angle` (degrees; 0 runs left to right and
+/// 90 top to bottom, as Hyprland's shader reads its texture coordinates). One colour
+/// is a solid border. Fixed in size so that styles and the painter's ops stay `Copy`.
+#[derive(Clone, Copy, Debug)]
+pub struct Gradient {
+    stops: [Color; MAX_STOPS],
+    len: u8,
+    pub angle: f64,
+}
+
+/// The colours used and the angle; the stops past them do not count.
+impl PartialEq for Gradient {
+    fn eq(&self, other: &Self) -> bool {
+        self.colors() == other.colors() && self.angle == other.angle
+    }
+}
+
+impl Gradient {
+    pub const fn solid(color: Color) -> Self {
+        Self {
+            stops: [color; MAX_STOPS],
+            len: 1,
+            angle: 0.0,
+        }
+    }
+
+    /// The first [`MAX_STOPS`] of `colors`; none is transparent.
+    pub fn new(colors: &[Color], angle: f64) -> Self {
+        let Some(&first) = colors.first() else {
+            return Self::solid(Color::TRANSPARENT);
+        };
+        let mut g = Self::solid(first);
+        let n = colors.len().min(MAX_STOPS);
+        g.stops[..n].copy_from_slice(&colors[..n]);
+        g.len = n as u8;
+        g.angle = angle;
+        g
+    }
+
+    pub fn colors(&self) -> &[Color] {
+        &self.stops[..self.len as usize]
+    }
+
+    pub fn first(&self) -> Color {
+        self.stops[0]
+    }
+
+    pub fn is_solid(&self) -> bool {
+        self.len == 1
+    }
+
+    /// The colour `t` (0..=1) along it, mixed as [`Color::mix`] between its stops.
+    pub fn at(&self, t: f64) -> Color {
+        let n = self.len as usize;
+        if n == 1 {
+            return self.stops[0];
+        }
+        let x = t.clamp(0.0, 1.0) * (n - 1) as f64;
+        let i = (x.floor() as usize).min(n - 2);
+        self.stops[i].mix(self.stops[i + 1], x - i as f64)
+    }
+
+    /// Stop by stop, the one with fewer stops sampled at the other's: one
+    /// `CAGradientLayer` shows it, where Hyprland's shader mixes the two gradients per
+    /// pixel. A solid end takes the other's angle, which is then not turned; two
+    /// angles mix the short way round (10° to 350° through 0°). The ends are exact.
+    pub fn mix(&self, to: &Gradient, k: f64) -> Gradient {
+        if k <= 0.0 {
+            return *self;
+        }
+        if k >= 1.0 {
+            return *to;
+        }
+        let n = self.len.max(to.len) as usize;
+        let mut g = Self::solid(Color::TRANSPARENT);
+        g.len = n as u8;
+        for i in 0..n {
+            let t = if n > 1 {
+                i as f64 / (n - 1) as f64
+            } else {
+                0.0
+            };
+            g.stops[i] = self.at(t).mix(to.at(t), k);
+        }
+        g.angle = match (self.is_solid(), to.is_solid()) {
+            (true, _) => to.angle,
+            (false, true) => self.angle,
+            (false, false) => self.angle + shortest_turn(self.angle, to.angle) * k,
+        };
+        g
+    }
+
+    /// Alike when they look alike: 8 bits per component, angles to a hundredth of a
+    /// degree.
+    pub fn quantized(&self) -> QuantizedGradient {
+        let mut stops = [[0; 4]; MAX_STOPS];
+        for (q, c) in stops.iter_mut().zip(self.colors()) {
+            *q = c.quantized();
+        }
+        QuantizedGradient {
+            stops,
+            len: self.len,
+            angle: if self.is_solid() {
+                0
+            } else {
+                (self.angle * 100.0).round() as i64
+            },
+        }
+    }
+}
+
+/// The turn from `from` to `to` (degrees), the short way: within -180..180.
+fn shortest_turn(from: f64, to: f64) -> f64 {
+    (to - from + 180.0).rem_euclid(360.0) - 180.0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuantizedGradient {
+    stops: [[u8; 4]; MAX_STOPS],
+    len: u8,
+    angle: i64,
+}
+
+/// What a border shows at a time: its colours and its glow's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub border: Gradient,
+    pub glow: Color,
+}
+
+impl Look {
+    pub const TRANSPARENT: Look = Look {
+        border: Gradient::solid(Color::TRANSPARENT),
+        glow: Color::TRANSPARENT,
+    };
+
+    pub fn mix(&self, to: &Look, k: f64) -> Look {
+        Look {
+            border: self.border.mix(&to.border, k),
+            glow: self.glow.mix(to.glow, k),
+        }
+    }
+
+    pub fn quantized(&self) -> QuantizedLook {
+        QuantizedLook(self.border.quantized(), self.glow.quantized())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuantizedLook(QuantizedGradient, [u8; 4]);
+
+/// `decoration.glow`: Hyprland 0.57's inner glow (`CHyprInnerGlowDecoration`), a soft
+/// light `range` points in from the window's edge, falling off as `(1 - d / range)^
+/// render_power` (1 to 4). It stays within the window, so it takes no room of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glow {
+    pub enabled: bool,
+    pub range: f64,
+    pub render_power: u8,
+    pub active: Color,
+    pub inactive: Color,
+}
+
+impl Default for Glow {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            range: 10.0,
+            render_power: 3,
+            active: Color::argb(0xee33ccff),
+            inactive: Color::argb(0xee33ccff),
+        }
+    }
+}
+
+impl Glow {
+    /// Whether it shows at all.
+    pub fn shows(&self) -> bool {
+        self.enabled && self.range > 0.0
+    }
+}
+
+/// The `borderangle` animation: a gradient turns a full turn in `duration`, once as
+/// its window is focused, or over and over with the `loop` style.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BorderAngle {
+    pub duration: Duration,
+    pub looping: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
     pub width: f64,
-    pub active: Color,
-    pub inactive: Color,
+    pub active: Gradient,
+    pub inactive: Gradient,
     pub fade: Animation,
+    /// `None` when `borderangle` is off.
+    pub angle: Option<BorderAngle>,
+    pub glow: Glow,
 }
 
 impl Default for Style {
     fn default() -> Self {
         Self {
             width: 1.0,
-            active: Color::argb(0xffffffff),
-            inactive: Color::argb(0xff444444),
+            active: Gradient::solid(Color::argb(0xffffffff)),
+            inactive: Gradient::solid(Color::argb(0xff444444)),
             fade: Animation::default(),
+            angle: None,
+            glow: Glow::default(),
+        }
+    }
+}
+
+impl Style {
+    pub fn look(&self, active: bool) -> Look {
+        if active {
+            Look {
+                border: self.active,
+                glow: self.glow.active,
+            }
+        } else {
+            Look {
+                border: self.inactive,
+                glow: self.glow.inactive,
+            }
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fade {
-    from: Color,
-    to: Color,
+    from: Look,
+    to: Look,
     start: Instant,
 }
 
 impl Fade {
-    pub fn new(from: Color, to: Color, now: Instant) -> Self {
+    pub fn new(from: Look, to: Look, now: Instant) -> Self {
         Self {
             from,
             to,
@@ -139,17 +353,17 @@ impl Fade {
         }
     }
 
-    pub fn goal(&self) -> Color {
+    pub fn goal(&self) -> Look {
         self.to
     }
 
-    pub fn at(&self, animation: &Animation, now: Instant) -> Color {
-        self.from.mix(self.to, animation.progress(self.start, now))
+    pub fn at(&self, animation: &Animation, now: Instant) -> Look {
+        self.from.mix(&self.to, animation.progress(self.start, now))
     }
 
     /// Unlike Hyprland, restarts from the colour shown rather than the cut fade's goal,
     /// which would jump.
-    pub fn set(&mut self, animation: &Animation, to: Color, now: Instant) -> bool {
+    pub fn set(&mut self, animation: &Animation, to: Look, now: Instant) -> bool {
         if to == self.to {
             return false;
         }
@@ -221,9 +435,15 @@ mod tests {
     fn the_defaults_are_hyprlands() {
         let s = Style::default();
         assert_eq!(s.width, 1.0);
-        assert_eq!(s.active.quantized(), [255, 255, 255, 255]);
-        assert_eq!(s.inactive.quantized(), [0x44, 0x44, 0x44, 255]);
+        assert_eq!(s.active.colors(), [Color::argb(0xffffffff)]);
+        assert_eq!(s.inactive.first().quantized(), [0x44, 0x44, 0x44, 255]);
         assert_eq!(s.fade, Animation::default());
+        assert_eq!(s.angle, None);
+        assert!(!s.glow.enabled && !s.glow.shows());
+        assert_eq!(
+            s.glow.active, s.glow.inactive,
+            "color_inactive = -1 takes color"
+        );
         assert_eq!(Color::argb(0x80ff0000).quantized(), [255, 0, 0, 128]);
     }
 
@@ -245,14 +465,22 @@ mod tests {
         assert!((Color::TRANSPARENT.mix(white, 0.25).a - 0.25).abs() < 1e-12);
     }
 
+    fn solid(hex: u32) -> Look {
+        Look {
+            border: Gradient::solid(Color::argb(hex)),
+            glow: Color::argb(hex),
+        }
+    }
+
     #[test]
     fn a_fade_eases_to_its_goal_and_changes_course_from_the_colour_shown() {
         let a = Animation::default();
         let t0 = Instant::now();
-        let (white, grey) = (Color::argb(0xffffffff), Color::argb(0xff444444));
+        let (white, grey) = (solid(0xffffffff), solid(0xff444444));
         let mut f = Fade::new(white, grey, t0);
         assert_eq!(f.at(&a, t0), white);
-        assert!(close(f.at(&a, t0 + Duration::from_millis(800)), grey));
+        let end = f.at(&a, t0 + Duration::from_millis(800));
+        assert!(close(end.border.first(), grey.border.first()) && close(end.glow, grey.glow));
         assert!(f.done(&a, t0 + Duration::from_millis(800)));
         assert!(!f.done(&a, t0 + Duration::from_millis(799)));
         assert!(!f.set(&a, grey, t0 + Duration::from_millis(100)));
@@ -262,7 +490,106 @@ mod tests {
         assert_eq!(f.at(&a, at), shown);
         assert_eq!(f.goal(), white);
         assert!(!f.done(&a, t0 + Duration::from_millis(800)));
-        assert!(close(f.at(&a, at + Duration::from_millis(800)), white));
+        let back = f.at(&a, at + Duration::from_millis(800));
+        assert!(close(back.border.first(), white.border.first()));
+    }
+
+    #[test]
+    fn gradients_keep_ten_stops_and_sample_between_them() {
+        let colors: Vec<Color> = (0..12).map(|i| Color::argb(0xff000000 | i)).collect();
+        let g = Gradient::new(&colors, 45.0);
+        assert_eq!(g.colors(), &colors[..MAX_STOPS]);
+        assert_eq!(
+            Gradient::new(&[], 10.0),
+            Gradient::solid(Color::TRANSPARENT)
+        );
+        let (red, blue) = (Color::argb(0xffff0000), Color::argb(0xff0000ff));
+        let two = Gradient::new(&[red, blue], 90.0);
+        assert_eq!(two.at(0.0), red);
+        assert_eq!(two.at(1.0), blue);
+        assert!(close(two.at(0.5), red.mix(blue, 0.5)));
+        assert!(Gradient::solid(red).is_solid() && !two.is_solid());
+        assert_eq!(
+            Gradient::solid(red).quantized(),
+            Gradient {
+                angle: 30.0,
+                ..Gradient::solid(red)
+            }
+            .quantized(),
+            "a solid border has no angle"
+        );
+        assert_ne!(two.quantized(), Gradient { angle: 91.0, ..two }.quantized());
+    }
+
+    #[test]
+    fn gradients_fade_stop_by_stop_in_oklab() {
+        let (red, green, blue) = (
+            Color::argb(0xffff0000),
+            Color::argb(0xff00ff00),
+            Color::argb(0xff0000ff),
+        );
+        let from = Gradient::new(&[red, green], 0.0);
+        let to = Gradient::new(&[blue, red, green], 90.0);
+        assert_eq!(from.mix(&to, 0.0), from);
+        assert_eq!(from.mix(&to, 1.0), to);
+        let mid = from.mix(&to, 0.5);
+        assert_eq!(mid.colors().len(), 3);
+        assert!(close(mid.colors()[0], red.mix(blue, 0.5)));
+        assert!(close(mid.colors()[1], red.mix(green, 0.5).mix(red, 0.5)));
+        assert!(close(mid.colors()[2], green));
+        assert!((mid.angle - 45.0).abs() < 1e-12);
+        // Angles mix the short way round.
+        let near = Gradient::new(&[red, green], 10.0);
+        let far = Gradient::new(&[red, green], 350.0);
+        let through_zero = near.mix(&far, 0.5).angle.rem_euclid(360.0);
+        assert!(through_zero.abs() < 1e-9, "{through_zero}");
+        assert!((near.mix(&far, 0.25).angle - 5.0).abs() < 1e-9);
+        assert!((far.mix(&near, 0.25).angle - 355.0).abs() < 1e-9);
+        assert_eq!(near.mix(&far, 1.0).angle, 350.0, "the ends are exact");
+        assert!((shortest_turn(0.0, 180.0).abs() - 180.0).abs() < 1e-12);
+        assert!((shortest_turn(-90.0, 720.0 + 90.0).abs() - 180.0).abs() < 1e-9);
+        assert!((shortest_turn(350.0, 10.0) - 20.0).abs() < 1e-9);
+        // From a solid colour (a new border fading in), the gradient keeps its angle.
+        let fading_in = Gradient::solid(Color::TRANSPARENT).mix(&to, 0.25);
+        assert_eq!((fading_in.colors().len(), fading_in.angle), (3, 90.0));
+        assert!((fading_in.colors()[0].a - 0.25).abs() < 1e-12);
+        assert_eq!(
+            Look::TRANSPARENT
+                .mix(
+                    &Look {
+                        border: to,
+                        glow: red
+                    },
+                    0.25
+                )
+                .glow
+                .a,
+            0.25
+        );
+    }
+
+    #[test]
+    fn a_glow_shows_only_when_on_with_a_range() {
+        let on = Glow {
+            enabled: true,
+            range: 9.5,
+            ..Glow::default()
+        };
+        assert!(on.shows());
+        assert!(!Glow { range: 0.0, ..on }.shows());
+        assert!(
+            !Glow {
+                enabled: false,
+                ..on
+            }
+            .shows()
+        );
+        let s = Style {
+            glow: on,
+            ..Style::default()
+        };
+        assert_eq!(s.look(true).border, s.active);
+        assert_eq!(s.look(false).glow, s.glow.inactive);
     }
 
     #[test]

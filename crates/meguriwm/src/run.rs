@@ -7,6 +7,7 @@ use crate::{
     config,
     core::{self, Handles, Tiler},
     debug::{self, Printer},
+    decor::{Decorations, Hud},
     input,
     observe::{server, workspace},
     place::Placer,
@@ -97,12 +98,14 @@ pub fn run(options: Options) -> Result<()> {
             }
         }));
     }
+    let hud = std::sync::Arc::new(Hud::new());
     let config = config::start(
         options.config.clone(),
         config::Overrides {
             no_animations: options.no_animations,
             no_borders: options.no_borders,
         },
+        hud.clone(),
     )
     .map_err(|e| Error::Precondition(format!("config: {e}")))?;
     let settings = config.settings.clone();
@@ -165,6 +168,8 @@ pub fn run(options: Options) -> Result<()> {
         follows,
     } = handles;
     tiler.warps = options.pointer.is_none();
+    // Drawn on this thread once `workspace::run` runs its run loop.
+    tiler.decorations = Some(Decorations::start(mtm, hud));
     let started = config.tx.clone();
     tiler.on_start = Some(Box::new(move || {
         let _ = started.send(config::Msg::Started);
@@ -180,6 +185,9 @@ pub fn run(options: Options) -> Result<()> {
         }
     }
     let cid = skylight::main_connection();
+    // Resolve ScreenCaptureKit's IOSurface capture symbol on the main thread before
+    // `meguri-covers` starts, so framework `+load`/static initializers run here.
+    let _ = meguri_sys::overlay::capture::iossck_supported();
     let printer = Printer::new(
         debug::Mode::Watch,
         debug::Options {

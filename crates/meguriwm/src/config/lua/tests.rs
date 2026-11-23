@@ -12,9 +12,13 @@ struct Recorder {
     snapshot: RefCell<Option<Arc<Snapshot>>>,
     queries: RefCell<usize>,
     answer: std::cell::Cell<Duration>,
+    hud: Arc<Hud>,
 }
 
 impl Host for Recorder {
+    fn hud(&self) -> Arc<Hud> {
+        self.hud.clone()
+    }
     fn query(&self) -> Option<Arc<Snapshot>> {
         *self.queries.borrow_mut() += 1;
         std::thread::sleep(self.answer.get());
@@ -1189,4 +1193,229 @@ fn a_window_close_subscriber_lists_the_windows_left() {
             "#,
         )
         .unwrap();
+}
+
+#[test]
+fn notifications_take_hyprland_s_arguments() {
+    let (config, host) = load(
+        r#"
+        n = hl.notification.create({ text = "Building", timeout = 60000, icon = "INFO" })
+        first = hl.notification.create({ text = 5, duration = 1000, timeout = 2000, time = 3000 })
+        colored = hl.notification.create({ text = "c", time = "4000", color = "rgba(ff000080)",
+            font_size = 9.5, icon = 3 })
+        bad = {
+            hl.notification.create("x"),
+            hl.notification.create({ text = "t" }),
+            hl.notification.create({ text = "t", time = -1 }),
+            hl.notification.create({ text = "t", time = 5, icon = 7 }),
+            hl.notification.create({ text = "t", time = 5, icon = "nope" }),
+            hl.notification.create({ text = "t", time = 5, color = "blue" }),
+            hl.notification.create({ text = "t", time = 5, font_size = 0 }),
+        }
+        empty = hl.notification.create({ time = 5000 })
+        "#,
+    );
+    assert_errors(
+        &config,
+        &[
+            "argument must be a table",
+            "'duration' (or 'timeout' or 'time') is required",
+            "timeout must be 0 or more",
+            "icon 7",
+            "unknown icon \"nope\"",
+            "\"blue\" is not a colour",
+            "font_size must be a number above 0",
+            "'text' is required",
+        ],
+    );
+    config
+        .eval(
+            r#"
+            assert(#bad == 0, "every bad one is nil")
+            assert(n:get_text() == "Building" and n:get_icon() == 1)
+            assert(n:get_color() == 0xFF80FFFF, "0 is the icon's colour")
+            assert(n:get_timeout() == 60000 and n:get_font_size() == 13)
+            assert(first:get_text() == "5" and first:get_timeout() == 1000, "duration first")
+            assert(first:get_icon() == 6 and first:get_color() == 0xFF000000, "no icon")
+            assert(colored:get_timeout() == 4000 and colored:get_font_size() == 9.5)
+            assert(colored:get_color() == 0x80FF0000 and colored:get_icon() == 3)
+            assert(empty:get_text() == "", "made without its text")
+            local all = hl.notification.get()
+            assert(#all == 4 and all[1] == n and all[4] == empty, "oldest first")
+            "#,
+        )
+        .unwrap();
+    assert_eq!(host.hud.stack().live(Instant::now()).count(), 4);
+    assert!(
+        !notices(&config)
+            .values()
+            .flatten()
+            .any(|n| n.contains("notification")),
+        "{:?}",
+        notices(&config)
+    );
+}
+
+#[test]
+fn notification_handles_change_hold_and_dismiss_theirs() {
+    let (config, host) = load("");
+    config
+        .eval(
+            r#"
+            local n = hl.notification.create({ text = "a", timeout = 100000 })
+            n:set_text("b"); assert(n:get_text() == "b")
+            n:set_text(12); assert(n:get_text() == "12")
+            n:set_color(0); assert(n:get_color() == 0, "0 is transparent black here")
+            n:set_color("rgb(ff0000)"); assert(n:get_color() == 0xFFFF0000)
+            n:set_icon("ok"); assert(n:get_icon() == 5 and n:get_color() == 0xFFFF0000)
+            n:set_font_size(20); assert(n:get_font_size() == 20)
+            n:set_font_size(-1); assert(n:get_font_size() == 20)
+            n:set_timeout(-1); assert(n:get_timeout() == 100000)
+            n:set_timeout(50000); assert(n:get_timeout() == 50000)
+            assert(n:get_elapsed() >= 0 and n:get_elapsed_since_creation() >= 0)
+            assert(not n:is_paused())
+            n:pause(); n:pause()
+            local m = hl.notification.get()[1]
+            assert(m == n and m:is_paused())
+            m:resume(); assert(n:is_paused(), "only n holds it")
+            n:set_paused(false); assert(not n:is_paused())
+            assert(n:is_alive() and tostring(n):match("^HL%.Notification%(%d+%)$"))
+            assert(not pcall(n.set_text, n, {}))
+            assert(not pcall(n.set_paused, n, "yes"))
+            assert(not pcall(n.set_timeout, n, "soon"))
+            assert(not pcall(n.set_font_size, n, nil))
+            n:dismiss()
+            assert(not n:is_alive() and n:get_text() == nil and n:is_paused() == nil)
+            assert(tostring(n) == "HL.Notification(expired)")
+            n:set_text("c"); n:pause(); n:dismiss()
+            assert(#hl.notification.get() == 0)
+            local gone = hl.notification.create({ text = "x", timeout = 100000 })
+            gone:dismiss()
+            assert(gone == n, "any two gone are equal")
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        config.errors(),
+        Vec::<String>::new(),
+        "after the load, printed"
+    );
+    assert_eq!(host.hud.stack().live(Instant::now()).count(), 0);
+}
+
+#[test]
+fn notifications_outlive_their_config_and_its_holds() {
+    let (config, host) =
+        load(r#"held = hl.notification.create({ text = "a", timeout = 100000 }); held:pause()"#);
+    let now = Instant::now();
+    let id = host.hud.stack().live(now).next().unwrap().id;
+    assert_eq!(
+        host.hud.stack().get(id, now).map(|n| n.paused()),
+        Some(true)
+    );
+    drop(config);
+    let now = Instant::now();
+    assert_eq!(
+        host.hud.stack().get(id, now).map(|n| n.paused()),
+        Some(false),
+        "the handle collected gives its hold back"
+    );
+    let source = Source {
+        path: None,
+        dir: std::env::temp_dir(),
+        text: r#"assert(hl.notification.get()[1]:get_text() == "a")"#.into(),
+    };
+    let reloaded = Config::load(&source, host.clone()).unwrap();
+    assert_eq!(reloaded.errors(), Vec::<String>::new(), "a reload keeps it");
+}
+
+#[test]
+fn notifications_need_nothing_behind_them_to_check_a_config() {
+    let source = Source {
+        path: None,
+        dir: std::env::temp_dir(),
+        text: r#"
+            local n = hl.notification.create({ text = "hi", timeout = 1000 })
+            assert(n:is_alive() and #hl.notification.get() == 1)
+            n:dismiss()
+            "#
+        .into(),
+    };
+    let config = Config::load(&source, Rc::new(Dry)).unwrap();
+    assert_eq!(config.errors(), Vec::<String>::new());
+}
+
+#[test]
+fn notifications_take_numeric_icons_and_any_timeout_however_long() {
+    let (config, host) = load(
+        r#"
+        three = hl.notification.create({ text = "a", time = 5000, icon = "3" })
+        cut = hl.notification.create({ text = "b", time = 5000, icon = 1.5 })
+        huge = hl.notification.create({ text = "c", time = math.maxinteger })
+        far = hl.notification.create({ text = "d", time = 1e13 })
+        farther = hl.notification.create({ text = "e", time = 1e30 })
+        bad = {
+            hl.notification.create({ text = "t", time = 5, icon = "7" }),
+            hl.notification.create({ text = "t", time = 5, icon = -1 }),
+            hl.notification.create({ text = "t", time = 5, icon = "3x" }),
+            hl.notification.create({ text = "t", time = 1 / 0 }),
+            hl.notification.create({ text = "t", time = 0 / 0 }),
+        }
+        "#,
+    );
+    assert_errors(
+        &config,
+        &[
+            "icon 7",
+            "icon -1",
+            "unknown icon \"3x\"",
+            "timeout must be 0 or more, got inf",
+            "timeout must be 0 or more, got NaN",
+        ],
+    );
+    config
+        .eval(
+            r#"
+            assert(#bad == 0, "every bad one is nil")
+            assert(three:get_icon() == 3 and three:get_color() == 0xFFFF4D4D)
+            assert(cut:get_icon() == 1, "cut to an integer")
+            local century = 100 * 365 * 86400 * 1000
+            assert(far:get_timeout() == century, "about 317 years is a century")
+            assert(huge:get_timeout() == century and farther:get_timeout() == century)
+            farther:set_timeout(1e300)
+            assert(farther:get_timeout() == century and farther:is_alive())
+            "#,
+        )
+        .unwrap();
+    assert_eq!(host.hud.stack().live(Instant::now()).count(), 5);
+    assert_eq!(
+        host.hud.stack().deadline().map(|d| d > Instant::now()),
+        Some(true),
+        "the deadlines are an Instant away"
+    );
+}
+
+#[test]
+fn dim_around_is_a_dynamic_effect_of_window_rules() {
+    let (config, _) = load(
+        r#"
+        hl.window_rule({ match = { class = "a" }, dim_around = true })
+        hl.window_rule({ match = { class = "b" }, dim_around = "nope" })
+        "#,
+    );
+    assert_errors(&config, &["field 'dim_around'"]);
+    let rules = config.window_rules(|r| {
+        r.iter()
+            .map(|e| e.rule.dynamics.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(rules, [vec![Dynamic::DimAround(true)], vec![]]);
+    assert!(
+        !notices(&config)
+            .values()
+            .flatten()
+            .any(|n| n.contains("dim_around")),
+        "{:?}",
+        notices(&config)
+    );
 }

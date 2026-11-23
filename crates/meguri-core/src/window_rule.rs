@@ -162,6 +162,9 @@ pub enum Static {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Dynamic {
     NoShadow(bool),
+    /// Hyprland's `dim_around`: everything behind the window is dimmed by
+    /// `decoration.dim_around` while it shows.
+    DimAround(bool),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -178,13 +181,31 @@ impl WindowRule {
 }
 
 pub fn no_shadow(rules: &[WindowRule], w: &Subject) -> Option<bool> {
+    last_said(rules, w, |d| match d {
+        Dynamic::NoShadow(b) => Some(b),
+        _ => None,
+    })
+}
+
+pub fn dim_around(rules: &[WindowRule], w: &Subject) -> Option<bool> {
+    last_said(rules, w, |d| match d {
+        Dynamic::DimAround(b) => Some(b),
+        _ => None,
+    })
+}
+
+/// What the last rule matching `w` that says anything through `say` says: the last
+/// of its effects that does.
+fn last_said(
+    rules: &[WindowRule],
+    w: &Subject,
+    say: impl Fn(Dynamic) -> Option<bool>,
+) -> Option<bool> {
     let mut out = None;
     for rule in rules {
-        let said = rule.dynamics.iter().rev().map(|d| match d {
-            Dynamic::NoShadow(b) => *b,
-        });
+        let said = rule.dynamics.iter().rev().find_map(|&d| say(d));
         // Matched only for a rule that says: matching is the cost.
-        if let Some(b) = said.into_iter().next()
+        if let Some(b) = said
             && rule.matcher.matches(w)
         {
             out = Some(b);
@@ -877,6 +898,31 @@ mod tests {
         assert_eq!(no_shadow(&rules, &w), Some(true));
         assert!(rules[0].acts());
         assert!(!WindowRule::default().acts());
+    }
+
+    #[test]
+    fn dim_around_and_no_shadow_are_said_apart() {
+        let says = |class: &str, dynamics| WindowRule {
+            dynamics,
+            ..rule(class, Vec::new())
+        };
+        let rules = [
+            says(".*", vec![Dynamic::DimAround(true)]),
+            says("a", vec![Dynamic::NoShadow(true)]),
+            says(
+                "b",
+                vec![Dynamic::DimAround(true), Dynamic::DimAround(false)],
+            ),
+        ];
+        assert_eq!(dim_around(&rules, &subject("a", "")), Some(true));
+        assert_eq!(no_shadow(&rules, &subject("a", "")), Some(true));
+        assert_eq!(
+            dim_around(&rules, &subject("b", "")),
+            Some(false),
+            "the last effect"
+        );
+        assert_eq!(no_shadow(&rules, &subject("b", "")), None);
+        assert_eq!(dim_around(&rules[1..], &subject("c", "")), None);
     }
 
     #[test]

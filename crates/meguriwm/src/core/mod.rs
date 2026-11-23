@@ -494,6 +494,7 @@ impl Core {
             &batch.changes,
             &batch.actions,
         );
+        tiler.decorate(&self.world, self.cid, &batch.restack);
         self.sync_clock();
         if let Some(tiler) = &self.tiler {
             tiler.update_keys(&self.world);
@@ -529,7 +530,7 @@ impl Core {
                     ..style.fade
                 }
             };
-            borders.set_colors(style.active, style.inactive, fade);
+            borders.set_style(Style { fade, ..style });
         }
     }
 

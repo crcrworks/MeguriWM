@@ -18,7 +18,7 @@ pub mod workspace;
 pub mod world;
 
 pub use animation::{Animation, Bezier, Motion, Spring};
-pub use border::{Color, Fade, Style};
+pub use border::{BorderAngle, Color, Fade, Glow, Gradient, Look, Style};
 pub use event::{
     ActivationPolicy, AppInfo, Display, DisplayId, Event, Monitor, Pid, ServerNotice, ServerWindow,
     SpaceId, WindowId, WindowTags,

@@ -263,11 +263,17 @@ class Session:
                 if got is None or _plate(got):
                     continue
                 (ox, oy, ow, oh), (bw, bh) = got
-                # The window it frames: the border reaches BORDER of its own points out.
-                fx, fy = ox + BORDER * ow / bw, oy + BORDER * oh / bh
-                fw, fh = ow * (bw - 2 * BORDER) / bw, oh * (bh - 2 * BORDER) / bh
-                if max(abs(fx - sx), abs(fy - sy), abs(fw - sw), abs(fh - sh)) <= 1:
-                    found = (bw - 2 * BORDER, bh - 2 * BORDER)
+                # The window it frames: constant BORDER outset for CA borders, or
+                # BORDER scaled by ow/bw for CPU borders.
+                for fx, fy, fw, fh in (
+                    (ox + BORDER, oy + BORDER, ow - 2 * BORDER, oh - 2 * BORDER),
+                    (ox + BORDER * ow / bw, oy + BORDER * oh / bh,
+                     ow * (bw - 2 * BORDER) / bw, oh * (bh - 2 * BORDER) / bh),
+                ):
+                    if max(abs(fx - sx), abs(fy - sy), abs(fw - sw), abs(fh - sh)) <= 1:
+                        found = (bw - 2 * BORDER, bh - 2 * BORDER)
+                        break
+                if found:
                     break
             if found:
                 break
@@ -285,10 +291,15 @@ class Session:
                     if got is None or _plate(got):
                         continue
                     (ox, oy, ow, oh), (bw, bh) = got
-                    fx, fy = ox + BORDER * ow / bw, oy + BORDER * oh / bh
-                    fw, fh = ow * (bw - 2 * BORDER) / bw, oh * (bh - 2 * BORDER) / bh
-                    if self._anchored((fx, fy, fw, fh), (sx, sy, sw, sh)):
-                        found = (bw - 2 * BORDER, bh - 2 * BORDER)
+                    for fx, fy, fw, fh in (
+                        (ox + BORDER, oy + BORDER, ow - 2 * BORDER, oh - 2 * BORDER),
+                        (ox + BORDER * ow / bw, oy + BORDER * oh / bh,
+                         ow * (bw - 2 * BORDER) / bw, oh * (bh - 2 * BORDER) / bh),
+                    ):
+                        if self._anchored((fx, fy, fw, fh), (sx, sy, sw, sh)):
+                            found = (bw - 2 * BORDER, bh - 2 * BORDER)
+                            break
+                    if found:
                         break
         # A frame landing between the reads compares two frames: skip the sample.
         if transform(wid) != t:

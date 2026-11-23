@@ -7,6 +7,7 @@ mod config;
 mod core;
 mod cover;
 mod debug;
+mod decor;
 mod input;
 mod observe;
 mod place;

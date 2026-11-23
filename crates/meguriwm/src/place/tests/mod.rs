@@ -307,6 +307,7 @@ impl Companions for Rings {
             drawn: FULL.size,
             by: 2.0,
             radius: 9.0,
+            unstretched: false,
         })
     }
 

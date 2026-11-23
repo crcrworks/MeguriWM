@@ -142,6 +142,12 @@ impl Store {
         Ok(changed)
     }
 
+    /// Whether the config set `key`, to whatever value (its default too): Hyprland's
+    /// `setByUser`. False for an unknown key.
+    pub fn is_set(&self, key: &str) -> bool {
+        self.index.get(key).is_some_and(|&i| self.entries[i].set)
+    }
+
     pub fn changed(&self) -> impl Iterator<Item = &'static Opt> + '_ {
         self.entries
             .iter()
@@ -769,6 +775,10 @@ mod tests {
         assert!(store.set("decoration.rounding", &eval("8")).unwrap());
         assert!(!store.set("decoration.rounding", &eval("8")).unwrap());
         assert!(store.set("general.border_size", &eval("99")).is_err());
+        assert!(store.is_set("general.border_size"), "set to its default");
+        assert!(store.is_set("decoration.rounding"));
+        assert!(!store.is_set("decoration.glow.color_inactive"));
+        assert!(!store.is_set("general.nope"));
         assert!(store.set("general.nope", &eval("1")).is_err());
         assert_eq!(store.int("general.border_size"), 1);
         let changed: Vec<_> = store.changed().map(|o| o.key).collect();

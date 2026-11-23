@@ -14,6 +14,13 @@ pub enum Layer {
 }
 
 impl Layer {
+    /// The sublevel of the dim of a special workspace open (`decoration.dim_special`), its own,
+    /// between the floating windows' and the special workspace's tiles'. A window ordered
+    /// against one of a lower sublevel goes to the back of its own sublevel: macOS does so with
+    /// the window it brings to the front (above the window in front before, a tile), and a dim
+    /// sharing the special tiles' sublevel then stayed in front of the special workspace.
+    pub const SPECIAL_DIM_SUBLEVEL: i32 = 1;
+
     /// Windows of a level are ordered by sublevel first, so a raise (a click, a focus) brings a
     /// tile only to the front of the tiles. Tiles go below the default 0, as yabai's do, so
     /// floating windows and apps out of scope stay in front of them.
@@ -21,9 +28,9 @@ impl Layer {
         match self {
             Layer::Tile => -20,
             Layer::Floating => 0,
-            Layer::SpecialTile => 1,
-            Layer::SpecialFloating => 2,
-            Layer::Pinned => 3,
+            Layer::SpecialTile => 2,
+            Layer::SpecialFloating => 3,
+            Layer::Pinned => 4,
         }
     }
 }
@@ -133,6 +140,26 @@ mod tests {
 
     fn ids(v: &[u32]) -> Vec<WindowId> {
         v.iter().copied().map(WindowId).collect()
+    }
+
+    #[test]
+    fn the_special_dim_has_a_sublevel_of_its_own_between_the_numbered_and_special_layers() {
+        let layers = [
+            Layer::Tile,
+            Layer::Floating,
+            Layer::SpecialTile,
+            Layer::SpecialFloating,
+            Layer::Pinned,
+        ];
+        assert!(layers.windows(2).all(|p| p[0].sublevel() < p[1].sublevel()));
+        assert!(Layer::Floating.sublevel() < Layer::SPECIAL_DIM_SUBLEVEL);
+        assert!(Layer::SPECIAL_DIM_SUBLEVEL < Layer::SpecialTile.sublevel());
+        assert!(
+            layers
+                .iter()
+                .all(|l| l.sublevel() != Layer::SPECIAL_DIM_SUBLEVEL),
+            "no window shares it, so no order among windows takes one behind the dim"
+        );
     }
 
     #[test]

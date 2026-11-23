@@ -5,6 +5,7 @@ use super::lua::{Config, Host};
 use super::{Overrides, Settings, locate, read, report, settings::resolve};
 use crate::{
     core::{CoreEvent, Inbox},
+    decor::Hud,
     query::Snapshot,
     run::warn,
 };
@@ -81,6 +82,7 @@ struct Thread {
     env: RefCell<Vec<(String, String)>>,
     rebind: Cell<bool>,
     reconfigure: Cell<bool>,
+    hud: Arc<Hud>,
 }
 
 impl Thread {
@@ -157,6 +159,10 @@ impl Host for Thread {
 
     fn hardware(&self, display: u32) -> Hardware {
         meguri_sys::display::hardware(display)
+    }
+
+    fn hud(&self) -> Arc<Hud> {
+        self.hud.clone()
     }
 }
 
@@ -363,7 +369,12 @@ fn restart_later(first: &Settings, before: &Settings, new: &Settings) -> Vec<&'s
 }
 
 /// Returns once the first load is done, with its settings.
-pub fn start(explicit: Option<PathBuf>, overrides: Overrides) -> Result<Handle, String> {
+/// `hud`: where `hl.notification.create` puts its notifications.
+pub fn start(
+    explicit: Option<PathBuf>,
+    overrides: Overrides,
+    hud: Arc<Hud>,
+) -> Result<Handle, String> {
     let (path, dir) = locate(explicit)?;
     match &path {
         Some(p) => eprintln!("meguriwm: config: {}", p.display()),
@@ -388,6 +399,7 @@ pub fn start(explicit: Option<PathBuf>, overrides: Overrides) -> Result<Handle, 
                 env: RefCell::new(Vec::new()),
                 rebind: Cell::new(false),
                 reconfigure: Cell::new(false),
+                hud,
             });
             let watch_tx = thread_tx.clone();
             let watch = match super::watch::Watch::spawn(move || {
@@ -553,6 +565,7 @@ mod tests {
             env: RefCell::new(Vec::new()),
             rebind: Cell::new(false),
             reconfigure: Cell::new(false),
+            hud: Arc::new(Hud::new()),
         });
         let runner = Runner {
             path: Some(path),
@@ -637,7 +650,12 @@ mod tests {
         let bind = |key| format!("hl.bind('SUPER + {key}', hl.dsp.no_op())\n");
         std::fs::write(&path, "require('binds')").unwrap();
         std::fs::write(&module, "hl.bind(").unwrap();
-        let handle = start(Some(path.clone()), Overrides::default()).unwrap();
+        let handle = start(
+            Some(path.clone()),
+            Overrides::default(),
+            Arc::new(Hud::new()),
+        )
+        .unwrap();
         let binds = || handle.tap.lock().unwrap().keymap.binds.len();
         let generation = || handle.tap.lock().unwrap().keymap.generation;
         let wait_for = |what: &dyn Fn() -> bool| {

@@ -1,6 +1,7 @@
 //! Between the layout ([`Tiling`]) and what shows it ([`Placer`]): commands, drags,
 //! the pointer's focus, and the looks given per window.
 
+mod dim;
 mod dress;
 mod events;
 mod pointer;
@@ -14,6 +15,7 @@ use super::inbox::{Action, Drag};
 use crate::{
     border::Borders,
     config,
+    decor::{self, Decorations},
     observe::app::AppHandle,
     place::{Companions, Follow, Placer, Placing},
     query::History,
@@ -80,6 +82,13 @@ pub struct Tiler {
     /// Called with what changed after each batch (the config's `hl.on`). Only the
     /// tests leave it unset, and then only the monitor's focus is followed.
     pub on_event: Option<Box<dyn Fn(CoreEvent) + Send>>,
+    /// The dims and where the notifications go are shown through it; without it
+    /// (the tests), nothing is.
+    pub decorations: Option<Decorations>,
+    dim: decor::Dim,
+    /// The scene last shown, and the window focused then.
+    decorated: Option<decor::Scene>,
+    decorated_focus: Option<WindowId>,
 }
 
 /// The flags the tiler shares with the input threads, which read them without
@@ -157,6 +166,10 @@ impl Tiler {
             followed: None,
             on_start: None,
             on_event: None,
+            decorations: None,
+            dim: decor::Dim::default(),
+            decorated: None,
+            decorated_focus: None,
         };
         (tiler, handles)
     }
@@ -184,6 +197,7 @@ impl Tiler {
         self.switching = settings.workspaces;
         self.opacity = settings.opacity;
         self.shadows = shadows;
+        self.dim = settings.dim;
         self.placer.set_switch_fade(settings.switch_fade);
         self.placer
             .set_animation(settings.animation.unwrap_or(meguri_core::Animation {

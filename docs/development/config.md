@@ -69,8 +69,9 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `hl.exec_cmd`、`hl.dsp.exec_cmd` | `/bin/sh -c` で起動する。標準入出力は閉じ、自分のプロセスグループにする。待たない。ウィンドウのルールの引数は効果なし |
 | `hl.version()` | `"0.57.0"`（対応する Hyprland の版） |
 | `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation`、`monitor`、`default`、`no_shadow` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
-| `hl.window_rule` | 受け付ける。効くのはウィンドウを置く静的な効果（`float`、`tile`、`workspace`、`pin`、`size`、`move`、`center`）と、動的な効果の `no_shadow` だけ（[ウィンドウルール](#ウィンドウルール)）。返す WindowRule の `set_enabled`、`is_enabled` も同じ |
-| `hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission`、`hl.notification.create` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
+| `hl.window_rule` | 受け付ける。効くのはウィンドウを置く静的な効果（`float`、`tile`、`workspace`、`pin`、`size`、`move`、`center`）と、動的な効果の `no_shadow`、`dim_around` だけ（[ウィンドウルール](#ウィンドウルール)）。返す WindowRule の `set_enabled`、`is_enabled` も同じ |
+| `hl.notification.create`、`hl.notification.get` | 受け付ける（[通知](#通知)） |
+| `hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
 | `hl.get_*`（ウィンドウ、ワークスペース、モニタ、カーソルの問い合わせ） | 受け付ける（[問い合わせ](#問い合わせ)）。`hl.get_layers` と `hl.get_devices` は、効果なしと通知して空のテーブルを返す |
 | `hl.get_scrolling_offset`、`hl.set_scrolling_offset`、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
 
@@ -85,9 +86,12 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `general.gaps_in`、`general.gaps_out` | 内側と外側の隙間。1 つの数か、辺ごとのテーブル（`{ top = 5, right = 10 }`。書かない辺は 0）。`"5"` のような数の文字列も数として読む（Hyprland と同じ）。`"5 10"` はエラー |
 | `general.border_size` | ボーダーの幅。0 でボーダーを描かない |
 | `general.gaps_workspaces` | 切り替えのアニメーションで、ワークスペースどうしの間に空ける幅（[workspace.md](workspace.md#切り替えのアニメーション)） |
-| `general.col.active_border`、`general.col.inactive_border` | ボーダーの色。グラデーションは最初の色だけを使う（通知が出る） |
+| `general.col.active_border`、`general.col.inactive_border` | ボーダーの色（最大 10 色のグラデーションと角度に対応、Core Animation 経路。CPU フォールバック時は最初の色のみ） |
+| `decoration.glow.enabled`、`decoration.glow.range`、`decoration.glow.render_power`、`decoration.glow.color`、`decoration.glow.color_inactive` | ウィンドウ内側の縁からの発光（Hyprland 0.57 の `CHyprInnerGlowDecoration` 互換、Core Animation 経路のみ。設定変更はリロードで即時反映） |
 | `decoration.active_opacity`、`decoration.inactive_opacity` | フォーカスしているウィンドウと、それ以外のウィンドウの不透明度（0〜1、既定 1）。対象は、範囲内のアプリのタイルと浮動のウィンドウ。フォーカスは、ポインタと同じくトップレベルのもので見るので、ポップアップを開いても元のウィンドウは変わらない。Dock のブリッジが、ウィンドウの system alpha として設定する（[dock-injection.md](dock-injection.md)。アプリ自身が設定する alpha とは別の値で、掛け合わされる）。値が変わったウィンドウだけを送る。フォーカスが移って値が変わるときは、`fadeSwitch` のアニメーションでフェードする（[animation.md](animation.md#不透明度のフェード)）。ワークスペースの切り替えのフェードは、この値まで変える。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは 1 に戻す。ボーダーは変えない。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは値を保ち、戻ったときもその値で現れる。リサイズのドラッグの後の代役（[animation.md](animation.md#代役)）は、alpha 1 のまま出す。代役の画像（`SLSHWCaptureWindowList`）に、ウィンドウの system alpha がもう入っている（`tools/fixture/opacity_e2e.py` で確かめた）。値が数でない（`0/0`）ときは 1 を使い、通知する。ブリッジにつなぎ直したときは、Dock が再起動して前の値が残っている場合に備えて、すべてのウィンドウへ一度ずつ送り直す。ブリッジが system alpha を変えられない（capabilities bit 3 がない）ときは効果なし。`decoration.fullscreen_opacity` とウィンドウルールの `opacity` は、まだ効果なし |
 | `decoration.shadow.enabled` | false で、すべてのウィンドウの影を消す。対象は、範囲内のアプリのタイルと浮動のウィンドウ（`decoration.active_opacity` と同じ）。true でも、ウィンドウルールとワークスペースルールの `no_shadow` で、ウィンドウごとに消せる（[ウィンドウルール](#ウィンドウルール)、[ワークスペースルール](#ワークスペースルール)）。Dock のブリッジが、ウィンドウの tags の bit 3 を立てて消す（[dock-injection.md](dock-injection.md)。PoC 1 の 1-6 で、影と縁の白い線が消えることを目で確かめた）。macOS は影の形や色を、ほかのアプリのウィンドウに対しては変えさせないので、`decoration.shadow` のほかのキー（`range`、`color` など）は効果なし。影が変わるウィンドウだけを送る。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは影を戻す。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは、そのままにする。アプリがもともと影なしで描いているウィンドウ（bit 3 が立っているもの）には触らない。ブリッジが影を変えられない（capabilities bit 6 がない）ときは効果なし |
+| `decoration.dim_special` | スペシャルワークスペースを開いている間、そのディスプレイの下の番号のワークスペース（範囲外のアプリのウィンドウも含む）を、この濃さの黒で暗くする（0〜1、既定 0.2。0 で暗くしない）。Hyprland の `Renderer.cpp` と同じく、番号のワークスペースとスペシャルワークスペースの間に描く。ピン留めしたウィンドウは暗くしない。`decoration.blur.special = true`（と `decoration.blur.enabled`）なら、下を `decoration.blur.size` の半径でぼかす（Hyprland と同じく既定はぼかさない）。出るときと消えるときは、`specialWorkspaceIn` / `specialWorkspaceOut` の長さでフェードする（曲線は Core Animation の既定）。下の [暗くする窓](#暗くする窓) を参照 |
+| `decoration.dim_around` | ウィンドウルールの `dim_around` のウィンドウの後ろを、この濃さの黒で暗くする（0〜1、既定 0.4）。ぼかさない |
 | `general.layout` | `dwindle` 以外は効果なし（通知が出る） |
 | `animations.enabled` | false でアニメーションなし。ドラッグ中は、それでも見た目だけを transform で動かす（[animation.md](animation.md#アニメーションを切ったとき)） |
 | `animations.workspace_wraparound` | true で、存在するワークスペースのうち最小と最大の番号の間の切り替えを、逆向きに動かす |
@@ -156,10 +160,11 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 | `pin` | 浮いたウィンドウをピン留めする。タイルなら何もしない |
 | `size`、`move`、`center` | 浮いたウィンドウの大きさと位置。順に `size`（左上の角を保って大きさを変える。Hyprland で位置を持つウィンドウと同じで、macOS のウィンドウはいつも位置を持つ）、`move` か `center` を当てる。`center = false` と空の `move` は、前の `move`・`center` を取り消す。空の `size` は前の `size` を取り消す。アプリが描く前の小さなウィンドウ（5pt 未満）は、大きさが付いてから置く |
 | `no_shadow` | true でウィンドウの影を消し、false で（ワークスペースルールの `no_shadow` があっても）残す（`decoration.shadow.enabled` を参照。それが false なら、どのウィンドウにも影はない）。Hyprland と同じく動的な効果で、下のとおり照合し直す |
+| `dim_around` | true で、ウィンドウが見えている間、そのディスプレイのウィンドウの後ろ全体を `decoration.dim_around` で暗くする。動的な効果。Hyprland はこのウィンドウごとに 1 枚ずつ描くが、MeguriWM はディスプレイごとに 1 枚を、いちばん奥のこのウィンドウのすぐ後ろに置く（間のウィンドウは二重には暗くならない） |
 | ほか（`opacity`、`border_color`、`border_size`、`rounding`、`no_focus` など） | 値を Hyprland の型で確かめた上で、効果なしと通知する。知らないキーはエラー |
 
 - `size` と `move` の式は、Hyprland の muParser と同じ演算子、関数（`log` は自然対数、`rint` は `floor(x + 0.5)`）、定数（`_pi`、`_e`）、変数（`monitor_w`、`monitor_h`、`window_w`、`window_h`、`window_x`、`window_y`、`cursor_x`、`cursor_y`）で読む。`monitor_*` と位置の原点は、ウィンドウのディスプレイの可視領域（メニューバーと Dock を除いた、タイルを並べる領域）にした。`move = "0 0"` はメニューバーのすぐ下の左端になる。式の誤りは、Hyprland はウィンドウに当てるときにログを出すが、MeguriWM では作ったときに設定のエラーにする。
-- 動的な効果（`no_shadow`）は、Hyprland と同じく、照合する値が変わるたびに照合し直す。MeguriWM では、処理のたびに範囲内のすべてのウィンドウを照合する（`no_shadow` のあるルールがないときは照合しない）。このときの `title` は今の題、`initial_title` は初めて管理したときの題、`float` は浮いているか、`pin` はピン留めしているか、`focus` はフォーカスしているか（不透明度と同じく、トップレベルのウィンドウで見る）、`workspace` は今いるワークスペースである。
+- 動的な効果（`no_shadow`、`dim_around`）は、Hyprland と同じく、照合する値が変わるたびに照合し直す。MeguriWM では、処理のたびに範囲内のすべてのウィンドウを照合する（その効果のあるルールがないときは照合しない）。このときの `title` は今の題、`initial_title` は初めて管理したときの題、`float` は浮いているか、`pin` はピン留めしているか、`focus` はフォーカスしているか（不透明度と同じく、トップレベルのウィンドウで見る）、`workspace` は今いるワークスペースである。
 - 静的な効果を読むのは、MeguriWM がウィンドウを初めて管理するときの 1 回だけである（Hyprland がウィンドウを map したときに静的な効果を読むのと同じ）。起動したときに開いていたウィンドウも、このときに読む。ただし、`workspace` で送っても切り替えない（起動のたびに表示が動かないように）。前回のセッションから引き継いだウィンドウは、前と同じ場所に戻すので読まない。リロードや `set_enabled` でルールが変わっても、管理中のウィンドウはそのままである。
 - 当たったルールを作った順に重ね、後が勝つ。1 つのテーブルの中の効果の順は、Hyprland と同じく Lua の `pairs` の順で、決まらない。同じ `name` で作り直すと、前のルールに足す（照合は同じ性質を置き換え、効果は後ろに足す。`enabled` を書かなければ有効に戻る）。
 - `workspace` で表示していないワークスペースへ送ると、Hyprland と同じくそこへ切り替え、そのウィンドウにフォーカスする（前面のアプリのウィンドウなら macOS がフォーカスするので、後ろのアプリのものだけ MeguriWM がフォーカスを頼む）。
@@ -172,6 +177,7 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 - MeguriWM が使う葉は次のとおりである。
   - `windowsMove`: タイルと浮動のウィンドウの動き（[animation.md](animation.md)）。親の `windows`、`global` の設定も効く。
   - `border`: ボーダーの色のフェード（[border.md](border.md#色)）。
+  - `borderangle`: グラデーションボーダーの角度回転（`loop` は Core Animation の `CABasicAnimation` により WindowServer 側でゼロ IPC 回転、`once` はフォーカス時に 1 周）。
   - `workspacesIn`、`workspacesOut`: ワークスペースの切り替えで、入ってくるワークスペースと出ていくワークスペースの動き（[workspace.md](workspace.md#切り替えのアニメーション)）。親の `workspaces` の設定も効く。`style` も使う。
   - `specialWorkspaceIn`、`specialWorkspaceOut`: スペシャルワークスペースを開く・閉じるときの動き（[workspace.md](workspace.md#スペシャルワークスペースのアニメーション)）。親の `specialWorkspace`、`workspaces` の設定も効く。`style` も使う。
   - `fadeSwitch`: フォーカスが移ったときの不透明度（`decoration.active_opacity` / `inactive_opacity`）の変化（[animation.md](animation.md#不透明度のフェード)）。親の `fade` の設定も効く。
@@ -263,6 +269,23 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 - `hl.define_submap(name, [reset,] function)` の中で登録したバインドは、その submap に入る。`reset` を付けると、その submap のバインドを実行した後に、その submap へ移る（Hyprland と同じ）。
 - `hl.dsp.submap(name)` で入る。`"reset"` で既定の submap に戻る。バインドのない submap には入れない（エラーを記録する）。
 - submap が変わると、`keybinds.submap` のイベントが発火する。リロードで、新しい設定にない submap にいたら、既定に戻る。
+
+## 通知
+
+`hl.notification.create(opts)` と `hl.notification.get()` は Hyprland 0.57.0 と同じである（[queries-layouts.md](../research/hyprland-lua-config/queries-layouts.md#通知)）。
+
+- `text`（無ければエラーを出して空で作る）、`duration` / `timeout` / `time`（ms。この順で最初の数。無いか負ならエラーで `nil`。0 は 1 ms）、`icon`（0〜6 か名前。大文字小文字を区別しない）、`color`（`0xAARRGGBB` の数か色の文字列。0 はアイコンの色）、`font_size`（既定 13。0 以下はエラーで `nil`）。
+- 返す `HL.Notification` は弱い参照で、`pause` / `resume` / `set_paused` / `is_paused`、`set_text` / `set_timeout` / `set_color` / `set_icon` / `set_font_size`、`dismiss`、`get_*`、`get_elapsed`、`get_elapsed_since_creation`、`is_alive` がある。消えた後は、読むものは `nil`（`is_alive` は false）、変えるものは何もしない。消えたものどうしは `==` で等しい。`pause` の保持は、そのハンドルが回収されると返る（リロードの後も）。
+- 通知はリロードで消えない。時間が来るか `dismiss` で消える。`hl.notification.get()` は並んでいる順（古いもの、上から）に返す。Hyprland の `hyprctl notify` や、Lua の実行時エラーの通知は、MeguriWM にはない。
+- 表示は、フォーカス中のディスプレイの右上（メニューバーの下）に、新しいものほど下へ並べる。暗い半透明の角丸の帯に、背景のぼかし、色の縦線、アイコンの記号（その色）、白い本文を描く。ディスプレイに入らない分は、上が消えるまで出さない。クリックは下のウィンドウへ通る。`meguriwm config check` は何も表示しない。
+
+## 暗くする窓
+
+`decoration.dim_special`、`dim_around`、通知は、`crates/meguriwm/src/decor/` が、メインスレッド（`NSApplication` を回すだけで空いている）で SkyLight の窓に Core Animation のレイヤーを載せて描く（`cgs` の `CgsWindow`、`WindowSurface`、`backdrop_blur`）。`NSWindow` ではないので、MeguriWM は `NSApplicationActivationPolicy::Prohibited` のままでよい。
+
+- 窓はディスプレイごとに暗くする 2 枚（`dim_special` と `dim_around`）を、初めて要るときに作って残し、ディスプレイが変わったときに形だけを変える。消すときはフェードしてから順序の外へ出す。通知の窓は 1 枚で、並ぶ大きさに合わせて形を変える。Core Animation の窓は作るのが遅い（[calayer-overlays.md](../research/calayer-overlays.md)）。
+- 重ね順: ウィンドウがレイヤーのサブレベル（タイル -20、浮動 0、スペシャルのタイル 2、スペシャルの浮動 3、ピン留め 4）を持つとき、`dim_special` の窓は、ほかのどのウィンドウも持たないサブレベル 1 に置く。スペシャルワークスペースの窓とそのボーダーより奥、番号のワークスペースの窓と範囲外のアプリの窓より前で、後から何が前に出ても変わらない。スペシャルのタイルと同じサブレベルの奥に置くと、前に出ない: macOS はフォーカスしたウィンドウを、それまで前面にあったウィンドウ（タイル、サブレベル -20）の上へ並べ、サブレベルの低いウィンドウを基準に並べたウィンドウは自分のサブレベルの奥へ行くので、スペシャルワークスペースのウィンドウが dim の後ろになった（2026-11-23、macOS 26。実機と自前の窓のプローブで確かめた）。サブレベルを持たないときは、サブレベル 0 で、スペシャルワークスペースのいちばん奥の窓のすぐ後ろに置く（空なら最前面）。`dim_around` の窓は、そのウィンドウのレベルとサブレベルで、すぐ後ろに置く。候補が 2 つ以上のときだけ、WindowServer の重ね順を読む。ウィンドウの順序が変わった（`restack`）ときと、フォーカスが移ったときに、置き直す。フォーカスしたウィンドウは、上のとおり自分のサブレベルの奥へ行くことがあり、その知らせは来ないためである。
+- Space が変わると、窓をディスプレイが表示している Space へ移す。WindowServer が窓を作れないときは、一度だけ警告して、その表示をなくす。
 
 ## 問い合わせ
 

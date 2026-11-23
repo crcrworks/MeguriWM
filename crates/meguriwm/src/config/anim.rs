@@ -45,9 +45,10 @@ const TREE: &[(&str, Option<&str>)] = &[
 
 /// The leaves MeguriWM animates, and their parents only MeguriWM's leaves inherit
 /// from.
-pub const USED: [&str; 10] = [
+pub const USED: [&str; 11] = [
     "windowsMove",
     "border",
+    "borderangle",
     "fade",
     "fadeSwitch",
     "workspaces",
@@ -394,6 +395,6 @@ mod tests {
         }
         assert_eq!(a.style("workspacesIn"), "slidevert top");
         assert_eq!(a.style("workspacesOut"), "slidefade 20%");
-        assert_eq!(a.unused(), ["borderangle", "windowsIn"]);
+        assert_eq!(a.unused(), ["windowsIn"], "borderangle turns gradients");
     }
 }

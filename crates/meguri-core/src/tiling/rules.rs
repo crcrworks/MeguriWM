@@ -88,38 +88,68 @@ impl Tiling {
 
     /// A window rule ranks above a workspace rule, as in Hyprland.
     pub fn no_shadow(&self, world: &World, id: WindowId, focused: Option<WindowId>) -> bool {
-        let dynamic = self
-            .config
-            .window_rules
-            .iter()
-            .any(|r| !r.dynamics.is_empty());
+        let dynamic = self.has_dynamic_rules();
         let Some(ws) = self
             .workspace_of(id)
             .filter(|_| dynamic || !self.config.shadow_rules.is_empty())
         else {
             return false;
         };
-        let facts = self.facts(ws);
-        if let Some((w, app)) = world
-            .window(id)
-            .and_then(|w| Some((w, world.app(w.pid)?)))
-            .filter(|_| dynamic)
-        {
-            let title = w.title.as_deref().unwrap_or_default();
-            let subject = Subject {
-                class: class_of(&app.info),
-                title,
-                initial_title: self.rules.mapped.get(&id).map_or(title, String::as_str),
-                floating: self.floating.contains_key(&id),
-                pinned: self.pinned.contains(&id),
-                focused: focused == Some(id),
-                workspace: Some(facts),
-            };
-            if let Some(b) = window_rule::no_shadow(&self.config.window_rules, &subject) {
-                return b;
-            }
+        if dynamic && let Some(b) = self.said(world, id, ws, focused, window_rule::no_shadow) {
+            return b;
         }
-        rule::no_shadow(&self.config.shadow_rules, &facts)
+        rule::no_shadow(&self.config.shadow_rules, &self.facts(ws))
+    }
+
+    /// Whether a window rule gives it Hyprland's `dim_around`, which only window rules
+    /// can.
+    pub fn dim_around(&self, world: &World, id: WindowId, focused: Option<WindowId>) -> bool {
+        if !self.dims_around() {
+            return false;
+        }
+        self.workspace_of(id)
+            .and_then(|ws| self.said(world, id, ws, focused, window_rule::dim_around))
+            .unwrap_or(false)
+    }
+
+    /// Whether any window rule says `dim_around`: without one, no window is looked at.
+    pub fn dims_around(&self) -> bool {
+        self.config.window_rules.iter().any(|r| {
+            r.dynamics
+                .iter()
+                .any(|d| matches!(d, window_rule::Dynamic::DimAround(_)))
+        })
+    }
+
+    fn has_dynamic_rules(&self) -> bool {
+        self.config
+            .window_rules
+            .iter()
+            .any(|r| !r.dynamics.is_empty())
+    }
+
+    /// What the window rules say of the window through `say`.
+    fn said(
+        &self,
+        world: &World,
+        id: WindowId,
+        ws: Workspace,
+        focused: Option<WindowId>,
+        say: fn(&[window_rule::WindowRule], &Subject) -> Option<bool>,
+    ) -> Option<bool> {
+        let w = world.window(id)?;
+        let app = world.app(w.pid)?;
+        let title = w.title.as_deref().unwrap_or_default();
+        let subject = Subject {
+            class: class_of(&app.info),
+            title,
+            initial_title: self.rules.mapped.get(&id).map_or(title, String::as_str),
+            floating: self.floating.contains_key(&id),
+            pinned: self.pinned.contains(&id),
+            focused: focused == Some(id),
+            workspace: Some(self.facts(ws)),
+        };
+        say(&self.config.window_rules, &subject)
     }
 
     /// Not those of the session taken up, which go back to where they were.

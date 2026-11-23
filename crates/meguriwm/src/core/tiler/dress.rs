@@ -280,6 +280,11 @@ impl border::Placement for BorderView<'_> {
     fn dock_layered(&self) -> bool {
         self.tiler.placer.layers()
     }
+
+    fn shown(&self, id: WindowId) -> Option<(meguri_core::Size, Option<meguri_core::Size>)> {
+        let own = self.world.window(id).map(|w| w.frame.size);
+        self.tiler.placer.held_shown(id, own)
+    }
 }
 
 fn layer(tiling: &Tiling, id: WindowId) -> Layer {

@@ -636,7 +636,7 @@ fn hl_exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
 
 /// Functions MeguriWM has nothing behind: `(path, returns a handle)`; the others
 /// return nothing (the queries, as if there were nothing to find).
-const NOTHING_BEHIND: [(&str, bool); 15] = [
+const NOTHING_BEHIND: [(&str, bool); 13] = [
     ("gesture", true),
     ("layer_rule", true),
     ("monitor", true),
@@ -648,8 +648,6 @@ const NOTHING_BEHIND: [(&str, bool); 15] = [
     ("exec_scheduled_prop_refresh_immediately", false),
     ("clear_crashed_lockscreen", false),
     ("layout.register", false),
-    ("notification.create", true),
-    ("notification.get", false),
     ("plugin.load", false),
     ("plugin.unload", false),
 ];
@@ -681,6 +679,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     hl.set("exec_cmd", lua.create_function(hl_exec_cmd)?)?;
     hl.set("workspace_rule", lua.create_function(hl_workspace_rule)?)?;
     hl.set("window_rule", lua.create_function(hl_window_rule)?)?;
+    super::notify::install(lua, &hl)?;
     hl.set(
         "version",
         lua.create_function(|_, _: MultiValue| Ok(VERSION))?,

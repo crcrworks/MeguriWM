@@ -7,8 +7,7 @@ use super::{
 };
 use crate::{bridge::Request, observe::app::AppHandle};
 use meguri_core::{
-    Animation, Motion, Pid, Point, Rect, Size, Slide, Target, WindowId, World, border,
-    workspace::hidden,
+    Animation, Motion, Pid, Point, Rect, Size, Slide, Target, WindowId, World, workspace::hidden,
 };
 use meguri_dock::{Clip, Fit, MAX_MOVES, MAX_SHOWN, MoveStatus, Show, WindowUpdate};
 use std::{collections::HashMap, time::Instant};
@@ -352,6 +351,16 @@ impl Placer {
     /// goes out: its companion must not follow its frame meanwhile.
     pub fn shown_elsewhere(&self, id: WindowId) -> bool {
         self.motions.contains_key(&id) || self.held.contains_key(&id) || self.resets.contains(&id)
+    }
+
+    /// The visual size a held window is currently shown at, and the own size Dock scales
+    /// it from (`None` when clipped or outline-only, where its corners stay circular).
+    pub fn held_shown(&self, id: WindowId, own: Option<Size>) -> Option<(Size, Option<Size>)> {
+        let h = self.held.get(&id)?;
+        let scaled = (!(h.outline || self.episodes.contains_key(&id)))
+            .then_some(own)
+            .flatten();
+        Some((h.rect.size, scaled))
     }
 
     /// The companion of `id` is back around it ([`Companions::settle`]): the next
@@ -1116,7 +1125,7 @@ impl Placer {
                 clip: Clip::Keep,
                 window: c.window,
                 move_to: None,
-                show: show_with(border::around(s.frame, c.drawn, c.by), faded.then_some(1.0)),
+                show: show_with(c.frame(s.frame), faded.then_some(1.0)),
                 sublevel: None,
             });
             self.companions.insert(s.id, c.window);

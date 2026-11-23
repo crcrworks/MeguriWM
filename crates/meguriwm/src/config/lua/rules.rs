@@ -184,9 +184,9 @@ pub(super) fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Val
 }
 
 /// The effects of `hl.window_rule` other than those MeguriWM acts on (`float`,
-/// `tile`, `pin`, `center`, `workspace`, `move`, `size` and `no_shadow`), with their
-/// kinds, as Hyprland's `WINDOW_RULE_EFFECT_DESCS`.
-const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 52] = {
+/// `tile`, `pin`, `center`, `workspace`, `move`, `size`, `no_shadow` and `dim_around`),
+/// with their kinds, as Hyprland's `WINDOW_RULE_EFFECT_DESCS`.
+const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 51] = {
     use value::Kind;
     const STR: Kind = Kind::Str { choices: &[] };
     const INT: Kind = Kind::Int {
@@ -252,7 +252,6 @@ const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 52] = {
         ("border_color", Kind::Gradient),
         ("persistent_size", Kind::Bool),
         ("allows_input", Kind::Bool),
-        ("dim_around", Kind::Bool),
         ("decorate", Kind::Bool),
         ("focus_on_activate", Kind::Bool),
         ("keep_aspect_ratio", Kind::Bool),
@@ -496,9 +495,13 @@ pub(super) fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value>
     for (key, v) in pairs {
         let effect = match key.as_str() {
             "name" | "enabled" | "match" => continue,
-            "no_shadow" => {
+            "no_shadow" | "dim_around" => {
                 match value::parse(value::Kind::Bool, &v) {
-                    Ok(value::Value::Bool(b)) => dynamics.push(Dynamic::NoShadow(b)),
+                    Ok(value::Value::Bool(b)) => dynamics.push(if key == "no_shadow" {
+                        Dynamic::NoShadow(b)
+                    } else {
+                        Dynamic::DimAround(b)
+                    }),
                     Ok(_) => {}
                     Err(e) => error(lua, format!("hl.window_rule: field '{key}': {e}")),
                 }

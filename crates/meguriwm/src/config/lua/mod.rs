@@ -4,6 +4,7 @@
 
 mod api;
 mod dispatch;
+mod notify;
 mod objects;
 mod require;
 mod rules;
@@ -17,6 +18,7 @@ use super::{
 };
 use crate::{
     core::CoreEvent,
+    decor::Hud,
     query::{MonitorInfo, Snapshot, WindowInfo},
 };
 use api::install;
@@ -114,6 +116,9 @@ pub trait Host {
     fn query(&self) -> Option<Arc<Snapshot>>;
     fn cursor(&self) -> Option<Point>;
     fn hardware(&self, display: u32) -> Hardware;
+    /// The notifications of `hl.notification.create`, which outlive a reload. Asked
+    /// once per load.
+    fn hud(&self) -> Arc<Hud>;
 }
 
 /// A host with nothing behind it, for `config check`.
@@ -143,6 +148,10 @@ impl Host for Dry {
     }
     fn hardware(&self, _: u32) -> Hardware {
         Hardware::default()
+    }
+    /// Kept for the load alone, and drawn by nothing.
+    fn hud(&self) -> Arc<Hud> {
+        Arc::new(Hud::new())
     }
 }
 
@@ -219,6 +228,7 @@ impl Watchdog {
 
 struct St {
     host: Rc<dyn Host>,
+    hud: Arc<Hud>,
     dog: Rc<Watchdog>,
     dir: PathBuf,
     loading: bool,
@@ -423,6 +433,7 @@ impl Config {
         )
         .map_err(|e| message(&e))?;
         lua.set_app_data(St {
+            hud: host.hud(),
             host,
             dog,
             dir: source.dir.clone(),

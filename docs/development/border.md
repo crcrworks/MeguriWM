@@ -23,15 +23,32 @@
 - 色は、どれかの成分が 8 bit の 1 段を超えて変わったときだけ描き直す。
 - 幅はポイントで数える。Retina のディスプレイでは 2 ピクセルになる。
 
+### グラデーション・`borderangle`・`glow`
+
+Core Animation のオーバーレイ（[次の節](#core-animation-のオーバーレイ)）が使えるときだけ効く。CPU のオーバーレイは、最初の色の単色の輪だけを描く。
+
+| 項目 | 値 |
+|---|---|
+| グラデーション | `general.col.active_border` / `inactive_border` の `colors`（最大 10 色、等間隔）と `angle`（度。0 は左から右、90 は上から下）。1 色なら単色。色の間は Hyprland と同じく OkLab で混ぜる |
+| フェード | 色を 1 つずつ OkLab で混ぜる。色の数が違えば、少ない方を多い方の位置で取り直す。角度は近い向きに回って混ぜ（10° から 350° は 0° を通る）、単色の側は相手の角度を使う。Hyprland はシェーダで 2 つのグラデーションを画素ごとに混ぜるが、1 枚の `CAGradientLayer` で表すためにこうした |
+| `borderangle` | `hl.animation({ leaf = "borderangle", ... })`。1 周の時間は `speed` × 100ms。`style = "loop"` なら回り続け、それ以外（`once`）は、Hyprland の `onWindowMap` と `onWindowFocus` のとおり、ボーダーができたときとフォーカスを得たときに 1 周する。回っている途中にフォーカスを得ても、最初からやり直さない。`animations.enabled = false` では回らない |
+| `glow` | Hyprland 0.57 の内側の glow（`CHyprInnerGlowDecoration`・`inner_glow.glsl`）。`decoration.glow.{enabled, range, render_power, color, color_inactive}`。ウィンドウの縁から内側へ `range` だけ光る。`color_inactive` を設定していなければ（Hyprland の `setByUser`）`color` を使う。白（`0xffffffff`）を明示すれば白になる。`color` がグラデーションなら最初の色を使う（通知が出る） |
+
+- **向きは Hyprland の `gradient.glsl` の式である。** 角度を 0〜90° に折り返し（`s = sin`）、箱の中の点 `(x, y)`（0〜1、左上が原点）を `x (1 - s) + y s` の位置にし、90〜180° は左右、180〜270° は上下左右、270〜360° は上下を反転する。始まりの角が 0、向かいの角が 1 になる。`CAGradientLayer` の `startPoint` / `endPoint` は、この勾配 `(1 - s, s) / ((1 - s)² + s²)`（反転した向き）を、箱の中心の両側に置いたものである（同じ勾配で、象限をまたいでも点が飛ばない）。ウィンドウ全体の 1 枚に `CAShapeLayer` マスクを貼ると `borderangle` 回転時に毎フレーム全画面サイズのオフスクリーンマスク合成が走り WindowServer の GPU を大きく消費するため、グラデーション輪は **4 本のマスクなし直線バー + 4 つの小さいローカルマスク付き角ボックス（計 8 ピース）** に分け、各ピース内の `CAGradientLayer` を外縁の箱の大きさのまま位置をずらして `masksToBounds` で切り抜く。`CAGradientLayer` は色の間を sRGB で混ぜるので、painter は `Gradient::at`（OkLab）で 24 色に取り直してから渡す（赤から緑でも濁らない）。
+- **回転は WindowServer だけで動く。** 回るグラデーションは、`startPoint` と `endPoint` の `CAKeyframeAnimation`（線形、36 区間で 1 周、`CAAnimationGroup` にまとめる）で、MeguriWM は毎フレーム何も送らない。`preferredFrameRateRange` は 1 周あたり約 120 ステップ（3°/フレーム）を目安に 30〜60 fps に抑え、144 Hz ディスプレイでも静止中に不要な高フレームレート更新を避ける。また `Op::Hide` で非表示になったボーダーは回転アニメーションを一時停止し、再表示時に再開する。レイヤーは回さないので、横長・縦長のウィンドウでも端の色が切れず、片付けた後に回転の跡も残らない。区間の途中は点を直線で動かすが、どの角も勾配の 0〜1 から 0.02 以上外れない（単体テスト）。`loop` の途中で角度が変わる（フェードで混ぜる）と、`timeOffset` で今の位置から続ける。`once` の途中なら、`beginTime` を回り始めた時刻にして続ける。
+- **glow はウィンドウの内側だけに描く。** 影だけのレイヤーの `shadowPath` を「ウィンドウの角丸矩形の周り全部」（外側の矩形から、逆向きに巻いた角丸矩形を抜いた形。`shadowPath` は non-zero で塗られるので、逆向きに巻いて穴にする）にし、`shadowOffset = 0` で内側へ影を落とす。フルサイズのマスク付きレイヤーのままでは `borderangle` 回転時に毎フレーム影ぼかしが再評価されるため、上下左右の 4 本の縁ストリップ（各 `shouldRasterize = true`、角丸のある上下 2 本のみローカルの角丸マスク付き）に分けてラスタライズ結果をキャッシュする。影の半径は `2 × range / (render_power + 1)`（Hyprland の減衰 `(1 - d/range)^power` の平均が `range / (power + 1)` であることからの見積もり）、不透明度は色の alpha。縁のすぐ内側では影の半分の濃さになり、Hyprland（縁で色の alpha そのもの）より淡い。
+- **glow は場所を取らない。** オーバーレイの frame はウィンドウの frame から幅だけ広げたもの（`Companion.by` は幅）のままで、隣のウィンドウに重ならない。そのため `decoration.glow.enabled`・`range`・`render_power` もリロードで変わる（`Op::Restyle` で painter に送り、すべてのボーダーの見た目を設定し直す）。色はボーダーの色と一緒にフェードする。
+
 ## 構成
 
 | 場所 | 内容 |
 |---|---|
-| `meguri-core/src/border.rs` | `Color`（OkLab の混色）、`Style`（幅・色・フェード。既定は上の値）、`Fade`、輪の形（`ring`。角の縦横の半径を、ウィンドウの今の大きさから決める）、アニメーション中に見せる矩形（`around`）。macOS を呼ばない |
+| `meguri-core/src/border.rs` | `Color`（OkLab の混色）、`Gradient`（最大 10 色と角度。色ごとの OkLab の混色）、`Look`（ある時点の輪と glow の色）、`Glow`、`BorderAngle`、`Style`（幅・色・フェード・`borderangle`・`glow`。既定は上の値）、`Fade`（`Look` を混ぜる）、輪の形（`ring`。角の縦横の半径を、ウィンドウの今の大きさから決める）、アニメーション中に見せる矩形（`around`）。macOS を呼ばない |
 | `meguri-core/src/tiling.rs` | `Settings.border`。タイルの目標を、ボーダーの幅だけ内側にする |
 | `meguri-sys/src/overlay.rs` | オーバーレイ。専用の SkyLight 接続、作成、変形、描画（角は縦横別の半径）、帯だけの再描画（別の画素に描いてから写す）、transaction（移動・transform・level・alpha・重ね順）、Space の移動、画面更新の保留、破棄（描画の context を解放してから、ウィンドウを解放する。[捨てる](#捨てる)） |
+| `meguri-sys/src/overlay/border.rs` | `CaBorder`。Core Animation のオーバーレイ（`CaOverlay`）に、glow・単色の輪（`CAShapeLayer`）・グラデーション（`CAGradientLayer` を輪の形でマスク）のレイヤーを載せる。見た目の変更（`set_look`）、回転（`set_spin`・`spin_once`。`CAKeyframeAnimation`）、変形（`reshape`。配置と新しい見た目を同じ transaction で。プールのものは `reshape_unseen`）、Hyprland の向きの点（`gradient_points`・`spin_keyframes`）、プールへ戻す前の片付け（`reset`）、ordering group から外す `detach_ordering_group`（`SLSRemoveFromOrderingGroup` を実行時に解決） |
 | `meguri-sys/src/skylight.rs` | `corner_radius`（ウィンドウの角丸の半径）、`window_spaces`（ウィンドウの Space） |
-| `meguriwm/src/border.rs` | `Borders`（コアが持つ、各ボーダーのあるべき姿）と、描画のスレッド（painter） |
+| `meguriwm/src/border/` | `Borders`（コアが持つ、各ボーダーのあるべき姿。`mod.rs`）、描画のスレッド（painter。`painter.rs`）、閉じたウィンドウの Core Animation のオーバーレイを 100ms 待たせてから（`Quarantine`）次のウィンドウに回すプール（`pool.rs`） |
 | `meguriwm/src/place.rs` | `Companions`。アニメーション中のウィンドウに付いて動くウィンドウ（ボーダー）を、同じ `UPDATE` で見せる。`Placer::group` は、ボーダーをウィンドウの ordering group に入れるよう Dock に頼み、入らなかったものがあれば、そのウィンドウがまだあるときだけ（作ってから GROUP が届くまでに閉じたウィンドウは、拒否されても問題ではない）、状態を添えて 1 回だけ警告する。ブリッジにつなぎ直したことを `Placer::take_regroup` で伝える |
 | `meguriwm/src/core.rs` | 観測のバッチと表示フレームごとに `Borders` を更新する（`update_borders`）。同じ関数で、作れたボーダーを ordering group に入れさせ、ブリッジにつなぎ直した後は、すべて入れ直させる |
 | `meguri-dock/native/payload.m` | `UPDATE` の `GROUP`。Dock の接続から `SLSAddWindowToWindowOrderingGroup` を呼ぶ（[protocol.h](../../crates/meguri-dock/native/protocol.h) の `MG_UPDATE_GROUP`）。入れるのはクライアント自身のウィンドウで、相手は別のプロセスの管理対象のウィンドウに限る |
@@ -81,6 +98,15 @@ WindowServer の呼び出しは、WindowServer が忙しい間（ウィンドウ
 - 最初の版は、この逆の順だった（`Drop` でウィンドウを解放し、その後でフィールドの context が解放されていた）。2026-11-16、普段使いの meguriwm（起動から約 4 時間）は、オーバーレイを 15 枚持っていて、そのうち 9 枚（ボーダー 8 枚と代役 1 枚）は、ウィンドウがもうないものだった。1 枚は、終了した T3 Code (Beta) のウィンドウのボーダーで、画面上に残っていた。ボーダーの状態（画面上、画面外、隠れたワークスペース）によらず残っていた。
 - なぜ逆の順だと残るのかは分かっていない（WindowServer の中のことである）。
 
+### Core Animation のオーバーレイ
+
+`meguri_sys::overlay::ca_supported()` が真で、環境変数 `MEGURIWM_NO_CA_BORDERS` がなければ、painter はボーダーを Core Animation のオーバーレイ（`CaBorder`）で作る（[gpu-decorations.md](../design/gpu-decorations.md) の Phase 2）。作れなかったウィンドウだけは、CPU のオーバーレイにする。
+
+- **使い捨てない。** Core Animation のオーバーレイは、作るのも捨てるのも CPU のものの 10〜100 倍かかり、作り直しを繰り返すと WindowServer 全体が重くなった。そこで `Op::Release` では捨てずに、alpha 0・order out・level 0・sublevel 0・transform を戻し、ordering group から外して（`SLSRemoveFromOrderingGroup`。外せなくても、次のウィンドウのグループに入れれば前のウィンドウには付いていかない。gpu-decorations.md §6 #3）、アニメーションと glow を外す。コミットの後、すぐにはプールに戻さず 100ms 待たせる（`Quarantine`。`cover.rs` と同じ `LINGER`）。閉じたウィンドウのコンパニオンとして、ブリッジが次のフレームでまだ RESET を送ることがあり、すぐ次のウィンドウに貸すとそれが掛かるからである。待ち終えたものを scale ごとのプール（`BorderPool`）に戻す。新しいウィンドウには、同じ scale のプールから最後に戻したものを借り、大きさが 0.01pt より違えば 1 回だけ変形し、transaction で原点へ動かす（0.5pt 違いのまま使うと、輪がウィンドウの縁から半ポイントずれた）。Core Animation のオーバーレイを新しく作れなかったら、以後は作ろうとせず CPU のオーバーレイにする（警告は 1 回）。プールは scale ごとに 16 枚まで（超えたら捨てる）、60 秒使われなければ捨てるが、最後に戻した 4 枚は残す。
+- **色と角は、レイヤーの値を変えるだけである。** `Op::Recolor` と `Op::Curve` は、`ca_transaction` の中で `strokeColor`・`colors`・`path` などを変え、`SLSSetWindowShape` も帯の描き直し（`Overlay::redraw`）もしない。1 回のコミットなので、合成されたフレームは古い見た目か新しい見た目のどちらかを見せる。
+- **変形はサイズが変わる `Op::Place` だけである**（主に置き直し）。アニメーションやドラッグの間は変形しない。毎フレーム変形すると、60 秒・約 2 万回を超えたあたりから並行する `SLSWindowQueryWindows` に 500ms の待ちが出た（gpu-decorations.md §5 #2）。画面にあるボーダーを変形する `Op::Place` があれば（置き直しでなくても）、今までどおり画面更新を保留する（`hold_updates`）。プローブでは 20 回中 20 回、悪いフレームが出なかった（§5 #5）。変形は、ウィンドウの形（`SLSSetWindowShape`・`SLSSetSurfaceBounds`）を変えてから、レイヤーの配置と新しい見た目を 1 つの `ca_transaction` で設定する（`CaOverlay::reshape_with`）ので、古い大きさの輪が新しい大きさのウィンドウに見えるフレームはない。
+- **WindowServer への問い合わせは、オーバーレイのロックの外で行う。** 角丸の半径（`corner_radius`、`Op::Make`）とウィンドウの Space（`window_spaces`、Space を移す `Op::Raise`）は、`lock_overlays()` を取る前にまとめて読む。読むのは WindowServer が忙しいと待つ（半径で 7.5ms）ので、その間カバーや dim のオーバーレイを止めないためである。
+
 ### 止まっているとき
 
 ボーダーは、WindowServer が知らせるウィンドウの frame に付いていく。
@@ -109,7 +135,7 @@ WindowServer の呼び出しは、WindowServer が忙しい間（ウィンドウ
 
 #### 置き直しの保留
 
-置き直しでサイズが変わるときは、Dock の拡縮がまだオーバーレイに掛かっている。変形した新しい大きさの輪に古い拡縮が掛かったまま 1 フレーム見えないよう、painter は、置き直しが終わるまで、すべてのオーバーレイの画面更新を保留する（`SLSDisableUpdate` と `SLSReenableUpdate`）。画面にオーバーレイがあると、保留を解くときにディスプレイの更新を待つ（144Hz で 8〜9ms。保留しなければ、変形・描画・移動で 1.2〜1.6ms）。そのため、保留は、置き直しでサイズが変わるときだけ、一緒に届いた操作すべてに 1 回とする。止まっているときの変形では保留しない。
+置き直しでサイズが変わるときは、Dock の拡縮がまだオーバーレイに掛かっている。変形した新しい大きさの輪に古い拡縮が掛かったまま 1 フレーム見えないよう、painter は、置き直しが終わるまで、すべてのオーバーレイの画面更新を保留する（`SLSDisableUpdate` と `SLSReenableUpdate`）。画面にオーバーレイがあると、保留を解くときにディスプレイの更新を待つ（144Hz で 8〜9ms。保留しなければ、変形・描画・移動で 1.2〜1.6ms）。そのため、保留は、画面にあるボーダーのサイズが変わるときだけ、一緒に届いた操作すべてに 1 回とする。
 
 #### 試してやめた方式
 
@@ -435,4 +461,5 @@ macOS 26.2、`tools/fixture/with_virtual_display.py` の仮想ディスプレイ
 - **ウィンドウが開いた直後、コアの問い合わせが遅くなる。** 上の「コスト」を参照。
 - **画素は読み戻せない。** 輪の色や形は、描いた値と WindowServer の frame・重ね順で確かめ、自動の試験では画面の画素は見ていない。2026-11-20 の調査では、一時的な道具で、ScreenCaptureKit から仮想ディスプレイを撮った。
 - **フェードは、途中で目標が変わると Hyprland と違う。** 上の「見た目」を参照。
-- **グラデーションや、グループ・ロックの色はない。** 色と幅は Lua の設定の `general.col.active_border`・`general.col.inactive_border`・`general.border_size` で決め、フェードの時間は `border` のアニメーションで決める（[config.md](config.md#設定値)）。グラデーションは最初の色だけを使う。幅はリロードでは変わらず、再起動が要る。
+- **グループ・ロックの色はない。** 色と幅は Lua の設定の `general.col.active_border`・`general.col.inactive_border`・`general.border_size` で決め、フェードの時間は `border` のアニメーションで決める（[config.md](config.md#設定値)）。グラデーション・`borderangle`・`glow` は Core Animation のオーバーレイでだけ効き、CPU のオーバーレイでは最初の色だけを使う。幅はリロードでは変わらず、再起動が要る。glow（有効・広がり・強さ・色）はリロードで変わる。
+- **Core Animation のボーダーは実機の画面で確かめていない。** 単体テストで、レイヤーの作成・見た目の変更・回転・変形・片付けを WindowServer に対して通したが、グラデーションの向き（Hyprland の角度と同じ向きか）、glow の見え方、プールから借りたボーダーが前のウィンドウの ordering group に付いていかないことは、E2E と目視で確かめる必要がある。

@@ -58,6 +58,21 @@ pub struct Companion {
     pub by: f64,
     /// The corner radius of the window it goes around (points).
     pub radius: f64,
+    /// When true (Core Animation border), the painter compensates the ring for Dock's
+    /// scale so the border stays `by` points wide on every side instead of stretching
+    /// with `border::around`.
+    pub unstretched: bool,
+}
+
+impl Companion {
+    /// Visual rectangle Dock should scale this companion to around `shown`.
+    pub fn frame(&self, shown: Rect) -> Rect {
+        if self.unstretched {
+            meguri_core::border::outset(shown, self.by)
+        } else {
+            meguri_core::border::around(shown, self.drawn, self.by)
+        }
+    }
 }
 
 pub trait Companions {
@@ -68,6 +83,11 @@ pub trait Companions {
     fn any_companion(&self, id: WindowId) -> Option<Companion> {
         self.companion(id)
     }
+    /// Tells the companion of `id` that Dock is showing its window at `shown`.
+    /// `scaled_window` is `Some(own)` when Dock scales the window itself from `own` to
+    /// `shown` (non-clipped motions), or `None` when the window keeps its circular
+    /// corner radius (clipped episodes and outlines).
+    fn fit(&mut self, _id: WindowId, _shown: Size, _scaled_window: Option<Size>) {}
     /// `id` is being shown at its own frame `frame` again: put its companion back
     /// around that frame first; resetting the companion before would show it at its
     /// old frame for a moment. Returns whether that is reported later
@@ -92,6 +112,12 @@ impl<C: Companions> Companions for Option<C> {
 
     fn any_companion(&self, id: WindowId) -> Option<Companion> {
         self.as_ref()?.any_companion(id)
+    }
+
+    fn fit(&mut self, id: WindowId, shown: Size, scaled_window: Option<Size>) {
+        if let Some(c) = self.as_mut() {
+            c.fit(id, shown, scaled_window);
+        }
     }
 
     fn settle(&mut self, id: WindowId, frame: Rect) -> bool {

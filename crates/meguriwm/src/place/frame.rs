@@ -10,7 +10,7 @@ use super::{
     stand_in::{Fade, StandIns},
 };
 use crate::bridge::Request;
-use meguri_core::{Animation, Point, Rect, WindowId, border};
+use meguri_core::{Animation, Point, Rect, WindowId};
 use meguri_dock::{Clip, Fit, MAX_MOVES, MoveStatus, Show, WindowUpdate};
 use std::{
     collections::HashMap,
@@ -29,7 +29,7 @@ struct Cx<'a, C> {
     /// The companions the bridge shows elsewhere.
     shown: &'a mut HashMap<WindowId, u32>,
     paints: &'a mut Paints,
-    companions: &'a C,
+    companions: &'a mut C,
     episodes: &'a mut HashMap<WindowId, Episode>,
     /// The bridge sets alphas: clipped stand-ins fade out with motions.
     fades: bool,
@@ -107,7 +107,8 @@ impl<C: Companions> Cx<'_, C> {
             let alpha = h.faded.then_some(1.0);
             self.show(id.0, rect, self.attrs.faded(id, alpha));
             if let Some(c) = c {
-                self.show(c.window, border::around(h.rect, c.drawn, c.by), alpha);
+                self.show(c.window, c.frame(h.rect), alpha);
+                self.companions.fit(id, h.rect.size, own.map(|f| f.size));
                 self.shown.insert(id, c.window);
             }
         }
@@ -130,7 +131,8 @@ impl<C: Companions> Cx<'_, C> {
         if h.shown != Some(look) {
             h.shown = Some(look);
             if let Some(c) = c {
-                self.show(c.window, border::around(h.rect, c.drawn, c.by), None);
+                self.show(c.window, c.frame(h.rect), None);
+                self.companions.fit(id, h.rect.size, None);
                 self.shown.insert(id, c.window);
             }
         }
@@ -187,7 +189,8 @@ impl<C: Companions> Cx<'_, C> {
             self.updates
                 .push(e.window(id, h.rect, self.attrs.faded(id, alpha), move_to, None));
             if let Some(c) = c {
-                self.show(c.window, border::around(h.rect, c.drawn, c.by), alpha);
+                self.show(c.window, c.frame(h.rect), alpha);
+                self.companions.fit(id, h.rect.size, None);
                 self.shown.insert(id, c.window);
             }
         }
@@ -235,7 +238,8 @@ impl<C: Companions> Cx<'_, C> {
         self.stand_ins
             .frame_clipped(id, r, sublevel, &e, at, self.updates, self.advanced);
         if let Some(c) = self.companion(id, m) {
-            self.show(c.window, border::around(r, c.drawn, c.by), alpha);
+            self.show(c.window, c.frame(r), alpha);
+            self.companions.fit(id, r.size, None);
             self.shown.insert(id, c.window);
         }
         true
@@ -283,7 +287,8 @@ impl<C: Companions> Cx<'_, C> {
             self.stand_in(id, r, hide);
         }
         if let Some(c) = self.companion(id, m) {
-            self.show(c.window, border::around(r, c.drawn, c.by), alpha);
+            self.show(c.window, c.frame(r), alpha);
+            self.companions.fit(id, r.size, own.map(|f| f.size));
             self.shown.insert(id, c.window);
         }
         true
@@ -323,7 +328,7 @@ impl Placer {
             at,
             &animation,
             &frame,
-            &*companions,
+            companions,
             &mut updates,
             &mut advanced,
         );
@@ -405,7 +410,7 @@ impl Placer {
         at: Instant,
         animation: &Animation,
         frame: &impl Fn(WindowId) -> Option<Rect>,
-        companions: &impl Companions,
+        companions: &mut impl Companions,
         updates: &mut Vec<WindowUpdate>,
         advanced: &mut Vec<WindowId>,
     ) {

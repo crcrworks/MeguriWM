@@ -545,7 +545,10 @@ fn windows_get_the_sublevels_of_their_layers() {
             .command(&rig.world, command, Some(WindowId(2)));
         rig.tiler.tiling.update(&rig.world);
     }
-    assert_eq!(layer(&mut rig), [(2, 3)]);
+    assert_eq!(
+        layer(&mut rig),
+        [(2, meguri_core::Layer::Pinned.sublevel())]
+    );
     // A tile carried goes with the floating windows.
     rig.drag(1, Point { x: 50.0, y: 300.0 }, Point { x: 40.0, y: 300.0 });
     rig.updates();
@@ -1175,5 +1178,146 @@ fn an_untracked_app_in_front_is_reported_as_no_window_focused() {
     assert_eq!(
         observed(&mut rig, &events),
         [CoreEvent::WindowActive(Some(WindowId(1)), 0)]
+    );
+}
+
+#[test]
+fn the_scene_dims_under_an_open_special_workspace_and_behind_windows_with_dim_around() {
+    use crate::decor::dim::{Anchor, Backdrop, Place};
+    let mut rig = Rig::new();
+    rig.tiler.placer.set_layers(true);
+    let layered = rig.tiler.placer.layers();
+    // Neither asks WindowServer for the order: at most one candidate each.
+    let scene = |rig: &Rig| rig.tiler.scene(&rig.world, 0);
+    let s = scene(&rig);
+    assert!(!s.dims());
+    assert_eq!(
+        s.hud,
+        Some(Place {
+            display: 1,
+            area: Rect::new(0.0, 30.0, 1000.0, 600.0),
+            scale: 1.0,
+            space: Some(7),
+        }),
+        "the notifications go under the menu bar"
+    );
+    let special = meguri_core::Special::named("dims");
+    let toggle = Command::ToggleSpecial(special);
+    rig.tiler.tiling.command(&rig.world, toggle, None);
+    let s = scene(&rig);
+    let (sublevel, anchor) = if layered {
+        (meguri_core::Layer::SPECIAL_DIM_SUBLEVEL, Anchor::Bottom)
+    } else {
+        (0, Anchor::Top)
+    };
+    assert_eq!(
+        s.displays[0].special,
+        Some(Backdrop {
+            alpha: 0.2,
+            blur: 0.0,
+            level: 0,
+            sublevel,
+            anchor,
+        }),
+        "open, though empty"
+    );
+    assert_eq!(s.displays[0].around, None);
+    rig.tiler.dim.special = 0.0;
+    assert!(!scene(&rig).dims(), "dim_special = 0");
+    rig.tiler.dim.special = 0.2;
+    rig.tiler.tiling.command(&rig.world, toggle, None);
+    assert!(!scene(&rig).dims(), "closed");
+
+    let mut matcher = window_rule::Match::default();
+    matcher.set(window_rule::Prop::Class(window_rule::Pattern::new(
+        "dev.meguri.fixture",
+    )));
+    rig.reconfigure(|c| {
+        c.window_rules = vec![WindowRule {
+            matcher,
+            statics: Vec::new(),
+            dynamics: vec![window_rule::Dynamic::DimAround(true)],
+        }]
+    });
+    let s = scene(&rig);
+    assert_eq!(
+        s.displays[0].around,
+        Some(Backdrop {
+            alpha: 0.4,
+            blur: 0.0,
+            level: 0,
+            sublevel: rig.tiler.placer.sublevel(WindowId(1)),
+            anchor: Anchor::Below(1),
+        }),
+        "right behind the window"
+    );
+    rig.tiler.dim.around = 0.0;
+    assert!(!scene(&rig).dims(), "dim_around = 0");
+}
+
+#[test]
+fn the_dim_of_a_special_workspace_blurs_without_a_tint_and_stays_on_its_space() {
+    use meguri_core::{Special, WorkspaceRef};
+    let mut rig = Rig::new();
+    let special = Special::named("spaces");
+    rig.tiler
+        .tiling
+        .command(&rig.world, Command::ToggleSpecial(special), None);
+    let shows = |rig: &Rig, of: &dyn Fn(u32) -> Vec<u64>| {
+        rig.tiler.scene_with(&rig.world, 0, of).displays[0].special
+    };
+    let none = |_| Vec::new();
+    rig.tiler.dim.special = 0.0;
+    assert_eq!(shows(&rig, &none), None, "neither a tint nor a blur");
+    rig.tiler.dim.blur = 8.0;
+    assert_eq!(
+        shows(&rig, &none).map(|b| (b.alpha, b.blur)),
+        Some((0.0, 8.0)),
+        "dim_special = 0 still blurs"
+    );
+    rig.tiler.dim.special = 0.2;
+    rig.tiler.dim.blur = 0.0;
+
+    // Empty: shown, unless a fullscreen app fills the Space the display shows.
+    let mut fullscreen = window(2, 0, None, Rect::new(0.0, 0.0, 1000.0, 630.0));
+    fullscreen.tags = WindowTags(STANDARD | WindowTags::FULL_SCREEN);
+    rig.add([fullscreen]);
+    assert!(
+        shows(&rig, &|_| vec![9]).is_some(),
+        "it is on another Space"
+    );
+    assert!(shows(&rig, &none).is_some(), "of no Space known");
+    assert_eq!(
+        shows(&rig, &|wid| if wid == 2 { vec![7] } else { vec![] }),
+        None,
+        "the display shows the fullscreen app's Space"
+    );
+
+    // With a window: shown while one of them is on the Space shown.
+    rig.tiler.tiling.command(
+        &rig.world,
+        Command::MoveToWorkspace {
+            to: WorkspaceRef::Special(special),
+            follow: false,
+        },
+        Some(WindowId(1)),
+    );
+    if rig.tiler.tiling.open_special(Monitor::named("1")).is_none() {
+        rig.tiler
+            .tiling
+            .command(&rig.world, Command::ToggleSpecial(special), None);
+    }
+    assert_eq!(
+        rig.tiler
+            .tiling
+            .special_windows(meguri_core::Workspace::special(special)),
+        [WindowId(1)]
+    );
+    assert!(shows(&rig, &|_| vec![7]).is_some(), "its window is on it");
+    assert!(shows(&rig, &none).is_some(), "of no Space known");
+    assert_eq!(
+        shows(&rig, &|_| vec![9]),
+        None,
+        "the display went to another Space, a fullscreen app's"
     );
 }
