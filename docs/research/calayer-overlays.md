@@ -111,9 +111,45 @@ README の「実行」のコマンドをそのまま、show、`show --appkit`、
 - CA にするなら、窓を毎回作らず使い回すことが前提になる。毎回作る形では、今の CPU の窓より大幅に遅く、WindowServer も重くなる。
 - CA にすれば 500ms の停止が消えるのかは、まだ分からない。どちらでも再現していない。
 
-## 止めた時点で残っていること
+## 3 度目の実測（2026-11-23、本番同一構成と `--pool`）
 
-2026-11-23 に、ユーザーの判断で調査を止めた。再開するときは、プローブ（6ac1623）を次のように直してから回し直す。
+[probes/calayer/calayer.m](probes/calayer/calayer.m) を「止めた時点で残っていること」および [gpu-decorations.md §5](../design/gpu-decorations.md#5-実装前の-gono-go-検証基準と実測結果2026-11-23) に沿って改修し、仮想ディスプレイ（60 Hz、scale 1、`with_virtual_display.py` 経由）で `show`、`teardown --reps 30`、`settle --reps 20`、`stall`、`stall --pool`（60 秒、reshape あり / なし）を回した。
+
+### 本番同一構成での画面到達と `show` / `teardown` / `ordering-group`
+
+- **メインスレッドで `NSApplication`（`Prohibited`）の run loop を回すだけで、CPU の窓は `cpu_fix: none` のまま初回 `0.019ms` で画面に出た（実測）。** 1〜2 度目で CPU 描画が届かなかった原因は、メインスレッドで AppKit の run loop が回っていなかったことだった。`show` の各方式の `visible_after_order_ms` 中央値は、`cpu` `0.015ms`、`ca-color` `0.014ms`、`ca-surface` `0.017ms`、`ca-capture` `0.017ms`、`ca-capture-cgimage` `0.017ms`。
+- **プール済み背景板 `P`（`ca-plate-pooled` / `cpu-plate-pooled`）は、どちらも 5/5 回で `visible_frames = 1`（実測）。** `ca-plate-pooled` は `draw_ms` `0.035〜0.059ms`（CPU 版 `0.150〜0.187ms`）、`visible_after_order_ms` 中央値 `0.026ms`。
+- **`teardown --reps 30` でリーク 0（実測）。** 30/30 回画面到達ののち `SLSRemoveSurface` → `layer=nil+commit+flush` → `invalidate` → `CATransaction flush` → `SLSReleaseWindow` で解放し、`leaked_wids: []`、`leaked_wids_cg: []`、`window_count_before/after: 0→0`、`query_control: {live: 1, after_release: 0}`、footprint `6.58→7.47 MB`、`destroy` p50 `0.26ms`。
+- **`ordering-group` 6 ケースすべてで `group_effective: true`、`verdict: follows_b`（`dragged_by_a: false`）（実測）。** `SLSRemoveWindowFromWindowOrderingGroup` は macOS 26.2 に存在せず、実在するのは `SLSRemoveFromOrderingGroup` と `SLSTransactionRemoveWindowFromWindowOrderingGroup`。付け替え時に外さなくても前の親ウィンドウへ引きずられなかった。
+
+### `stall` と `--pool`（60 秒連続負荷、ボーダー 8・代役 33ms 周期・`--bridge-conn`）
+
+| 条件（60 秒 × 2 往復） | 種類 | 可視率（border / plate / stand-in） | `query_windows` p50 / p99（**>400ms**） | painter `draw` p50 / p99（**>400ms**） | cover `draw` p50 / p99（**>400ms**） | AX リサイズ p50 / p99 |
+|---|---|---|---|---|---|---|
+| `--pool --no-reshape` | **cpu** | 97〜98% / 96% / 96% | 2.48〜2.59 / 505〜509 ms（**115 / 115**） | 5.56〜5.88 / 510〜528 ms（**111 / 112**） | 498〜504 / 1004〜1007 ms（**79 / 78**） | 1.20〜1.29 / 27.3〜29.1 ms |
+| `--pool --no-reshape` | **ca** | **100% / 100% / 100%** | **0.19〜0.22 / 9.2〜9.3 ms（0 / 1※）** | **0.06 / 0.53〜0.55 ms（0 / 0）** | **0.17 / 0.64〜0.66 ms（0 / 0）** | **0.48〜0.49 / 2.33〜2.67 ms** |
+| `--pool --reshape`（毎 16ms で 8 枚 reshape） | **cpu** | 93〜96% / 97% / 97〜100% | 2.08〜2.24 / 502〜506 ms（**110 / 110**） | 5.66〜5.67 / 509〜510 ms（**107 / 107**） | 472〜481 / 556〜991 ms（**77 / 73**） | 1.19〜1.20 / 23.5〜26.9 ms |
+| `--pool --reshape`（毎 16ms で 8 枚 reshape） | **ca** | **97〜98% / 99〜100% / 99〜100%** | 0.48〜0.49 / 11.8〜22.3 ms（**36 / 27※※**） | **0.06 / 0.41〜0.49 ms（0 / 0）** | **0.17 / 0.52〜0.54 ms（0 / 0）** | 0.51〜0.52 / 16.2〜19.1 ms |
+
+※ Round 1 の 1 回はフェーズ開始直後の初回 `create` 時のみ。定常 60 秒間は 0 回。
+※※ 10 秒区間統計では 0〜40 秒は p99 `9.7〜25.0 ms` で安定し、40〜60 秒（累積 15,000〜22,800 回の `SLSSetWindowShape` + `SLSSetSurfaceBounds` 後）から 500ms 待ちが出現。
+
+- **500ms 停止は CPU 描画で再現し、プールした CA 窓（`--no-reshape`）で完全に消えた（実測）。** 10 秒区間統計でも 0〜60 秒のあいだ `ax_resize`、`query_windows`、`draw`、窓数（終了時 0）、`phys_footprint`（`11.72→11.75 MB`）に経時劣化は一切なかった。
+- **`iossck` の `IOSurface` 差し替えも安定（実測）。** 60 秒で `surface_swaps` 1,519/1,519・1,619/1,619 すべてで `CATransaction` の completion block が呼ばれて解放され、cover `draw` は p50 `0.17ms`・>100ms 0 回。
+- **毎秒 ~380 回規模の高頻度 `SLSSetWindowShape` + `SLSSetSurfaceBounds` は 40 秒以降で WindowServer 側の `query_windows` を詰まらせる（実測）。** ただし MeguriWM のボーダーはアニメーション中に `reshape` せず `settle` 時のみ行うため、高頻度 `reshape` を避ける設計であれば実用上問題ない。
+
+### `settle --reps 20`（ボーダーの `settle` 同期）
+
+| 方式 | `pre_bad_samples` | `reps_with_bad_frame` | `call_ms` p50 / p99 | `visible_ms` p50 / p99 | 結果 |
+|---|---|---|---|---|---|
+| `hold_updates` | **0** | **0 / 20** | 12.85 / 20.76 ms | 6.87 / 11.54 ms | **採用（現行と同じ）** |
+| `none` | 1 | 0 / 20 | 0.30 / 10.26 ms | 5.75 / 10.38 ms | 参考 |
+| `wait_commit` | 14 | 3 / 20（`missing_ring: 3`, `stretch: 3`） | 5.08 / 49.10 ms | 8.23 / 49.38 ms | 不採用 |
+| `fence` | — | — | — | — | `SLSTransactionGetFencingContext` 後に `SLSTransactionCommit` が `Assertion failed: (txn->fencingRequested == 0)` で異常終了（使用不可） |
+
+## 2 度目の調査時点の残課題（3 度目の実測で完了）
+
+2026-11-23 の 2 度目の実測後に残していた以下の 4 点は、上の「3 度目の実測」ですべて実施・確認済み。
 
 1. **meguriwm と同じ動かし方にする。** show と stall で、メインスレッドに NSApplication（activation policy は prohibited）の run loop を回させ、描画はワーカースレッドがそれぞれ自分の接続で行う。meguriwm のコード（`observe/workspace.rs`、`run.rs`、`border/painter.rs`、`cover.rs`）を読んで同じにする。各段階の途中で、ボーダーと代役が本当に画面に出ているかを時々画素で確かめ、見えた回数を出す。show の `cpu` の行と `--appkit` の結果の理由も、ここで確かめる。
 2. **窓を使い回す方式（`--pool`）を足す。** ボーダー、代役、板を最初に 1 度だけ作り、あとは中身・色・大きさ・transform・重ね順・alpha だけを変える。`SLSTransactionSetWindowShape` は使えないので、大きさを変えるのに新しい窓が要るなら、そう書く。cpu と ca の両方に足し、毎回作る方式（今の既定。meguriwm の今の作り）とも比べる。

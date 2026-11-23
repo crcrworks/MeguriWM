@@ -18,24 +18,45 @@
 //                               a border-painter thread and a stand-in thread update
 //                               overlays the CPU way, then the CA way; records the
 //                               longest blocking of each call and of a concurrent
-//                               SLSWindowQueryWindows
+//                               SLSWindowQueryWindows, in 10 s slices, and samples the
+//                               screen to count how often the overlays were really shown.
+//                               --pool makes every overlay once per phase and reuses it
+//   calayer teardown [options]  makes, shows and destroys a CA overlay --reps times, then
+//                               asks WindowServer whether any of those windows is left
+//   calayer settle  [options]   a border scaled from its old size to its new one settles
+//                               (reshape + surface bounds + path + transform reset) under
+//                               each sync strategy, sampling the screen for a bad frame
+//   calayer ordering-group      does a pooled overlay moved from window A's ordering group
+//                               to B's still follow A? (also the last step of show)
+//
+// Every mode runs on a coordinator thread with its own SkyLight connection, while the
+// main thread runs NSApplication (activation policy prohibited), as meguriwm does
+// (observe/workspace.rs; border/painter.rs and cover.rs draw on their own threads).
 //
 // Options (all modes):
 //   --display ID       test display (default: $MEGURIWM_TEST_DISPLAY_ID; required)
 //   --timeout S        hard stop; overlays and the fixture are cleaned up (default per mode)
 //   --out DIR          write PNGs of captures / screen samples there
+//   --main appkit|runloop|none
+//                      what the main thread does while the coordinator works:
+//                      [NSApp run] (default), CFRunLoop without AppKit, or nothing
+//                      (it only waits for the coordinator, as 6ac1623 did in stall).
+//                      --no-appkit = --main runloop; --appkit = --main appkit
 //   --ca-conn own|main CA context (and its window) on a new connection (default) or
 //                      on SLSMainConnectionID()
-//   --cpu-fix auto|none|region|caflush|runloop|all|appkit|appkit-all
+//   --cpu-fix auto|none|region|caflush|runloop|all
 //                      what the CPU path does beyond crates/meguri-sys/src/overlay.rs
 //                      (default auto: tried in that order until an overlay shows)
-//   --appkit           start NSApplication (activation policy prohibited) first, as
-//                      meguriwm does
-// show:    --reps N (5)
-// capture: --reps N (15) --subject ca|cpu (ca)  [--fixture PATH: also the fixture's window]
-// stall:   --seconds S (8; 60 for a long run) --rounds R (2) --borders N (4)
-//          --painter-ms MS (16) --cover-ms MS (50) --recreate-every N (5)
-//          --resize-ms MS (16) --query-ms MS (4) --serialize --bridge-conn --no-picture
+// show:     --reps N (5)
+// capture:  --reps N (15) --subject ca|cpu (ca)  [--fixture PATH: also the fixture's window]
+// stall:    --seconds S (8; 60 for a long run) --rounds R (2) --borders N (4)
+//           --painter-ms MS (16) --cover-ms MS (50) --recreate-every N (5)
+//           --resize-ms MS (16) --query-ms MS (4) --serialize --bridge-conn --no-picture
+//           --pool --reshape|--no-reshape (reshape on with --pool) --reshape-every N (1)
+//           --capture-method hw|iossck (ca: iossck with --pool, hw without; cpu: hw)
+//           --visible-ms MS (500) --interval-s S (10)
+// teardown: --reps N (30) --settle-ms MS (1000)
+// settle:   --reps N (20) --strategies none,hold_updates,wait_commit,fence (all)
 //
 // Output: one JSON object per line on stdout; the fixture's own lines go to stderr.
 #import <Cocoa/Cocoa.h>
@@ -47,6 +68,7 @@
 #include <dlfcn.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
@@ -85,6 +107,11 @@ extern CGError SLSGetWindowOwner(Cid cid, uint32_t wid, Cid *owner);
 extern AXError _AXUIElementGetWindow(AXUIElementRef, uint32_t *);
 extern CGError SLSWindowThaw(Cid cid, uint32_t wid);
 extern CGError SLSGetWindowTransform(Cid cid, uint32_t wid, CGAffineTransform *t);
+// overlay.rs `Overlay::reshape` and `Overlays::hold_updates`.
+extern CGError SLSSetWindowShape(Cid cid, uint32_t wid, float x, float y, CFTypeRef region);
+extern CGError SLSWindowFreezeWithOptions(Cid cid, uint32_t wid, CFDictionaryRef options);
+extern CGError SLSDisableUpdate(Cid cid);
+extern CGError SLSReenableUpdate(Cid cid);
 
 // Surfaces, as the cgs crate 0.5.3 (rift's compositor) binds a CAContext to a window.
 typedef CGError (*AddSurfaceFn)(Cid, uint32_t, uint32_t *);
@@ -114,11 +141,24 @@ typedef CFTypeRef (*QueryWindowsFn)(Cid, CFArrayRef, uint32_t);
 typedef CFTypeRef (*QueryCopyWindowsFn)(CFTypeRef);
 typedef int (*IteratorCountFn)(CFTypeRef);
 typedef CGImageRef (*DisplayRectFn)(CGDirectDisplayID, CGRect);
+// Ordering groups, from the disassembly of 26.2 (25C56): SLSAddWindowToWindowOrderingGroup
+// (cid, parent, child, order) as the Dock bridge calls it; SLSRemoveFromOrderingGroup
+// takes (cid, wid) only. There is no SLSRemoveWindowFromWindowOrderingGroup; the
+// transaction has SLSTransactionRemoveWindowFromWindowOrderingGroup(tx, wid) and
+// SLSTransactionAddWindowToWindowOrderingGroup(tx, parent, child, order).
+typedef CGError (*GroupAddFn)(Cid, uint32_t, uint32_t, int);
+typedef CGError (*GroupRemoveFn)(Cid, uint32_t);
+typedef void (*TxGroupRemoveFn)(CFTypeRef, uint32_t);
+// Returns the connection's CA "fencing context" (autoreleased) that
+// SLSTransactionCommit sends the transaction through, and marks the transaction.
+typedef id (*FencingContextFn)(CFTypeRef);
 
 static void *sym(const char *name) { return dlsym(RTLD_DEFAULT, name); }
 
 // CAContext is private; its class methods are declared here and sent to the class
-// looked up at run time. Method list checked on 26.2 with the ObjC runtime.
+// looked up at run time. Method list and type encodings checked on 26.2 with the ObjC
+// runtime: -commitId "I16@0:8", -waitForCommitId:timeout: "B28@0:8I16d20",
+// -createFencePort "I16@0:8", -setFencePort: "v20@0:8I16", -addFence: "B24@0:8@16".
 @interface NSObject (MGCAContextClass)
 + (id)contextWithCGSConnection:(uint32_t)cid options:(NSDictionary *)options;
 + (BOOL)allowsCGSConnections;
@@ -127,7 +167,48 @@ static void *sym(const char *name) { return dlsym(RTLD_DEFAULT, name); }
 @property(retain) CALayer *layer;
 @property(readonly) uint32_t contextId;
 - (void)invalidate;
+- (uint32_t)commitId;
+- (BOOL)waitForCommitId:(uint32_t)commit timeout:(double)seconds;
+- (mach_port_t)createFencePort;
+- (void)setFencePort:(mach_port_t)port;
 @end
+
+// Resolved once in main, before any thread starts.
+static struct {
+    Class context_class;
+    AddSurfaceFn add;
+    RemoveSurfaceFn remove;
+    BindSurfaceFn bind;
+    SurfaceBoundsFn bounds;
+    SurfaceResolutionFn resolution;
+    SurfaceOpacityFn opacity;
+    OrderSurfaceFn order;
+    GroupAddFn group_add;
+    GroupRemoveFn group_remove;
+    TxGroupRemoveFn tx_group_remove;
+    FencingContextFn fencing;
+    QueryWindowsFn query;
+    QueryCopyWindowsFn query_copy;
+    IteratorCountFn iterator_count;
+} S;
+
+static void resolve_symbols(void) {
+    S.context_class = NSClassFromString(@"CAContext");
+    S.add = (AddSurfaceFn)sym("SLSAddSurface");
+    S.remove = (RemoveSurfaceFn)sym("SLSRemoveSurface");
+    S.bind = (BindSurfaceFn)sym("SLSBindSurface");
+    S.bounds = (SurfaceBoundsFn)sym("SLSSetSurfaceBounds");
+    S.resolution = (SurfaceResolutionFn)sym("SLSSetSurfaceResolution");
+    S.opacity = (SurfaceOpacityFn)sym("SLSSetSurfaceOpacity");
+    S.order = (OrderSurfaceFn)sym("SLSOrderSurface");
+    S.group_add = (GroupAddFn)sym("SLSAddWindowToWindowOrderingGroup");
+    S.group_remove = (GroupRemoveFn)sym("SLSRemoveFromOrderingGroup");
+    S.tx_group_remove = (TxGroupRemoveFn)sym("SLSTransactionRemoveWindowFromWindowOrderingGroup");
+    S.fencing = (FencingContextFn)sym("SLSTransactionGetFencingContext");
+    S.query = (QueryWindowsFn)sym("SLSWindowQueryWindows");
+    S.query_copy = (QueryCopyWindowsFn)sym("SLSWindowQueryResultCopyWindows");
+    S.iterator_count = (IteratorCountFn)sym("SLSWindowIteratorGetCount");
+}
 
 // ---------------------------------------------------------------------------
 // Utilities.
@@ -148,6 +229,7 @@ static CGRect g_bounds;
 static double g_scale = 1, g_frame_ms = 1000.0 / 60;
 static NSString *g_out;
 static BOOL g_ca_main;
+static NSString *g_main_name = @"appkit"; // --main
 static atomic_int g_child = 0;
 
 // Windows this process made, for the cleanup. Released at exit; WindowServer would
@@ -250,6 +332,52 @@ static double median(double *v, int n) {
     return v[n / 2];
 }
 
+// The values that ended in [from, to): for the 10 s slices.
+static NSDictionary *slice_stats(Series *s, double from, double to) {
+    double *c = malloc(sizeof(double) * (s->n ? s->n : 1));
+    int n = 0;
+    for (int i = 0; i < s->n; i++)
+        if (s->t[i] >= from && s->t[i] < to) c[n++] = s->v[i];
+    if (!n) { free(c); return @{@"n": @0}; }
+    qsort(c, n, sizeof(double), cmp_double);
+    int over100 = 0, over400 = 0;
+    for (int i = 0; i < n; i++) { over100 += c[i] > 100; over400 += c[i] > 400; }
+    NSDictionary *d = @{@"n": @(n), @"p50": @(c[n / 2]), @"p99": @(c[(int)((n - 1) * 0.99)]), @"max": @(c[n - 1]),
+                        @"over100": @(over100), @"over400": @(over400)};
+    free(c);
+    return d;
+}
+
+static NSDictionary *plain_stats(double *v, int n) {
+    if (!n) return @{@"n": @0};
+    double *c = malloc(sizeof(double) * n);
+    memcpy(c, v, sizeof(double) * n);
+    qsort(c, n, sizeof(double), cmp_double);
+    NSDictionary *d = @{@"n": @(n), @"p50": @(c[n / 2]), @"p99": @(c[(int)((n - 1) * 0.99)]), @"max": @(c[n - 1]),
+                        @"min": @(c[0])};
+    free(c);
+    return d;
+}
+
+// Windows of this process that WindowServer lists (on screen or not), and its memory.
+static int own_window_count(void) {
+    int n = 0;
+    pid_t me = getpid();
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll, kCGNullWindowID);
+    for (NSDictionary *w in (__bridge NSArray *)list) n += [w[(id)kCGWindowOwnerPID] intValue] == me;
+    if (list) CFRelease(list);
+    return n;
+}
+
+static NSDictionary *resources(void) {
+    task_vm_info_data_t vm = {0};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t k = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count);
+    return @{@"windows": @(own_window_count()),
+             @"rss_mb": @(k ? -1 : vm.resident_size / 1048576.0),
+             @"footprint_mb": @(k ? -1 : vm.phys_footprint / 1048576.0), @"at_ms": @(now_ms())};
+}
+
 static CFDictionaryRef no_shadow(void) {
     return (__bridge_retained CFDictionaryRef) @{@"com.apple.WindowShadowDensity": @0};
 }
@@ -323,6 +451,15 @@ static const double TEAL[4] = {0.0, 0.6, 0.6, 1.0};
 static const double NAVY[4] = {0.0, 0.0, 0.45, 1.0};
 static BOOL is_orange(RGB c) { return c.r > 200 && c.g > 80 && c.g < 190 && c.b < 90; }
 static BOOL is_teal(RGB c) { return c.r < 80 && c.g > 110 && c.b > 110 && abs(c.g - c.b) < 50; }
+// A second teal for pooled plates that change colour; is_teal holds for both.
+static const double TEAL2[4] = {0.0, 0.55, 0.62, 1.0};
+// The stand-ins' marker (the fixture's pattern has no green).
+static const double GREEN[4] = {0.0, 0.85, 0.0, 1.0};
+static BOOL is_green(RGB c) { return c.g > 160 && c.r < 90 && c.b < 90; }
+static BOOL is_navy(RGB c) { return c.r < 60 && c.g < 60 && c.b > 70 && c.b < 170; }
+static BOOL is_ring(RGB c) { return is_orange(c) || is_teal(c); }
+
+static CGRect point_rect(double x, double y) { return CGRectMake(x - 2, y - 2, 4, 4); }
 
 // Waits until the pixel at the centre of `probe` satisfies `seen` (or, with NULL,
 // differs from `baseline` by more than 60). Returns ms from `since` to the first
@@ -362,6 +499,9 @@ typedef struct {
     // CA
     id<MGCAContext> context;
     CALayer *root, *content;
+    CAShapeLayer *shape; // the pooled border's ring
+    CALayer *marker;     // the stand-in's green square
+    IOSurfaceRef surface; // the pooled stand-in's contents (retained)
     uint32_t sid;
     NSMutableDictionary *timing;
 } Overlay;
@@ -390,17 +530,10 @@ static uint32_t new_window(Cid cid, CGRect frame, NSMutableDictionary *timing) {
 
 // What the CPU path does beyond overlay.rs (which flushes with a NULL region and
 // thaws). Found by show (or --cpu-fix).
-enum { FIX_REGION = 1, FIX_CAFLUSH = 2, FIX_RUNLOOP = 4, FIX_APPKIT = 8 };
+// FIX_RUNLOOP runs the calling thread's run loop, which is never the main one now.
+enum { FIX_REGION = 1, FIX_CAFLUSH = 2, FIX_RUNLOOP = 4 };
 static int g_cpu_fix;
 static BOOL g_cpu_fix_known;
-
-static void start_appkit(void) {
-    if (!NSThread.isMainThread) return;
-    NSApplication *app = [NSApplication sharedApplication];
-    [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
-    (void)NSScreen.mainScreen;
-    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
-}
 
 // overlay.rs `Overlay::flush`: SLSFlushWindowContentRegion (NULL = all of it), then
 // SLSWindowThaw.
@@ -429,13 +562,21 @@ static void cpu_fill(Overlay *o, const double c[4]) {
     cpu_flush(o);
 }
 
+// The stroke's centre line, its corners rx by ry (border::ring makes them elliptical
+// while WindowServer scales the window and the border differently).
+static CGPathRef ring_path(CGSize size, double width, double rx, double ry) {
+    CGRect r = CGRectInset((CGRect){CGPointZero, size}, width / 2, width / 2);
+    rx = fmax(0, fmin(rx, r.size.width / 2 - 0.01));
+    ry = fmax(0, fmin(ry, r.size.height / 2 - 0.01));
+    return CGPathCreateWithRoundedRect(r, rx, ry, NULL);
+}
+
 // overlay.rs `Overlay::draw` (a ring: clear, stroke a rounded rect, flush).
-static void cpu_ring(Overlay *o, const double c[4], double width, double radius) {
+static void cpu_ring(Overlay *o, const double c[4], double width, double rx, double ry) {
     CGRect all = {CGPointZero, o->frame.size};
     CGContextSaveGState(o->ctx);
     CGContextClearRect(o->ctx, all);
-    CGRect r = CGRectInset(all, width / 2, width / 2);
-    CGPathRef path = CGPathCreateWithRoundedRect(r, radius, radius, NULL);
+    CGPathRef path = ring_path(all.size, width, rx, ry);
     CGContextAddPath(o->ctx, path);
     CGPathRelease(path);
     CGContextSetRGBStrokeColor(o->ctx, c[0], c[1], c[2], c[3]);
@@ -452,6 +593,27 @@ static void cpu_image(Overlay *o, CGImageRef image) {
     CGContextClearRect(o->ctx, all);
     CGContextDrawImage(o->ctx, all, image);
     CGContextFlush(o->ctx);
+    cpu_flush(o);
+}
+
+static CGRect marker_rect(CGSize size) { return CGRectMake(size.width / 2 - 8, size.height / 2 - 8, 16, 16); }
+
+// A stand-in: the picture (or navy without one) and a green square in the middle, so
+// that the screen sampler can tell it from the fixture's window under it.
+static void cpu_stand(Overlay *o, CGImageRef image) {
+    CGRect all = {CGPointZero, o->frame.size};
+    CGContextSaveGState(o->ctx);
+    CGContextClearRect(o->ctx, all);
+    if (image) {
+        CGContextDrawImage(o->ctx, all, image);
+    } else {
+        CGContextSetRGBFillColor(o->ctx, NAVY[0], NAVY[1], NAVY[2], NAVY[3]);
+        CGContextFillRect(o->ctx, all);
+    }
+    CGContextSetRGBFillColor(o->ctx, GREEN[0], GREEN[1], GREEN[2], GREEN[3]);
+    CGContextFillRect(o->ctx, marker_rect(all.size));
+    CGContextFlush(o->ctx);
+    CGContextRestoreGState(o->ctx);
     cpu_flush(o);
 }
 
@@ -472,22 +634,13 @@ static CGColorRef srgb(const double c[4]) {
 // The CA window: a plain SkyLight window of kind 2 with one surface bound to a
 // CAContext whose root layer fills it. `content` is a sublayer for pictures.
 static BOOL ca_create(Cid cid, CGRect frame, Overlay *o) {
-    static Class context_class;
-    static AddSurfaceFn add;
-    static BindSurfaceFn bind;
-    static SurfaceBoundsFn bounds;
-    static SurfaceResolutionFn resolution;
-    static SurfaceOpacityFn opacity;
-    static OrderSurfaceFn order;
-    if (!context_class) {
-        context_class = NSClassFromString(@"CAContext");
-        add = (AddSurfaceFn)sym("SLSAddSurface");
-        bind = (BindSurfaceFn)sym("SLSBindSurface");
-        bounds = (SurfaceBoundsFn)sym("SLSSetSurfaceBounds");
-        resolution = (SurfaceResolutionFn)sym("SLSSetSurfaceResolution");
-        opacity = (SurfaceOpacityFn)sym("SLSSetSurfaceOpacity");
-        order = (OrderSurfaceFn)sym("SLSOrderSurface");
-    }
+    Class context_class = S.context_class;
+    AddSurfaceFn add = S.add;
+    BindSurfaceFn bind = S.bind;
+    SurfaceBoundsFn bounds = S.bounds;
+    SurfaceResolutionFn resolution = S.resolution;
+    SurfaceOpacityFn opacity = S.opacity;
+    OrderSurfaceFn order = S.order;
     *o = (Overlay){.cid = cid, .frame = frame, .timing = [NSMutableDictionary dictionary]};
     if (!context_class || !add || !bind || !bounds || !resolution || !opacity || !order) {
         o->timing[@"error"] = @"symbol missing";
@@ -540,19 +693,142 @@ static double ca_update(void (^change)(void)) {
     return now_ms() - t0;
 }
 
-static void overlay_destroy(Overlay *o) {
-    static RemoveSurfaceFn remove;
-    if (!remove) remove = (RemoveSurfaceFn)sym("SLSRemoveSurface");
+// The teardown order of gpu-decorations.md section 5 #3, all on the thread that made
+// the overlay: SLSRemoveSurface, the layer dropped in a flushed transaction,
+// -invalidate, [CATransaction flush], SLSReleaseWindow. `steps` (5) gets each one's ms.
+static void overlay_destroy_timed(Overlay *o, double *steps) {
+    double t[6] = {now_ms()};
     if (o->context) {
-        if (o->sid && remove) remove(o->cid, o->wid, o->sid);
+        if (o->sid && S.remove) S.remove(o->cid, o->wid, o->sid);
+        t[1] = now_ms();
         ca_update(^{ o->context.layer = nil; });
+        t[2] = now_ms();
         [o->context invalidate];
+        t[3] = now_ms();
+        [CATransaction flush];
+        t[4] = now_ms();
         o->context = nil;
         o->root = o->content = nil;
+        o->shape = nil;
+        o->marker = nil;
+    } else {
+        t[1] = t[2] = t[3] = t[4] = t[0];
     }
+    if (o->surface) { CFRelease(o->surface); o->surface = NULL; }
     if (o->ctx) { CGContextRelease(o->ctx); o->ctx = NULL; }
     if (o->wid) own_release(o->cid, o->wid);
+    t[5] = now_ms();
     o->wid = 0;
+    if (steps)
+        for (int i = 0; i < 5; i++) steps[i] = t[i + 1] - t[i];
+}
+
+static void overlay_destroy(Overlay *o) { overlay_destroy_timed(o, NULL); }
+
+// overlay.rs `Overlay::reshape`, and for a CA window the surface to the same size. The
+// layers follow in the next ca_ring / ca_layout.
+static void overlay_reshape(Overlay *o, CGRect frame) {
+    CFTypeRef region = NULL;
+    CGRect local = {CGPointZero, frame.size};
+    CGSNewRegionWithRect(&local, &region);
+    if (!o->context) SLSWindowFreezeWithOptions(o->cid, o->wid, NULL);
+    SLSSetWindowShape(o->cid, o->wid, (float)frame.origin.x, (float)frame.origin.y, region);
+    if (region) CFRelease(region);
+    if (o->context && o->sid) S.bounds(o->cid, o->wid, o->sid, local);
+    o->frame = frame;
+}
+
+// A CAShapeLayer over the root for a ring (pooled borders, teardown, settle).
+static void ca_add_ring(Overlay *o) {
+    ca_update(^{
+        CAShapeLayer *s = [CAShapeLayer layer];
+        s.frame = o->root.bounds;
+        s.contentsScale = g_scale;
+        s.fillColor = NULL;
+        [o->root addSublayer:s];
+        o->shape = s;
+    });
+}
+
+// The ring as a path, the layers sized to the window as it is now.
+static double ca_ring(Overlay *o, const double c[4], double width, double rx, double ry) {
+    CGPathRef path = ring_path(o->frame.size, width, rx, ry);
+    CGColorRef colour = srgb(c);
+    double ms = ca_update(^{
+        CGRect b = {CGPointZero, o->frame.size};
+        o->root.frame = b;
+        o->content.frame = b;
+        o->shape.frame = b;
+        o->shape.path = path;
+        o->shape.strokeColor = colour;
+        o->shape.lineWidth = width;
+    });
+    CGPathRelease(path);
+    CGColorRelease(colour);
+    return ms;
+}
+
+static double ca_fill(Overlay *o, const double c[4]) {
+    CGColorRef colour = srgb(c);
+    double ms = ca_update(^{ o->root.backgroundColor = colour; });
+    CGColorRelease(colour);
+    return ms;
+}
+
+// Pooled stand-ins hand their IOSurfaces over: the one shown before is released when
+// the transaction that replaced it has completed.
+static atomic_int g_swaps, g_swaps_done;
+
+// The stand-in's contents. The first call also paints the navy background and adds
+// the green marker. `swap_in` (+1) replaces o->surface.
+static void ca_stand(Overlay *o, id contents, IOSurfaceRef swap_in) {
+    IOSurfaceRef old = NULL;
+    if (swap_in) { old = o->surface; o->surface = swap_in; contents = (__bridge id)swap_in; }
+    BOOL setup = o->marker == nil;
+    CGColorRef navy = srgb(NAVY), green = srgb(GREEN);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (old) {
+        atomic_fetch_add(&g_swaps, 1);
+        [CATransaction setCompletionBlock:^{
+            CFRelease(old);
+            atomic_fetch_add(&g_swaps_done, 1);
+        }];
+    }
+    if (setup) {
+        o->root.backgroundColor = navy;
+        CALayer *m = [CALayer layer];
+        m.frame = marker_rect(o->frame.size);
+        m.backgroundColor = green;
+        [o->root addSublayer:m];
+        o->marker = m;
+    }
+    o->content.contents = contents;
+    [CATransaction commit];
+    [CATransaction flush];
+    CGColorRelease(navy);
+    CGColorRelease(green);
+}
+
+static void tx_order_in(CFTypeRef tx, uint32_t wid, int level) {
+    SLSTransactionSetWindowLevel(tx, wid, level);
+    SLSTransactionSetWindowAlpha(tx, wid, 1);
+    SLSTransactionOrderWindow(tx, wid, 1, 0);
+}
+
+// Border::Hide: alpha 0 and ordered out.
+static void hide(Overlay *o) {
+    CFTypeRef tx = SLSTransactionCreate(o->cid);
+    SLSTransactionSetWindowAlpha(tx, o->wid, 0);
+    SLSTransactionOrderWindow(tx, o->wid, 0, 0);
+    SLSTransactionCommit(tx, 0);
+    CFRelease(tx);
+}
+
+// Shown at the frame's origin, scaled to `shown` from its top-left.
+static CGAffineTransform scale_to(CGRect frame, CGSize shown) {
+    double sx = shown.width / frame.size.width, sy = shown.height / frame.size.height;
+    return (CGAffineTransform){1 / sx, 0, 0, 1 / sy, -frame.origin.x / sx, -frame.origin.y / sy};
 }
 
 static double order_in(Overlay *o) {
@@ -1252,11 +1528,9 @@ static void pick_cpu_fix(Cid cid) {
     if (g_cpu_fix_known) { emit(@{@"event": @"cpu_fix", @"fix": @(g_cpu_fix), @"how": @"given"}); return; }
     struct { const char *name; int fix; } tries[] = {
         {"none", 0}, {"region", FIX_REGION}, {"caflush", FIX_CAFLUSH}, {"runloop", FIX_RUNLOOP},
-        {"all", FIX_REGION | FIX_CAFLUSH | FIX_RUNLOOP}, {"appkit", FIX_APPKIT},
-        {"appkit-all", FIX_APPKIT | FIX_REGION | FIX_CAFLUSH | FIX_RUNLOOP},
+        {"all", FIX_REGION | FIX_CAFLUSH | FIX_RUNLOOP},
     };
     for (size_t i = 0; i < sizeof tries / sizeof tries[0]; i++) {
-        if (tries[i].fix & FIX_APPKIT) start_appkit();
         g_cpu_fix = tries[i].fix;
         CGRect frame = slot(2);
         CGRect probe = probe_rect(frame, 0.5, 0.5);
@@ -1290,6 +1564,208 @@ static void pick_cpu_fix(Cid cid) {
     emit(@{@"event": @"cpu_fix", @"fix": @"none_works", @"how": @"auto"});
 }
 
+// gpu-decorations.md section 5 #4: a 1x1 pt plate made once, shown once, then kept at
+// alpha 0 and ordered out; each rep recolours it and orders it in scaled to 300 x 200.
+static BOOL pooled_plate_make(BOOL ca, Cid cid, Overlay *o) {
+    CGRect pf = {slot(0).origin, {1, 1}};
+    BOOL ok = ca ? ca_create(ca_connection(cid), pf, o) : cpu_create(cid, pf, o);
+    if (!ok) { overlay_destroy(o); return NO; }
+    if (ca) ca_fill(o, TEAL); else cpu_fill(o, TEAL);
+    CFTypeRef tx = SLSTransactionCreate(o->cid);
+    tx_order_in(tx, o->wid, LEVEL);
+    SLSTransactionSetWindowTransform(tx, o->wid, 0, 0, scale_to(pf, slot(0).size));
+    SLSTransactionCommit(tx, 0);
+    CFRelease(tx);
+    sleep_ms(150);
+    hide(o);
+    sleep_ms(150);
+    return YES;
+}
+
+static NSDictionary *show_pooled(NSString *variant, Overlay *o, int rep) {
+    BOOL ca = [variant hasPrefix:@"ca"];
+    CGRect frame = slot(0);
+    CGRect probe = probe_rect(frame, 0.5, 0.5);
+    RGB baseline = sample(probe);
+    const double *colour = rep & 1 ? TEAL : ORANGE;
+    double t0 = now_ms();
+    if (ca) ca_fill(o, colour); else cpu_fill(o, colour);
+    double draw = now_ms() - t0;
+    double t_order = now_ms();
+    CFTypeRef tx = SLSTransactionCreate(o->cid);
+    tx_order_in(tx, o->wid, LEVEL);
+    SLSTransactionSetWindowTransform(tx, o->wid, 0, 0, scale_to(o->frame, frame.size));
+    SLSTransactionCommit(tx, 0);
+    CFRelease(tx);
+    double order = now_ms() - t_order;
+    double before = 0;
+    RGB got = {0};
+    double visible = wait_visible(probe, baseline, rep & 1 ? is_teal : is_orange, t_order, 2000, &before, &got);
+    hide(o);
+    return @{@"mode": @"show", @"variant": variant, @"ok": @YES, @"rep": @(rep),
+             @"colour": rep & 1 ? @"teal" : @"orange", @"visible_after_order_ms": @(visible),
+             @"previous_read_ms": @(before), @"visible_frames": @(visible >= 0 ? ceil(visible / g_frame_ms) : -1),
+             @"pixel": rgb_json(got), @"baseline": rgb_json(baseline),
+             @"timing": @{@"draw_ms": @(draw), @"order_ms": @(order)}};
+}
+
+// ---------------------------------------------------------------------------
+// ordering-group (gpu-decorations.md section 6 #3)
+//
+// A and B stand for two apps' windows (CA windows of one connection here), O for a
+// pooled border (another connection). O joins A's ordering group, is hidden as
+// Border::Hide does, then is shown and joined to B's group, with and without leaving
+// A's first. Raising A must then leave O with B. The Dock bridge makes the group call
+// from Dock's connection; this process can only make it from the windows' owner or
+// from the overlay's own connection (border.md: from the overlay's connection the call
+// returns 0 but a click still overtook the border), so both are tried.
+
+static NSString *stack_of(uint32_t a, uint32_t b, uint32_t o) {
+    NSMutableString *s = [NSMutableString string];
+    pid_t me = getpid();
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    for (NSDictionary *w in (__bridge NSArray *)list) {
+        if ([w[(id)kCGWindowOwnerPID] intValue] != me) continue;
+        uint32_t n = [w[(id)kCGWindowNumber] unsignedIntValue];
+        if (n == a) [s appendString:@"A"];
+        else if (n == b) [s appendString:@"B"];
+        else if (n == o) [s appendString:@"O"];
+    }
+    if (list) CFRelease(list);
+    return s; // front to back
+}
+
+static void raise_window(Cid cid, uint32_t wid) {
+    CFTypeRef tx = SLSTransactionCreate(cid);
+    SLSTransactionOrderWindow(tx, wid, 1, 0);
+    SLSTransactionCommit(tx, 0);
+    CFRelease(tx);
+    sleep_ms(120);
+}
+
+// The window right under O in a stack, or "" when O is last or not shown.
+static NSString *under_o(NSString *stack) {
+    NSRange r = [stack rangeOfString:@"O"];
+    if (r.location == NSNotFound || r.location + 1 >= stack.length) return @"";
+    return [stack substringWithRange:NSMakeRange(r.location + 1, 1)];
+}
+
+static NSDictionary *ordering_case(const char *name, int remove, BOOL from_owner) {
+    NSMutableDictionary *r = [NSMutableDictionary dictionaryWithDictionary:@{@"case": @(name)}];
+    Cid owner = new_connection(), co = new_connection();
+    if (!owner || !co) { r[@"error"] = @"no connection"; return r; }
+    Cid gc = from_owner ? owner : co;
+    Overlay A, B, O;
+    CGRect fa = slot(3), fb = CGRectOffset(slot(3), 0, 240);
+    if (!ca_create(owner, fa, &A)) { r[@"error"] = @"A"; return r; }
+    if (!ca_create(owner, fb, &B)) { overlay_destroy(&A); r[@"error"] = @"B"; return r; }
+    if (!ca_create(co, CGRectMake(fa.origin.x + 20, fa.origin.y + 20, 60, 40), &O)) {
+        overlay_destroy(&A); overlay_destroy(&B); r[@"error"] = @"O"; return r;
+    }
+    ca_fill(&A, NAVY);
+    ca_fill(&B, TEAL);
+    ca_fill(&O, ORANGE);
+    order_in(&A);
+    order_in(&B);
+    CFTypeRef tx = SLSTransactionCreate(co);
+    SLSTransactionSetWindowLevel(tx, O.wid, LEVEL);
+    SLSTransactionOrderWindow(tx, O.wid, 1, A.wid);
+    SLSTransactionCommit(tx, 0);
+    CFRelease(tx);
+    sleep_ms(150);
+    r[@"rc_add_a"] = @(S.group_add(gc, A.wid, O.wid, 1));
+    sleep_ms(100);
+    r[@"stack_after_add_a"] = stack_of(A.wid, B.wid, O.wid);
+    raise_window(owner, B.wid);
+    r[@"stack_after_raise_b"] = stack_of(A.wid, B.wid, O.wid);
+    raise_window(owner, A.wid);
+    NSString *s = stack_of(A.wid, B.wid, O.wid);
+    r[@"stack_after_raise_a"] = s;
+    BOOL effective = [under_o(s) isEqualToString:@"A"] && [s hasPrefix:@"O"];
+    r[@"group_effective"] = @(effective);
+    // Pooled: hidden, then given to B.
+    hide(&O);
+    sleep_ms(100);
+    if (remove == 1) {
+        r[@"rc_remove"] = @(S.group_remove ? S.group_remove(gc, O.wid) : -20);
+    } else if (remove == 2) {
+        if (S.tx_group_remove) {
+            tx = SLSTransactionCreate(gc);
+            S.tx_group_remove(tx, O.wid);
+            SLSTransactionCommit(tx, 0);
+            CFRelease(tx);
+            r[@"rc_remove"] = @0;
+        } else {
+            r[@"rc_remove"] = @(-20);
+        }
+    }
+    tx = SLSTransactionCreate(co);
+    SLSTransactionSetWindowLevel(tx, O.wid, LEVEL);
+    SLSTransactionSetWindowAlpha(tx, O.wid, 1);
+    SLSTransactionOrderWindow(tx, O.wid, 1, B.wid);
+    SLSTransactionCommit(tx, 0);
+    CFRelease(tx);
+    sleep_ms(100);
+    r[@"rc_add_b"] = @(S.group_add(gc, B.wid, O.wid, 1));
+    sleep_ms(100);
+    r[@"stack_after_add_b"] = stack_of(A.wid, B.wid, O.wid);
+    raise_window(owner, A.wid);
+    NSString *s2 = stack_of(A.wid, B.wid, O.wid);
+    r[@"stack_after_raise_a_again"] = s2;
+    raise_window(owner, B.wid);
+    NSString *s3 = stack_of(A.wid, B.wid, O.wid);
+    r[@"stack_after_raise_b_again"] = s3;
+    // Right: raising A leaves O on B (A O B); raising B brings O along (O B A).
+    BOOL stale = [under_o(s2) isEqualToString:@"A"];
+    BOOL follows_b = [under_o(s2) isEqualToString:@"B"] && [under_o(s3) isEqualToString:@"B"] && [s3 hasPrefix:@"O"];
+    r[@"dragged_by_a"] = @(stale);
+    r[@"follows_b"] = @(follows_b);
+    r[@"verdict"] = !effective ? @"group_not_effective" : stale ? @"stale_a" : follows_b ? @"follows_b" : @"other";
+    order_out(&O);
+    overlay_destroy(&O);
+    order_out(&A);
+    overlay_destroy(&A);
+    order_out(&B);
+    overlay_destroy(&B);
+    SLSReleaseConnection(co);
+    SLSReleaseConnection(owner);
+    sleep_ms(100);
+    return r;
+}
+
+static NSDictionary *ordering_symbols(void) {
+    return @{@"SLSAddWindowToWindowOrderingGroup": @(S.group_add != NULL),
+             @"SLSRemoveFromOrderingGroup": @(S.group_remove != NULL),
+             @"SLSRemoveWindowFromWindowOrderingGroup": @(sym("SLSRemoveWindowFromWindowOrderingGroup") != NULL),
+             @"SLSTransactionAddWindowToWindowOrderingGroup": @(sym("SLSTransactionAddWindowToWindowOrderingGroup") != NULL),
+             @"SLSTransactionRemoveWindowFromWindowOrderingGroup": @(S.tx_group_remove != NULL),
+             @"SLSTransactionClearWindowOrderingGroup": @(sym("SLSTransactionClearWindowOrderingGroup") != NULL)};
+}
+
+static void ordering_group_all(void) {
+    emit(@{@"mode": @"ordering-group", @"symbols": ordering_symbols()});
+    if (!S.group_add) { emit(@{@"mode": @"ordering-group", @"error": @"SLSAddWindowToWindowOrderingGroup missing"}); return; }
+    struct { const char *name; int remove; BOOL from_owner; } cases[] = {
+        {"keep_from_owner", 0, YES}, {"remove_from_owner", 1, YES}, {"tx_remove_from_owner", 2, YES},
+        {"keep_from_overlay", 0, NO}, {"remove_from_overlay", 1, NO}, {"tx_remove_from_overlay", 2, NO},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        @autoreleasepool {
+            NSMutableDictionary *r = [ordering_case(cases[i].name, cases[i].remove, cases[i].from_owner) mutableCopy];
+            r[@"mode"] = @"ordering-group";
+            r[@"remove"] = @[@"none", @"SLSRemoveFromOrderingGroup", @"SLSTransactionRemoveWindowFromWindowOrderingGroup"][cases[i].remove];
+            r[@"group_conn"] = cases[i].from_owner ? @"owner" : @"overlay";
+            emit(r);
+        }
+    }
+}
+
+static int run_ordering_group(void) {
+    emit(@{@"event": @"start", @"mode": @"ordering-group", @"display": @(g_display), @"main": g_main_name, @"coordinator_is_main_thread": @(NSThread.isMainThread)});
+    ordering_group_all();
+    return 0;
+}
+
 static int run_show(int reps) {
     Cid cid = new_connection();
     if (!cid) { emit(@{@"event": @"no_connection"}); return 1; }
@@ -1297,18 +1773,27 @@ static int run_show(int reps) {
     BOOL allows = [cac respondsToSelector:@selector(allowsCGSConnections)] && [cac allowsCGSConnections];
     emit(@{@"event": @"start", @"mode": @"show", @"display": @(g_display), @"scale": @(g_scale),
            @"allows_cgs_connections": @(allows), @"frame_ms": @(g_frame_ms), @"connection": @(cid),
-           @"ca_connection": @(ca_connection(cid))});
+           @"ca_connection": @(ca_connection(cid)), @"main": g_main_name, @"coordinator_is_main_thread": @(NSThread.isMainThread)});
     pick_cpu_fix(cid);
     // The subject for the captured variants, at slot 1 (it must be on screen).
     CGRect sframe = slot(1);
     sframe.size = CGSizeMake(300, 200);
     uint32_t subject = subject_create(cid, sframe);
     subject_check(sframe, @"show-subject");
-    NSArray *variants = @[@"cpu", @"ca-color", @"ca-surface", @"ca-capture", @"ca-capture-cgimage"];
+    Overlay pooled_ca = {0}, pooled_cpu = {0};
+    BOOL have_ca = pooled_plate_make(YES, cid, &pooled_ca), have_cpu = pooled_plate_make(NO, cid, &pooled_cpu);
+    NSArray *variants = @[@"cpu", @"ca-color", @"ca-surface", @"ca-capture", @"ca-capture-cgimage",
+                          @"ca-plate-pooled", @"cpu-plate-pooled"];
     NSMutableDictionary *visible = [NSMutableDictionary dictionary];
     for (int rep = 0; rep < reps; rep++)
         for (NSString *v in variants) {
-            NSDictionary *r = show_once(v, cid, rep, subject, NULL);
+            NSDictionary *r;
+            if ([v isEqualToString:@"ca-plate-pooled"])
+                r = have_ca ? show_pooled(v, &pooled_ca, rep) : @{@"mode": @"show", @"variant": v, @"ok": @NO};
+            else if ([v isEqualToString:@"cpu-plate-pooled"])
+                r = have_cpu ? show_pooled(v, &pooled_cpu, rep) : @{@"mode": @"show", @"variant": v, @"ok": @NO};
+            else
+                r = show_once(v, cid, rep, subject, NULL);
             emit(r);
             if (!visible[v]) visible[v] = [NSMutableArray array];
             [visible[v] addObject:r[@"visible_after_order_ms"] ?: @(-3)];
@@ -1330,7 +1815,10 @@ static int run_show(int reps) {
         order_out(&o);
         overlay_destroy(&o);
     }
+    if (have_ca) overlay_destroy(&pooled_ca);
+    if (have_cpu) overlay_destroy(&pooled_cpu);
     subject_destroy();
+    ordering_group_all();
     return 0;
 }
 
@@ -1427,20 +1915,30 @@ static int run_capture(int reps, NSString *fixture_path) {
 // stall
 //
 // Two threads do overlay work at once, as MeguriWM's border painter and stand-in
-// thread do, each on a SkyLight connection of its own:
+// thread do, each on a SkyLight connection it makes itself (as Overlays::new does on
+// the painter's and the covers' threads), at user-interactive QoS:
 //   painter  N borders. Every --painter-ms each one gets its own async transaction
 //            (move, transform, order) and is redrawn right after the commit. Every
 //            --recreate-every cycles one border is released and made again.
-//   cover    every --cover-ms: pictures the fixture's window (SLSHWCaptureWindowList,
-//            outside the lock), makes a stand-in of that picture and a 1x1 pt plate,
-//            orders both in and transforms them (the plate scaled up, as the Dock
-//            bridge does), and releases those older than the last three.
+//            --pool: never remade; the CA ring is a CAShapeLayer path; with --reshape
+//            the borders change size every --reshape-every cycles (SLSSetWindowShape,
+//            and SLSSetSurfaceBounds for CA) before the draw.
+//   cover    every --cover-ms: pictures the fixture's window (outside the lock),
+//            makes a stand-in of that picture and a 1x1 pt plate, orders both in and
+//            transforms them (the plate scaled up, as the Dock bridge does), and
+//            releases those older than the last three. --pool: KEEP of each are made
+//            once; each cycle hides one pair (alpha 0, ordered out), gives it the new
+//            picture (CA: the iossck IOSurface as contents) and colour, and shows it.
+//   sampler  every --visible-ms reads one pixel of up to 4 borders, of the newest
+//            stand-in (its green marker) and plate from the screen.
 // With --bridge-conn the stand-ins' and plates' transforms come from a third
 // connection, as the Dock bridge's come from Dock's (not the same: Dock is another
 // process). With --serialize both threads take one mutex around overlay work, as
 // lock_overlays does (the capture stays outside it).
 
 static atomic_bool g_stop_threads;
+
+static void user_interactive(void) { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); }
 
 typedef struct {
     Fixture *f;
@@ -1468,19 +1966,16 @@ static void *resizer(void *arg) {
 
 static void *querier(void *arg) {
     Worker *w = arg;
-    QueryWindowsFn query = (QueryWindowsFn)sym("SLSWindowQueryWindows");
-    QueryCopyWindowsFn copy = (QueryCopyWindowsFn)sym("SLSWindowQueryResultCopyWindows");
-    IteratorCountFn count = (IteratorCountFn)sym("SLSWindowIteratorGetCount");
-    if (!query || !copy || !count) return NULL;
+    if (!S.query || !S.query_copy || !S.iterator_count) return NULL;
     Cid cid = SLSMainConnectionID();
     NSArray *ids = @[@(w->f->wid)];
     while (!atomic_load(&g_stop_threads)) {
         double t0 = now_ms();
         @autoreleasepool {
-            CFTypeRef q = query(cid, (__bridge CFArrayRef)ids, 0);
+            CFTypeRef q = S.query(cid, (__bridge CFArrayRef)ids, 0);
             if (q) {
-                CFTypeRef it = copy(q);
-                if (it) { (void)count(it); CFRelease(it); }
+                CFTypeRef it = S.query_copy(q);
+                if (it) { (void)S.iterator_count(it); CFRelease(it); }
                 CFRelease(q);
             }
         }
@@ -1493,17 +1988,87 @@ static void *querier(void *arg) {
     return NULL;
 }
 
+// What the sampler looks at, as the threads last placed it (global points, as shown).
 typedef struct {
-    BOOL ca;
+    pthread_mutex_t lock;
+    CGRect border[4], stand, plate;
+    BOOL has_border[4], has_stand, has_plate;
+    double period_ms;
+    int checks, border_checks, border_ok, stand_checks, stand_ok, plate_checks, plate_ok;
+} Live;
+
+static void live_border(Live *l, int i, CGRect fr) {
+    if (!l || i >= 4) return;
+    pthread_mutex_lock(&l->lock);
+    l->border[i] = fr;
+    l->has_border[i] = YES;
+    pthread_mutex_unlock(&l->lock);
+}
+
+static void live_cover(Live *l, CGRect stand, CGRect plate) {
+    if (!l) return;
+    pthread_mutex_lock(&l->lock);
+    l->stand = stand;
+    l->plate = plate;
+    l->has_stand = l->has_plate = YES;
+    pthread_mutex_unlock(&l->lock);
+}
+
+static void live_forget(Live *l, BOOL borders, BOOL cover) {
+    if (!l) return;
+    pthread_mutex_lock(&l->lock);
+    if (borders) for (int i = 0; i < 4; i++) l->has_border[i] = NO;
+    if (cover) l->has_stand = l->has_plate = NO;
+    pthread_mutex_unlock(&l->lock);
+}
+
+static void *sampler(void *arg) {
+    Live *l = arg;
+    while (!atomic_load(&g_stop_threads)) {
+        sleep_ms(l->period_ms);
+        if (atomic_load(&g_stop_threads)) break;
+        @autoreleasepool {
+            CGRect border[4], stand, plate;
+            BOOL hb[4], hs, hp;
+            pthread_mutex_lock(&l->lock);
+            for (int i = 0; i < 4; i++) { border[i] = l->border[i]; hb[i] = l->has_border[i]; }
+            stand = l->stand; plate = l->plate; hs = l->has_stand; hp = l->has_plate;
+            pthread_mutex_unlock(&l->lock);
+            // The ring's top edge (4 pt wide, the 1.02 scale keeps the top where it is).
+            for (int i = 0; i < 4; i++) {
+                if (!hb[i]) continue;
+                RGB c = sample(point_rect(border[i].origin.x + border[i].size.width / 2, border[i].origin.y + 2));
+                l->border_checks++;
+                l->border_ok += is_ring(c);
+            }
+            if (hs) {
+                l->stand_checks++;
+                l->stand_ok += is_green(sample(point_rect(CGRectGetMidX(stand), CGRectGetMidY(stand))));
+            }
+            if (hp) {
+                l->plate_checks++;
+                l->plate_ok += is_teal(sample(point_rect(CGRectGetMidX(plate), CGRectGetMidY(plate))));
+            }
+            l->checks++;
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    BOOL ca, pool, reshapes, picture, own_cid;
     Cid cid, bridge;
     Fixture *f;
     pthread_mutex_t *serialize;
-    int borders, recreate_every;
+    int borders, recreate_every, reshape_every;
     double period_ms;
-    BOOL picture;
-    // painter: commit = the move/transform/order commit, draw = the first draw after it
-    // cover: capture, create (window + first draw), commit, release
-    Series commit, draw, create, capture, release, cycle;
+    NSString *capture_method;
+    Live *live;
+    // painter: commit = the move/transform/order commit, reshape (--pool --reshape),
+    //          draw = the first draw after it, create = make + draw + order in
+    // cover:   capture, release (--pool: hide), create (window + first draw; --pool
+    //          only the first KEEP), draw (--pool: new contents and colour), commit
+    Series commit, draw, create, capture, release, reshape, cycle;
     int cycles;
     NSString *error;
 } Role;
@@ -1511,47 +2076,86 @@ typedef struct {
 static void lock_role(Role *r) { if (r->serialize) pthread_mutex_lock(r->serialize); }
 static void unlock_role(Role *r) { if (r->serialize) pthread_mutex_unlock(r->serialize); }
 
+// The thread's own connection, made on the thread.
+static void role_begin(Role *r) {
+    user_interactive();
+    if (!r->cid) {
+        if (r->ca && g_ca_main) {
+            r->cid = SLSMainConnectionID();
+        } else {
+            r->cid = new_connection();
+            r->own_cid = r->cid != 0;
+        }
+    }
+    if (!r->cid) r->error = @"no connection";
+    if (!r->bridge) r->bridge = r->cid;
+}
+
+static void role_end(Role *r) {
+    if (r->own_cid) SLSReleaseConnection(r->cid);
+}
+
 static BOOL role_create(Role *r, CGRect frame, Overlay *o) {
     return r->ca ? ca_create(r->cid, frame, o) : cpu_create(r->cid, frame, o);
 }
 
-static void border_draw(Role *r, Overlay *o, const double colour[4], double radius) {
-    if (r->ca) {
+static CGRect border_rect(int i, double wiggle, BOOL grown) {
+    CGRect fr = CGRectMake(g_bounds.origin.x + 100 + (i % 4) * 280 + wiggle, g_bounds.origin.y + 140 + (i / 4) * 180, 260, 160);
+    if (grown) { fr.size.width += 16; fr.size.height += 12; }
+    return fr;
+}
+
+static void border_draw(Role *r, Overlay *o, const double colour[4], double rx, double ry) {
+    if (r->ca && o->shape) {
+        ca_ring(o, colour, 4, rx, ry);
+    } else if (r->ca) {
         ca_update(^{
             CGColorRef c = srgb(colour);
             o->root.borderColor = c;
             CGColorRelease(c);
             o->root.borderWidth = 4;
-            o->root.cornerRadius = radius;
+            o->root.cornerRadius = rx;
         });
     } else {
-        cpu_ring(o, colour, 4, radius);
+        cpu_ring(o, colour, 4, rx, ry);
     }
+}
+
+static BOOL border_make(Role *r, CGRect fr, Overlay *o) {
+    BOOL ok = role_create(r, fr, o);
+    if (ok && r->ca && r->pool) ca_add_ring(o);
+    if (ok) { border_draw(r, o, ORANGE, 14, 14); order_in(o); }
+    return ok;
 }
 
 static void *painter(void *arg) {
     Role *r = arg;
-    Overlay b[16];
-    int n = r->borders > 16 ? 16 : r->borders;
-    CGRect base = CGRectMake(g_bounds.origin.x + 100, g_bounds.origin.y + 140, 260, 160);
+    role_begin(r);
+    Overlay b[16] = {0};
+    int n = r->error ? 0 : (r->borders > 16 ? 16 : r->borders);
     for (int i = 0; i < n; i++) {
         @autoreleasepool {
-            CGRect fr = CGRectOffset(base, (i % 4) * 280, (i / 4) * 180);
             lock_role(r);
             double t0 = now_ms();
-            BOOL ok = role_create(r, fr, &b[i]);
-            if (ok) { border_draw(r, &b[i], ORANGE, 10); order_in(&b[i]); }
+            BOOL ok = border_make(r, border_rect(i, 0, NO), &b[i]);
             series_add(&r->create, now_ms() - t0);
             unlock_role(r);
-            if (!ok) { r->error = @"border create failed"; n = i; break; }
+            if (!ok) { overlay_destroy(&b[i]); r->error = @"border create failed"; break; }
+            live_border(r->live, i, b[i].frame);
         }
     }
+    int every = r->reshape_every > 0 ? r->reshape_every : 1;
     while (!atomic_load(&g_stop_threads) && !r->error) {
         @autoreleasepool {
             double c0 = now_ms();
+            BOOL grown = r->pool && r->reshapes && (r->cycles / every) % 2 == 1;
+            double radius = (r->cycles & 4) ? 10 : 14;
+            // Elliptical corners every other pair of cycles, as border::ring draws them
+            // while WindowServer scales the window and the border differently.
+            double rx = radius + 2 + ((r->cycles & 2) ? 3 : 0), ry = radius + 2;
             for (int i = 0; i < n; i++) {
                 double wiggle = (r->cycles & 1) ? 6 : 0;
-                CGRect fr = CGRectOffset(base, (i % 4) * 280 + wiggle, (i / 4) * 180);
+                CGRect fr = border_rect(i, wiggle, grown);
                 // Every other cycle a slight scale: the overlay is "transformed".
                 double sc = (r->cycles & 2) ? 1.02 : 1;
                 CGAffineTransform t = {1 / sc, 0, 0, 1 / sc, -fr.origin.x / sc, -fr.origin.y / sc};
@@ -1563,27 +2167,34 @@ static void *painter(void *arg) {
                 SLSTransactionOrderWindow(tx, b[i].wid, 1, 0);
                 SLSTransactionCommit(tx, 0);
                 CFRelease(tx);
-                double t1 = now_ms();
-                b[i].frame = fr;
-                border_draw(r, &b[i], (r->cycles + i) & 1 ? ORANGE : TEAL, (r->cycles & 4) ? 10 : 14);
+                double t1 = now_ms(), reshaped = -1;
+                if (r->pool && r->reshapes && !CGSizeEqualToSize(fr.size, b[i].frame.size)) {
+                    overlay_reshape(&b[i], fr);
+                    reshaped = now_ms() - t1;
+                } else {
+                    b[i].frame = fr;
+                }
                 double t2 = now_ms();
+                border_draw(r, &b[i], (r->cycles + i) & 1 ? ORANGE : TEAL, rx, ry);
+                double t3 = now_ms();
                 unlock_role(r);
                 series_add(&r->commit, t1 - t0);
-                series_add(&r->draw, t2 - t1);
+                if (reshaped >= 0) series_add(&r->reshape, reshaped);
+                series_add(&r->draw, t3 - t2);
+                live_border(r->live, i, fr);
             }
-            if (r->recreate_every > 0 && n > 0 && ++r->cycles % r->recreate_every == 0) {
+            if (!r->pool && r->recreate_every > 0 && n > 0 && ++r->cycles % r->recreate_every == 0) {
                 int i = (r->cycles / r->recreate_every) % n;
                 CGRect fr = b[i].frame;
                 lock_role(r);
                 order_out(&b[i]);
                 overlay_destroy(&b[i]);
                 double t0 = now_ms();
-                BOOL ok = role_create(r, fr, &b[i]);
-                if (ok) { border_draw(r, &b[i], ORANGE, 10); order_in(&b[i]); }
+                BOOL ok = border_make(r, fr, &b[i]);
                 series_add(&r->create, now_ms() - t0);
                 unlock_role(r);
-                if (!ok) { r->error = @"border recreate failed"; n = i; }
-            } else if (r->recreate_every <= 0) {
+                if (!ok) { overlay_destroy(&b[i]); r->error = @"border recreate failed"; }
+            } else if (r->pool || r->recreate_every <= 0) {
                 r->cycles++;
             }
             double took = now_ms() - c0;
@@ -1591,81 +2202,111 @@ static void *painter(void *arg) {
             if (took < r->period_ms) sleep_ms(r->period_ms - took);
         }
     }
+    live_forget(r->live, YES, NO);
     lock_role(r);
-    for (int i = 0; i < n; i++) { order_out(&b[i]); overlay_destroy(&b[i]); }
+    for (int i = 0; i < 16; i++)
+        if (b[i].wid) { order_out(&b[i]); overlay_destroy(&b[i]); }
     unlock_role(r);
+    role_end(r);
     return NULL;
 }
 
 #define KEEP 3
+static const double STAND_SCALE = 1.1, PLATE_W = 300, PLATE_H = 80;
+
+// Right of the borders (which take x 100..1200 of a 1920 pt wide display), so that the
+// sampler sees each one alone.
+static CGRect stand_frame(void) {
+    double x = fmin(1240, g_bounds.size.width - 460);
+    return CGRectMake(g_bounds.origin.x + x, g_bounds.origin.y + 140, 400, 250);
+}
+
+static CGRect plate_frame(void) {
+    double x = fmin(1240, g_bounds.size.width - 460);
+    return CGRectMake(g_bounds.origin.x + x, g_bounds.origin.y + 440, 1, 1);
+}
+
+static void stand_fill(Role *r, Overlay *o, Shot *shot) {
+    if (r->ca) {
+        if (r->pool && shot->surface) ca_stand(o, nil, (IOSurfaceRef)CFRetain(shot->surface));
+        else ca_stand(o, shot->surface ? (__bridge id)shot->surface : (__bridge id)shot->image, NULL);
+    } else {
+        cpu_stand(o, shot->image);
+    }
+}
+
+static void plate_fill(Role *r, Overlay *o, const double colour[4]) {
+    if (r->ca) ca_fill(o, colour); else cpu_fill(o, colour);
+}
+
 static void *coverer(void *arg) {
     Role *r = arg;
+    role_begin(r);
     Overlay stand[KEEP] = {0}, plate[KEEP] = {0};
     int next = 0;
-    CGRect fb = window_bounds(r->f->wid);
+    CGRect sf = stand_frame(), pf = plate_frame();
+    CGRect shown_s = {sf.origin, {sf.size.width * STAND_SCALE, sf.size.height * STAND_SCALE}};
+    CGRect shown_p = {pf.origin, {PLATE_W, PLATE_H}};
+    CGAffineTransform ts = scale_to(sf, shown_s.size), tp = scale_to(pf, shown_p.size);
+    if (r->pool && !r->error) {
+        for (int k = 0; k < KEEP; k++) {
+            @autoreleasepool {
+                lock_role(r);
+                double t0 = now_ms();
+                BOOL ok = role_create(r, sf, &stand[k]) && role_create(r, pf, &plate[k]);
+                if (ok) {
+                    Shot none = {0};
+                    stand_fill(r, &stand[k], &none);
+                    plate_fill(r, &plate[k], TEAL);
+                }
+                series_add(&r->create, now_ms() - t0);
+                unlock_role(r);
+                if (!ok) { r->error = @"pool create failed"; break; }
+            }
+        }
+    }
     while (!atomic_load(&g_stop_threads) && !r->error) {
         @autoreleasepool {
             double c0 = now_ms();
             if (!owned_by(r->f->wid, r->f->pid)) { r->error = @"fixture window gone"; break; }
-            CGImageRef image = NULL;
+            Shot shot = {0};
             if (r->picture) {
-                double t0 = now_ms();
-                Shot shot = capture(@"hw", SLSMainConnectionID(), r->f->wid, CGRectNull);
-                series_add(&r->capture, now_ms() - t0);
-                image = shot.image ? CGImageRetain(shot.image) : NULL;
-                shot_free(&shot);
+                shot = capture(r->capture_method, SLSMainConnectionID(), r->f->wid, CGRectNull);
+                series_add(&r->capture, shot.ms);
             }
             int k = next++ % KEEP;
+            const double *colour = (next & 1) ? TEAL : TEAL2;
             lock_role(r);
             double t0 = now_ms();
-            if (stand[k].wid) { order_out(&stand[k]); overlay_destroy(&stand[k]); }
-            if (plate[k].wid) { order_out(&plate[k]); overlay_destroy(&plate[k]); }
-            double t1 = now_ms();
-            // The stand-in: half the fixture's size, at its top-left.
-            CGRect sf = CGRectMake(fb.origin.x, fb.origin.y, 400, 250);
-            BOOL ok = role_create(r, sf, &stand[k]);
-            if (ok) {
-                Overlay *o = &stand[k];
-                if (r->ca) {
-                    id contents = (__bridge id)image;
-                    ca_update(^{
-                        CGColorRef c = srgb(NAVY);
-                        o->root.backgroundColor = c;
-                        CGColorRelease(c);
-                        o->content.contents = contents;
-                    });
-                } else if (image) {
-                    cpu_image(o, image);
-                } else {
-                    cpu_fill(o, NAVY);
-                }
+            BOOL ok = YES;
+            if (r->pool) {
+                CFTypeRef tx = SLSTransactionCreate(r->cid);
+                SLSTransactionSetWindowAlpha(tx, stand[k].wid, 0);
+                SLSTransactionOrderWindow(tx, stand[k].wid, 0, 0);
+                SLSTransactionSetWindowAlpha(tx, plate[k].wid, 0);
+                SLSTransactionOrderWindow(tx, plate[k].wid, 0, 0);
+                SLSTransactionCommit(tx, 0);
+                CFRelease(tx);
+            } else {
+                if (stand[k].wid) { order_out(&stand[k]); overlay_destroy(&stand[k]); }
+                if (plate[k].wid) { order_out(&plate[k]); overlay_destroy(&plate[k]); }
             }
-            // The plate: a 1x1 pt window of one colour, scaled up by the transform.
-            CGRect pf = CGRectMake(fb.origin.x + 420, fb.origin.y, 1, 1);
-            BOOL pok = ok && role_create(r, pf, &plate[k]);
-            if (pok) {
-                Overlay *o = &plate[k];
-                if (r->ca) {
-                    ca_update(^{
-                        CGColorRef c = srgb(TEAL);
-                        o->root.backgroundColor = c;
-                        CGColorRelease(c);
-                    });
-                } else {
-                    cpu_fill(o, TEAL);
-                }
+            double t1 = now_ms();
+            if (r->pool) {
+                stand_fill(r, &stand[k], &shot);
+                plate_fill(r, &plate[k], colour);
+            } else {
+                ok = role_create(r, sf, &stand[k]);
+                if (ok) stand_fill(r, &stand[k], &shot);
+                ok = ok && role_create(r, pf, &plate[k]);
+                if (ok) plate_fill(r, &plate[k], colour);
             }
             double t2 = now_ms();
-            if (ok && pok) {
+            if (ok) {
                 CFTypeRef tx = SLSTransactionCreate(r->cid);
-                SLSTransactionSetWindowLevel(tx, stand[k].wid, LEVEL);
-                SLSTransactionSetWindowLevel(tx, plate[k].wid, LEVEL);
-                SLSTransactionOrderWindow(tx, stand[k].wid, 1, 0);
-                SLSTransactionOrderWindow(tx, plate[k].wid, 1, 0);
+                tx_order_in(tx, stand[k].wid, LEVEL);
+                tx_order_in(tx, plate[k].wid, LEVEL);
                 CFTypeRef btx = r->bridge != r->cid ? SLSTransactionCreate(r->bridge) : tx;
-                double sc = 1.1, w = 300, h = 80;
-                CGAffineTransform ts = {1 / sc, 0, 0, 1 / sc, -sf.origin.x / sc, -sf.origin.y / sc};
-                CGAffineTransform tp = {1 / w, 0, 0, 1 / h, -pf.origin.x / w, -pf.origin.y / h};
                 SLSTransactionSetWindowTransform(btx, stand[k].wid, 0, 0, ts);
                 SLSTransactionSetWindowTransform(btx, plate[k].wid, 0, 0, tp);
                 SLSTransactionCommit(tx, 0);
@@ -1674,33 +2315,56 @@ static void *coverer(void *arg) {
             }
             double t3 = now_ms();
             unlock_role(r);
-            if (image) CGImageRelease(image);
+            shot_free(&shot);
             series_add(&r->release, t1 - t0);
-            series_add(&r->create, t2 - t1);
+            series_add(r->pool ? &r->draw : &r->create, t2 - t1);
             series_add(&r->commit, t3 - t2);
-            if (!ok || !pok) r->error = @"stand-in create failed";
+            if (ok) live_cover(r->live, shown_s, shown_p);
+            else r->error = @"stand-in create failed";
             r->cycles++;
             double took = now_ms() - c0;
             series_add(&r->cycle, took);
             if (took < r->period_ms) sleep_ms(r->period_ms - took);
         }
     }
+    live_forget(r->live, NO, YES);
     lock_role(r);
     for (int k = 0; k < KEEP; k++) {
         if (stand[k].wid) { order_out(&stand[k]); overlay_destroy(&stand[k]); }
         if (plate[k].wid) { order_out(&plate[k]); overlay_destroy(&plate[k]); }
     }
     unlock_role(r);
+    role_end(r);
     return NULL;
+}
+
+static NSDictionary *role_slice(Role *r, double a, double b) {
+    return @{@"create": slice_stats(&r->create, a, b), @"release": slice_stats(&r->release, a, b),
+             @"draw": slice_stats(&r->draw, a, b), @"reshape": slice_stats(&r->reshape, a, b),
+             @"commit": slice_stats(&r->commit, a, b), @"capture": slice_stats(&r->capture, a, b),
+             @"cycle": slice_stats(&r->cycle, a, b)};
+}
+
+// Each --interval-s slice of the phase, to see it get slower.
+static NSArray *intervals(double begin, double end, double bucket, Role *paint, Role *cover, Series *ax, Series *query) {
+    NSMutableArray *out = [NSMutableArray array];
+    if (bucket <= 0) bucket = 10000;
+    for (double a = begin; a < end; a += bucket) {
+        double b = a + bucket;
+        [out addObject:@{@"from_s": @((a - begin) / 1000), @"to_s": @((fmin(b, end) - begin) / 1000),
+                         @"painter": role_slice(paint, a, b), @"cover": role_slice(cover, a, b),
+                         @"ax_resize": slice_stats(ax, a, b), @"query_windows": slice_stats(query, a, b)}];
+    }
+    return out;
 }
 
 static NSDictionary *role_stats(Role *r) {
     NSDictionary *d = @{@"commit": series_stats(&r->commit), @"draw": series_stats(&r->draw),
                         @"create": series_stats(&r->create), @"capture": series_stats(&r->capture),
-                        @"release": series_stats(&r->release), @"cycle": series_stats(&r->cycle),
-                        @"cycles": @(r->cycles), @"error": r->error ?: [NSNull null]};
+                        @"release": series_stats(&r->release), @"reshape": series_stats(&r->reshape),
+                        @"cycle": series_stats(&r->cycle), @"cycles": @(r->cycles), @"error": r->error ?: [NSNull null]};
     series_free(&r->commit); series_free(&r->draw); series_free(&r->create);
-    series_free(&r->capture); series_free(&r->release); series_free(&r->cycle);
+    series_free(&r->capture); series_free(&r->release); series_free(&r->reshape); series_free(&r->cycle);
     return d;
 }
 
@@ -1709,7 +2373,7 @@ static NSDictionary *role_stats(Role *r) {
 static NSDictionary *bridge_check(Cid owner, Cid bridge) {
     Overlay o;
     CGRect fr = slot(2);
-    if (!cpu_create(owner, fr, &o)) return @{@"ok": @NO};
+    if (!cpu_create(owner, fr, &o)) { overlay_destroy(&o); return @{@"ok": @NO}; }
     cpu_fill(&o, ORANGE);
     order_in(&o);
     CGAffineTransform want = {2, 0, 0, 2, -2 * fr.origin.x, -2 * fr.origin.y};
@@ -1727,10 +2391,12 @@ static NSDictionary *bridge_check(Cid owner, Cid bridge) {
 }
 
 typedef struct {
-    double seconds, resize_ms, query_ms, painter_ms, cover_ms;
-    int rounds, borders, recreate_every;
-    BOOL picture, serialize, bridge;
+    double seconds, resize_ms, query_ms, painter_ms, cover_ms, visible_ms, interval_s;
+    int rounds, borders, recreate_every, reshape_every;
+    BOOL picture, serialize, bridge, pool, reshape;
+    NSString *capture_method; // nil: iossck for ca with --pool, else hw
 } StallOptions;
+
 
 static int run_stall(NSString *fixture_path, StallOptions opt) {
     if (!fixture_path) { emit(@{@"event": @"stall needs --fixture"}); return 2; }
@@ -1745,43 +2411,70 @@ static int run_stall(NSString *fixture_path, StallOptions opt) {
            @"seconds": @(opt.seconds), @"rounds": @(opt.rounds), @"picture": @(opt.picture),
            @"serialize": @(opt.serialize), @"bridge_conn": @(opt.bridge), @"bridge_check": bridge,
            @"cpu_fix": @(g_cpu_fix), @"painter_ms": @(opt.painter_ms), @"cover_ms": @(opt.cover_ms),
-           @"recreate_every": @(opt.recreate_every)});
+           @"recreate_every": @(opt.pool ? 0 : opt.recreate_every), @"pool": @(opt.pool),
+           @"reshape": @(opt.pool && opt.reshape), @"reshape_every": @(opt.reshape_every),
+           @"visible_ms": @(opt.visible_ms), @"interval_s": @(opt.interval_s), @"main": g_main_name,
+           @"coordinator_is_main_thread": @(NSThread.isMainThread)});
     static pthread_mutex_t serial = PTHREAD_MUTEX_INITIALIZER;
     for (int round = 0; round < opt.rounds; round++) {
         // Alternate the order (cpu, ca, ca, cpu, ...) so neither always goes first.
         NSArray *order = round % 2 ? @[@"ca", @"cpu"] : @[@"cpu", @"ca"];
         for (NSString *kind in order) {
-            BOOL ca = [kind isEqualToString:@"ca"];
-            Worker resize = {.f = &f, .period_ms = opt.resize_ms, .lock = PTHREAD_MUTEX_INITIALIZER};
-            Worker query = {.f = &f, .period_ms = opt.query_ms, .lock = PTHREAD_MUTEX_INITIALIZER};
-            Role paint = {.ca = ca, .cid = ca ? ca_connection(pc) : pc, .f = &f, .borders = opt.borders,
-                          .recreate_every = opt.recreate_every, .period_ms = opt.painter_ms,
-                          .serialize = opt.serialize ? &serial : NULL};
-            paint.bridge = paint.cid;
-            Role cover = {.ca = ca, .cid = ca ? ca_connection(cc) : cc, .f = &f, .period_ms = opt.cover_ms,
-                          .picture = opt.picture, .serialize = opt.serialize ? &serial : NULL};
-            cover.bridge = opt.bridge ? bc : cover.cid;
-            atomic_store(&g_stop_threads, false);
-            double begin = now_ms();
-            pthread_t rt, qt, pt, ct;
-            pthread_create(&rt, NULL, resizer, &resize);
-            pthread_create(&qt, NULL, querier, &query);
-            sleep_ms(300);
-            pthread_create(&pt, NULL, painter, &paint);
-            pthread_create(&ct, NULL, coverer, &cover);
-            double end = now_ms() + opt.seconds * 1000;
-            while (now_ms() < end && owned_by(f.wid, f.pid)) sleep_ms(100);
-            atomic_store(&g_stop_threads, true);
-            pthread_join(pt, NULL);
-            pthread_join(ct, NULL);
-            pthread_join(rt, NULL);
-            pthread_join(qt, NULL);
-            emit(@{@"mode": @"stall", @"round": @(round), @"kind": kind, @"begin_ms": @(begin),
-                   @"painter": role_stats(&paint), @"cover": role_stats(&cover),
-                   @"ax_resize": series_stats(&resize.calls), @"query_windows": series_stats(&query.calls)});
-            series_free(&resize.calls);
-            series_free(&query.calls);
-            sleep_ms(1000);
+            @autoreleasepool {
+                BOOL ca = [kind isEqualToString:@"ca"];
+                // The CPU path draws a CGImage; only hw returns one.
+                NSString *method = !ca ? @"hw" : opt.capture_method ?: (opt.pool ? @"iossck" : @"hw");
+                Live live = {.lock = PTHREAD_MUTEX_INITIALIZER, .period_ms = opt.visible_ms};
+                Worker resize = {.f = &f, .period_ms = opt.resize_ms, .lock = PTHREAD_MUTEX_INITIALIZER};
+                Worker query = {.f = &f, .period_ms = opt.query_ms, .lock = PTHREAD_MUTEX_INITIALIZER};
+                Role paint = {.ca = ca, .pool = opt.pool, .reshapes = opt.reshape, .reshape_every = opt.reshape_every,
+                              .f = &f, .borders = opt.borders, .recreate_every = opt.recreate_every,
+                              .period_ms = opt.painter_ms, .serialize = opt.serialize ? &serial : NULL, .live = &live};
+                Role cover = {.ca = ca, .pool = opt.pool, .f = &f, .period_ms = opt.cover_ms, .picture = opt.picture,
+                              .capture_method = method, .bridge = opt.bridge ? bc : 0,
+                              .serialize = opt.serialize ? &serial : NULL, .live = &live};
+                atomic_store(&g_swaps, 0);
+                atomic_store(&g_swaps_done, 0);
+                NSDictionary *res_begin = resources();
+                atomic_store(&g_stop_threads, false);
+                double begin = now_ms();
+                pthread_t rt, qt, pt, ct, st;
+                pthread_create(&rt, NULL, resizer, &resize);
+                pthread_create(&qt, NULL, querier, &query);
+                sleep_ms(300);
+                pthread_create(&pt, NULL, painter, &paint);
+                pthread_create(&ct, NULL, coverer, &cover);
+                pthread_create(&st, NULL, sampler, &live);
+                double end = now_ms() + opt.seconds * 1000;
+                while (now_ms() < end && owned_by(f.wid, f.pid)) sleep_ms(100);
+                atomic_store(&g_stop_threads, true);
+                pthread_join(st, NULL);
+                pthread_join(pt, NULL);
+                pthread_join(ct, NULL);
+                pthread_join(rt, NULL);
+                pthread_join(qt, NULL);
+                double finished = now_ms();
+                NSDictionary *res_end = resources();
+                sleep_ms(1000);
+                NSDictionary *res_settled = resources();
+                NSArray *slices = intervals(begin, finished, opt.interval_s * 1000, &paint, &cover, &resize.calls, &query.calls);
+                int checks = live.border_checks + live.stand_checks + live.plate_checks;
+                int ok = live.border_ok + live.stand_ok + live.plate_ok;
+                emit(@{@"mode": @"stall", @"round": @(round), @"kind": kind, @"begin_ms": @(begin), @"pool": @(opt.pool),
+                       @"reshape": @(opt.pool && opt.reshape), @"capture_method": opt.picture ? method : @"none",
+                       @"painter": role_stats(&paint), @"cover": role_stats(&cover),
+                       @"ax_resize": series_stats(&resize.calls), @"query_windows": series_stats(&query.calls),
+                       @"intervals": slices,
+                       @"visible_checks": @(checks), @"visible_ok": @(ok),
+                       @"visible": @{@"samples": @(live.checks),
+                                     @"border": @{@"checks": @(live.border_checks), @"ok": @(live.border_ok)},
+                                     @"stand_in": @{@"checks": @(live.stand_checks), @"ok": @(live.stand_ok)},
+                                     @"plate": @{@"checks": @(live.plate_checks), @"ok": @(live.plate_ok)}},
+                       @"surface_swaps": @(atomic_load(&g_swaps)), @"surface_swaps_completed": @(atomic_load(&g_swaps_done)),
+                       @"resources": @{@"begin": res_begin, @"end": res_end, @"after_1s": res_settled}});
+                series_free(&resize.calls);
+                series_free(&query.calls);
+            }
         }
     }
     fixture_stop(&f);
@@ -1789,21 +2482,438 @@ static int run_stall(NSString *fixture_path, StallOptions opt) {
 }
 
 // ---------------------------------------------------------------------------
+// teardown (gpu-decorations.md section 5 #3)
+
+static int query_count(uint32_t wid) {
+    if (!S.query || !S.query_copy || !S.iterator_count) return -1;
+    int count = 0;
+    @autoreleasepool {
+        CFTypeRef q = S.query(SLSMainConnectionID(), (__bridge CFArrayRef)@[@(wid)], 0);
+        if (q) {
+            CFTypeRef it = S.query_copy(q);
+            if (it) { count = S.iterator_count(it); CFRelease(it); }
+            CFRelease(q);
+        }
+    }
+    return count;
+}
+
+static BOOL listed(uint32_t wid) {
+    BOOL found = NO;
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid);
+    for (NSDictionary *w in (__bridge NSArray *)list) found |= [w[(id)kCGWindowNumber] unsignedIntValue] == wid;
+    if (list) CFRelease(list);
+    return found;
+}
+
+static int run_teardown(int reps, double settle_ms) {
+    Cid cid = new_connection();
+    if (!cid) { emit(@{@"event": @"no_connection"}); return 1; }
+    CGRect fr = slot(0);
+    emit(@{@"event": @"start", @"mode": @"teardown", @"display": @(g_display), @"reps": @(reps), @"main": g_main_name,
+           @"coordinator_is_main_thread": @(NSThread.isMainThread), @"connection": @(ca_connection(cid)),
+           @"order": @[@"SLSRemoveSurface", @"layer=nil+commit+flush", @"invalidate", @"CATransaction flush", @"SLSReleaseWindow"]});
+    sleep_ms(200);
+    NSDictionary *before = resources();
+    NSMutableArray *wids = [NSMutableArray array];
+    double *create = calloc(reps, sizeof(double)), *draw = calloc(reps, sizeof(double)),
+           *visible = calloc(reps, sizeof(double)), *destroy = calloc(reps, sizeof(double)), *steps[5];
+    for (int i = 0; i < 5; i++) steps[i] = calloc(reps, sizeof(double));
+    int made = 0, seen = 0;
+    CGRect probe = point_rect(CGRectGetMidX(fr), fr.origin.y + 3);
+    for (int rep = 0; rep < reps; rep++) {
+        @autoreleasepool {
+            RGB baseline = sample(probe);
+            Overlay o;
+            double t0 = now_ms();
+            BOOL ok = ca_create(ca_connection(cid), fr, &o);
+            if (ok) ca_add_ring(&o);
+            double t1 = now_ms();
+            if (!ok) {
+                emit(@{@"mode": @"teardown", @"rep": @(rep), @"ok": @NO, @"timing": o.timing ?: @{}});
+                if (o.wid) [wids addObject:@(o.wid)];
+                overlay_destroy(&o);
+                continue;
+            }
+            [wids addObject:@(o.wid)];
+            double d = ca_ring(&o, ORANGE, 6, 16, 16);
+            double t_order = now_ms();
+            order_in(&o);
+            double vis = wait_visible(probe, baseline, is_orange, t_order, 1000, NULL, NULL);
+            order_out(&o);
+            sleep_ms(30);
+            double st[5];
+            double t2 = now_ms();
+            overlay_destroy_timed(&o, st);
+            double t3 = now_ms();
+            create[made] = t1 - t0;
+            draw[made] = d;
+            visible[made] = vis;
+            destroy[made] = t3 - t2;
+            for (int i = 0; i < 5; i++) steps[i][made] = st[i];
+            made++;
+            seen += vis >= 0;
+            sleep_ms(50);
+        }
+    }
+    // A window that is still there, to see that the query finds one.
+    Overlay control;
+    int control_live = -2, control_after = -2;
+    uint32_t control_wid = 0;
+    if (ca_create(ca_connection(cid), fr, &control)) {
+        control_wid = control.wid;
+        control_live = query_count(control_wid);
+    }
+    overlay_destroy(&control);
+    sleep_ms(settle_ms);
+    if (control_wid) control_after = query_count(control_wid);
+    NSMutableArray *leaked = [NSMutableArray array], *leaked_cg = [NSMutableArray array];
+    for (NSNumber *w in wids) {
+        if (query_count(w.unsignedIntValue) > 0) [leaked addObject:w];
+        if (listed(w.unsignedIntValue)) [leaked_cg addObject:w];
+    }
+    NSDictionary *after = resources();
+    double vis_ok[1024];
+    int nv = 0;
+    for (int i = 0; i < made && nv < 1024; i++) if (visible[i] >= 0) vis_ok[nv++] = visible[i];
+    emit(@{@"mode": @"teardown", @"reps": @(reps), @"made": @(made), @"visible": @(seen),
+           @"wids": wids, @"leaked_wids": leaked, @"leaked_wids_cg": leaked_cg,
+           @"query_control": @{@"live": @(control_live), @"after_release": @(control_after)},
+           @"window_count_before": before[@"windows"], @"window_count_after": after[@"windows"],
+           @"rss_before_mb": before[@"rss_mb"], @"rss_after_mb": after[@"rss_mb"],
+           @"footprint_before_mb": before[@"footprint_mb"], @"footprint_after_mb": after[@"footprint_mb"],
+           @"timing": @{@"create": plain_stats(create, made), @"draw": plain_stats(draw, made),
+                        @"visible_after_order": plain_stats(vis_ok, nv), @"destroy": plain_stats(destroy, made),
+                        @"remove_surface": plain_stats(steps[0], made), @"drop_layer": plain_stats(steps[1], made),
+                        @"invalidate": plain_stats(steps[2], made), @"flush": plain_stats(steps[3], made),
+                        @"release_window": plain_stats(steps[4], made)}});
+    free(create); free(draw); free(visible); free(destroy);
+    for (int i = 0; i < 5; i++) free(steps[i]);
+    SLSReleaseConnection(cid);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// settle (gpu-decorations.md section 5 #5)
+//
+// A border the bridge shows scaled from its old size to the new one settles: the
+// window and surface reshaped, the ring's path for the new size, the transform reset.
+// A sampler thread reads the screen as fast as it can from 50 ms before to 400 ms
+// after, over a navy backdrop window. Per read: the middles of the four edges must be
+// ring; where a stretched ring (reshaped while still scaled) or an unscaled old ring
+// (transform reset first) would be must be backdrop; the marker point flips when the
+// settled ring (its own width) replaces the scaled one (its width scaled).
+
+static const double SETTLE_W = 10, SETTLE_R = 12;
+#define SETTLE_POINTS 7
+
+typedef struct {
+    CGRect region;
+    CGPoint pts[SETTLE_POINTS];
+    atomic_bool run;
+    int n, cap;
+    double *t;
+    char *cls;
+} Sampler;
+
+static char settle_class(RGB c) { return is_orange(c) ? 'R' : is_navy(c) ? 'B' : 'X'; }
+
+static void *settle_sampler(void *arg) {
+    Sampler *s = arg;
+    user_interactive();
+    while (atomic_load(&s->run) && s->n < s->cap) {
+        @autoreleasepool {
+            Bitmap b = {0};
+            double t0 = now_ms();
+            if (!screen_read(s->region, &b, nil)) { sleep_ms(1); continue; }
+            double px = (double)b.w / s->region.size.width;
+            for (int i = 0; i < SETTLE_POINTS; i++) {
+                RGB c = at(&b, (size_t)((s->pts[i].x - s->region.origin.x) * px),
+                           (size_t)((s->pts[i].y - s->region.origin.y) * px));
+                s->cls[s->n * SETTLE_POINTS + i] = settle_class(c);
+            }
+            s->t[s->n++] = t0;
+            bitmap_free(&b);
+        }
+    }
+    return NULL;
+}
+
+static CGPoint settle_origin(void) { return CGPointMake(g_bounds.origin.x + 200, g_bounds.origin.y + 200); }
+
+static NSDictionary *settle_apply(Overlay *o, NSString *strategy, CGRect to) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    BOOL hold = [strategy isEqualToString:@"hold_updates"];
+    BOOL wait = [strategy isEqualToString:@"wait_commit"];
+    BOOL fence = [strategy isEqualToString:@"fence"];
+    double t0 = now_ms();
+    mach_port_t port = MACH_PORT_NULL;
+    if (hold) SLSDisableUpdate(o->cid);
+    if (fence && [(id)o->context respondsToSelector:@selector(createFencePort)]) port = [o->context createFencePort];
+    overlay_reshape(o, to);
+    double t1 = now_ms();
+    ca_ring(o, ORANGE, SETTLE_W, SETTLE_R + SETTLE_W / 2, SETTLE_R + SETTLE_W / 2);
+    double t2 = now_ms();
+    if (wait) {
+        id c = (id)o->context;
+        if ([c respondsToSelector:@selector(commitId)] && [c respondsToSelector:@selector(waitForCommitId:timeout:)]) {
+            uint32_t commit = [o->context commitId];
+            d[@"commit_id"] = @(commit);
+            d[@"wait_ok"] = @([o->context waitForCommitId:commit timeout:0.1]);
+        } else {
+            d[@"wait_ok"] = @"unsupported";
+        }
+    }
+    double t3 = now_ms();
+    CFTypeRef tx = SLSTransactionCreate(o->cid);
+    if (fence) {
+        d[@"fence_port"] = @(port != MACH_PORT_NULL);
+        id fc = port && S.fencing ? S.fencing(tx) : nil;
+        BOOL can = [fc respondsToSelector:@selector(setFencePort:)];
+        if (can) [(id<MGCAContext>)fc setFencePort:port];
+        d[@"fenced_transaction"] = @(can);
+    }
+    SLSTransactionSetWindowTransform(tx, o->wid, 0, 0, (CGAffineTransform){1, 0, 0, 1, -to.origin.x, -to.origin.y});
+    SLSTransactionCommit(tx, 0);
+    CFRelease(tx);
+    double t4 = now_ms();
+    if (port) mach_port_deallocate(mach_task_self(), port);
+    if (hold) SLSReenableUpdate(o->cid);
+    double t5 = now_ms();
+    d[@"reshape_ms"] = @(t1 - t0);
+    d[@"ring_ms"] = @(t2 - t1);
+    d[@"wait_ms"] = @(t3 - t2);
+    d[@"transform_ms"] = @(t4 - t3);
+    d[@"release_ms"] = @(t5 - t4);
+    d[@"call_ms"] = @(t5 - t0);
+    return d;
+}
+
+static NSDictionary *settle_once(Overlay *o, CGRect region, NSString *strategy, int rep) {
+    BOOL grow = !(rep & 1);
+    CGSize small = {260, 160}, big = {400, 240};
+    CGSize from = grow ? small : big, to = grow ? big : small;
+    CGPoint origin = settle_origin();
+    CGRect ffrom = {origin, from}, fto = {origin, to};
+    double sx = to.width / from.width, sy = to.height / from.height, w = SETTLE_W;
+    // Before: the window at its old size, scaled to the new one, as the bridge holds it.
+    overlay_reshape(o, ffrom);
+    ca_ring(o, ORANGE, w, SETTLE_R + w / 2, SETTLE_R + w / 2);
+    CFTypeRef tx = SLSTransactionCreate(o->cid);
+    tx_order_in(tx, o->wid, LEVEL);
+    SLSTransactionSetWindowTransform(tx, o->wid, 0, 0, scale_to(ffrom, to));
+    SLSTransactionCommit(tx, 0);
+    CFRelease(tx);
+    sleep_ms(250);
+    double X = origin.x, Y = origin.y, W = to.width, H = to.height;
+    double ix = w * fmin(1, sx) / 2, iy = w * fmin(1, sy) / 2;
+    Sampler s = {.region = region, .cap = 600,
+                 .pts = {{X + W - ix, Y + H / 2}, {X + W / 2, Y + iy}, {X + ix, Y + H / 2}, {X + W / 2, Y + H - iy},
+                         {X + W * sx - w * sx / 2, Y + H * fmin(1, sy) / 2},
+                         {X + from.width - w / 2, Y + fmin(H, from.height) / 2},
+                         {X + W - w * (1 + sx) / 2, Y + H / 2}}};
+    s.t = calloc(s.cap, sizeof(double));
+    s.cls = calloc(s.cap * SETTLE_POINTS, 1);
+    atomic_store(&s.run, true);
+    pthread_t th;
+    pthread_create(&th, NULL, settle_sampler, &s);
+    sleep_ms(50);
+    double t_settle = now_ms();
+    NSDictionary *call = settle_apply(o, strategy, fto);
+    sleep_ms(400);
+    atomic_store(&s.run, false);
+    pthread_join(th, NULL);
+    char post_marker = grow ? 'B' : 'R';
+    int pre_n = 0, pre_bad = 0, post_n = 0, missing = 0, stretch = 0, old = 0, other = 0, bad = 0;
+    double first_bad = -1, flip = -1, flip_before = -1, last = t_settle;
+    double *gaps = calloc(s.n ? s.n : 1, sizeof(double));
+    int ng = 0;
+    for (int i = 0; i < s.n; i++) {
+        const char *c = &s.cls[i * SETTLE_POINTS];
+        if (i) gaps[ng++] = s.t[i] - s.t[i - 1];
+        BOOL m = c[0] != 'R' || c[1] != 'R' || c[2] != 'R' || c[3] != 'R';
+        BOOL st = c[4] == 'R', ol = c[5] == 'R';
+        BOOL x = NO;
+        for (int k = 0; k < 6; k++) x |= c[k] == 'X';
+        if (s.t[i] < t_settle) { pre_n++; pre_bad += m || st || ol; continue; }
+        post_n++;
+        missing += m;
+        stretch += st;
+        old += ol;
+        other += x;
+        if (m || st || ol) { bad++; if (first_bad < 0) first_bad = s.t[i] - t_settle; }
+        if (flip < 0 && c[6] == post_marker) { flip = s.t[i] - t_settle; flip_before = last - t_settle; }
+        last = s.t[i];
+    }
+    double gap = ng ? median(gaps, ng) : 0;
+    free(gaps);
+    free(s.t);
+    free(s.cls);
+    return @{@"mode": @"settle", @"strategy": strategy, @"rep": @(rep), @"direction": grow ? @"grow" : @"shrink",
+             @"call": call, @"samples": @(post_n), @"pre_samples": @(pre_n), @"pre_bad": @(pre_bad),
+             @"sample_interval_ms": @(gap),
+             @"artifacts": @{@"missing_ring": @(missing), @"stretch": @(stretch), @"old_size": @(old), @"other_colour": @(other)},
+             @"bad_samples": @(bad), @"first_bad_ms": @(first_bad), @"visible_ms": @(flip),
+             @"previous_read_ms": @(flip_before), @"visible_frames": @(flip >= 0 ? ceil(flip / g_frame_ms) : -1)};
+}
+
+static NSDictionary *settle_capabilities(Overlay *o) {
+    id c = (id)o->context;
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    for (NSString *sel in @[@"commitId", @"waitForCommitId:timeout:", @"createFencePort", @"setFencePort:",
+                            @"setFencePort:commitHandler:", @"addFence:", @"invalidateFences"])
+        d[sel] = @([c respondsToSelector:NSSelectorFromString(sel)]);
+    d[@"SLSTransactionGetFencingContext"] = @(S.fencing != NULL);
+    d[@"SLSTransactionSetSurfaceBounds"] = @(sym("SLSTransactionSetSurfaceBounds") != NULL);
+    if (S.fencing) {
+        CFTypeRef tx = SLSTransactionCreate(o->cid);
+        id fc = S.fencing(tx);
+        d[@"fencing_context_class"] = fc ? NSStringFromClass([fc class]) : @"nil";
+        d[@"fencing_context_setFencePort"] = @([fc respondsToSelector:@selector(setFencePort:)]);
+        CFRelease(tx);
+    }
+    return d;
+}
+
+static int run_settle(int reps, NSString *strategies) {
+    // `fence` is omitted from the default list because macOS 26.2 SLSTransactionCommit
+    // aborts with Assertion failed: (txn->fencingRequested == 0); pass --strategies fence to test it.
+    NSArray *all = @[@"none", @"hold_updates", @"wait_commit"];
+    NSArray *list = strategies.length ? [strategies componentsSeparatedByString:@","] : all;
+    for (NSString *s in list)
+        if (![all containsObject:s]) { emit(@{@"event": @"unknown strategy", @"strategy": s}); return 2; }
+    Cid cid = new_connection();
+    if (!cid) { emit(@{@"event": @"no_connection"}); return 1; }
+    Cid cc = ca_connection(cid);
+    CGPoint origin = settle_origin();
+    CGRect region = CGRectMake(origin.x - 20, origin.y - 20, 700, 420);
+    Overlay back, o;
+    if (!ca_create(cc, region, &back)) { emit(@{@"event": @"no_backdrop", @"timing": back.timing ?: @{}}); overlay_destroy(&back); return 1; }
+    ca_fill(&back, NAVY);
+    CFTypeRef tx = SLSTransactionCreate(back.cid);
+    tx_order_in(tx, back.wid, LEVEL - 1);
+    SLSTransactionCommit(tx, 0);
+    CFRelease(tx);
+    if (!ca_create(cc, (CGRect){origin, {260, 160}}, &o)) {
+        emit(@{@"event": @"no_border", @"timing": o.timing ?: @{}});
+        overlay_destroy(&o);
+        order_out(&back);
+        overlay_destroy(&back);
+        return 1;
+    }
+    ca_add_ring(&o);
+    emit(@{@"event": @"start", @"mode": @"settle", @"display": @(g_display), @"reps": @(reps), @"strategies": list,
+           @"main": g_main_name, @"coordinator_is_main_thread": @(NSThread.isMainThread),
+           @"frame_ms": @(g_frame_ms), @"capabilities": settle_capabilities(&o)});
+    NSMutableDictionary *results = [NSMutableDictionary dictionary];
+    for (NSString *s in list) results[s] = [NSMutableArray array];
+    for (int rep = 0; rep < reps; rep++)
+        for (NSString *s in list) {
+            @autoreleasepool {
+                NSDictionary *r = settle_once(&o, region, s, rep);
+                emit(r);
+                [results[s] addObject:r];
+            }
+        }
+    for (NSString *s in list) {
+        NSArray *rs = results[s];
+        int n = (int)rs.count, bad_reps = 0, bad = 0, pre_bad = 0, missing = 0, stretch = 0, old = 0, flipped = 0;
+        double *vis = calloc(n ? n : 1, sizeof(double)), *call = calloc(n ? n : 1, sizeof(double));
+        for (int i = 0; i < n; i++) {
+            NSDictionary *r = rs[i];
+            int b = [r[@"bad_samples"] intValue];
+            bad += b;
+            bad_reps += b > 0;
+            pre_bad += [r[@"pre_bad"] intValue];
+            missing += [r[@"artifacts"][@"missing_ring"] intValue];
+            stretch += [r[@"artifacts"][@"stretch"] intValue];
+            old += [r[@"artifacts"][@"old_size"] intValue];
+            call[i] = [r[@"call"][@"call_ms"] doubleValue];
+            if ([r[@"visible_ms"] doubleValue] >= 0) vis[flipped++] = [r[@"visible_ms"] doubleValue];
+        }
+        emit(@{@"mode": @"settle", @"summary": s, @"reps": @(n), @"reps_with_bad_frame": @(bad_reps),
+               @"bad_samples": @(bad), @"pre_bad_samples": @(pre_bad),
+               @"artifacts": @{@"missing_ring": @(missing), @"stretch": @(stretch), @"old_size": @(old)},
+               @"settled_seen": @(flipped), @"visible_ms": plain_stats(vis, flipped), @"call_ms": plain_stats(call, n)});
+        free(vis);
+        free(call);
+    }
+    order_out(&o);
+    overlay_destroy(&o);
+    order_out(&back);
+    overlay_destroy(&back);
+    SLSReleaseConnection(cid);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// main: the main thread runs NSApplication, as meguriwm's (observe/workspace.rs); every
+// mode runs on a coordinator thread, which stops the main run loop when it is done.
+
+typedef enum { MAIN_APPKIT, MAIN_RUNLOOP, MAIN_NONE } MainKind;
+static MainKind g_main = MAIN_APPKIT;
+static CFRunLoopRef g_main_loop;
+static atomic_bool g_done;
+
+typedef struct {
+    NSString *mode, *fixture, *strategies;
+    int reps, status;
+    double settle_ms;
+    StallOptions so;
+} Job;
+
+static int run_job(Job *j) {
+    if ([j->mode isEqualToString:@"show"]) return run_show(j->reps ?: 5);
+    if ([j->mode isEqualToString:@"capture"]) return run_capture(j->reps ?: 15, j->fixture);
+    if ([j->mode isEqualToString:@"stall"]) return run_stall(j->fixture, j->so);
+    if ([j->mode isEqualToString:@"teardown"]) return run_teardown(j->reps ?: 30, j->settle_ms);
+    if ([j->mode isEqualToString:@"settle"]) return run_settle(j->reps ?: 20, j->strategies);
+    return run_ordering_group();
+}
+
+static void *coordinator(void *arg) {
+    Job *j = arg;
+    @autoreleasepool {
+        int status;
+        @try {
+            status = run_job(j);
+        } @catch (NSException *e) {
+            emit(@{@"event": @"exception", @"reason": e.reason ?: @""});
+            status = 1;
+        }
+        cleanup();
+        emit(@{@"event": @"done", @"status": @(status)});
+        j->status = status;
+    }
+    atomic_store(&g_done, true);
+    if (g_main == MAIN_APPKIT) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSApp stop:nil];
+            // -stop: takes effect after the next event.
+            NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
+                                           timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+            [NSApp postEvent:e atStart:YES];
+        });
+    } else if (g_main == MAIN_RUNLOOP) {
+        CFRunLoopStop(g_main_loop);
+        CFRunLoopWakeUp(g_main_loop);
+    }
+    return NULL;
+}
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 2) { fprintf(stderr, "usage: see the header of calayer.m\n"); return 2; }
-        NSString *mode = @(argv[1]);
+        static Job job;
+        job.mode = @(argv[1]);
         NSString *display = NSProcessInfo.processInfo.environment[@"MEGURIWM_TEST_DISPLAY_ID"];
-        NSString *fixture = nil;
         double timeout = 0;
-        int reps = 0;
-        BOOL appkit = NO;
-        StallOptions so = {.seconds = 8, .resize_ms = 16, .query_ms = 4, .painter_ms = 16, .cover_ms = 50,
-                           .rounds = 2, .borders = 4, .recreate_every = 5, .picture = YES};
+        job.settle_ms = 1000;
+        job.so = (StallOptions){.seconds = 8, .resize_ms = 16, .query_ms = 4, .painter_ms = 16, .cover_ms = 50,
+                                .visible_ms = 500, .interval_s = 10, .rounds = 2, .borders = 4, .recreate_every = 5,
+                                .reshape_every = 1, .picture = YES, .reshape = YES};
         NSDictionary *fixes = @{@"none": @0, @"region": @(FIX_REGION), @"caflush": @(FIX_CAFLUSH),
-                                @"runloop": @(FIX_RUNLOOP), @"all": @(FIX_REGION | FIX_CAFLUSH | FIX_RUNLOOP),
-                                @"appkit": @(FIX_APPKIT), @"appkit-all": @(FIX_APPKIT | FIX_REGION | FIX_CAFLUSH | FIX_RUNLOOP)};
+                                @"runloop": @(FIX_RUNLOOP), @"all": @(FIX_REGION | FIX_CAFLUSH | FIX_RUNLOOP)};
         for (int i = 2; i < argc; i++) {
             NSString *a = @(argv[i]);
             NSString *v = i + 1 < argc ? @(argv[i + 1]) : nil;
@@ -1819,23 +2929,48 @@ int main(int argc, char **argv) {
                 }
                 i++;
             }
-            else if ([a isEqualToString:@"--appkit"]) appkit = YES;
+            else if ([a isEqualToString:@"--main"] && v) {
+                if ([v isEqualToString:@"appkit"]) g_main = MAIN_APPKIT;
+                else if ([v isEqualToString:@"runloop"]) g_main = MAIN_RUNLOOP;
+                else if ([v isEqualToString:@"none"]) g_main = MAIN_NONE;
+                else { fprintf(stderr, "unknown --main %s\n", v.UTF8String); return 2; }
+                i++;
+            }
+            else if ([a isEqualToString:@"--appkit"]) g_main = MAIN_APPKIT;
+            else if ([a isEqualToString:@"--no-appkit"]) g_main = MAIN_RUNLOOP;
             else if ([a isEqualToString:@"--subject"] && v) { g_subject_cpu = [v isEqualToString:@"cpu"]; i++; }
-            else if ([a isEqualToString:@"--reps"] && v) { reps = v.intValue; i++; }
-            else if ([a isEqualToString:@"--fixture"] && v) { fixture = v; i++; }
-            else if ([a isEqualToString:@"--seconds"] && v) { so.seconds = v.doubleValue; i++; }
-            else if ([a isEqualToString:@"--rounds"] && v) { so.rounds = v.intValue; i++; }
-            else if (([a isEqualToString:@"--borders"] || [a isEqualToString:@"--overlays"]) && v) { so.borders = v.intValue; i++; }
-            else if ([a isEqualToString:@"--painter-ms"] && v) { so.painter_ms = v.doubleValue; i++; }
-            else if ([a isEqualToString:@"--cover-ms"] && v) { so.cover_ms = v.doubleValue; i++; }
-            else if ([a isEqualToString:@"--recreate-every"] && v) { so.recreate_every = v.intValue; i++; }
-            else if ([a isEqualToString:@"--resize-ms"] && v) { so.resize_ms = v.doubleValue; i++; }
-            else if ([a isEqualToString:@"--query-ms"] && v) { so.query_ms = v.doubleValue; i++; }
-            else if ([a isEqualToString:@"--serialize"]) so.serialize = YES;
-            else if ([a isEqualToString:@"--bridge-conn"]) so.bridge = YES;
-            else if ([a isEqualToString:@"--no-picture"]) so.picture = NO;
+            else if ([a isEqualToString:@"--reps"] && v) { job.reps = v.intValue; i++; }
+            else if ([a isEqualToString:@"--fixture"] && v) { job.fixture = v; i++; }
+            else if ([a isEqualToString:@"--seconds"] && v) { job.so.seconds = v.doubleValue; i++; }
+            else if ([a isEqualToString:@"--rounds"] && v) { job.so.rounds = v.intValue; i++; }
+            else if (([a isEqualToString:@"--borders"] || [a isEqualToString:@"--overlays"]) && v) { job.so.borders = v.intValue; i++; }
+            else if ([a isEqualToString:@"--painter-ms"] && v) { job.so.painter_ms = v.doubleValue; i++; }
+            else if ([a isEqualToString:@"--cover-ms"] && v) { job.so.cover_ms = v.doubleValue; i++; }
+            else if ([a isEqualToString:@"--recreate-every"] && v) { job.so.recreate_every = v.intValue; i++; }
+            else if ([a isEqualToString:@"--resize-ms"] && v) { job.so.resize_ms = v.doubleValue; i++; }
+            else if ([a isEqualToString:@"--query-ms"] && v) { job.so.query_ms = v.doubleValue; i++; }
+            else if ([a isEqualToString:@"--serialize"]) job.so.serialize = YES;
+            else if ([a isEqualToString:@"--bridge-conn"]) job.so.bridge = YES;
+            else if ([a isEqualToString:@"--no-picture"]) job.so.picture = NO;
+            else if ([a isEqualToString:@"--pool"]) job.so.pool = YES;
+            else if ([a isEqualToString:@"--reshape"]) job.so.reshape = YES;
+            else if ([a isEqualToString:@"--no-reshape"]) job.so.reshape = NO;
+            else if ([a isEqualToString:@"--reshape-every"] && v) { job.so.reshape_every = v.intValue; i++; }
+            else if ([a isEqualToString:@"--capture-method"] && v) {
+                if (![v isEqualToString:@"hw"] && ![v isEqualToString:@"iossck"]) {
+                    fprintf(stderr, "--capture-method is hw or iossck\n");
+                    return 2;
+                }
+                job.so.capture_method = v;
+                i++;
+            }
+            else if ([a isEqualToString:@"--visible-ms"] && v) { job.so.visible_ms = fmax(50, v.doubleValue); i++; }
+            else if ([a isEqualToString:@"--interval-s"] && v) { job.so.interval_s = v.doubleValue; i++; }
+            else if ([a isEqualToString:@"--settle-ms"] && v) { job.settle_ms = v.doubleValue; i++; }
+            else if ([a isEqualToString:@"--strategies"] && v) { job.strategies = v; i++; }
             else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
         }
+        g_main_name = g_main == MAIN_APPKIT ? @"appkit" : g_main == MAIN_RUNLOOP ? @"runloop" : @"none";
         if (!display.length) { fprintf(stderr, "no test display: set MEGURIWM_TEST_DISPLAY_ID or --display\n"); return 2; }
         g_display = (CGDirectDisplayID)strtoul(display.UTF8String, NULL, 10);
         g_bounds = CGDisplayBounds(g_display);
@@ -1849,32 +2984,55 @@ int main(int argc, char **argv) {
         }
         if (!sym("CGDisplayCreateImageForRect")) { fprintf(stderr, "CGDisplayCreateImageForRect is missing\n"); return 2; }
         if (!CGPreflightScreenCaptureAccess()) { fprintf(stderr, "no screen recording permission\n"); return 2; }
+        NSString *mode = job.mode;
+        int reps = job.reps;
+        // The auto cpu_fix search takes up to 5 x ~1 s.
+        if ([mode isEqualToString:@"show"]) { if (!timeout) timeout = 240; }
+        else if ([mode isEqualToString:@"capture"]) { if (!timeout) timeout = 180; }
+        else if ([mode isEqualToString:@"stall"]) { if (!timeout) timeout = job.so.rounds * 2 * (job.so.seconds + 4) + 60; }
+        else if ([mode isEqualToString:@"teardown"]) { if (!timeout) timeout = (reps ?: 30) * 3 + job.settle_ms / 1000 + 60; }
+        else if ([mode isEqualToString:@"settle"]) {
+            int n = job.strategies.length ? (int)[job.strategies componentsSeparatedByString:@","].count : 4;
+            if (!timeout) timeout = (reps ?: 20) * n * 1.5 + 60;
+        }
+        else if ([mode isEqualToString:@"ordering-group"]) { if (!timeout) timeout = 90; }
+        else { fprintf(stderr, "unknown mode %s\n", argv[1]); return 2; }
+        resolve_symbols();
         signal(SIGINT, on_signal);
         signal(SIGTERM, on_signal);
         signal(SIGPIPE, SIG_IGN);
         atexit(cleanup);
-        if (appkit || (g_cpu_fix & FIX_APPKIT)) start_appkit();
-        // The auto cpu_fix search takes up to 7 x ~1 s.
-        if ([mode isEqualToString:@"show"]) { if (!timeout) timeout = 120; }
-        else if ([mode isEqualToString:@"capture"]) { if (!timeout) timeout = 180; }
-        else if ([mode isEqualToString:@"stall"]) { if (!timeout) timeout = so.rounds * 2 * (so.seconds + 3) + 60; }
-        else { fprintf(stderr, "unknown mode %s\n", argv[1]); return 2; }
         static double watchdog_seconds;
         watchdog_seconds = timeout;
         pthread_t wd;
         pthread_create(&wd, NULL, watchdog, &watchdog_seconds);
         pthread_detach(wd);
-        int status;
-        @try {
-            if ([mode isEqualToString:@"show"]) status = run_show(reps ?: 5);
-            else if ([mode isEqualToString:@"capture"]) status = run_capture(reps ?: 15, fixture);
-            else status = run_stall(fixture, so);
-        } @catch (NSException *e) {
-            emit(@{@"event": @"exception", @"reason": e.reason ?: @""});
-            status = 1;
+        if (g_main == MAIN_APPKIT) {
+            NSApplication *app = [NSApplication sharedApplication];
+            // A WM never takes focus or shows a Dock icon (observe/workspace.rs).
+            [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+            // meguriwm reads the displays from NSScreen before running the app.
+            (void)NSScreen.screens;
         }
-        cleanup();
-        emit(@{@"event": @"done", @"status": @(status)});
-        return status;
+        g_main_loop = CFRunLoopGetMain();
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 8 << 20);
+        pthread_t coord;
+        pthread_create(&coord, &attr, coordinator, &job);
+        pthread_attr_destroy(&attr);
+        if (g_main == MAIN_APPKIT) {
+            [NSApp run];
+        } else if (g_main == MAIN_RUNLOOP) {
+            // A timer that never fires, so that the run loop has something to wait on.
+            CFRunLoopTimerRef keep = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0,
+                                                                     ^(CFRunLoopTimerRef t) { (void)t; });
+            CFRunLoopAddTimer(g_main_loop, keep, kCFRunLoopCommonModes);
+            while (!atomic_load(&g_done)) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.5, false);
+            CFRunLoopRemoveTimer(g_main_loop, keep, kCFRunLoopCommonModes);
+            CFRelease(keep);
+        }
+        pthread_join(coord, NULL);
+        return job.status;
     }
 }
