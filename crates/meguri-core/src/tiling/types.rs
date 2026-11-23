@@ -3,7 +3,7 @@
 
 use crate::event::{ActivationPolicy, AppInfo, Monitor, Pid, WindowId};
 use crate::geometry::{Point, Rect};
-use crate::layout::{Direction, Gaps};
+use crate::layout::{Direction, DwindleConfig, Gaps, LayoutCommand};
 pub use crate::monitor::MonitorRef;
 use crate::rule::{GapRule, ShadowRule};
 use crate::window_rule::WindowRule;
@@ -74,6 +74,7 @@ pub struct TilingConfig {
     /// manage from now on; the dynamic ones to every window, as they are asked.
     pub window_rules: Vec<WindowRule>,
     pub shadow_rules: Vec<ShadowRule>,
+    pub dwindle: DwindleConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +158,8 @@ pub enum Command {
     /// Hyprland's `focuswindow`: shows the workspace of the window if it is hidden.
     /// Nothing for a window away (minimized, hidden, on another Space) or not managed.
     FocusWindow(WindowId),
+    /// Hyprland's `layoutmsg` for dwindle.
+    Layout(LayoutCommand),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

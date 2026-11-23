@@ -53,7 +53,7 @@ pub enum MsgCommand {
     Reserves,
     /// Run a dispatcher, e.g. `dispatch focus --args '{"workspace":"2"}'`.
     Dispatch {
-        /// The dispatcher: focus, window.focus_id, window.move, submap, ...
+        /// The dispatcher: focus, window.focus_id, window.move, layout, submap, ...
         name: String,
         /// Its arguments as a JSON object (default `{}`).
         #[arg(long, value_name = "JSON")]

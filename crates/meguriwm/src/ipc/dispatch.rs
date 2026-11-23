@@ -9,7 +9,8 @@
 use std::collections::HashSet;
 
 use meguri_core::{
-    Command, Direction, Label, MonitorRef, Special, Toggle, WindowId, WorkspaceParse, WorkspaceRef,
+    Command, Direction, Label, LayoutCommand, LayoutMsgError, MonitorRef, Special, Toggle,
+    UnsupportedLayoutMsg, WindowId, WorkspaceParse, WorkspaceRef,
 };
 use meguri_ipc::{DispatchRequest, ErrorCode};
 use serde_json::{Map, Value};
@@ -20,6 +21,8 @@ pub const MAX_SPECIAL_NAMES: usize = 64;
 pub const MAX_NOTIFY_TEXT: usize = 4096;
 /// Longest `submap` name, in bytes.
 pub const MAX_SUBMAP_NAME: usize = 256;
+/// Longest `layout` message, in bytes.
+pub const MAX_LAYOUT_MSG: usize = 256;
 /// Longest monitor selector, in bytes.
 const MAX_MONITOR_TEXT: usize = 256;
 /// Longest `notify` duration: a notification that outlives this is a mistake.
@@ -246,6 +249,32 @@ pub fn parse(req: &DispatchRequest, cx: &mut Context<'_>) -> Result<Action, Fail
             }
             let name = if name == "reset" { "" } else { name };
             Ok(Action::Submap(name.to_owned()))
+        }
+        "layout" => {
+            let msg = a
+                .get("msg")
+                .as_str()
+                .ok_or_else(|| invalid("`msg` must be a string"))?;
+            if msg.len() > MAX_LAYOUT_MSG {
+                return Err(invalid(format!(
+                    "layout msg longer than {MAX_LAYOUT_MSG} bytes"
+                )));
+            }
+            let cmd = LayoutCommand::parse(msg).map_err(|e| match e {
+                LayoutMsgError::Invalid(e) => invalid(e),
+                LayoutMsgError::Unsupported(UnsupportedLayoutMsg::WindowSelector) => (
+                    ErrorCode::Unavailable,
+                    "window selectors are not supported; pass `id` instead".into(),
+                ),
+                LayoutMsgError::Unsupported(UnsupportedLayoutMsg::OtherLayout) => (
+                    ErrorCode::Unavailable,
+                    "only dwindle layout messages are supported".into(),
+                ),
+            })?;
+            Ok(Action::Core {
+                command: Command::Layout(cmd),
+                subject: a.window_id("id")?,
+            })
         }
         "reload_config" => Ok(Action::Reload),
         "notify" => {
@@ -585,6 +614,52 @@ mod tests {
             .is_ok()
         );
         assert_eq!(code("nope", json!({})), ErrorCode::InvalidArgs);
+    }
+
+    #[test]
+    fn layout_takes_a_dwindle_message_and_a_subject() {
+        assert_eq!(
+            run("layout", json!({"msg": "togglesplit"})),
+            Ok(Action::Core {
+                command: Command::Layout(LayoutCommand::ToggleSplit),
+                subject: None,
+            })
+        );
+        assert_eq!(
+            run("layout", json!({"msg": "preselect d", "id": 9})),
+            Ok(Action::Core {
+                command: Command::Layout(LayoutCommand::Preselect(Some(Direction::Down))),
+                subject: Some(WindowId(9)),
+            })
+        );
+        assert_eq!(
+            command("layout", json!({"msg": "movetoroot active unstable"})),
+            Command::Layout(LayoutCommand::MoveToRoot { unstable: true })
+        );
+        let long = format!("togglesplit{}", " ".repeat(MAX_LAYOUT_MSG));
+        assert_eq!(code("layout", json!({"msg": long})), ErrorCode::InvalidArgs);
+        for args in [
+            json!({}),
+            json!({"msg": 1}),
+            json!({"msg": "nope"}),
+            json!({"msg": "preselect"}),
+            json!({"msg": "rotatesplit abc"}),
+            json!({"msg": "splitratio exact 1.2"}),
+            json!({"msg": "togglesplit", "id": -1}),
+        ] {
+            assert_eq!(
+                code("layout", args.clone()),
+                ErrorCode::InvalidArgs,
+                "{args}"
+            );
+        }
+        for msg in ["swapwithmaster", "mfact 0.6", "movetoroot class:foo"] {
+            assert_eq!(
+                code("layout", json!({"msg": msg})),
+                ErrorCode::Unavailable,
+                "{msg}"
+            );
+        }
     }
 
     #[test]

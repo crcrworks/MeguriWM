@@ -208,6 +208,7 @@ impl Tiler {
             bindings: settings.bindings,
             window_rules: settings.window_rules,
             shadow_rules,
+            dwindle: settings.dwindle,
         });
         self.hover.set_settings(settings.follow);
         self.switching = settings.workspaces;

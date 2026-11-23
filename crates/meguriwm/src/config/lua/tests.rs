@@ -514,6 +514,112 @@ fn unsupported_dispatchers_and_options_leave_their_bindings_out() {
 }
 
 #[test]
+fn layout_messages_become_dwindle_commands() {
+    use meguri_core::{LayoutCommand as L, SplitRatioArg};
+    let ratio = |v: f64, exact| L::SplitRatio {
+        value: SplitRatioArg::new(v).unwrap(),
+        exact,
+    };
+    let cases = [
+        ("togglesplit", L::ToggleSplit),
+        ("swapsplit", L::SwapSplit),
+        ("rotatesplit", L::RotateSplit(1)),
+        ("rotatesplit 270", L::RotateSplit(3)),
+        ("preselect d", L::Preselect(Some(Direction::Down))),
+        ("preselect clear", L::Preselect(None)),
+        ("splitratio +0.2", ratio(0.2, false)),
+        ("splitratio 1.5 exact", ratio(1.5, true)),
+        ("movetoroot", L::MoveToRoot { unstable: false }),
+        (
+            "movetoroot active unstable",
+            L::MoveToRoot { unstable: true },
+        ),
+    ];
+    let text: String = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (msg, _))| {
+            format!(
+                "hl.bind('SUPER + {}', hl.dsp.layout({msg:?}))\n",
+                (b'a' + i as u8) as char
+            )
+        })
+        .collect();
+    let (config, _) = load(&text);
+    assert_errors(&config, &[]);
+    let expected: Vec<_> = cases
+        .iter()
+        .map(|&(_, cmd)| command(Command::Layout(cmd)))
+        .collect();
+    assert_eq!(actions(&config), expected);
+
+    let dispatched: String = cases
+        .iter()
+        .map(|(msg, _)| format!("assert(hl.dispatch(hl.dsp.layout({msg:?})).ok)\n"))
+        .collect();
+    let (config, host) = load(&dispatched);
+    assert_errors(&config, &[]);
+    let expected: Vec<_> = cases.iter().map(|&(_, cmd)| Command::Layout(cmd)).collect();
+    assert_eq!(*host.commands.borrow(), expected);
+}
+
+#[test]
+fn layout_messages_of_other_layouts_and_window_selectors_leave_their_bindings_out() {
+    let msgs = [
+        "swapwithmaster",
+        "mfact 0.6",
+        "move +col",
+        "movetoroot class:foo",
+        "movetoroot unstable",
+    ];
+    let mut text = String::new();
+    for (i, msg) in msgs.iter().enumerate() {
+        text += &format!(
+            "hl.bind('SUPER + {}', hl.dsp.layout({msg:?}))\n",
+            (b'a' + i as u8) as char
+        );
+        text += &format!(
+            "do local r = hl.dispatch(hl.dsp.layout({msg:?}))\n\
+             assert(r.ok == false and r.code == \"unavailable\", {msg:?}) end\n"
+        );
+    }
+    let (config, host) = load(&text);
+    assert_errors(&config, &[]);
+    assert!(actions(&config).is_empty());
+    assert!(host.commands.borrow().is_empty());
+    let notices = notices(&config);
+    assert_eq!(
+        notices[LEFT_OUT],
+        BTreeSet::from([
+            "layout messages for layouts other than dwindle".to_owned(),
+            "window selectors in hl.dsp (only the focused window)".to_owned(),
+        ]),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn layout_message_mistakes_are_errors() {
+    for (args, error) in [
+        ("", "hl.layout: expected message as first argument"),
+        (
+            r#""togglesplit", "x""#,
+            "hl.layout: expected at most 1 argument, got 2",
+        ),
+        (r#""nope""#, "hl.layout: Unknown dwindle layoutmsg: nope"),
+        (r#""preselect""#, "hl.layout: No direction for preselect"),
+        (r#""rotatesplit abc""#, "hl.layout: Invalid angle argument"),
+        (
+            r#""splitratio exact 1.2""#,
+            r#"hl.layout: failed to parse "exact" as a delta"#,
+        ),
+    ] {
+        let (config, _) = load(&format!("assert(hl.dsp.layout({args}) == nil)"));
+        assert_errors(&config, &[error]);
+    }
+}
+
+#[test]
 fn animations_take_booleans_as_hl_config_does_and_finite_springs() {
     let (config, _) = load(
         r#"

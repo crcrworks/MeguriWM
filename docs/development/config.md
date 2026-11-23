@@ -93,6 +93,9 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `decoration.dim_special` | スペシャルワークスペースを開いている間、そのディスプレイの下の番号のワークスペース（範囲外のアプリのウィンドウも含む）を、この濃さの黒で暗くする（0〜1、既定 0.2。0 で暗くしない）。Hyprland の `Renderer.cpp` と同じく、番号のワークスペースとスペシャルワークスペースの間に描く。ピン留めしたウィンドウは暗くしない。`decoration.blur.special = true`（と `decoration.blur.enabled`）なら、下を `decoration.blur.size` の半径でぼかす（Hyprland と同じく既定はぼかさない）。出るときと消えるときは、`specialWorkspaceIn` / `specialWorkspaceOut` の長さでフェードする（曲線は Core Animation の既定）。下の [暗くする窓](#暗くする窓) を参照 |
 | `decoration.dim_around` | ウィンドウルールの `dim_around` のウィンドウの後ろを、この濃さの黒で暗くする（0〜1、既定 0.4）。ぼかさない |
 | `general.layout` | `dwindle` 以外は効果なし（通知が出る） |
+| `dwindle.preserve_split`、`dwindle.smart_split`、`dwindle.precise_mouse_move` | 分割の向きを保つ（既定 false）、新しいウィンドウをカーソルの向きで入れる（既定 false）、マウスでの移動で離したタイルをカーソルの向きで入れる（既定 false）。どれかが true なら、配置し直しても分割の向きを変えない（[tiling.md](tiling.md#分割の向きと設定)） |
+| `dwindle.split_width_multiplier`、`dwindle.force_split`、`dwindle.default_split_ratio`、`dwindle.split_bias` | 向きを決めるときに box の高さに掛ける数（0.1〜3.0、既定 1.0）、新しいウィンドウを入れる側（0 はカーソル、1 は前側、2 は後ろ側。既定 0）、新しい分割の比率（Hyprland の目盛りで 0.1〜1.9、既定 1.0 で半々）、前側に入れたときに比率を逆にする（1、既定 0）。数でない値（`0/0`）は 1 を使い、通知する |
+| `dwindle.use_active_for_splits`、`dwindle.permanent_direction_override` | アクティブなウィンドウを分割する（既定 true。false ならカーソルに最も近いウィンドウ）、`preselect` の向きを使った後も残す（既定 false） |
 | `animations.enabled` | false でアニメーションなし。ドラッグ中は、それでも見た目だけを transform で動かす（[animation.md](animation.md#アニメーションを切ったとき)） |
 | `animations.workspace_wraparound` | true で、存在するワークスペースのうち最小と最大の番号の間の切り替えを、逆向きに動かす |
 | `misc.disable_autoreload` | true で自動リロードしない |
@@ -228,6 +231,7 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 | `window.float({ action })` | 浮動化を切り替える。`action` は `toggle`（既定）、`enable`/`on`、`disable`/`off` |
 | `window.pin({ action })` | ピン留めを切り替える（[workspace.md](workspace.md#ピン留め)）。`action` は `float` と同じ。浮動のウィンドウだけが対象で、タイルでは何もしない（Hyprland は `Window does not qualify to be pinned` の警告を出すが、ここでは出さない） |
 | `window.resize({ x, y, relative = true })` | フォーカスのあるウィンドウをリサイズする。向きは Hyprland と同じで、正の値はタイルの境界を右（下）へ動かす。右や下にあるタイルは正の値で縮む。浮動のウィンドウは中心を保って `x` だけ広く、`y` だけ高くなる（[tiling.md](tiling.md#リサイズ)）。`relative = true` のない絶対の指定は外す |
+| `layout(msg)` | Hyprland の `layoutmsg`。dwindle の `togglesplit`、`swapsplit`、`rotatesplit [角度]`、`preselect <向き>`、`splitratio <値> [exact]`、`movetoroot [active] [unstable]` を受け付ける（[tiling.md](tiling.md#レイアウトメッセージ)）。ほかのレイアウトのメッセージと、`movetoroot` の `active` 以外のウィンドウのセレクタは外す。dwindle のメッセージとして書式が壊れているもの（知らないメッセージ、`preselect` の向きがない、`rotatesplit` の角度が整数でない、`splitratio` の値が数でないなど）はエラー（Hyprland は実行したときにエラーにする）。`hl.dispatch` でその場で呼ぶと、ほかのコマンドと同じく、タイルが 1 枚で何も変わらなくても `{ ok = true }` を返す |
 | `window.drag()`、`window.resize()`（引数なし） | マウスのボタンに付けたとき、ポインタの下のウィンドウを動かす / サイズを変える（[tiling.md](tiling.md#マウスでの移動)） |
 | `exec_cmd(cmd)` | コマンドを起動する |
 | `submap(name)` | submap に入る（`"reset"` で既定に戻る） |
@@ -394,7 +398,7 @@ cargo run -- config check [--config <ファイル>]      # 設定を確かめる
 - `run --no-keys` でも設定は読む（隙間、ボーダー、アニメーション、タイマー、イベント）。キーとマウスのタップを作らないので、バインドも、マウスに従うフォーカスも働かない。
 - `--commands-stdin` のコマンドは残す。文法は [tiling.md](tiling.md#使い方) にある。`resize` は `resize <x> <y> [wid]` で、向きは `window.resize({ x, y, relative = true })` と同じである。
 
-Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通すと、16 個のエラーになった。どれも macOS の名前への書き直し（矢印、`mouse:272`/`mouse:273`、音量や明るさのキー）である。ウィンドウルールの `suppress_event`・`no_focus` と `xwayland`・`fullscreen` の照合、モニタ、ジェスチャー、`decoration` の値などは効果なし、`window.close`・`window.pseudo`・`layout`・スクロールのバインドなどは外した、と通知される。残りの 27 個のバインド（`workspace.toggle_special("magic")` と `special:magic` へ移すものを含む）が動く。
+Hyprland の `example/hyprland.lua`（`0767f6347`）を `config check` に通すと、16 個のエラーになった。どれも macOS の名前への書き直し（矢印、`mouse:272`/`mouse:273`、音量や明るさのキー）である。ウィンドウルールの `suppress_event`・`no_focus` と `xwayland`・`fullscreen` の照合、モニタ、ジェスチャー、`decoration` の値などは効果なし、`window.close`・`window.pseudo`・スクロールのバインドなどは外した、と通知される。残りの 28 個のバインド（`layout("togglesplit")`、`workspace.toggle_special("magic")` と `special:magic` へ移すものを含む）が動く。`dwindle.preserve_split = true` も効く。
 
 ## 実装で選んだこと
 

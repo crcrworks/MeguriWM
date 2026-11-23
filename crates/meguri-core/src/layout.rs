@@ -1,5 +1,5 @@
-//! Hyprland's dwindle with `preserve_split = false`: each split divides its box along the
-//! longer side.
+//! Hyprland's dwindle: each split divides its box side by side or stacked, as
+//! `dwindle.*` and the layout messages decide.
 
 use crate::event::WindowId;
 use crate::geometry::{Point, Rect};
@@ -54,6 +54,245 @@ impl Default for Gaps {
     }
 }
 
+/// Hyprland's `dwindle.force_split`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ForceSplit {
+    #[default]
+    FollowMouse = 0,
+    Left = 1,
+    Right = 2,
+}
+
+impl ForceSplit {
+    pub fn from_number(n: i64) -> Self {
+        match n {
+            1 => Self::Left,
+            2 => Self::Right,
+            _ => Self::FollowMouse,
+        }
+    }
+}
+
+/// Hyprland's `dwindle.split_bias`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitBias {
+    #[default]
+    Directional = 0,
+    Current = 1,
+}
+
+impl SplitBias {
+    pub fn from_number(n: i64) -> Self {
+        match n {
+            1 => Self::Current,
+            _ => Self::Directional,
+        }
+    }
+}
+
+/// Hyprland's `dwindle.*` that shape the splits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DwindleConfig {
+    pub preserve_split: bool,
+    pub smart_split: bool,
+    pub precise_mouse_move: bool,
+    pub split_width_multiplier: f64,
+    pub force_split: ForceSplit,
+    /// In Hyprland's `0.1..=1.9` scale.
+    pub default_split_ratio: f64,
+    pub split_bias: SplitBias,
+    pub use_active_for_splits: bool,
+    pub permanent_direction_override: bool,
+}
+
+impl Default for DwindleConfig {
+    fn default() -> Self {
+        Self {
+            preserve_split: false,
+            smart_split: false,
+            precise_mouse_move: false,
+            split_width_multiplier: 1.0,
+            force_split: ForceSplit::FollowMouse,
+            default_split_ratio: 1.0,
+            split_bias: SplitBias::Directional,
+            use_active_for_splits: true,
+            permanent_direction_override: false,
+        }
+    }
+}
+
+impl DwindleConfig {
+    /// Whether a split keeps its orientation when laid out again: otherwise each
+    /// follows the shape of its box (Hyprland's `recalcSizePosRecursive`).
+    pub fn preserves_split(&self) -> bool {
+        self.preserve_split || self.smart_split || self.precise_mouse_move
+    }
+}
+
+/// Finite `f64` stored in canonical IEEE 754 bits (`-0.0` normalized to `+0.0`)
+/// so `LayoutCommand` and `Command` remain `Copy + Eq`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplitRatioArg(u64);
+
+impl SplitRatioArg {
+    pub fn new(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        Some(Self(normalized.to_bits()))
+    }
+
+    pub fn get(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+}
+
+/// Hyprland's dwindle `layoutmsg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutCommand {
+    ToggleSplit,
+    SwapSplit,
+    /// Clockwise quarter-turns in `0..4`, from `(angle / 90).rem_euclid(4)`.
+    RotateSplit(u8),
+    /// `None` resets an existing preselect.
+    Preselect(Option<Direction>),
+    /// Value is in Hyprland's `0.1..=1.9` splitRatio scale.
+    SplitRatio {
+        value: SplitRatioArg,
+        exact: bool,
+    },
+    MoveToRoot {
+        unstable: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsupportedLayoutMsg {
+    /// Window selector in `movetoroot` (anything other than empty or `active*`).
+    WindowSelector,
+    /// Known Hyprland layoutmsg for another layout (master / scrolling / monocle).
+    OtherLayout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutMsgError {
+    /// Invalid dwindle message or argument.
+    Invalid(String),
+    /// Valid Hyprland syntax not supported by MeguriWM; callers format their own wording.
+    Unsupported(UnsupportedLayoutMsg),
+}
+
+/// Layout messages of Hyprland's master, monocle and scrolling layouts.
+const OTHER_LAYOUTS: &[&str] = &[
+    "swapwithmaster",
+    "focusmaster",
+    "cyclenext",
+    "cycleprev",
+    "swapnext",
+    "swapprev",
+    "addmaster",
+    "removemaster",
+    "orientationleft",
+    "orientationright",
+    "orientationtop",
+    "orientationbottom",
+    "orientationcenter",
+    "orientationnext",
+    "orientationprev",
+    "orientationcycle",
+    "mfact",
+    "rollnext",
+    "rollprev",
+    "move",
+    "colresize",
+    "fit",
+    "focus",
+    "promote",
+    "expel",
+    "consume",
+    "consume_or_expel",
+    "swapcol",
+    "center",
+    "inhibit_scroll",
+    "fit_into_view",
+];
+
+impl LayoutCommand {
+    /// Hyprland's `CDwindleAlgorithm::layoutMessage`, with runs of spaces taken as one
+    /// and numbers parsed strictly.
+    pub fn parse(msg: &str) -> Result<Self, LayoutMsgError> {
+        let args: Vec<&str> = msg.split(' ').filter(|s| !s.is_empty()).collect();
+        let invalid = |s: &str| Err(LayoutMsgError::Invalid(s.to_owned()));
+        match args.first().copied() {
+            Some("togglesplit") => Ok(Self::ToggleSplit),
+            Some("swapsplit") => Ok(Self::SwapSplit),
+            Some("rotatesplit") => {
+                let angle = match args.get(1) {
+                    None => 90,
+                    Some(a) => match a.parse::<i32>() {
+                        Ok(a) => a,
+                        Err(_) => return invalid("Invalid angle argument"),
+                    },
+                };
+                Ok(Self::RotateSplit((angle / 90).rem_euclid(4) as u8))
+            }
+            Some("preselect") => {
+                let Some(dir) = args.get(1) else {
+                    return invalid("No direction for preselect");
+                };
+                Ok(Self::Preselect(match dir.chars().next() {
+                    Some('u' | 't') => Some(Direction::Up),
+                    Some('d' | 'b') => Some(Direction::Down),
+                    Some('r') => Some(Direction::Right),
+                    Some('l') => Some(Direction::Left),
+                    _ => None,
+                }))
+            }
+            Some("splitratio") => {
+                let Some(arg) = args.get(1) else {
+                    return invalid("splitratio requires an arg");
+                };
+                let Some(value) = arg.parse::<f64>().ok().and_then(SplitRatioArg::new) else {
+                    return Err(LayoutMsgError::Invalid(format!(
+                        "failed to parse \"{arg}\" as a delta"
+                    )));
+                };
+                let exact = args.get(2).is_some_and(|s| s.starts_with("exact"));
+                Ok(Self::SplitRatio { value, exact })
+            }
+            Some("movetoroot") => match args.get(1) {
+                None => Ok(Self::MoveToRoot { unstable: false }),
+                Some(s) if s.starts_with("active") => Ok(Self::MoveToRoot {
+                    unstable: args.get(2) == Some(&"unstable"),
+                }),
+                Some(_) => Err(LayoutMsgError::Unsupported(
+                    UnsupportedLayoutMsg::WindowSelector,
+                )),
+            },
+            Some(other) if OTHER_LAYOUTS.contains(&other) => Err(LayoutMsgError::Unsupported(
+                UnsupportedLayoutMsg::OtherLayout,
+            )),
+            _ => Err(LayoutMsgError::Invalid(format!(
+                "Unknown dwindle layoutmsg: {msg}"
+            ))),
+        }
+    }
+}
+
+/// How a window goes into a tree: what Hyprland's `addTarget` looks at.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InsertOptions {
+    /// The active window.
+    pub near: Option<WindowId>,
+    pub pointer: Option<Point>,
+    /// A preselect, or the direction of a move onto a sibling.
+    pub override_dir: Option<Direction>,
+    pub is_drag: bool,
+    /// The window is moved in a direction: `pointer` is where it is headed.
+    pub has_focal: bool,
+}
+
 /// The bounds of a split's ratio: Hyprland's `splitRatio` of 0.1 to 1.9, which
 /// counts in halves.
 const MIN_RATIO: f64 = 0.05;
@@ -64,6 +303,10 @@ enum Node {
     Leaf(WindowId),
     Split {
         ratio: f64,
+        /// `Some(true)` = stacked top/bottom (Hyprland `splitTop`),
+        /// `Some(false)` = side-by-side left/right,
+        /// `None` = loaded from session v2 and resolved on first `sync_splits`.
+        split_top: Option<bool>,
         children: Box<[Node; 2]>,
     },
 }
@@ -83,18 +326,28 @@ impl Node {
         }
     }
 
-    fn split(&mut self, near: WindowId, id: WindowId, first: bool) -> bool {
+    fn split(
+        &mut self,
+        near: WindowId,
+        id: WindowId,
+        first: bool,
+        split_top: Option<bool>,
+        ratio: f64,
+    ) -> bool {
         match self {
             Node::Leaf(w) if *w == near => {
                 let (old, new) = (Node::Leaf(*w), Node::Leaf(id));
                 *self = Node::Split {
-                    ratio: 0.5,
+                    ratio,
+                    split_top,
                     children: Box::new(if first { [new, old] } else { [old, new] }),
                 };
                 true
             }
             Node::Leaf(_) => false,
-            Node::Split { children, .. } => children.iter_mut().any(|c| c.split(near, id, first)),
+            Node::Split { children, .. } => children
+                .iter_mut()
+                .any(|c| c.split(near, id, first, split_top, ratio)),
         }
     }
 
@@ -126,31 +379,111 @@ impl Node {
         }
     }
 
-    fn boxes(&self, r: Rect, out: &mut Vec<(WindowId, Rect)>) {
+    /// The children to take from here down to the leaf `id`.
+    fn locate(&self, id: WindowId, out: &mut Vec<usize>) -> bool {
+        match self {
+            Node::Leaf(w) => *w == id,
+            Node::Split { children, .. } => {
+                for (i, c) in children.iter().enumerate() {
+                    out.push(i);
+                    if c.locate(id, out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+                false
+            }
+        }
+    }
+
+    fn at_mut(&mut self, indices: &[usize]) -> &mut Node {
+        match (indices.split_first(), self) {
+            (Some((&i, rest)), Node::Split { children, .. }) => children[i].at_mut(rest),
+            (_, node) => node,
+        }
+    }
+
+    /// Replaces the leaf `id` with `with`.
+    fn replace_leaf(&mut self, id: WindowId, with: &mut Option<Node>) -> bool {
+        match self {
+            Node::Leaf(w) if *w == id => {
+                if let Some(node) = with.take() {
+                    *self = node;
+                }
+                true
+            }
+            Node::Leaf(_) => false,
+            Node::Split { children, .. } => children.iter_mut().any(|c| c.replace_leaf(id, with)),
+        }
+    }
+
+    fn sync(&mut self, r: Rect, cfg: &DwindleConfig) {
+        let Node::Split {
+            ratio,
+            split_top,
+            children,
+        } = self
+        else {
+            return;
+        };
+        let top = match *split_top {
+            Some(top) if cfg.preserves_split() => top,
+            _ => {
+                let top = recalc_split_top(r, cfg.split_width_multiplier);
+                *split_top = Some(top);
+                top
+            }
+        };
+        let (a, b) = halves(r, *ratio, top);
+        children[0].sync(a, cfg);
+        children[1].sync(b, cfg);
+    }
+
+    fn boxes(&self, r: Rect, cfg: &DwindleConfig, out: &mut Vec<(WindowId, Rect)>) {
         match self {
             Node::Leaf(w) => out.push((*w, r)),
-            Node::Split { ratio, children } => {
-                let (a, b) = halves(r, *ratio);
-                children[0].boxes(a, out);
-                children[1].boxes(b, out);
+            Node::Split {
+                ratio,
+                split_top,
+                children,
+            } => {
+                let top = effective_split_top(r, *split_top, cfg);
+                let (a, b) = halves(r, *ratio, top);
+                children[0].boxes(a, cfg, out);
+                children[1].boxes(b, cfg, out);
             }
         }
     }
 
     /// `done` holds the orientations already handled below. Returns whether `id` is
     /// in this node.
-    fn resize(&mut self, r: Rect, id: WindowId, dx: f64, dy: f64, done: &mut Resized) -> bool {
-        let Node::Split { ratio, children } = self else {
+    fn resize(
+        &mut self,
+        r: Rect,
+        cfg: &DwindleConfig,
+        id: WindowId,
+        (dx, dy): (f64, f64),
+        done: &mut Resized,
+    ) -> bool {
+        let Node::Split {
+            ratio,
+            split_top,
+            children,
+        } = self
+        else {
             return *self == Node::Leaf(id);
         };
-        let (a, b) = halves(r, *ratio);
-        if !children[0].resize(a, id, dx, dy, done) && !children[1].resize(b, id, dx, dy, done) {
+        let top = effective_split_top(r, *split_top, cfg);
+        let (a, b) = halves(r, *ratio, top);
+        if !children[0].resize(a, cfg, id, (dx, dy), done)
+            && !children[1].resize(b, cfg, id, (dx, dy), done)
+        {
             return false;
         }
-        let (handled, length, delta) = if across(r) {
-            (&mut done.across, r.size.width, dx)
-        } else {
+        let (handled, length, delta) = if top {
             (&mut done.down, r.size.height, dy)
+        } else {
+            (&mut done.across, r.size.width, dx)
         };
         if *handled {
             return true;
@@ -169,18 +502,25 @@ impl Node {
     }
 
     /// Returns whether `id` is in this node; if not, `path` is as it was.
-    fn path(&self, r: Rect, id: WindowId, path: &mut Vec<Step>) -> bool {
-        let Node::Split { ratio, children } = self else {
+    fn path(&self, r: Rect, cfg: &DwindleConfig, id: WindowId, path: &mut Vec<Step>) -> bool {
+        let Node::Split {
+            ratio,
+            split_top,
+            children,
+        } = self
+        else {
             return *self == Node::Leaf(id);
         };
-        let (a, b) = halves(r, *ratio);
+        let top = effective_split_top(r, *split_top, cfg);
+        let (a, b) = halves(r, *ratio, top);
         for (i, part) in [a, b].into_iter().enumerate() {
             path.push(Step {
                 rect: r,
                 ratio: *ratio,
+                split_top: top,
                 second: i == 1,
             });
-            if children[i].path(part, id, path) {
+            if children[i].path(part, cfg, id, path) {
                 return true;
             }
             path.pop();
@@ -189,7 +529,10 @@ impl Node {
     }
 
     fn ratio_at(&mut self, path: &[Step]) -> Option<&mut f64> {
-        let Node::Split { ratio, children } = self else {
+        let Node::Split {
+            ratio, children, ..
+        } = self
+        else {
             return None;
         };
         match path.split_first() {
@@ -203,12 +546,14 @@ impl Node {
 struct Step {
     rect: Rect,
     ratio: f64,
+    /// As laid out.
+    split_top: bool,
     second: bool,
 }
 
 impl Step {
     fn across(&self) -> bool {
-        across(self.rect)
+        !self.split_top
     }
 
     fn span(&self) -> (f64, f64) {
@@ -251,24 +596,27 @@ struct Resized {
     changed: bool,
 }
 
-/// Side by side when square.
-fn across(r: Rect) -> bool {
-    r.size.width >= r.size.height
+/// As a split is laid out again: stacked only when taller than wide (Hyprland's
+/// `recalcSizePosRecursive`).
+fn recalc_split_top(r: Rect, mult: f64) -> bool {
+    r.size.height * mult > r.size.width
 }
 
-fn halves(r: Rect, ratio: f64) -> (Rect, Rect) {
-    if across(r) {
-        let first = r.size.width * ratio;
-        (
-            Rect::new(r.origin.x, r.origin.y, first, r.size.height),
-            Rect::new(
-                r.origin.x + first,
-                r.origin.y,
-                r.size.width - first,
-                r.size.height,
-            ),
-        )
-    } else {
+/// As a window goes in: stacked unless wider than tall (Hyprland's `addTarget`), so
+/// a square box is stacked.
+fn insert_split_top(r: Rect, mult: f64) -> bool {
+    r.size.width <= r.size.height * mult
+}
+
+fn effective_split_top(r: Rect, stored: Option<bool>, cfg: &DwindleConfig) -> bool {
+    match stored {
+        Some(top) if cfg.preserves_split() => top,
+        _ => recalc_split_top(r, cfg.split_width_multiplier),
+    }
+}
+
+fn halves(r: Rect, ratio: f64, split_top: bool) -> (Rect, Rect) {
+    if split_top {
         let first = r.size.height * ratio;
         (
             Rect::new(r.origin.x, r.origin.y, r.size.width, first),
@@ -277,6 +625,17 @@ fn halves(r: Rect, ratio: f64) -> (Rect, Rect) {
                 r.origin.y + first,
                 r.size.width,
                 r.size.height - first,
+            ),
+        )
+    } else {
+        let first = r.size.width * ratio;
+        (
+            Rect::new(r.origin.x, r.origin.y, first, r.size.height),
+            Rect::new(
+                r.origin.x + first,
+                r.origin.y,
+                r.size.width - first,
+                r.size.height,
             ),
         )
     }
@@ -312,6 +671,8 @@ pub enum Shape {
     Split {
         /// Share of the first part, as [`Dwindle`] keeps it.
         ratio: f64,
+        /// `None` only when deserialized from a legacy v2 session file.
+        split_top: Option<bool>,
         parts: Box<[Shape; 2]>,
     },
 }
@@ -340,9 +701,14 @@ impl Shape {
     fn pruned(&self, keep: &impl Fn(WindowId) -> bool) -> Option<Node> {
         match self {
             Shape::Window(w) => keep(*w).then_some(Node::Leaf(*w)),
-            Shape::Split { ratio, parts } => match (parts[0].pruned(keep), parts[1].pruned(keep)) {
+            Shape::Split {
+                ratio,
+                split_top,
+                parts,
+            } => match (parts[0].pruned(keep), parts[1].pruned(keep)) {
                 (Some(a), Some(b)) => Some(Node::Split {
                     ratio: bounded(*ratio),
+                    split_top: *split_top,
                     children: Box::new([a, b]),
                 }),
                 (one, other) => one.or(other),
@@ -364,13 +730,20 @@ impl Node {
     fn shape(&self) -> Shape {
         match self {
             Node::Leaf(w) => Shape::Window(*w),
-            Node::Split { ratio, children } => Shape::Split {
+            Node::Split {
+                ratio,
+                split_top,
+                children,
+            } => Shape::Split {
                 ratio: *ratio,
+                split_top: *split_top,
                 parts: Box::new([children[0].shape(), children[1].shape()]),
             },
         }
     }
 }
+
+type SplitMut<'a> = (&'a mut f64, &'a mut Option<bool>, &'a mut Box<[Node; 2]>);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dwindle {
@@ -405,47 +778,97 @@ impl Dwindle {
         out
     }
 
-    /// Splits `near`, else the window whose box is closest to `pointer`, else the last in
-    /// layout order. The new window takes the half that holds `pointer`, else the second.
+    /// Writes down the orientation each split is laid out with, as Hyprland's
+    /// `calculateWorkspace`: every split follows its box unless the configuration
+    /// preserves splits, when only those not known yet do. Nothing on an empty area,
+    /// so that a display gone does not undo them.
+    pub fn sync_splits(&mut self, area: Rect, gaps: Gaps, cfg: &DwindleConfig) {
+        let work = inset(area, gaps);
+        if work.size.width <= 0.0 || work.size.height <= 0.0 {
+            return;
+        }
+        if let Some(root) = &mut self.root {
+            root.sync(work, cfg);
+        }
+    }
+
+    /// Hyprland's `addTarget`. Returns whether a split was made: not for the first
+    /// window, nor for one already in.
     pub fn insert(
         &mut self,
         id: WindowId,
-        near: Option<WindowId>,
-        pointer: Option<Point>,
+        opts: InsertOptions,
         area: Rect,
         gaps: Gaps,
-    ) {
+        cfg: &DwindleConfig,
+    ) -> bool {
         if self.contains(id) {
-            return;
+            return false;
         }
         let Some(root) = &self.root else {
             self.root = Some(Node::Leaf(id));
-            return;
+            return false;
         };
+        let work = inset(area, gaps);
         let mut boxes = Vec::new();
-        root.boxes(inset(area, gaps), &mut boxes);
-        let near = near
-            .filter(|&n| root.contains(n))
-            .or_else(|| {
-                let p = pointer?;
-                boxes
-                    .iter()
-                    .min_by(|a, b| distance_to(p, a.1).total_cmp(&distance_to(p, b.1)))
-                    .map(|&(w, _)| w)
-            })
-            .unwrap_or_else(|| root.last_leaf());
-        let first = pointer.is_some_and(|p| {
+        root.boxes(work, cfg, &mut boxes);
+        let active = || opts.near.filter(|&n| root.contains(n));
+        let pointed = || {
+            let p = opts.pointer?;
             boxes
                 .iter()
-                .find(|(w, _)| *w == near)
-                .is_some_and(|&(_, b)| {
-                    let c = b.center();
-                    if across(b) { p.x < c.x } else { p.y < c.y }
-                })
-        });
-        if let Some(root) = &mut self.root {
-            root.split(near, id, first);
+                .min_by(|a, b| distance_to(p, a.1).total_cmp(&distance_to(p, b.1)))
+                .map(|&(w, _)| w)
+        };
+        let near = if (opts.has_focal || opts.is_drag) || !cfg.use_active_for_splits {
+            pointed().or_else(active)
+        } else {
+            active().or_else(pointed)
         }
+        .unwrap_or_else(|| root.last_leaf());
+        let b = boxes
+            .iter()
+            .find(|(w, _)| *w == near)
+            .map_or(work, |&(_, b)| b);
+        let c = b.center();
+        let mult = cfg.split_width_multiplier;
+        let (split_top, first) = match (opts.override_dir, opts.pointer) {
+            (Some(dir), _) => match dir {
+                Direction::Up => (true, true),
+                Direction::Down => (true, false),
+                Direction::Left => (false, true),
+                Direction::Right => (false, false),
+            },
+            (None, Some(p)) if cfg.smart_split || (opts.is_drag && cfg.precise_mouse_move) => {
+                let (dx, dy) = (p.x - c.x, p.y - c.y);
+                // Hyprland's `|dy / dx| < h / w`, without dividing by zero.
+                if dy.abs() * b.size.width < dx.abs() * b.size.height {
+                    (false, dx <= 0.0)
+                } else {
+                    (true, dy <= 0.0)
+                }
+            }
+            _ if cfg.force_split == ForceSplit::FollowMouse || opts.has_focal || opts.is_drag => {
+                let top = insert_split_top(b, mult);
+                let first = opts
+                    .pointer
+                    .is_some_and(|p| if top { p.y < c.y } else { p.x < c.x });
+                (top, first)
+            }
+            _ => (
+                insert_split_top(b, mult),
+                cfg.force_split == ForceSplit::Left,
+            ),
+        };
+        let mut ratio = (cfg.default_split_ratio * 0.5).clamp(MIN_RATIO, MAX_RATIO);
+        if cfg.split_bias == SplitBias::Current && first {
+            ratio = (1.0 - ratio).clamp(MIN_RATIO, MAX_RATIO);
+        }
+        if let Some(root) = &mut self.root {
+            root.split(near, id, first, Some(split_top), ratio);
+        }
+        self.sync_splits(area, gaps, cfg);
+        true
     }
 
     pub fn remove(&mut self, id: WindowId) -> bool {
@@ -475,32 +898,277 @@ impl Dwindle {
         true
     }
 
-    pub fn layout(&self, area: Rect, gaps: Gaps, out: &mut Vec<(WindowId, Rect)>) {
+    pub fn layout(
+        &self,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+        out: &mut Vec<(WindowId, Rect)>,
+    ) {
         if let Some(root) = &self.root {
             let work = inset(area, gaps);
             let start = out.len();
-            root.boxes(work, out);
+            root.boxes(work, cfg, out);
             for (_, r) in &mut out[start..] {
                 *r = share(*r, work, gaps.inner);
             }
         }
     }
 
+    /// The split right above the leaf `id`, as laid out, and the way down to it.
+    fn parent(
+        &self,
+        id: WindowId,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+    ) -> Option<(Step, Vec<usize>)> {
+        let root = self.root.as_ref()?;
+        let mut path = Vec::new();
+        if !root.path(inset(area, gaps), cfg, id, &mut path) {
+            return None;
+        }
+        let step = *path.last()?;
+        let indices = path[..path.len() - 1]
+            .iter()
+            .map(|s| usize::from(s.second))
+            .collect();
+        Some((step, indices))
+    }
+
+    fn split_at(&mut self, indices: &[usize]) -> Option<SplitMut<'_>> {
+        match self.root.as_mut()?.at_mut(indices) {
+            Node::Split {
+                ratio,
+                split_top,
+                children,
+            } => Some((ratio, split_top, children)),
+            Node::Leaf(_) => None,
+        }
+    }
+
+    fn laid_split_top(
+        &self,
+        id: WindowId,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+    ) -> Option<bool> {
+        self.parent(id, area, gaps, cfg).map(|(s, _)| s.split_top)
+    }
+
+    /// `togglesplit`: turns the split above `id`. Without preserved splits it turns
+    /// back as laid out, so nothing changes.
+    pub fn toggle_split(
+        &mut self,
+        id: WindowId,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+    ) -> bool {
+        let Some((step, indices)) = self.parent(id, area, gaps, cfg) else {
+            return false;
+        };
+        let before = step.split_top;
+        let Some((_, split_top, _)) = self.split_at(&indices) else {
+            return false;
+        };
+        *split_top = Some(!before);
+        self.sync_splits(area, gaps, cfg);
+        self.laid_split_top(id, area, gaps, cfg) != Some(before)
+    }
+
+    /// `swapsplit`: the two parts of the split above `id` change places.
+    pub fn swap_split(&mut self, id: WindowId) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let mut indices = Vec::new();
+        if !root.locate(id, &mut indices) || indices.pop().is_none() {
+            return false;
+        }
+        let Some((_, _, children)) = self.split_at(&indices) else {
+            return false;
+        };
+        children.swap(0, 1);
+        true
+    }
+
+    /// `rotatesplit`: the split above `id` turns clockwise by quarter turns.
+    pub fn rotate_split(
+        &mut self,
+        id: WindowId,
+        quarter_turns: u8,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+    ) -> bool {
+        let turns = quarter_turns % 4;
+        if turns == 0 {
+            return false;
+        }
+        let Some((step, indices)) = self.parent(id, area, gaps, cfg) else {
+            return false;
+        };
+        let was_top = step.split_top;
+        let Some((_, split_top, children)) = self.split_at(&indices) else {
+            return false;
+        };
+        let mut swapped = false;
+        match turns {
+            1 => {
+                if was_top {
+                    children.swap(0, 1);
+                    swapped = true;
+                }
+                *split_top = Some(!was_top);
+            }
+            2 => {
+                children.swap(0, 1);
+                swapped = true;
+            }
+            _ => {
+                if !was_top {
+                    children.swap(0, 1);
+                    swapped = true;
+                }
+                *split_top = Some(!was_top);
+            }
+        }
+        self.sync_splits(area, gaps, cfg);
+        swapped || self.laid_split_top(id, area, gaps, cfg) != Some(was_top)
+    }
+
+    /// `splitratio`: `value` in Hyprland's `0.1..=1.9` scale, added to the ratio of
+    /// the split above `id` or, `exact`, in its place.
+    pub fn split_ratio(
+        &mut self,
+        id: WindowId,
+        value: f64,
+        exact: bool,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+    ) -> bool {
+        let Some((_, indices)) = self.parent(id, area, gaps, cfg) else {
+            return false;
+        };
+        let Some((ratio, _, _)) = self.split_at(&indices) else {
+            return false;
+        };
+        let new = if exact {
+            value * 0.5
+        } else {
+            *ratio + value * 0.5
+        }
+        .clamp(MIN_RATIO, MAX_RATIO);
+        if new == *ratio || !new.is_finite() {
+            return false;
+        }
+        *ratio = new;
+        self.sync_splits(area, gaps, cfg);
+        true
+    }
+
+    /// `movetoroot`: `id` takes the place of the part of the root it is not in, which
+    /// takes its place. Stable, it stays on its side of the root. Nothing for a part
+    /// of the root.
+    pub fn move_to_root(
+        &mut self,
+        id: WindowId,
+        unstable: bool,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+    ) -> bool {
+        let Some(Node::Split { children, .. }) = &mut self.root else {
+            return false;
+        };
+        let Some(side) = (0..2).find(|&i| children[i].contains(id)) else {
+            return false;
+        };
+        if children[side] == Node::Leaf(id) {
+            return false;
+        }
+        let other = std::mem::replace(&mut children[1 - side], Node::Leaf(id));
+        children[side].replace_leaf(id, &mut Some(other));
+        if !unstable {
+            children.swap(0, 1);
+        }
+        self.sync_splits(area, gaps, cfg);
+        true
+    }
+
+    /// Whether moving `id` in `dir` crosses the split above it onto a sibling that
+    /// is a single window.
+    pub fn sibling_in_direction(
+        &self,
+        id: WindowId,
+        dir: Direction,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+    ) -> bool {
+        let Some((step, indices)) = self.parent(id, area, gaps, cfg) else {
+            return false;
+        };
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let mut node = root;
+        for &i in &indices {
+            let Node::Split { children, .. } = node else {
+                return false;
+            };
+            node = &children[i];
+        }
+        let Node::Split { children, .. } = node else {
+            return false;
+        };
+        let second = step.second;
+        if !matches!(children[usize::from(!second)], Node::Leaf(_)) {
+            return false;
+        }
+        if step.split_top {
+            (second && dir == Direction::Up) || (!second && dir == Direction::Down)
+        } else {
+            (second && dir == Direction::Left) || (!second && dir == Direction::Right)
+        }
+    }
+
     /// The closest split of each orientation above `id` moves its divider by `dx` / `dy`
     /// whichever part `id` is in, so `id` shrinks when it is on the right (bottom).
-    pub fn resize(&mut self, id: WindowId, area: Rect, gaps: Gaps, dx: f64, dy: f64) -> bool {
+    pub fn resize(
+        &mut self,
+        id: WindowId,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+        dx: f64,
+        dy: f64,
+    ) -> bool {
         let Some(root) = &mut self.root else {
             return false;
         };
         let mut done = Resized::default();
-        root.resize(inset(area, gaps), id, dx, dy, &mut done);
+        root.resize(inset(area, gaps), cfg, id, (dx, dy), &mut done);
+        if done.changed {
+            self.sync_splits(area, gaps, cfg);
+        }
         done.changed
     }
 
     /// An x for left and right, a y for up and down. A side on the border of the area
     /// has none.
-    pub fn edge(&self, id: WindowId, area: Rect, gaps: Gaps, side: Direction) -> Option<f64> {
-        let (path, at) = self.edge_split(id, area, gaps, side)?;
+    pub fn edge(
+        &self,
+        id: WindowId,
+        area: Rect,
+        gaps: Gaps,
+        cfg: &DwindleConfig,
+        side: Direction,
+    ) -> Option<f64> {
+        let (path, at) = self.edge_split(id, area, gaps, cfg, side)?;
         Some(path[at].edge(gaps.inner))
     }
 
@@ -509,10 +1177,11 @@ impl Dwindle {
         id: WindowId,
         area: Rect,
         gaps: Gaps,
+        cfg: &DwindleConfig,
         side: Direction,
         to: f64,
     ) -> bool {
-        let Some((path, at)) = self.edge_split(id, area, gaps, side) else {
+        let Some((path, at)) = self.edge_split(id, area, gaps, cfg, side) else {
             return false;
         };
         let step = path[at];
@@ -529,6 +1198,7 @@ impl Dwindle {
             return false;
         }
         *ratio = new;
+        self.sync_splits(area, gaps, cfg);
         true
     }
 
@@ -537,10 +1207,15 @@ impl Dwindle {
         id: WindowId,
         area: Rect,
         gaps: Gaps,
+        cfg: &DwindleConfig,
         side: Direction,
     ) -> Option<(Vec<Step>, usize)> {
         let mut path = Vec::new();
-        if !self.root.as_ref()?.path(inset(area, gaps), id, &mut path) {
+        if !self
+            .root
+            .as_ref()?
+            .path(inset(area, gaps), cfg, id, &mut path)
+        {
             return None;
         }
         let at = path.iter().rposition(|s| s.makes(side))?;
@@ -625,28 +1300,56 @@ mod tests {
     const AREA: Rect = Rect::new(0.0, 0.0, 1000.0, 600.0);
     const GAPS: Gaps = Gaps::even(5.0, 5.0);
 
+    const CFG: DwindleConfig = DwindleConfig {
+        preserve_split: false,
+        smart_split: false,
+        precise_mouse_move: false,
+        split_width_multiplier: 1.0,
+        force_split: ForceSplit::FollowMouse,
+        default_split_ratio: 1.0,
+        split_bias: SplitBias::Directional,
+        use_active_for_splits: true,
+        permanent_direction_override: false,
+    };
+
     fn w(id: u32) -> WindowId {
         WindowId(id)
     }
 
+    fn ins(
+        d: &mut Dwindle,
+        id: WindowId,
+        near: Option<WindowId>,
+        pointer: Option<Point>,
+        area: Rect,
+        gaps: Gaps,
+    ) -> bool {
+        let opts = InsertOptions {
+            near,
+            pointer,
+            ..InsertOptions::default()
+        };
+        d.insert(id, opts, area, gaps, &CFG)
+    }
+
     fn frames(d: &Dwindle) -> Vec<(u32, Rect)> {
         let mut out = Vec::new();
-        d.layout(AREA, GAPS, &mut out);
+        d.layout(AREA, GAPS, &CFG, &mut out);
         out.into_iter().map(|(id, r)| (id.0, r)).collect()
     }
 
     #[test]
     fn one_window_fills_the_area_inside_the_outer_gap() {
         let mut d = Dwindle::default();
-        d.insert(w(1), None, None, AREA, GAPS);
+        ins(&mut d, w(1), None, None, AREA, GAPS);
         assert_eq!(frames(&d), [(1, Rect::new(5.0, 5.0, 990.0, 590.0))]);
     }
 
     #[test]
     fn splits_follow_the_longer_side_and_the_new_window_takes_the_second_half() {
         let mut d = Dwindle::default();
-        d.insert(w(1), None, None, AREA, GAPS);
-        d.insert(w(2), Some(w(1)), None, AREA, GAPS);
+        ins(&mut d, w(1), None, None, AREA, GAPS);
+        ins(&mut d, w(2), Some(w(1)), None, AREA, GAPS);
         assert_eq!(
             frames(&d),
             [
@@ -654,7 +1357,7 @@ mod tests {
                 (2, Rect::new(505.0, 5.0, 490.0, 590.0)),
             ]
         );
-        d.insert(w(3), Some(w(2)), None, AREA, GAPS);
+        ins(&mut d, w(3), Some(w(2)), None, AREA, GAPS);
         assert_eq!(
             frames(&d)[1..],
             [
@@ -667,12 +1370,12 @@ mod tests {
     #[test]
     fn inserting_next_to_an_unknown_window_splits_the_last_one() {
         let mut d = Dwindle::default();
-        d.insert(w(1), None, None, AREA, GAPS);
-        d.insert(w(2), None, None, AREA, GAPS);
-        d.insert(w(3), Some(w(99)), None, AREA, GAPS);
+        ins(&mut d, w(1), None, None, AREA, GAPS);
+        ins(&mut d, w(2), None, None, AREA, GAPS);
+        ins(&mut d, w(3), Some(w(99)), None, AREA, GAPS);
         assert_eq!(d.windows(), [w(1), w(2), w(3)]);
         assert_eq!(frames(&d)[2].1, Rect::new(505.0, 305.0, 490.0, 290.0));
-        d.insert(w(2), None, None, AREA, GAPS);
+        ins(&mut d, w(2), None, None, AREA, GAPS);
         assert_eq!(d.windows().len(), 3, "inserting twice is a no-op");
     }
 
@@ -680,13 +1383,13 @@ mod tests {
     fn the_new_window_takes_the_half_under_the_pointer() {
         let at = |x, y| Some(Point { x, y });
         let mut d = Dwindle::default();
-        d.insert(w(1), None, None, AREA, GAPS);
-        d.insert(w(2), Some(w(1)), at(100.0, 300.0), AREA, GAPS);
+        ins(&mut d, w(1), None, None, AREA, GAPS);
+        ins(&mut d, w(2), Some(w(1)), at(100.0, 300.0), AREA, GAPS);
         assert_eq!(d.windows(), [w(2), w(1)]);
         assert_eq!(frames(&d)[0].1, Rect::new(5.0, 5.0, 490.0, 590.0));
-        d.insert(w(3), Some(w(2)), at(800.0, 100.0), AREA, GAPS);
+        ins(&mut d, w(3), Some(w(2)), at(800.0, 100.0), AREA, GAPS);
         assert_eq!(d.windows(), [w(3), w(2), w(1)]);
-        d.insert(w(4), Some(w(1)), at(0.0, 599.0), AREA, GAPS);
+        ins(&mut d, w(4), Some(w(1)), at(0.0, 599.0), AREA, GAPS);
         assert_eq!(d.windows(), [w(3), w(2), w(1), w(4)]);
     }
 
@@ -695,11 +1398,11 @@ mod tests {
         let at = |x, y| Some(Point { x, y });
         let mut d = Dwindle::default();
         for id in [1, 2, 3] {
-            d.insert(w(id), None, None, AREA, GAPS);
+            ins(&mut d, w(id), None, None, AREA, GAPS);
         }
-        d.insert(w(4), Some(w(99)), at(700.0, 301.0), AREA, GAPS);
+        ins(&mut d, w(4), Some(w(99)), at(700.0, 301.0), AREA, GAPS);
         assert_eq!(d.windows(), [w(1), w(2), w(4), w(3)]);
-        d.insert(w(5), None, at(-50.0, 590.0), AREA, GAPS);
+        ins(&mut d, w(5), None, at(-50.0, 590.0), AREA, GAPS);
         assert_eq!(d.windows()[..2], [w(1), w(5)]);
     }
 
@@ -707,11 +1410,11 @@ mod tests {
     fn windows_keep_the_inner_gap_only_on_sides_facing_another() {
         let mut d = Dwindle::default();
         for id in [1, 2, 3] {
-            d.insert(w(id), None, None, AREA, GAPS);
+            ins(&mut d, w(id), None, None, AREA, GAPS);
         }
         let area = Rect::new(0.0, 0.0, 1001.0, 601.0);
         let mut out = Vec::new();
-        d.layout(area, GAPS, &mut out);
+        d.layout(area, GAPS, &CFG, &mut out);
         // 991 by 591 inside the outer gap: the dividers fall at 500.5 and 300.5 and
         // are rounded, then each window keeps 5 points from them.
         assert_eq!(
@@ -728,7 +1431,7 @@ mod tests {
     fn removing_a_window_gives_its_space_to_the_sibling() {
         let mut d = Dwindle::default();
         for (id, near) in [(1, None), (2, Some(1)), (3, Some(2))] {
-            d.insert(w(id), near.map(w), None, AREA, GAPS);
+            ins(&mut d, w(id), near.map(w), None, AREA, GAPS);
         }
         assert!(d.remove(w(2)));
         assert_eq!(
@@ -748,7 +1451,7 @@ mod tests {
     fn swapping_exchanges_frames() {
         let mut d = Dwindle::default();
         for (id, near) in [(1, None), (2, Some(1)), (3, Some(2))] {
-            d.insert(w(id), near.map(w), None, AREA, GAPS);
+            ins(&mut d, w(id), near.map(w), None, AREA, GAPS);
         }
         let before = frames(&d);
         assert!(d.swap(w(1), w(3)));
@@ -761,9 +1464,9 @@ mod tests {
     #[test]
     fn resizing_moves_the_divider_right_or_down_whichever_side_the_window_is_on() {
         let mut d = Dwindle::default();
-        d.insert(w(1), None, None, AREA, GAPS);
-        d.insert(w(2), Some(w(1)), None, AREA, GAPS);
-        assert!(d.resize(w(1), AREA, GAPS, 50.0, 50.0));
+        ins(&mut d, w(1), None, None, AREA, GAPS);
+        ins(&mut d, w(2), Some(w(1)), None, AREA, GAPS);
+        assert!(d.resize(w(1), AREA, GAPS, &CFG, 50.0, 50.0));
         assert_eq!(
             frames(&d),
             [
@@ -771,9 +1474,9 @@ mod tests {
                 (2, Rect::new(555.0, 5.0, 440.0, 590.0)),
             ]
         );
-        assert!(d.resize(w(2), AREA, GAPS, 50.0, 50.0));
+        assert!(d.resize(w(2), AREA, GAPS, &CFG, 50.0, 50.0));
         assert_eq!(frames(&d)[1].1, Rect::new(605.0, 5.0, 390.0, 590.0));
-        assert!(d.resize(w(2), AREA, GAPS, -100.0, -100.0));
+        assert!(d.resize(w(2), AREA, GAPS, &CFG, -100.0, -100.0));
         assert_eq!(frames(&d)[1].1, Rect::new(505.0, 5.0, 490.0, 590.0));
     }
 
@@ -781,9 +1484,9 @@ mod tests {
     fn resizing_moves_the_closest_split_of_each_orientation() {
         let mut d = Dwindle::default();
         for (id, near) in [(1, None), (2, Some(1)), (3, Some(2))] {
-            d.insert(w(id), near.map(w), None, AREA, GAPS);
+            ins(&mut d, w(id), near.map(w), None, AREA, GAPS);
         }
-        assert!(d.resize(w(2), AREA, GAPS, 30.0, 30.0));
+        assert!(d.resize(w(2), AREA, GAPS, &CFG, 30.0, 30.0));
         assert_eq!(
             frames(&d),
             [
@@ -792,7 +1495,7 @@ mod tests {
                 (3, Rect::new(535.0, 335.0, 460.0, 260.0)),
             ]
         );
-        assert!(d.resize(w(1), AREA, GAPS, -60.0, -60.0));
+        assert!(d.resize(w(1), AREA, GAPS, &CFG, -60.0, -60.0));
         assert_eq!(
             frames(&d),
             [
@@ -801,28 +1504,34 @@ mod tests {
                 (3, Rect::new(475.0, 335.0, 520.0, 260.0)),
             ]
         );
-        assert!(d.resize(w(3), AREA, GAPS, 0.0, -40.0));
+        assert!(d.resize(w(3), AREA, GAPS, &CFG, 0.0, -40.0));
         assert_eq!(frames(&d)[1].1, Rect::new(475.0, 5.0, 520.0, 280.0));
         assert_eq!(frames(&d)[0].1, Rect::new(5.0, 5.0, 460.0, 590.0));
-        assert!(!d.resize(w(1), AREA, GAPS, 0.0, 40.0), "no split on top");
+        assert!(
+            !d.resize(w(1), AREA, GAPS, &CFG, 0.0, 40.0),
+            "no split on top"
+        );
     }
 
     #[test]
     fn resizing_stops_at_the_bounds_of_the_split_and_needs_a_neighbour() {
         let mut d = Dwindle::default();
-        assert!(!d.resize(w(1), AREA, GAPS, 50.0, 50.0));
-        d.insert(w(1), None, None, AREA, GAPS);
+        assert!(!d.resize(w(1), AREA, GAPS, &CFG, 50.0, 50.0));
+        ins(&mut d, w(1), None, None, AREA, GAPS);
         assert!(
-            !d.resize(w(1), AREA, GAPS, 50.0, 50.0),
+            !d.resize(w(1), AREA, GAPS, &CFG, 50.0, 50.0),
             "alone, it spans the area"
         );
-        d.insert(w(2), Some(w(1)), None, AREA, GAPS);
-        assert!(!d.resize(w(9), AREA, GAPS, 50.0, 50.0), "not in the tree");
-        assert!(d.resize(w(1), AREA, GAPS, 5000.0, 5000.0));
+        ins(&mut d, w(2), Some(w(1)), None, AREA, GAPS);
+        assert!(
+            !d.resize(w(9), AREA, GAPS, &CFG, 50.0, 50.0),
+            "not in the tree"
+        );
+        assert!(d.resize(w(1), AREA, GAPS, &CFG, 5000.0, 5000.0));
         // 95% of 990, less the gap.
         assert_eq!(frames(&d)[0].1, Rect::new(5.0, 5.0, 936.0, 590.0));
-        assert!(!d.resize(w(1), AREA, GAPS, 50.0, 50.0));
-        assert!(d.resize(w(1), AREA, GAPS, -5000.0, -5000.0));
+        assert!(!d.resize(w(1), AREA, GAPS, &CFG, 50.0, 50.0));
+        assert!(d.resize(w(1), AREA, GAPS, &CFG, -5000.0, -5000.0));
         assert_eq!(frames(&d)[0].1, Rect::new(5.0, 5.0, 45.0, 590.0));
     }
 
@@ -844,10 +1553,10 @@ mod tests {
         };
         let mut d = Dwindle::default();
         for (id, near) in [(1, None), (2, Some(1)), (3, Some(2))] {
-            d.insert(w(id), near.map(w), None, AREA, gaps);
+            ins(&mut d, w(id), near.map(w), None, AREA, gaps);
         }
         let mut out = Vec::new();
-        d.layout(AREA, gaps, &mut out);
+        d.layout(AREA, gaps, &CFG, &mut out);
         // Inside the outer gap: 40 to 980 across, 10 to 570 down. The divider falls
         // at 510 across and 290 down; each side facing another window keeps the
         // inner gap of that side.
@@ -859,28 +1568,34 @@ mod tests {
                 Rect::new(514.0, 291.0, 466.0, 279.0),
             ]
         );
-        assert_eq!(d.edge(w(1), AREA, gaps, Direction::Right), Some(508.0));
-        assert_eq!(d.edge(w(2), AREA, gaps, Direction::Left), Some(514.0));
-        assert_eq!(d.edge(w(2), AREA, gaps, Direction::Down), Some(287.0));
-        assert_eq!(d.edge(w(3), AREA, gaps, Direction::Up), Some(291.0));
+        assert_eq!(
+            d.edge(w(1), AREA, gaps, &CFG, Direction::Right),
+            Some(508.0)
+        );
+        assert_eq!(d.edge(w(2), AREA, gaps, &CFG, Direction::Left), Some(514.0));
+        assert_eq!(d.edge(w(2), AREA, gaps, &CFG, Direction::Down), Some(287.0));
+        assert_eq!(d.edge(w(3), AREA, gaps, &CFG, Direction::Up), Some(291.0));
     }
 
     #[test]
     fn the_sides_a_split_makes_can_be_read_and_moved() {
         let mut d = Dwindle::default();
         for (id, near) in [(1, None), (2, Some(1)), (3, Some(2))] {
-            d.insert(w(id), near.map(w), None, AREA, GAPS);
+            ins(&mut d, w(id), near.map(w), None, AREA, GAPS);
         }
-        assert_eq!(d.edge(w(1), AREA, GAPS, Direction::Right), Some(495.0));
-        assert_eq!(d.edge(w(2), AREA, GAPS, Direction::Left), Some(505.0));
-        assert_eq!(d.edge(w(2), AREA, GAPS, Direction::Down), Some(295.0));
-        assert_eq!(d.edge(w(3), AREA, GAPS, Direction::Up), Some(305.0));
+        assert_eq!(
+            d.edge(w(1), AREA, GAPS, &CFG, Direction::Right),
+            Some(495.0)
+        );
+        assert_eq!(d.edge(w(2), AREA, GAPS, &CFG, Direction::Left), Some(505.0));
+        assert_eq!(d.edge(w(2), AREA, GAPS, &CFG, Direction::Down), Some(295.0));
+        assert_eq!(d.edge(w(3), AREA, GAPS, &CFG, Direction::Up), Some(305.0));
         for side in [Direction::Left, Direction::Up, Direction::Down] {
-            assert_eq!(d.edge(w(1), AREA, GAPS, side), None, "{side:?}");
+            assert_eq!(d.edge(w(1), AREA, GAPS, &CFG, side), None, "{side:?}");
         }
-        assert_eq!(d.edge(w(9), AREA, GAPS, Direction::Left), None);
-        assert!(d.set_edge(w(3), AREA, GAPS, Direction::Left, 605.0));
-        assert!(d.set_edge(w(3), AREA, GAPS, Direction::Up, 405.0));
+        assert_eq!(d.edge(w(9), AREA, GAPS, &CFG, Direction::Left), None);
+        assert!(d.set_edge(w(3), AREA, GAPS, &CFG, Direction::Left, 605.0));
+        assert!(d.set_edge(w(3), AREA, GAPS, &CFG, Direction::Up, 405.0));
         assert_eq!(
             frames(&d),
             [
@@ -890,12 +1605,12 @@ mod tests {
             ]
         );
         assert!(
-            !d.set_edge(w(3), AREA, GAPS, Direction::Up, 405.0),
+            !d.set_edge(w(3), AREA, GAPS, &CFG, Direction::Up, 405.0),
             "already there"
         );
-        assert!(!d.set_edge(w(1), AREA, GAPS, Direction::Left, 100.0));
-        assert!(d.set_edge(w(1), AREA, GAPS, Direction::Right, 0.0));
-        assert_eq!(d.edge(w(1), AREA, GAPS, Direction::Right), Some(50.0));
+        assert!(!d.set_edge(w(1), AREA, GAPS, &CFG, Direction::Left, 100.0));
+        assert!(d.set_edge(w(1), AREA, GAPS, &CFG, Direction::Right, 0.0));
+        assert_eq!(d.edge(w(1), AREA, GAPS, &CFG, Direction::Right), Some(50.0));
     }
 
     #[test]
@@ -915,5 +1630,645 @@ mod tests {
             neighbor(bottom.1, Direction::Right, [left, top, bottom, float]),
             Some(w(4))
         );
+    }
+
+    fn cfg(change: impl FnOnce(&mut DwindleConfig)) -> DwindleConfig {
+        let mut c = CFG;
+        change(&mut c);
+        c
+    }
+
+    fn preserving() -> DwindleConfig {
+        cfg(|c| c.preserve_split = true)
+    }
+
+    fn put(d: &mut Dwindle, id: u32, opts: InsertOptions, c: &DwindleConfig) -> bool {
+        d.insert(w(id), opts, AREA, GAPS, c)
+    }
+
+    fn pointed(x: f64, y: f64) -> InsertOptions {
+        InsertOptions {
+            pointer: Some(Point { x, y }),
+            ..InsertOptions::default()
+        }
+    }
+
+    fn toward(dir: Direction) -> InsertOptions {
+        InsertOptions {
+            override_dir: Some(dir),
+            ..InsertOptions::default()
+        }
+    }
+
+    fn laid(d: &Dwindle, c: &DwindleConfig) -> Vec<(u32, Rect)> {
+        let mut out = Vec::new();
+        d.layout(AREA, GAPS, c, &mut out);
+        out.into_iter().map(|(id, r)| (id.0, r)).collect()
+    }
+
+    /// The orientation and ratio of the root split.
+    fn root(d: &Dwindle) -> (Option<bool>, f64) {
+        match d.shape() {
+            Some(Shape::Split {
+                split_top, ratio, ..
+            }) => (split_top, ratio),
+            other => panic!("not a split: {other:?}"),
+        }
+    }
+
+    const TOP: Rect = Rect::new(5.0, 5.0, 990.0, 290.0);
+    const BOTTOM: Rect = Rect::new(5.0, 305.0, 990.0, 290.0);
+    const HALF_LEFT: Rect = Rect::new(5.0, 5.0, 490.0, 590.0);
+    const HALF_RIGHT: Rect = Rect::new(505.0, 5.0, 490.0, 590.0);
+
+    fn two(c: &DwindleConfig) -> Dwindle {
+        let mut d = Dwindle::default();
+        assert!(
+            !put(&mut d, 1, InsertOptions::default(), c),
+            "the first is no split"
+        );
+        assert!(put(&mut d, 2, InsertOptions::default(), c));
+        d
+    }
+
+    fn parse(msg: &str) -> Result<LayoutCommand, LayoutMsgError> {
+        LayoutCommand::parse(msg)
+    }
+
+    fn invalid(reason: &str) -> Result<LayoutCommand, LayoutMsgError> {
+        Err(LayoutMsgError::Invalid(reason.into()))
+    }
+
+    #[test]
+    fn layout_messages_parse_as_hyprland_reads_them() {
+        assert_eq!(parse("togglesplit"), Ok(LayoutCommand::ToggleSplit));
+        assert_eq!(
+            parse("  togglesplit   extra "),
+            Ok(LayoutCommand::ToggleSplit)
+        );
+        assert_eq!(parse("swapsplit 1 2"), Ok(LayoutCommand::SwapSplit));
+        assert_eq!(parse(""), invalid("Unknown dwindle layoutmsg: "));
+        assert_eq!(
+            parse("Togglesplit"),
+            invalid("Unknown dwindle layoutmsg: Togglesplit")
+        );
+        assert_eq!(
+            parse("what ever"),
+            invalid("Unknown dwindle layoutmsg: what ever")
+        );
+        for msg in [
+            "swapwithmaster",
+            "mfact 0.5",
+            "move +col",
+            "cyclenext",
+            "focus l",
+            "fit active",
+        ] {
+            assert_eq!(
+                parse(msg),
+                Err(LayoutMsgError::Unsupported(
+                    UnsupportedLayoutMsg::OtherLayout
+                )),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotations_count_in_quarter_turns() {
+        for (msg, turns) in [
+            ("rotatesplit", 1),
+            ("rotatesplit 90", 1),
+            ("rotatesplit 180", 2),
+            ("rotatesplit 270", 3),
+            ("rotatesplit 360", 0),
+            ("rotatesplit 0", 0),
+            ("rotatesplit -90", 3),
+            ("rotatesplit 45", 0),
+            ("rotatesplit 450", 1),
+        ] {
+            assert_eq!(parse(msg), Ok(LayoutCommand::RotateSplit(turns)), "{msg}");
+        }
+        for msg in ["rotatesplit abc", "rotatesplit 90abc", "rotatesplit 1.5"] {
+            assert_eq!(parse(msg), invalid("Invalid angle argument"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn a_preselect_reads_the_first_letter_of_its_direction() {
+        let pre = |d| Ok(LayoutCommand::Preselect(d));
+        for (arg, dir) in [
+            ("u", Some(Direction::Up)),
+            ("t", Some(Direction::Up)),
+            ("up", Some(Direction::Up)),
+            ("d", Some(Direction::Down)),
+            ("b", Some(Direction::Down)),
+            ("l", Some(Direction::Left)),
+            ("r", Some(Direction::Right)),
+            ("U", None),
+            ("x", None),
+        ] {
+            assert_eq!(parse(&format!("preselect {arg}")), pre(dir), "{arg}");
+        }
+        assert_eq!(parse("preselect"), invalid("No direction for preselect"));
+        assert_eq!(parse("preselect   "), invalid("No direction for preselect"));
+    }
+
+    #[test]
+    fn a_split_ratio_takes_a_value_then_exact() {
+        let ratio = |v: f64, exact| {
+            Ok(LayoutCommand::SplitRatio {
+                value: SplitRatioArg::new(v).unwrap(),
+                exact,
+            })
+        };
+        assert_eq!(parse("splitratio +0.2"), ratio(0.2, false));
+        assert_eq!(parse("splitratio -0.2"), ratio(-0.2, false));
+        assert_eq!(parse("splitratio 1.5 exact"), ratio(1.5, true));
+        assert_eq!(parse("splitratio 1.5 exactfoo"), ratio(1.5, true));
+        assert_eq!(parse("splitratio 1.5 foo"), ratio(1.5, false));
+        assert_eq!(parse("splitratio -0"), ratio(0.0, false));
+        assert_eq!(parse("splitratio"), invalid("splitratio requires an arg"));
+        for arg in ["exact", "NaN", "inf", "-inf", "0.2x"] {
+            assert_eq!(
+                parse(&format!("splitratio {arg} 1.2")),
+                invalid(&format!("failed to parse \"{arg}\" as a delta")),
+                "{arg}"
+            );
+        }
+        assert_eq!(SplitRatioArg::new(f64::NAN), None);
+        assert_eq!(SplitRatioArg::new(-0.0), SplitRatioArg::new(0.0));
+        assert_eq!(SplitRatioArg::new(0.1).unwrap().get(), 0.1);
+    }
+
+    #[test]
+    fn move_to_root_takes_the_focused_window_only() {
+        let root = |unstable| Ok(LayoutCommand::MoveToRoot { unstable });
+        assert_eq!(parse("movetoroot"), root(false));
+        assert_eq!(parse("movetoroot active"), root(false));
+        assert_eq!(parse("movetoroot activewindow"), root(false));
+        assert_eq!(parse("movetoroot active unstable"), root(true));
+        assert_eq!(parse("movetoroot active stable"), root(false));
+        for msg in [
+            "movetoroot unstable",
+            "movetoroot address:0x1",
+            "movetoroot class:kitty unstable",
+        ] {
+            assert_eq!(
+                parse(msg),
+                Err(LayoutMsgError::Unsupported(
+                    UnsupportedLayoutMsg::WindowSelector
+                )),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_numbers_of_the_configuration_read_as_hyprland_has_them() {
+        assert_eq!(ForceSplit::from_number(0), ForceSplit::FollowMouse);
+        assert_eq!(ForceSplit::from_number(1), ForceSplit::Left);
+        assert_eq!(ForceSplit::from_number(2), ForceSplit::Right);
+        assert_eq!(ForceSplit::from_number(7), ForceSplit::FollowMouse);
+        assert_eq!(SplitBias::from_number(0), SplitBias::Directional);
+        assert_eq!(SplitBias::from_number(1), SplitBias::Current);
+        assert_eq!(SplitBias::from_number(-1), SplitBias::Directional);
+        assert_eq!(DwindleConfig::default(), CFG);
+        assert!(!CFG.preserves_split());
+        for c in [
+            preserving(),
+            cfg(|c| c.smart_split = true),
+            cfg(|c| c.precise_mouse_move = true),
+        ] {
+            assert!(c.preserves_split());
+        }
+    }
+
+    #[test]
+    fn a_toggled_split_stays_when_splits_are_preserved() {
+        let c = preserving();
+        let mut d = two(&c);
+        assert_eq!(laid(&d, &c), [(1, HALF_LEFT), (2, HALF_RIGHT)]);
+        assert!(d.toggle_split(w(2), AREA, GAPS, &c));
+        assert_eq!(laid(&d, &c), [(1, TOP), (2, BOTTOM)]);
+        assert_eq!(root(&d).0, Some(true));
+        // Resizing does not turn it back.
+        assert!(d.resize(w(1), AREA, GAPS, &c, 0.0, 50.0));
+        assert_eq!(root(&d).0, Some(true));
+        assert_eq!(laid(&d, &c)[0].1, Rect::new(5.0, 5.0, 990.0, 340.0));
+        assert!(d.toggle_split(w(1), AREA, GAPS, &c));
+        assert_eq!(root(&d).0, Some(false));
+        assert!(!d.toggle_split(w(9), AREA, GAPS, &c), "not in the tree");
+        let mut one = Dwindle::default();
+        put(&mut one, 1, InsertOptions::default(), &c);
+        assert!(!one.toggle_split(w(1), AREA, GAPS, &c), "alone, no split");
+    }
+
+    #[test]
+    fn a_toggled_split_turns_back_with_its_box_otherwise() {
+        let mut d = two(&CFG);
+        let before = laid(&d, &CFG);
+        assert!(!d.toggle_split(w(2), AREA, GAPS, &CFG));
+        assert_eq!(laid(&d, &CFG), before);
+        assert_eq!(root(&d).0, Some(false));
+    }
+
+    #[test]
+    fn a_preselect_decides_the_split_and_the_side() {
+        let c = preserving();
+        for (dir, order, stacked) in [
+            (Direction::Up, [2, 1], true),
+            (Direction::Down, [1, 2], true),
+            (Direction::Left, [2, 1], false),
+            (Direction::Right, [1, 2], false),
+        ] {
+            let mut d = Dwindle::default();
+            put(&mut d, 1, InsertOptions::default(), &c);
+            assert!(put(&mut d, 2, toward(dir), &c));
+            assert_eq!(d.windows(), order.map(w), "{dir:?}");
+            assert_eq!(root(&d).0, Some(stacked), "{dir:?}");
+            // Without preserved splits, only the order stays.
+            let mut d = Dwindle::default();
+            put(&mut d, 1, InsertOptions::default(), &CFG);
+            put(&mut d, 2, toward(dir), &CFG);
+            assert_eq!(d.windows(), order.map(w), "{dir:?}");
+            assert_eq!(root(&d).0, Some(false), "{dir:?}");
+        }
+        // Over the pointer, too.
+        let mut d = Dwindle::default();
+        put(&mut d, 1, InsertOptions::default(), &c);
+        let opts = InsertOptions {
+            override_dir: Some(Direction::Down),
+            ..pointed(10.0, 10.0)
+        };
+        put(&mut d, 2, opts, &c);
+        assert_eq!(laid(&d, &c), [(1, TOP), (2, BOTTOM)]);
+    }
+
+    #[test]
+    fn the_width_multiplier_weighs_the_height_of_a_box() {
+        let c = cfg(|c| c.split_width_multiplier = 2.0);
+        let d = two(&c);
+        assert_eq!(laid(&d, &c), [(1, TOP), (2, BOTTOM)], "590 * 2 > 990");
+        let tall = Rect::new(0.0, 0.0, 600.0, 1000.0);
+        let c = cfg(|c| c.split_width_multiplier = 0.5);
+        let mut d = Dwindle::default();
+        d.insert(w(1), InsertOptions::default(), tall, GAPS, &c);
+        d.insert(w(2), InsertOptions::default(), tall, GAPS, &c);
+        let mut out = Vec::new();
+        d.layout(tall, GAPS, &c, &mut out);
+        assert_eq!(
+            out[1].1,
+            Rect::new(305.0, 5.0, 290.0, 990.0),
+            "990 * 0.5 < 590"
+        );
+    }
+
+    #[test]
+    fn a_square_box_is_stacked_as_a_window_goes_in_and_side_by_side_laid_out_again() {
+        let square = Rect::new(0.0, 0.0, 610.0, 610.0);
+        // At the right of the top half: stacked as it goes in, so the top.
+        let opts = InsertOptions {
+            pointer: Some(Point { x: 500.0, y: 100.0 }),
+            ..InsertOptions::default()
+        };
+        let mut kept = Dwindle::default();
+        let c = preserving();
+        kept.insert(w(1), InsertOptions::default(), square, GAPS, &c);
+        kept.insert(w(2), opts, square, GAPS, &c);
+        assert_eq!(kept.windows(), [w(2), w(1)]);
+        assert_eq!(root(&kept).0, Some(true));
+        // Laid out again, a square is side by side; the order stays.
+        let mut d = Dwindle::default();
+        d.insert(w(1), InsertOptions::default(), square, GAPS, &CFG);
+        d.insert(w(2), opts, square, GAPS, &CFG);
+        assert_eq!(d.windows(), [w(2), w(1)]);
+        assert_eq!(root(&d).0, Some(false));
+    }
+
+    #[test]
+    fn a_smart_split_takes_the_side_of_the_box_the_pointer_is_on() {
+        let c = cfg(|c| c.smart_split = true);
+        // The box of 1 is 990 x 590 around (500, 300).
+        for (x, y, order, stacked) in [
+            (500.0, 50.0, [2, 1], true),
+            (500.0, 550.0, [1, 2], true),
+            (50.0, 300.0, [2, 1], false),
+            (950.0, 300.0, [1, 2], false),
+            // The centre and the vertical axis count as stacked, the top half first.
+            (500.0, 300.0, [2, 1], true),
+            (500.0, 310.0, [1, 2], true),
+            // Along the diagonal of the box, stacked.
+            (5.0, 5.0, [2, 1], true),
+        ] {
+            let mut d = Dwindle::default();
+            put(&mut d, 1, InsertOptions::default(), &c);
+            put(&mut d, 2, pointed(x, y), &c);
+            assert_eq!(d.windows(), order.map(w), "{x}, {y}");
+            assert_eq!(root(&d).0, Some(stacked), "{x}, {y}");
+            // Kept as it is laid out again, though splits are not preserved.
+            d.sync_splits(AREA, GAPS, &c);
+            assert_eq!(root(&d).0, Some(stacked), "{x}, {y}");
+        }
+        let mut d = two(&c);
+        assert_eq!(root(&d).0, Some(false), "no pointer: follows the box");
+        assert!(d.toggle_split(w(1), AREA, GAPS, &c));
+    }
+
+    #[test]
+    fn a_precise_mouse_move_splits_where_a_dragged_window_is_let_go() {
+        let c = cfg(|c| c.precise_mouse_move = true);
+        for (x, y, order, stacked) in [
+            (500.0, 50.0, [2, 1], true),
+            (500.0, 550.0, [1, 2], true),
+            (50.0, 300.0, [2, 1], false),
+            (950.0, 300.0, [1, 2], false),
+        ] {
+            let mut d = Dwindle::default();
+            put(&mut d, 1, InsertOptions::default(), &c);
+            let opts = InsertOptions {
+                is_drag: true,
+                ..pointed(x, y)
+            };
+            put(&mut d, 2, opts, &c);
+            assert_eq!(d.windows(), order.map(w), "{x}, {y}");
+            assert_eq!(root(&d).0, Some(stacked), "{x}, {y}");
+            d.sync_splits(AREA, GAPS, &c);
+            assert_eq!(root(&d).0, Some(stacked), "kept");
+        }
+        // Not dragged: the pointer only picks the half of the longer side.
+        let mut d = Dwindle::default();
+        put(&mut d, 1, InsertOptions::default(), &c);
+        put(&mut d, 2, pointed(500.0, 50.0), &c);
+        assert_eq!(d.windows(), [w(1), w(2)]);
+        assert_eq!(root(&d).0, Some(false));
+    }
+
+    #[test]
+    fn a_forced_split_puts_the_new_window_on_its_side_but_for_moves_and_drags() {
+        let left = cfg(|c| c.force_split = ForceSplit::Left);
+        let right = cfg(|c| c.force_split = ForceSplit::Right);
+        let order = |c: &DwindleConfig, opts| {
+            let mut d = Dwindle::default();
+            put(&mut d, 1, InsertOptions::default(), c);
+            put(&mut d, 2, opts, c);
+            d.windows()
+        };
+        assert_eq!(order(&left, InsertOptions::default()), [w(2), w(1)]);
+        assert_eq!(order(&right, InsertOptions::default()), [w(1), w(2)]);
+        assert_eq!(order(&right, pointed(50.0, 300.0)), [w(1), w(2)]);
+        assert_eq!(order(&left, pointed(950.0, 300.0)), [w(2), w(1)]);
+        assert_eq!(order(&CFG, pointed(50.0, 300.0)), [w(2), w(1)]);
+        assert_eq!(order(&CFG, pointed(950.0, 300.0)), [w(1), w(2)]);
+        let moved = InsertOptions {
+            has_focal: true,
+            ..pointed(50.0, 300.0)
+        };
+        assert_eq!(order(&right, moved), [w(2), w(1)]);
+        let dragged = InsertOptions {
+            is_drag: true,
+            ..pointed(950.0, 300.0)
+        };
+        assert_eq!(order(&left, dragged), [w(1), w(2)]);
+    }
+
+    #[test]
+    fn the_default_ratio_goes_to_the_first_part_or_the_window_split() {
+        let ratio = |r: f64, bias, force| {
+            let c = cfg(|c| {
+                c.default_split_ratio = r;
+                c.split_bias = bias;
+                c.force_split = force;
+            });
+            root(&two(&c)).1
+        };
+        use ForceSplit::{Left, Right};
+        use SplitBias::{Current, Directional};
+        assert_eq!(ratio(1.5, Directional, Right), 0.75);
+        assert_eq!(ratio(1.5, Directional, Left), 0.75);
+        assert_eq!(ratio(1.5, Current, Right), 0.75);
+        // The window split keeps its share in the second part.
+        assert_eq!(ratio(1.5, Current, Left), 0.25);
+        assert_eq!(ratio(2.5, Directional, Right), 0.95);
+        assert_eq!(ratio(0.0, Directional, Right), 0.05);
+        assert_eq!(ratio(0.0, Current, Left), 0.95);
+        let c = cfg(|c| c.default_split_ratio = 1.5);
+        assert_eq!(laid(&two(&c), &c)[0].1, Rect::new(5.0, 5.0, 738.0, 590.0));
+    }
+
+    #[test]
+    fn without_the_active_window_for_splits_the_pointer_picks_the_window() {
+        let three = |c: &DwindleConfig| {
+            let mut d = Dwindle::default();
+            for id in 1..=3 {
+                put(&mut d, id, InsertOptions::default(), c);
+            }
+            let opts = InsertOptions {
+                near: Some(w(1)),
+                ..pointed(700.0, 500.0)
+            };
+            put(&mut d, 4, opts, c);
+            d.windows()
+        };
+        assert_eq!(three(&CFG), [w(1), w(4), w(2), w(3)]);
+        // Left of the centre of 3, side by side: before it.
+        let c = cfg(|c| c.use_active_for_splits = false);
+        assert_eq!(three(&c), [w(1), w(2), w(4), w(3)]);
+    }
+
+    #[test]
+    fn swapping_a_split_exchanges_its_parts_only() {
+        let c = preserving();
+        let mut d = two(&c);
+        assert!(d.toggle_split(w(1), AREA, GAPS, &c));
+        assert!(d.split_ratio(w(1), 0.6, true, AREA, GAPS, &c));
+        assert!(d.swap_split(w(1)));
+        assert_eq!(d.windows(), [w(2), w(1)]);
+        assert_eq!(root(&d), (Some(true), 0.3));
+        assert!(d.swap_split(w(1)));
+        assert_eq!(d.windows(), [w(1), w(2)]);
+        assert!(!d.swap_split(w(9)));
+        let mut one = Dwindle::default();
+        put(&mut one, 1, InsertOptions::default(), &c);
+        assert!(!one.swap_split(w(1)));
+        // Without preserved splits too.
+        let mut d = two(&CFG);
+        assert!(d.swap_split(w(2)));
+        assert_eq!(laid(&d, &CFG), [(2, HALF_LEFT), (1, HALF_RIGHT)]);
+    }
+
+    #[test]
+    fn rotating_a_split_turns_it_clockwise() {
+        let c = preserving();
+        let mut d = two(&c);
+        // 1 | 2, a quarter turn: 1 over 2.
+        assert!(d.rotate_split(w(1), 1, AREA, GAPS, &c));
+        assert_eq!(laid(&d, &c), [(1, TOP), (2, BOTTOM)]);
+        // Another: 2 | 1.
+        assert!(d.rotate_split(w(1), 1, AREA, GAPS, &c));
+        assert_eq!(laid(&d, &c), [(2, HALF_LEFT), (1, HALF_RIGHT)]);
+        assert!(d.rotate_split(w(1), 2, AREA, GAPS, &c));
+        assert_eq!(laid(&d, &c), [(1, HALF_LEFT), (2, HALF_RIGHT)]);
+        // Three quarters from 1 | 2: 2 over 1.
+        assert!(d.rotate_split(w(1), 3, AREA, GAPS, &c));
+        assert_eq!(laid(&d, &c), [(2, TOP), (1, BOTTOM)]);
+        assert!(!d.rotate_split(w(1), 0, AREA, GAPS, &c));
+        assert!(!d.rotate_split(w(1), 4, AREA, GAPS, &c));
+        assert!(!d.rotate_split(w(9), 1, AREA, GAPS, &c));
+        // Without preserved splits, only the order of the parts changes.
+        let mut d = two(&CFG);
+        assert!(!d.rotate_split(w(1), 1, AREA, GAPS, &CFG));
+        assert_eq!(laid(&d, &CFG), [(1, HALF_LEFT), (2, HALF_RIGHT)]);
+        assert!(d.rotate_split(w(1), 3, AREA, GAPS, &CFG));
+        assert_eq!(laid(&d, &CFG), [(2, HALF_LEFT), (1, HALF_RIGHT)]);
+        assert!(d.rotate_split(w(1), 2, AREA, GAPS, &CFG));
+        assert_eq!(laid(&d, &CFG), [(1, HALF_LEFT), (2, HALF_RIGHT)]);
+    }
+
+    #[test]
+    fn a_split_ratio_moves_or_sets_the_split_within_its_bounds() {
+        let mut d = two(&CFG);
+        assert!(d.split_ratio(w(2), 0.2, false, AREA, GAPS, &CFG));
+        assert_eq!(root(&d).1, 0.6);
+        assert!(d.split_ratio(w(2), -0.4, false, AREA, GAPS, &CFG));
+        assert!((root(&d).1 - 0.4).abs() < 1e-12);
+        assert!(d.split_ratio(w(1), 1.5, true, AREA, GAPS, &CFG));
+        assert_eq!(root(&d).1, 0.75);
+        assert!(!d.split_ratio(w(1), 1.5, true, AREA, GAPS, &CFG), "already");
+        assert!(d.split_ratio(w(1), 5.0, true, AREA, GAPS, &CFG));
+        assert_eq!(root(&d).1, 0.95);
+        assert!(
+            !d.split_ratio(w(1), 0.2, false, AREA, GAPS, &CFG),
+            "at the bound"
+        );
+        assert!(d.split_ratio(w(1), -5.0, false, AREA, GAPS, &CFG));
+        assert_eq!(root(&d).1, 0.05);
+        assert!(!d.split_ratio(w(1), f64::NAN, true, AREA, GAPS, &CFG));
+        assert!(!d.split_ratio(w(9), 1.0, true, AREA, GAPS, &CFG));
+        let mut one = Dwindle::default();
+        put(&mut one, 1, InsertOptions::default(), &CFG);
+        assert!(!one.split_ratio(w(1), 1.0, true, AREA, GAPS, &CFG));
+    }
+
+    #[test]
+    fn moving_to_the_root_swaps_with_the_other_part_of_it() {
+        // 1 | (2 over (3 | 4)).
+        let deep = || {
+            let mut d = Dwindle::default();
+            for id in 1..=4 {
+                put(&mut d, id, InsertOptions::default(), &CFG);
+            }
+            assert_eq!(d.windows(), [w(1), w(2), w(3), w(4)]);
+            d
+        };
+        let mut d = deep();
+        assert!(d.move_to_root(w(4), false, AREA, GAPS, &CFG));
+        // 1 took the place of 4, and 4 stays on the side of the root it was on.
+        assert_eq!(d.windows(), [w(2), w(3), w(1), w(4)]);
+        let mut d = deep();
+        assert!(d.move_to_root(w(4), true, AREA, GAPS, &CFG));
+        assert_eq!(d.windows(), [w(4), w(2), w(3), w(1)]);
+        for unstable in [false, true] {
+            let mut d = deep();
+            assert!(
+                !d.move_to_root(w(1), unstable, AREA, GAPS, &CFG),
+                "a part of the root"
+            );
+            assert_eq!(d.windows(), [w(1), w(2), w(3), w(4)]);
+            assert!(!d.move_to_root(w(9), unstable, AREA, GAPS, &CFG));
+        }
+        let mut one = Dwindle::default();
+        put(&mut one, 1, InsertOptions::default(), &CFG);
+        assert!(!one.move_to_root(w(1), false, AREA, GAPS, &CFG));
+        assert!(!Dwindle::default().move_to_root(w(1), false, AREA, GAPS, &CFG));
+    }
+
+    #[test]
+    fn a_sibling_in_a_direction_is_a_single_window_across_the_split() {
+        let mut d = Dwindle::default();
+        for id in 1..=3 {
+            put(&mut d, id, InsertOptions::default(), &CFG);
+        }
+        // 1 | (2 over 3).
+        let sib = |id, dir| d.sibling_in_direction(w(id), dir, AREA, GAPS, &CFG);
+        assert!(sib(2, Direction::Down));
+        assert!(sib(3, Direction::Up));
+        assert!(!sib(3, Direction::Down));
+        assert!(!sib(3, Direction::Left), "not across its split");
+        assert!(!sib(1, Direction::Right), "a split, not a window");
+        assert!(!sib(9, Direction::Right));
+        let d = two(&CFG);
+        assert!(d.sibling_in_direction(w(2), Direction::Left, AREA, GAPS, &CFG));
+        assert!(d.sibling_in_direction(w(1), Direction::Right, AREA, GAPS, &CFG));
+        assert!(!d.sibling_in_direction(w(1), Direction::Left, AREA, GAPS, &CFG));
+    }
+
+    #[test]
+    fn stacked_splits_resize_and_move_their_sides_up_and_down() {
+        let c = preserving();
+        let mut d = two(&c);
+        assert!(d.toggle_split(w(1), AREA, GAPS, &c));
+        // 1 over (2 | 3).
+        put(
+            &mut d,
+            3,
+            InsertOptions {
+                near: Some(w(2)),
+                ..InsertOptions::default()
+            },
+            &c,
+        );
+        assert_eq!(d.edge(w(1), AREA, GAPS, &c, Direction::Down), Some(295.0));
+        assert_eq!(d.edge(w(2), AREA, GAPS, &c, Direction::Up), Some(305.0));
+        assert_eq!(d.edge(w(2), AREA, GAPS, &c, Direction::Right), Some(495.0));
+        assert_eq!(d.edge(w(1), AREA, GAPS, &c, Direction::Right), None);
+        assert!(d.resize(w(3), AREA, GAPS, &c, 30.0, 30.0));
+        assert_eq!(d.edge(w(1), AREA, GAPS, &c, Direction::Down), Some(325.0));
+        assert_eq!(d.edge(w(3), AREA, GAPS, &c, Direction::Up), Some(335.0));
+        assert_eq!(d.edge(w(2), AREA, GAPS, &c, Direction::Right), Some(525.0));
+        // Only `dy` moves a stacked split.
+        assert!(d.resize(w(1), AREA, GAPS, &c, 0.0, -30.0));
+        assert!(!d.resize(w(1), AREA, GAPS, &c, 50.0, 0.0));
+        assert!(d.set_edge(w(2), AREA, GAPS, &c, Direction::Up, 405.0));
+        assert_eq!(d.edge(w(1), AREA, GAPS, &c, Direction::Down), Some(395.0));
+        assert!(d.set_edge(w(1), AREA, GAPS, &c, Direction::Down, 195.0));
+        assert_eq!(
+            laid(&d, &c),
+            [
+                (1, Rect::new(5.0, 5.0, 990.0, 190.0)),
+                (2, Rect::new(5.0, 205.0, 520.0, 390.0)),
+                (3, Rect::new(535.0, 205.0, 460.0, 390.0)),
+            ]
+        );
+        assert_eq!(root(&d).0, Some(true));
+    }
+
+    #[test]
+    fn an_empty_area_leaves_the_orientations_alone() {
+        let c = cfg(|c| c.split_width_multiplier = 2.0);
+        let mut d = two(&c);
+        assert_eq!(root(&d).0, Some(true));
+        d.sync_splits(Rect::new(0.0, 0.0, 0.0, 0.0), GAPS, &CFG);
+        d.sync_splits(Rect::new(0.0, 0.0, 8.0, 600.0), GAPS, &CFG);
+        assert_eq!(root(&d).0, Some(true));
+        d.sync_splits(AREA, GAPS, &CFG);
+        assert_eq!(root(&d).0, Some(false));
+    }
+
+    #[test]
+    fn splits_of_no_orientation_take_one_at_the_first_layout() {
+        let shape = Shape::Split {
+            ratio: 0.5,
+            split_top: None,
+            parts: Box::new([Shape::Window(w(1)), Shape::Window(w(2))]),
+        };
+        let c = preserving();
+        let mut d = Dwindle::from_shape(&shape, |_| true);
+        assert_eq!(laid(&d, &c), [(1, HALF_LEFT), (2, HALF_RIGHT)]);
+        d.sync_splits(AREA, GAPS, &c);
+        assert_eq!(root(&d).0, Some(false));
+        let tall = Rect::new(0.0, 0.0, 600.0, 1000.0);
+        d.sync_splits(tall, GAPS, &c);
+        assert_eq!(root(&d).0, Some(false), "then preserved");
     }
 }

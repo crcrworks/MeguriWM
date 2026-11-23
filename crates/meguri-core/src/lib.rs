@@ -25,7 +25,10 @@ pub use event::{
 };
 pub use geometry::{Point, Rect, Size};
 pub use hover::{FollowMouse, FollowSettings, Hover, Hovered};
-pub use layout::{Direction, Dwindle, Gaps, Shape, Sides};
+pub use layout::{
+    Direction, Dwindle, DwindleConfig, ForceSplit, Gaps, InsertOptions, LayoutCommand,
+    LayoutMsgError, Shape, Sides, SplitBias, SplitRatioArg, UnsupportedLayoutMsg,
+};
 pub use monitor::{MonitorRef, monitor_near, resolve_monitor};
 pub use rule::{Facts, Filter, GapRule, ShadowRule, StyleRule};
 pub use stacking::{Layer, Stacked, floats_to_raise, in_front_at};

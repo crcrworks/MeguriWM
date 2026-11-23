@@ -268,6 +268,7 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 | `window.float` | `{ action?: "toggle"\|"on"\|"off", id? }` | Core (`Inbox`) | 浮動切替 |
 | `window.pin` | `{ action?: "toggle"\|"on"\|"off", id? }` | Core (`Inbox`) | ピン留め切替 |
 | `window.resize` | `{ x, y, relative: true, id? }` | Core (`Inbox`) | リサイズ |
+| `layout` | `{ msg: string, id?: WindowId }` | Core (`Inbox`) | dwindle のレイアウトメッセージ（Hyprland の `layoutmsg`。`togglesplit` / `swapsplit` / `rotatesplit` / `preselect` / `splitratio` / `movetoroot`。[tiling.md](../development/tiling.md#レイアウトメッセージ)）。`msg` は 256 バイトまで。書式の誤りは `invalid_args`、ほかのレイアウトのメッセージと `movetoroot` のウィンドウセレクタ（`active` 以外。代わりに `id` を渡す）は `unavailable` |
 | `workspace.move` | `{ workspace?, monitor }` | Core (`Inbox`) | ワークスペースを他モニタへ移動 |
 | `workspace.swap_monitors` | `{ monitor1, monitor2 }` | Core (`Inbox`) | モニタ間のワークスペース入替 |
 | `workspace.toggle_special` | `{ name? }` | Core (`Inbox`) | スペシャルワークスペース開閉 |
@@ -275,7 +276,7 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 | `reload_config` | `{}` | Config (`Msg::Reload`) | MeguriWM 設定リロード |
 | `notify` | `{ text, color?, duration_ms?, icon? }` | `Arc<Hud>` | 既存 HUD 通知を表示 |
 
-- すべての `window.*` 操作は任意の `id` を受け取り、既存の `Inbox::command(cmd, subject)` に乗せる（省略時はフォーカス中ウィンドウ）。
+- すべての `window.*` 操作と `layout` は任意の `id` を受け取り、既存の `Inbox::command(cmd, subject)` に乗せる（省略時はフォーカス中ウィンドウ。`layout` の `preselect` は、そのウィンドウのワークスペースに効く）。
 
 ### 5.3 イベント購読系（`subscribe` / `unsubscribe`）
 

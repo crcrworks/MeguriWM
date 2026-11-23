@@ -58,11 +58,11 @@ AX のサイズ変更はアプリが処理する。アプリは、自分が覚�
 
 ## レイアウト
 
-Hyprland の dwindle の既定の設定（`preserve_split = false`、`force_split = 0`、`use_active_for_splits = true`）と同じ規則にする。参照したのは Hyprland 0767f6347 の `src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp`（`addTarget`・`getClosestNode`・`recalcSizePosRecursive`）と `src/layout/target/WindowTarget.cpp`（隙間）である。
+Hyprland の dwindle と同じ規則にする。以下は既定の設定（`preserve_split = false`、`force_split = 0`、`use_active_for_splits = true`）の場合で、`dwindle.*` の設定による違いは[分割の向きと設定](#分割の向きと設定)にある。参照したのは Hyprland 0767f6347 の `src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp`（`addTarget`・`getClosestNode`・`recalcSizePosRecursive`）と `src/layout/target/WindowTarget.cpp`（隙間）である。
 
-- 木の各ノードは box（隙間を含む矩形）を持つ。根の box は、領域から外側の隙間を引いたものである。分割は、box の長い辺の方向に行う（正方形なら左右に分ける）。前半の長さは `長さ × 比率` で、丸めない。比率は 0.5 から始まり、リサイズで変わる（[下記](#リサイズ)）。
+- 木の各ノードは box（隙間を含む矩形）を持つ。根の box は、領域から外側の隙間を引いたものである。各分割は向き（`split_top`。上下に積むか、左右に並べるか）を持つ。既定の設定では、配置するたびに、box の長い辺の方向に決め直す（正方形なら左右に分ける。[分割の向きと設定](#分割の向きと設定)）。前半の長さは `長さ × 比率` で、丸めない。比率は `dwindle.default_split_ratio` の半分（既定で 0.5）から始まり、リサイズと `splitratio` で変わる（[リサイズ](#リサイズ)、[レイアウトメッセージ](#レイアウトメッセージ)）。
 - 新しいウィンドウは、アクティブなウィンドウを分割する。アクティブなウィンドウは、フォーカスのあるウィンドウである。macOS は開いたウィンドウにすぐフォーカスを移すため、フォーカスのあるウィンドウが今入れるウィンドウのときは、その前にフォーカスのあったウィンドウを使う（Hyprland は、木に入れた後でフォーカスを移す）。アクティブなウィンドウがその木になければ（浮動、別のワークスペース、配置の対象でないアプリ）、box がカーソルに最も近いウィンドウを分割する（box の中なら距離は 0。同じなら配置の順で前のもの）。
-- 新しいウィンドウは、分割する box のうち、カーソルがある側の半分に入る（左右に分けるなら中心より左で前側、上下に分けるなら中心より上で前側）。カーソルは、ウィンドウを入れるとき（木が空でないとき）だけ読む（`CGEventCreate` の位置）。読めなければ、配置の順で最後のウィンドウを分割し、後ろ側に入れる。
+- 新しいウィンドウは、分割する box のうち、カーソルがある側の半分に入る（左右に分けるなら中心より左で前側、上下に分けるなら中心より上で前側）。どちらで分けるとみなすかは、入れる時点の box で決め、幅が `高さ × split_width_multiplier` 以下なら上下とする（Hyprland の `addTarget`。正方形は上下とみなし、中心より上なら前側）。入れた後の配置では、高さ × 倍率が幅より大きいときだけ上下にする（`recalcSizePosRecursive`）ので、正方形は左右に並ぶ。カーソルは、ウィンドウを入れるとき（木が空でないとき）だけ読む（`CGEventCreate` の位置）。読めなければ、配置の順で最後のウィンドウを分割し、後ろ側に入れる。
 - `movetoworkspace` で移したタイルは、移した先の木で、box がカーソルに最も近いウィンドウを分割する。アクティブなウィンドウは移したウィンドウ自身なので、Hyprland でもそうなる。
 - 隙間は設定の `general.gaps_in`（内側）と `general.gaps_out`（外側）で、既定は Hyprland と同じく内側 5pt、外側 20pt。どちらも辺ごとに決められる（Hyprland の `CssGap`。上、右、下、左）。各ウィンドウは、box の辺を丸めた矩形から、外側の隙間の辺（2pt 以内なら外側とみなす。Hyprland の `STICKS`）を除く各辺で、その辺の内側の隙間を引いたものを割り当てとする。隣のウィンドウとの間は、向かい合う 2 辺の隙間の和（既定で 10pt）になる。外側の隙間も、領域の辺ごとに引く。ワークスペースルール（`hl.workspace_rule`）で、ワークスペースごとに、そのウィンドウの数などに応じて隙間を変えられる（[config.md](config.md#ワークスペースルール)）。
 - ウィンドウの frame は、割り当てからボーダーの幅（既定 1pt）を各辺で引いたものにする。ボーダーは割り当ての内側に収まる（Hyprland と同じ。[border.md](border.md#見た目)）。`--no-borders` では割り当てどおりにする。
@@ -71,16 +71,64 @@ Hyprland の dwindle の既定の設定（`preserve_split = false`、`force_spli
 - 浮動にしたタイルは、そのタイルの中心のまわりに、今の大きさで浮く（Hyprland も、タイルの中心のまわりに置く。大きさは、Hyprland は浮動だったときのものに戻すが、ここでは変えない）。ふつうはタイルにいるので、その場で浮き、目標はできない。タイルの左上にまだいない（見た目だけがタイルにある、移動のドラッグで離した直後のタイルなど）ときだけ、そこを目標にする。アプリが大きさを変えない（サイズ固定、最小の大きさ）タイルは左上にいるので、その場で浮く。
 - 方向による隣は、その方向にあり、縦横で重なるウィンドウのうち、隙間が最も小さいものにする。同じなら、重なりの長い方を選ぶ。重なるものがなければ、その方向で中心が最も近いものにする。
 - 方向のフォーカスと移動は、ディスプレイの端を越えて、隣のディスプレイが表示しているワークスペースへ続く（Hyprland の `binds.window_direction_monitor_fallback`。[workspace.md](workspace.md#方向の操作)）。
+- 方向の移動（`window.move({ direction })`）は、Hyprland の `moveTargetInDirection` と同じく、ウィンドウを木から外して、移った先の位置に入れ直す。ウィンドウとその方向の兄弟が同じ分割の直下にある葉どうしなら、その方向で入れ直すので、2 枚の `A | B` で `B` を左へ動かすと `B | A` になる（向きを保つ設定では、上下に積んだ 2 枚も上下のまま入れ替わる）。
+
+### 分割の向きと設定
+
+Hyprland 423da9690 の `src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp`（`addTarget`・`recalcSizePosRecursive`・`moveTargetInDirection`・`layoutMessage`）に合わせる。設計と Hyprland との対応は [dwindle-vertical-split.md](../design/dwindle-vertical-split.md) にある。
+
+- 木の各分割は、向き `split_top` を持つ（Hyprland の `splitTop`）。true なら上下に積み、前側が上になる。false なら左右に並べ、前側が左になる。
+- 向きを保つかどうかは、`preserves_split = preserve_split || smart_split || precise_mouse_move` で決まる（Hyprland の `recalcSizePosRecursive` と同じ条件）。
+  - false（既定）なら、配置するたびに、すべての分割の向きを `box の高さ × split_width_multiplier > box の幅` で決め直す。`togglesplit`、`rotatesplit` の 90° と 270°、`preselect` で決めた向きは、次の配置で縦横比のものに戻り、子の順番の入れ替えだけが残る。`split_width_multiplier` を大きくすると（例えば 2.0）、横長の box でも上下に分かれる（1000×600 なら `600 × 2.0 > 1000`）。
+  - true なら、決まった向きを、配置し直しても変えない。リサイズや兄弟が閉じたことで box の縦横比が変わっても、向きは保つ。
+- 隠れたワークスペースの木の向きも、配置のたびに同じ規則で合わせる。隠れたワークスペースでウィンドウが閉じた後に `preserve_split` を切り替えても、古い向きが残らない。領域が空（外れたディスプレイなど）のときは、向きを変えない。
+- 設定は Lua の `hl.config({ dwindle = { … } })` で書き、リロードですぐに配置し直す（[config.md](config.md#設定値)）。
+
+| 設定 | 既定 | 働き |
+|---|---|---|
+| `dwindle.preserve_split` | `false` | true で、分割の向きを保つ |
+| `dwindle.smart_split` | `false` | true で、新しいウィンドウを、分割する box の中心からカーソルへの向きで入れる。box の対角線で分けた 4 つの三角形のうち、カーソルのある辺の側に入る（左の三角形なら左右に分けて前側、下なら上下に分けて後ろ側）。向きも保つ |
+| `dwindle.precise_mouse_move` | `false` | true で、マウスでの移動で離したタイルを、`smart_split` と同じくカーソルの向きで入れる（[マウスでの移動](#マウスでの移動)）。向きも保つ |
+| `dwindle.split_width_multiplier` | `1.0` | 向きを決めるときに、box の高さに掛ける（0.1〜3.0）。大きいほど上下に分けやすい |
+| `dwindle.force_split` | `0` | 新しいウィンドウを入れる側。0 はカーソルのある側、1 はいつも前側（左か上）、2 はいつも後ろ側（右か下）。方向の移動とマウスでの移動で入れ直すときは、0 と同じくカーソルで決める。`preselect` と `smart_split` のほうが優先する |
+| `dwindle.default_split_ratio` | `1.0` | 新しい分割の比率。Hyprland の `splitRatio` の目盛り（0.1〜1.9、1.0 で半々）で、MeguriWM の比率はその半分 |
+| `dwindle.split_bias` | `0` | 1 なら、新しいウィンドウが前側に入るとき、比率を `1 − 比率` にする。`default_split_ratio` 側の取り分が、いつも元のウィンドウになる |
+| `dwindle.use_active_for_splits` | `true` | false なら、アクティブなウィンドウではなく、box がカーソルに最も近いウィンドウを分割する |
+| `dwindle.permanent_direction_override` | `false` | true なら、`preselect` の向きを、ウィンドウを 1 枚入れた後も残す |
+
+- `dwindle.smart_resizing = false`、`dwindle.special_scale_factor`（Hyprland で非推奨）などのほかの `dwindle.*` のキーは、効果なし（既定と違う値なら通知）。
+
+Hyprland と違うところは次のとおりである（[dwindle-vertical-split.md §2.5](../design/dwindle-vertical-split.md#25-hyprland-との意図的な逸脱既定挙動の変化)）。
+
+- **`use_active_for_splits = false` のときに分割するウィンドウ。** Hyprland は、ワークスペースがフォーカス中のディスプレイに表示されているときだけカーソルの下のウィンドウを選び、隙間の上や隠れているときは木の最初のウィンドウを使う。MeguriWM は、box がカーソルに最も近いウィンドウ（box の中なら距離 0）を選び、カーソルがなければアクティブなウィンドウ、それもなければ配置の順で最後のウィンドウにする。
+- **直接の兄弟の葉へ入れ直す方向の移動は `preselect` に触らない。** Hyprland は、方向の移動で直接の兄弟の葉へ入れ直すときに、ワークスペースで共有する `m_overrideDirection` を使う。そのため、`permanent_direction_override = false` なら保留中の `preselect` が消え、true なら移動の向きで上書きされる。MeguriWM は、そのときの移動の向きをその 1 回の挿入にだけ使い、`preselect` は残す（兄弟の葉でない別のウィンドウへの移動では、Hyprland と同じく保留中の `preselect` が使われ消費される）。
+- **空のワークスペースの `preselect`。** Hyprland は、ワークスペースが消えると `preselect` の向きも消える。MeguriWM はワークスペースの番号ごとに覚えているので、空のワークスペースで `preselect d` してからウィンドウを 2 枚開いても、2 枚目を入れるときに使われる。
+- **書式の検証。** Hyprland は連続する空白を空の語としてエラーにし、`90abc` や `NaN` を数として受け付ける。MeguriWM は連続する空白を許し、数は厳密に読む（`90abc`、`NaN`、`inf` はエラー）。
+
+### レイアウトメッセージ
+
+Hyprland の `layoutmsg`（Lua では `hl.dsp.layout(msg)`）の dwindle のメッセージを受け付ける。Lua の `hl.dsp.layout(msg)`（[config.md](config.md#dispatcher)）、IPC の `layout`（[ipc.md](../design/ipc.md#52-ディスパッチ系dispatch)）、標準入力の `layoutmsg [wid] <msg>`（[使い方](#使い方)）で送る。語は空白で区切る。`preselect` のほかは、フォーカスのある（または指定した）タイルの直上の分割に効き、タイルが 1 枚だけなら何もしない（`-> none`）。
+
+| メッセージ | 働き |
+|---|---|
+| `togglesplit` | 分割の向きを、上下と左右で入れ替える。向きを保たない設定では、次の配置で縦横比のものに戻るので、何も変わらない（`-> none`） |
+| `swapsplit` | 分割の 2 つの子を入れ替える。比率と向きは変えない |
+| `rotatesplit [角度]` | 分割を時計回りに回す。角度は整数で、省くと 90。90° 単位に切り捨てて 4 で割った余りを使う（-90 は 270）。90° は向きを変え、上下だったなら子も入れ替える。180° は子を入れ替える。270° は向きを変え、左右だったなら子も入れ替える。向きを保たない設定では、向きは次の配置で戻り、子の入れ替えだけが残る |
+| `preselect <向き>` | そのワークスペースに次に入れるウィンドウを、分割するウィンドウのその向きに入れる。向きは先頭の 1 文字で決まり、大文字と小文字を区別する（`u`/`t` は上、`d`/`b` は下、`l` は左、`r` は右）。ほかの文字は `preselect` を消す。ウィンドウを入れて分割を作ったら消える（`permanent_direction_override = true` なら残る）。空のワークスペースへの 1 枚目では消えない |
+| `splitratio <値> [exact]` | 分割の比率を、Hyprland の `splitRatio` の目盛り（0.1〜1.9、1.0 で半々）で変える。`+0.2`/`-0.2` のように足す。3 語目が `exact` で始まれば、その値にする。範囲の外は端で止まる。`splitratio exact <値>`（master の書き方）はエラー |
+| `movetoroot [active] [unstable]` | タイルを根の分割の直下へ移す。根の反対側の部分木を、タイルのあった位置に入れ、タイルは元と同じ側に置く。`unstable` なら反対側に置く。もう根の直下にあれば何もしない。`active` 以外のウィンドウのセレクタは使えない（外す） |
+
+- master、scrolling などほかのレイアウトのメッセージ（`swapwithmaster`、`orientationleft`、`colresize` など）は、効果なしとして外す。dwindle のメッセージとして書式が壊れているもの（`preselect` の向きがない、`rotatesplit` の角度が整数でない、知らないメッセージなど）は、設定の読み込みでエラーにする（[config.md](config.md#dispatcher)）。
 
 ### リサイズ
 
 Hyprland の `resizeactive` に合わせる。参照したのは Hyprland 0767f6347 の `src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.cpp`（`resizeTarget`）と `src/layout/algorithm/floating/default/DefaultFloatingAlgorithm.cpp` で、`dwindle:smart_resizing` は既定の 1、キー操作なので角の指定はない場合である。
 
 - 量は `x` と `y` の 2 つで、`hl.dsp.window.resize({ x, y, relative = true })` か、標準入力の `resize <x> <y>` で与える。
-- タイルは、木の上の方にある分割のうち、左右に分ける分割と上下に分ける分割のそれぞれで、ウィンドウに最も近いものの境界を動かす。左右の分割は `x` 点だけ右へ（負なら左へ）、上下の分割は `y` 点だけ下へ（負なら上へ）動かす。Hyprland の `resizeactive` と同じく、ウィンドウが分割のどちら側にあっても向きは同じで、左や上にあるウィンドウは正の値で広がり、右や下にあるウィンドウは縮む。反対側のウィンドウがその分を受け取る（譲る）。そうした分割がない向き（ウィンドウがその向きに領域いっぱい）は変わらない。分割の向きは、配置と同じく、今の box の長い辺で決まる。比率は `点数 / box の長さ` だけ変わり、境界はちょうどその点数だけ動く（Hyprland の `splitRatio` の変化 `点数 × 2 / box の長さ` と同じ）。
+- タイルは、木の上の方にある分割のうち、左右に分ける分割と上下に分ける分割のそれぞれで、ウィンドウに最も近いものの境界を動かす。左右の分割は `x` 点だけ右へ（負なら左へ）、上下の分割は `y` 点だけ下へ（負なら上へ）動かす。Hyprland の `resizeactive` と同じく、ウィンドウが分割のどちら側にあっても向きは同じで、左や上にあるウィンドウは正の値で広がり、右や下にあるウィンドウは縮む。反対側のウィンドウがその分を受け取る（譲る）。そうした分割がない向き（ウィンドウがその向きに領域いっぱい）は変わらない。分割の向きは、配置と同じく、各分割の今の向き（[分割の向きと設定](#分割の向きと設定)）で決まる。比率は `点数 / box の長さ` だけ変わり、境界はちょうどその点数だけ動く（Hyprland の `splitRatio` の変化 `点数 × 2 / box の長さ` と同じ）。
 - 以前の MeguriWM は、ウィンドウが分割の後ろ側（右か下）にあれば向きを逆にして、正の値でいつも広げていた。Lua の設定を入れたときに、Hyprland の設定をそのまま使えるよう、この逆転をやめた（[hyprland-lua-config.md](../research/hyprland-lua-config.md#61-決めたこと)）。
 - 分割は、前半が box の長さの 5%〜95% になる範囲で動く（Hyprland の `splitRatio` の 0.1〜1.9 と同じ）。端に着いた分割は、それ以上動かない。どの分割も動かなければ `-> none` になる。
-- 比率は木に残る。ウィンドウが閉じると、その分割は比率ごと消える。新しい分割は 0.5 から始まる。
+- 比率は木に残る。ウィンドウが閉じると、その分割は比率ごと消える。新しい分割は `dwindle.default_split_ratio` で決まる比率（既定 0.5）から始まる。
 - 浮動のウィンドウは、中心を保ったまま、幅を `x` 点、高さを `y` 点だけ変える（Hyprland の浮動のウィンドウと同じ）。ただし、ディスプレイの可視領域より大きくはせず、20pt（Hyprland の `MIN_WINDOW_SIZE`）より小さくはしない。可視領域の内側にあった辺は、広げても内側に収める。対象は、サイズを変えられるウィンドウ（tile に分類され、ユーザーが浮動化したもの）だけである。サイズ固定のウィンドウと、隅から戻る途中のウィンドウは `-> none` になる。
 - 浮動のウィンドウの新しい frame は、ウィンドウがそこへ向かい、そこにいる間だけ目標にする。着いたらすぐに目標から外すと、アニメーションが途中で終わるためである。着いた後で frame が変わったら（ユーザーが動かした、サイズを変えた）、目標から外し、そのままにする。アプリが別のサイズに留めた（最小サイズなど）ときは目標を残すが、ユーザーが動かしたら外す。ワークスペースを隠したときも外す。
 - 続けて押したときは、まだ着いていなくても、前の目標から計算する。押しっぱなしにしても、アプリの応答を待たずに量が積み重なる。
@@ -204,7 +252,7 @@ cargo run -- run [--config <file>] [--manage <bundle-id> …] [--exclude <bundle
 | `--area x,y,w,h` | この矩形（グローバル座標、左上原点）だけに配置する。矩形の中心を含むディスプレイだけが対象で、他のディスプレイのウィンドウは動かさない。開発と E2E 用 |
 | `--pointer x,y` | 新しいウィンドウを入れるとき、カーソルがこの点（グローバル座標、左上原点）にあるものとする。配置がマウスの位置で変わらないようにするための、E2E 用 |
 | `--no-keys` | キーとマウスのバインドと、マウスに従うフォーカスを使わない（イベントタップを作らない）。設定は読む |
-| `--commands-stdin` | 標準入力からコマンドを読む。`focus <left\|right\|up\|down> [wid]`、`swap <方向> [wid]`、`float [toggle\|on\|off] [wid]`、`pin [toggle\|on\|off] [wid]`（[ピン留め](workspace.md#ピン留め)）、`workspace <1-10\|+N\|-N> [wid]`、`movetoworkspace <1-10\|+N\|-N> [wid]`、`movetoworkspacesilent <1-10\|+N\|-N> [wid]`（表示は変えない）、`resize <x> <y> [wid]`（[リサイズ](#リサイズ)。正の値で境界を右と下へ動かす）、`drag <left\|right> <press\|move\|release> <x> <y>`（Option + そのボタンの押下・ドラッグ・解放を、その点（グローバル座標、左上原点）で行ったのと同じ。左は移動、右はリサイズ。どちらのボタンを書いても、`move` と `release` は進行中のドラッグに効く）。wid を省くとフォーカスのあるウィンドウが対象 |
+| `--commands-stdin` | 標準入力からコマンドを読む。`focus <left\|right\|up\|down> [wid]`、`swap <方向> [wid]`、`float [toggle\|on\|off] [wid]`、`pin [toggle\|on\|off] [wid]`（[ピン留め](workspace.md#ピン留め)）、`workspace <1-10\|+N\|-N> [wid]`、`movetoworkspace <1-10\|+N\|-N> [wid]`、`movetoworkspacesilent <1-10\|+N\|-N> [wid]`（表示は変えない）、`resize <x> <y> [wid]`（[リサイズ](#リサイズ)。正の値で境界を右と下へ動かす）、`layoutmsg [wid] <msg>`（[レイアウトメッセージ](#レイアウトメッセージ)。先頭の語が数ならウィンドウとみなし、残りをメッセージにする）、`drag <left\|right> <press\|move\|release> <x> <y>`（Option + そのボタンの押下・ドラッグ・解放を、その点（グローバル座標、左上原点）で行ったのと同じ。左は移動、右はリサイズ。どちらのボタンを書いても、`move` と `release` は進行中のドラッグに効く）。wid を省くとフォーカスのあるウィンドウが対象 |
 | `--no-animations` | アニメーションなしで、すぐに配置する（設定より優先する） |
 | `--no-borders` | ボーダーを描かない（[border.md](border.md)。設定より優先する） |
 | `--redact` | タイトルを文字数に置き換える |
@@ -380,10 +428,10 @@ cargo run --example move_resize -- target/fixture/MeguriFixture.app/Contents/Mac
 - **前面に出すのは、移動のドラッグで持ち上げたとき、同じアプリのウィンドウへフォーカスを移すとき（AX の raise）、浮動のウィンドウを前に戻すときである。** ほかのアプリへのフォーカスでは、MeguriWM は重ね順を変えない（macOS がアプリを前に出すことはある）。Hyprland はリサイズのドラッグでもフォーカスを移して前に出すが、ここではリサイズのドラッグはフォーカスも重ね順も変えない。浮動のウィンドウは、タイルより前に戻す（[浮動のウィンドウの重ね順](#浮動のウィンドウの重ね順)）。
 - **確かめたのは fixture（AppKit）だけ。** Electron、Java（Swing、JetBrains）、Qt などが、AX の位置とサイズの設定をどう扱うかは未検証。
 - **レイアウトの経路はメモリを確保する。** 木の走査や `Vec` の作り直しがある。M3 のフレームの経路はレイアウトを計算しない（イベントやコマンドのときだけ計算する）ので、フレームごとには走らない。
-- **レイアウトの切り替えはない。** dwindle だけである。Hyprland の dwindle の設定（`force_split`・`preserve_split`・`smart_split`・`split_width_multiplier`・`default_split_ratio`・`split_bias`・`use_active_for_splits`）は既定の値に固定で、`togglesplit`・`swapsplit`・`preselect`・`pseudotile` などの dispatcher もない。
+- **レイアウトの切り替えはない。** dwindle だけで、`general.layout` をほかのものにしても効果はない。ほかのレイアウトのレイアウトメッセージは外す。擬似タイル（`window.pseudo`、`pseudotile`）もない。`movetoroot` は、フォーカスのある（または指定した）ウィンドウにしか使えず、ウィンドウのセレクタは外す。
 - **カーソルによる挿入は、実機で手動の確認をしていない。** E2E は `--pointer` でカーソルを固定する。実際のカーソルを読む `CGEventCreate` は、ウィンドウを入れるたびに 1 回呼ぶ（未計測）。
 - **アクティブなウィンドウの選び方は、フォーカスの通知の順に左右される。** 新しいウィンドウにフォーカスが移った通知が、そのウィンドウがタイルになるより前のバッチで届くと、前にフォーカスのあったウィンドウが分からず、カーソルに最も近いウィンドウを分割する。
-- **dwindle などの設定は既定の値に固定。** Lua の設定で受け付けるが、効果はない（[config.md](config.md#設定値)）。Hyprland の `binds:drag_threshold`・`dwindle:force_split` などである。
+- **一部の設定は既定の値に固定。** Lua の設定で受け付けるが、効果はない（[config.md](config.md#設定値)）。Hyprland の `binds:drag_threshold`、`dwindle:smart_resizing`（`false` のマウスでのリサイズはない。いつも `true` の動き）などである。`dwindle.*` のうち効くのは、[分割の向きと設定](#分割の向きと設定)の 9 個である。
 - **Option + 左右のボタンのドラッグは、どのウィンドウの上でも飲み込む。** 配置の対象でないウィンドウ（`--exclude` のアプリ、パネルなど）の上でも、アプリには届かない（クリックだけは返す）。タップのコールバックで WindowServer を問い合わせないためである。アプリ自身の Option + 左ドラッグ（Finder の Option ドラッグでのコピー、テキストの矩形選択など）も使えなくなる。
 - **マウスでのリサイズは、左ボタンのドラッグの保留と関係しない。** 右ボタンでドラッグしながら（Option なしで）左ボタンを押すと、左ボタンを離すまで配置を保留する（[再送](#再送)）。
 - **同じアプリのウィンドウどうしのフォーカスは、アプリの AX に頼る。** 応答しないアプリでは、その AX スレッドが待つ間（最大 1 秒）、キーウィンドウが替わらない。AX の raise で直ることは、まだ実機で確かめていない。

@@ -6,8 +6,9 @@ use crate::{
     place::{Carried, Paints, Placed},
 };
 use meguri_core::{
-    App, Change, Command, Direction, Display, Effect, FloatReason, Grab, IgnoreReason, Manage,
-    MonitorRef, Observation, Pid, Rect, Switch, Toggle, Window, WindowId, WorkspaceRef, World,
+    App, Change, Command, Direction, Display, Effect, FloatReason, Grab, IgnoreReason,
+    LayoutCommand, Manage, MonitorRef, Observation, Pid, Rect, Switch, Toggle, Window, WindowId,
+    WorkspaceRef, World,
 };
 use meguri_dock::MoveStatus;
 use meguri_dock::{Error, Result};
@@ -490,6 +491,36 @@ pub fn command_label(command: Command) -> String {
         }
         Command::Resize { x, y } => format!("resize{x:+}{y:+}"),
         Command::FocusWindow(id) => format!("focuswindow-{id}"),
+        Command::Layout(cmd) => layout_label(cmd),
+    }
+}
+
+fn layout_label(cmd: LayoutCommand) -> String {
+    match cmd {
+        LayoutCommand::ToggleSplit => "layoutmsg-togglesplit".to_owned(),
+        LayoutCommand::SwapSplit => "layoutmsg-swapsplit".to_owned(),
+        LayoutCommand::RotateSplit(turns) => {
+            format!("layoutmsg-rotatesplit-{}", u32::from(turns) * 90)
+        }
+        LayoutCommand::Preselect(None) => "layoutmsg-preselect-clear".to_owned(),
+        LayoutCommand::Preselect(Some(d)) => format!(
+            "layoutmsg-preselect-{}",
+            match d {
+                Direction::Up => "u",
+                Direction::Down => "d",
+                Direction::Left => "l",
+                Direction::Right => "r",
+            }
+        ),
+        LayoutCommand::SplitRatio { value, exact: true } => {
+            format!("layoutmsg-splitratio-exact-{}", value.get())
+        }
+        LayoutCommand::SplitRatio {
+            value,
+            exact: false,
+        } => format!("layoutmsg-splitratio{:+}", value.get()),
+        LayoutCommand::MoveToRoot { unstable: false } => "layoutmsg-movetoroot".to_owned(),
+        LayoutCommand::MoveToRoot { unstable: true } => "layoutmsg-movetoroot-unstable".to_owned(),
     }
 }
 

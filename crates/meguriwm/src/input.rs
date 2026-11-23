@@ -10,7 +10,8 @@ use crate::{
     core::{Drag, Inbox},
 };
 use meguri_core::{
-    Command, Direction, Grab, MonitorRef, Point, Special, Toggle, WindowId, WorkspaceRef,
+    Command, Direction, Grab, LayoutCommand, LayoutMsgError, MonitorRef, Point, Special, Toggle,
+    UnsupportedLayoutMsg, WindowId, WorkspaceRef,
 };
 use meguri_sys::{
     input::{self, Button, KeyPress, Modifiers, MouseDrag},
@@ -147,6 +148,8 @@ pub enum Line {
 /// focused window. `resize <x> <y>` is Hyprland's `resize({ x, y, relative = true })`:
 /// positive values move the split to the right and down. `drag <left|right> …` does
 /// what a binding of that mouse button does: the left one moves, the right one resizes.
+/// `layoutmsg [wid] <msg…>` takes its window first, as the message runs to the end
+/// of the line and no message starts with a digit.
 pub fn parse(line: &str) -> Result<Line, String> {
     let mut words = line.split_whitespace().peekable();
     let verb = words.next().ok_or("empty command")?;
@@ -177,6 +180,26 @@ pub fn parse(line: &str) -> Result<Line, String> {
             return Err(format!("unexpected {extra:?}"));
         }
         return Ok(Line::Drag(drag));
+    }
+    if verb == "layoutmsg" {
+        let subject = words.peek().and_then(|w| w.parse().ok()).map(WindowId);
+        if subject.is_some() {
+            words.next();
+        }
+        let msg = words.collect::<Vec<_>>().join(" ");
+        if msg.is_empty() {
+            return Err("expected a layout message".into());
+        }
+        let cmd = LayoutCommand::parse(&msg).map_err(|e| match e {
+            LayoutMsgError::Invalid(e) => e,
+            LayoutMsgError::Unsupported(UnsupportedLayoutMsg::WindowSelector) => {
+                "window selectors are not supported; give a window id instead".into()
+            }
+            LayoutMsgError::Unsupported(UnsupportedLayoutMsg::OtherLayout) => {
+                "only dwindle layout messages are supported".into()
+            }
+        })?;
+        return Ok(Line::Command(Command::Layout(cmd), subject));
     }
     let direction = |word: Option<&str>| match word {
         Some("left") => Ok(Direction::Left),
@@ -285,8 +308,8 @@ pub fn parse(line: &str) -> Result<Line, String> {
                 "unknown command {other:?}; use focus, swap, float, pin, workspace, \
                  togglespecialworkspace, movetoworkspace, movetoworkspacesilent, resize, \
                  focusmonitor, movewindow, movewindowsilent, focusworkspaceoncurrentmonitor, \
-                 moveworkspacetomonitor, movecurrentworkspacetomonitor, swapactiveworkspaces \
-                 or drag"
+                 moveworkspacetomonitor, movecurrentworkspacetomonitor, swapactiveworkspaces, \
+                 layoutmsg or drag"
             ));
         }
     };
@@ -383,6 +406,83 @@ mod tests {
             )
         );
         assert!(parse("focusmonitor").is_err());
+    }
+
+    #[test]
+    fn layout_messages_take_a_window_first() {
+        use meguri_core::SplitRatioArg;
+        let layout = |c, w: Option<u32>| Ok(Line::Command(Command::Layout(c), w.map(WindowId)));
+        let ratio = |v: f64, exact| LayoutCommand::SplitRatio {
+            value: SplitRatioArg::new(v).unwrap(),
+            exact,
+        };
+        for (line, cmd, wid) in [
+            ("layoutmsg togglesplit", LayoutCommand::ToggleSplit, None),
+            (
+                "layoutmsg 42 togglesplit",
+                LayoutCommand::ToggleSplit,
+                Some(42),
+            ),
+            ("layoutmsg swapsplit", LayoutCommand::SwapSplit, None),
+            ("layoutmsg 7 swapsplit", LayoutCommand::SwapSplit, Some(7)),
+            (
+                "layoutmsg rotatesplit 90",
+                LayoutCommand::RotateSplit(1),
+                None,
+            ),
+            (
+                "layoutmsg 3 rotatesplit 90",
+                LayoutCommand::RotateSplit(1),
+                Some(3),
+            ),
+            ("layoutmsg splitratio +0.2", ratio(0.2, false), None),
+            ("layoutmsg 5 splitratio -0.1", ratio(-0.1, false), Some(5)),
+            ("layoutmsg  splitratio  1.5  exact ", ratio(1.5, true), None),
+            (
+                "layoutmsg 9 splitratio 1.5 exact",
+                ratio(1.5, true),
+                Some(9),
+            ),
+            (
+                "layoutmsg preselect d",
+                LayoutCommand::Preselect(Some(Direction::Down)),
+                None,
+            ),
+            (
+                "layoutmsg 1 preselect l",
+                LayoutCommand::Preselect(Some(Direction::Left)),
+                Some(1),
+            ),
+            (
+                "layoutmsg movetoroot active unstable",
+                LayoutCommand::MoveToRoot { unstable: true },
+                None,
+            ),
+            (
+                "layoutmsg 8 movetoroot",
+                LayoutCommand::MoveToRoot { unstable: false },
+                Some(8),
+            ),
+        ] {
+            assert_eq!(parse(line), layout(cmd, wid), "{line:?}");
+        }
+        for bad in [
+            "layoutmsg",
+            "layoutmsg 42",
+            "layoutmsg nope",
+            "layoutmsg 42 nope",
+            "layoutmsg preselect",
+            "layoutmsg rotatesplit abc",
+            "layoutmsg splitratio",
+            "layoutmsg splitratio exact 1.2",
+            "layoutmsg -1 togglesplit",
+            "layoutmsg swapwithmaster",
+            "layoutmsg mfact 0.6",
+            "layoutmsg movetoroot class:foo",
+            "layoutmsg movetoroot unstable",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

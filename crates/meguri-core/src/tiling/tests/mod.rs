@@ -4,6 +4,7 @@
 mod commands;
 mod drag;
 mod layout;
+mod layoutmsg;
 mod monitors;
 mod pinned;
 mod reserve;

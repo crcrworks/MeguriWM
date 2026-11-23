@@ -3,7 +3,7 @@ use super::floating::MIN_FLOATING;
 use super::types::{Effect, Grab, Workspace};
 use crate::event::WindowId;
 use crate::geometry::{Point, Rect, Size};
-use crate::layout::{Direction, Shape};
+use crate::layout::{Direction, InsertOptions, Shape};
 use crate::workspace::hidden;
 use crate::world::World;
 
@@ -190,7 +190,7 @@ impl Tiling {
             };
             let gaps = self.gaps_of(workspace);
             let tree = &self.trees[&workspace].dwindle;
-            let edges = SIDES.map(|side| tree.edge(id, area, gaps, side));
+            let edges = SIDES.map(|side| tree.edge(id, area, gaps, &self.config.dwindle, side));
             Dragged::Tile { workspace, edges }
         } else if let Some(w) = self.resizable_floating(world, id) {
             Dragged::Floating {
@@ -333,14 +333,35 @@ impl Tiling {
                     let other = opposite(side);
                     match (edge(side), edge(other)) {
                         (Some(from), keep) => {
-                            changed |= tree.dwindle.set_edge(id, area, gaps, side, from + travel);
+                            changed |= tree.dwindle.set_edge(
+                                id,
+                                area,
+                                gaps,
+                                &self.config.dwindle,
+                                side,
+                                from + travel,
+                            );
                             // Moving a split further up moves the splits below it.
                             if let Some(keep) = keep {
-                                changed |= tree.dwindle.set_edge(id, area, gaps, other, keep);
+                                changed |= tree.dwindle.set_edge(
+                                    id,
+                                    area,
+                                    gaps,
+                                    &self.config.dwindle,
+                                    other,
+                                    keep,
+                                );
                             }
                         }
                         (None, Some(from)) => {
-                            changed |= tree.dwindle.set_edge(id, area, gaps, other, from + travel);
+                            changed |= tree.dwindle.set_edge(
+                                id,
+                                area,
+                                gaps,
+                                &self.config.dwindle,
+                                other,
+                                from + travel,
+                            );
                         }
                         (None, None) => {}
                     }
@@ -390,7 +411,14 @@ impl Tiling {
         if m.tile && self.wants_tile(world, m.id) {
             self.floating.remove(&m.id);
             self.settle(Some(ws));
-            self.insert(world, ws, m.id, None, Some(m.at));
+            let opts = InsertOptions {
+                near: None,
+                pointer: Some(m.at),
+                override_dir: None,
+                is_drag: true,
+                has_focal: false,
+            };
+            self.insert_with(world, ws, m.id, opts);
         } else {
             self.floating.insert(m.id, ws);
             self.resize_floating(m.id, frame);

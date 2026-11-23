@@ -9,7 +9,9 @@ use crate::workspace::Workspace;
 use crate::workspace::{COUNT, Special};
 use std::fmt::Write as _;
 
-const HEADER: &str = "meguriwm-session 2";
+const HEADER: &str = "meguriwm-session 3";
+/// Still read: its splits have no orientation, which the first layout decides.
+const HEADER_V2: &str = "meguriwm-session 2";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
@@ -118,11 +120,12 @@ impl Session {
     /// error: the file is MeguriWM's own, so it is better not to take up half of it.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut lines = text.lines().enumerate();
-        match lines.next() {
-            Some((_, HEADER)) => {}
+        let version = match lines.next() {
+            Some((_, HEADER)) => 3,
+            Some((_, HEADER_V2)) => 2,
             Some((_, other)) => return Err(format!("unknown header {other:?}")),
             None => return Err("empty".into()),
-        }
+        };
         let mut session = Session::default();
         for (i, line) in lines {
             let mut words = line.split_ascii_whitespace();
@@ -204,7 +207,7 @@ impl Session {
                 }
                 "tree" => {
                     let ws = workspace(&mut words).ok_or_else(bad)?;
-                    let shape = read_shape(&mut words).ok_or_else(bad)?;
+                    let shape = read_shape(&mut words, version).ok_or_else(bad)?;
                     let mut ids = shape.windows();
                     ids.sort_unstable();
                     if ids.windows(2).any(|p| p[0] == p[1]) {
@@ -295,8 +298,13 @@ fn write_shape(shape: &Shape, out: &mut String) {
         Shape::Window(id) => {
             let _ = write!(out, " w{}", id.0);
         }
-        Shape::Split { ratio, parts } => {
-            let _ = write!(out, " s{ratio}");
+        Shape::Split {
+            ratio,
+            split_top,
+            parts,
+        } => {
+            let kind = if *split_top == Some(true) { "sv" } else { "sh" };
+            let _ = write!(out, " {kind}{ratio}");
             write_shape(&parts[0], out);
             write_shape(&parts[1], out);
         }
@@ -304,9 +312,14 @@ fn write_shape(shape: &Shape, out: &mut String) {
 }
 
 /// Deeper than any tree of windows could be is an error, so a corrupt file cannot
-/// overflow the stack.
-fn read_shape<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Shape> {
-    fn read<'a>(words: &mut impl Iterator<Item = &'a str>, depth: usize) -> Option<Shape> {
+/// overflow the stack. Version 3 has `sh` (side by side) and `sv` (stacked) splits,
+/// version 2 only `s`.
+fn read_shape<'a>(words: &mut impl Iterator<Item = &'a str>, version: u8) -> Option<Shape> {
+    fn read<'a>(
+        words: &mut impl Iterator<Item = &'a str>,
+        version: u8,
+        depth: usize,
+    ) -> Option<Shape> {
         if depth > 512 {
             return None;
         }
@@ -314,18 +327,28 @@ fn read_shape<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<Shape> {
         if let Some(id) = word.strip_prefix('w') {
             return Some(Shape::Window(WindowId(id.parse().ok()?)));
         }
-        let ratio: f64 = word.strip_prefix('s')?.parse().ok()?;
+        let (split_top, ratio) = if version >= 3 {
+            if let Some(r) = word.strip_prefix("sh") {
+                (Some(false), r)
+            } else {
+                (Some(true), word.strip_prefix("sv")?)
+            }
+        } else {
+            (None, word.strip_prefix('s')?)
+        };
+        let ratio: f64 = ratio.parse().ok()?;
         if !ratio.is_finite() {
             return None;
         }
-        let first = read(words, depth + 1)?;
-        let second = read(words, depth + 1)?;
+        let first = read(words, version, depth + 1)?;
+        let second = read(words, version, depth + 1)?;
         Some(Shape::Split {
             ratio,
+            split_top,
             parts: Box::new([first, second]),
         })
     }
-    read(words, 0)
+    read(words, version, 0)
 }
 
 #[cfg(test)]
@@ -406,10 +429,12 @@ mod tests {
                     ws(2),
                     Shape::Split {
                         ratio: 0.3333333333333333,
+                        split_top: Some(false),
                         parts: Box::new([
                             Shape::Window(WindowId(11)),
                             Shape::Split {
                                 ratio: 0.5,
+                                split_top: Some(true),
                                 parts: Box::new([
                                     Shape::Window(WindowId(13)),
                                     Shape::Window(WindowId(14)),
@@ -426,7 +451,8 @@ mod tests {
     fn a_session_reads_back_as_written() {
         let session = sample();
         let text = session.write();
-        assert!(text.contains("tree 2 s0.3333333333333333 w11 s0.5 w13 w14\n"));
+        assert!(text.starts_with("meguriwm-session 3\n"));
+        assert!(text.contains("tree 2 sh0.3333333333333333 w11 sv0.5 w13 w14\n"));
         assert!(text.contains(
             "window 12 10 1 floated pinned restore -3.5 40 300 200.25 float 640 480.5\n"
         ));
@@ -447,7 +473,7 @@ mod tests {
         for bad in [
             String::new(),
             "meguriwm-session 1\n".into(),
-            "meguriwm-session 3\n".into(),
+            "meguriwm-session 4\n".into(),
             format!("{good}shown A 11\n"),
             format!("{good}shown A 0\n"),
             format!("{good}shown A 1 extra\n"),
@@ -467,13 +493,20 @@ mod tests {
             format!("{good}window 1 2 1 sideways\n"),
             format!("{good}window 1 2 1 float 300\n"),
             format!("{good}window 1 2 1 float 0 200\n"),
-            format!("{good}tree 1 s0.5 w1\n"),
+            format!("{good}tree 1 sh0.5 w1\n"),
             format!("{good}tree 1 w1 w2\n"),
-            format!("{good}tree 1 sinf w1 w2\n"),
+            format!("{good}tree 1 shinf w1 w2\n"),
+            format!("{good}tree 1 svNaN w1 w2\n"),
+            format!("{good}tree 1 s0.5 w1 w2\n"),
+            format!("{good}tree 1 sx0.5 w1 w2\n"),
             format!("{good}what 1\n"),
-            format!("{good}tree 1 s0.5 w1 w1\n"),
+            format!("{good}tree 1 sv0.5 w1 w1\n"),
             format!("{good}boot x\n"),
-            format!("{HEADER}\ntree 1 {}w1\n", "s0.5 ".repeat(600)),
+            format!("{HEADER}\ntree 1 {}w1\n", "sh0.5 ".repeat(600)),
+            format!("{HEADER}\ntree 1 {}w1\n", "sv0.5 ".repeat(600)),
+            format!("{HEADER_V2}\ntree 1 sh0.5 w1 w2\n"),
+            format!("{HEADER_V2}\ntree 1 sinf w1 w2\n"),
+            format!("{HEADER_V2}\ntree 1 {}w1\n", "s0.5 ".repeat(600)),
         ] {
             assert!(Session::parse(&bad).is_err(), "{bad:?}");
         }
@@ -481,5 +514,60 @@ mod tests {
             Session::parse(&format!("{HEADER}\n\n")),
             Ok(Session::default())
         );
+    }
+
+    #[test]
+    fn a_session_of_version_2_reads_with_splits_of_no_orientation() {
+        let text =
+            "meguriwm-session 2\nshown A 2\nhome 2 A\nwindow 1 10 2\ntree 2 s0.25 w1 s0.5 w2 w3\n";
+        let session = Session::parse(text).expect("version 2 still reads");
+        assert_eq!(session.shown, [(Monitor::named("A"), 2)]);
+        assert_eq!(session.homes, [(ws(2), Monitor::named("A"))]);
+        assert_eq!(
+            session.trees,
+            [(
+                ws(2),
+                Shape::Split {
+                    ratio: 0.25,
+                    split_top: None,
+                    parts: Box::new([
+                        Shape::Window(WindowId(1)),
+                        Shape::Split {
+                            ratio: 0.5,
+                            split_top: None,
+                            parts: Box::new([
+                                Shape::Window(WindowId(2)),
+                                Shape::Window(WindowId(3))
+                            ]),
+                        },
+                    ]),
+                },
+            )]
+        );
+        // Written again, as version 3: an orientation not known yet is side by side.
+        let again = session.write();
+        assert!(again.starts_with("meguriwm-session 3\n"));
+        assert!(again.contains("tree 2 sh0.25 w1 sh0.5 w2 w3\n"));
+    }
+
+    #[test]
+    fn splits_of_both_orientations_read_back() {
+        let text = format!("{HEADER}\ntree 1 sv0.4 sh0.6 w1 w2 sv0.5 w3 w4\n");
+        let session = Session::parse(&text).unwrap();
+        let Shape::Split {
+            split_top, parts, ..
+        } = &session.trees[0].1
+        else {
+            panic!("a split");
+        };
+        assert_eq!(*split_top, Some(true));
+        assert!(matches!(
+            parts[0],
+            Shape::Split {
+                split_top: Some(false),
+                ..
+            }
+        ));
+        assert_eq!(session.write(), text);
     }
 }

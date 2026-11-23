@@ -39,7 +39,7 @@ use self::session::Saved;
 use crate::border::outset;
 use crate::event::{Monitor, SpaceId, WindowId};
 use crate::geometry::{Point, Rect};
-use crate::layout::Dwindle;
+use crate::layout::{Direction, Dwindle, Gaps, InsertOptions, LayoutCommand};
 use crate::monitor::MonitorRef;
 use crate::rule::Screen;
 use crate::workspace::{Special, Workspace, hidden};
@@ -92,6 +92,9 @@ pub struct Tiling {
     /// another Space (whose windows leave as it is left).
     filled: BTreeMap<Workspace, Option<SpaceId>>,
     recent: BTreeMap<Workspace, WindowId>,
+    /// Hyprland's `preselect`, per workspace: kept apart from the trees, so that one
+    /// set on an empty workspace lasts until a window splits another there.
+    preselect: BTreeMap<Workspace, Direction>,
     focus: FocusState,
     drag: DragState,
     saved: Saved,
@@ -115,6 +118,7 @@ pub struct Tiling {
 struct Scratch {
     frames: Vec<(WindowId, Rect)>,
     others: Vec<Rect>,
+    hidden: Vec<(Workspace, Gaps)>,
 }
 
 impl Tiling {
@@ -143,6 +147,7 @@ impl Tiling {
             returns: BTreeMap::new(),
             filled: BTreeMap::new(),
             recent: BTreeMap::new(),
+            preselect: BTreeMap::new(),
             focus: FocusState::default(),
             drag: DragState::default(),
             saved: Saved::default(),
@@ -323,17 +328,39 @@ impl Tiling {
         active: Option<WindowId>,
         at: Option<Point>,
     ) {
+        let opts = InsertOptions {
+            near: active,
+            pointer: at,
+            ..InsertOptions::default()
+        };
+        self.insert_with(world, ws, id, opts);
+    }
+
+    /// A preselect of the workspace is used up by the split it makes, unless
+    /// `dwindle.permanent_direction_override`; a direction given in `opts` leaves
+    /// it alone.
+    fn insert_with(&mut self, world: &World, ws: Workspace, id: WindowId, mut opts: InsertOptions) {
         let area = self.area_of_ws(world, ws);
         // As Hyprland's dwindle, the boxes of the layout so far decide where the
         // window goes: their gaps do not count it yet.
         let gaps = self.gaps_of(ws);
+        let mut used_preselect = false;
+        if opts.override_dir.is_none() {
+            opts.override_dir = self.preselect.get(&ws).copied();
+            used_preselect = opts.override_dir.is_some();
+        }
         let tree = self.trees.entry(ws).or_default();
-        let pointer = match area {
-            Some(_) if !tree.dwindle.is_empty() => at.or_else(|| (self.pointer.0)()),
+        opts.pointer = match area {
+            Some(_) if !tree.dwindle.is_empty() => opts.pointer.or_else(|| (self.pointer.0)()),
             _ => None,
         };
         let area = area.unwrap_or_default();
-        tree.dwindle.insert(id, active, pointer, area, gaps);
+        let split = tree
+            .dwindle
+            .insert(id, opts, area, gaps, &self.config.dwindle);
+        if split && used_preselect && !self.config.dwindle.permanent_direction_override {
+            self.preselect.remove(&ws);
+        }
         self.placed.insert(id, ws);
     }
 
@@ -357,10 +384,12 @@ impl Tiling {
             };
             let open = special.map(Workspace::special);
             for ws in number.map(Workspace::numbered).into_iter().chain(open) {
-                if let Some(tree) = self.trees.get(&ws) {
+                let gaps = self.gaps_of(ws);
+                if let Some(tree) = self.trees.get_mut(&ws) {
+                    tree.dwindle.sync_splits(area, gaps, &self.config.dwindle);
                     self.scratch.frames.clear();
                     tree.dwindle
-                        .layout(area, self.gaps_of(ws), &mut self.scratch.frames);
+                        .layout(area, gaps, &self.config.dwindle, &mut self.scratch.frames);
                     push_tiles(
                         world,
                         &self.scratch.frames,
@@ -373,6 +402,22 @@ impl Tiling {
             self.scratch
                 .others
                 .extend(displays.iter().filter(|o| o.id != d.id).map(|o| o.bounds));
+            // Hidden workspaces keep the orientations they would be laid out with, for
+            // a reload of the configuration and for the session.
+            let mut hidden_here = std::mem::take(&mut self.scratch.hidden);
+            hidden_here.clear();
+            hidden_here.extend(
+                self.trees
+                    .keys()
+                    .filter(|ws| self.homes.get(ws) == Some(&m) && !shown(ws))
+                    .map(|&ws| (ws, self.gaps_of(ws))),
+            );
+            for &(ws, gaps) in &hidden_here {
+                if let Some(tree) = self.trees.get_mut(&ws) {
+                    tree.dwindle.sync_splits(area, gaps, &self.config.dwindle);
+                }
+            }
+            self.scratch.hidden = hidden_here;
             for (ws, tree) in &self.trees {
                 if self.homes.get(ws) != Some(&m) || shown(ws) {
                     continue;
@@ -493,7 +538,8 @@ impl Tiling {
                     continue;
                 }
                 frames.clear();
-                tree.dwindle.layout(area, self.gaps_of(*ws), &mut frames);
+                tree.dwindle
+                    .layout(area, self.gaps_of(*ws), &self.config.dwindle, &mut frames);
                 push_tiles(world, &frames, self.settings.border, &mut out);
             }
         }
@@ -537,6 +583,25 @@ impl Tiling {
             }
             Command::SwapMonitors(a, b) => return self.swap_monitors(world, a, b, subject),
             Command::FocusWindow(id) => return self.focus_window(world, id),
+            Command::Layout(LayoutCommand::Preselect(dir)) => {
+                let ws = match subject {
+                    Some(id) => self.workspace_of(id),
+                    None => self
+                        .command_monitor(world, None)
+                        .and_then(|m| self.active(m)),
+                };
+                if let Some(ws) = ws {
+                    match dir {
+                        Some(d) => {
+                            self.preselect.insert(ws, d);
+                        }
+                        None => {
+                            self.preselect.remove(&ws);
+                        }
+                    }
+                }
+                return Effect::None;
+            }
             _ => {}
         }
         // The focused window left on another display than the focused one (the
@@ -605,6 +670,8 @@ impl Tiling {
             Command::Pin(toggle) => self.set_pin(subject, toggle),
             Command::MoveToWorkspace { to, follow } => self.move_to(world, subject, to, follow),
             Command::Resize { x, y } => self.resize(world, subject, f64::from(x), f64::from(y)),
+            Command::Layout(LayoutCommand::Preselect(_)) => unreachable!("handled above"),
+            Command::Layout(cmd) => self.layout_command(world, subject, cmd),
             Command::Workspace(_)
             | Command::WorkspaceHere(_)
             | Command::ToggleSpecial(_)
@@ -612,6 +679,41 @@ impl Tiling {
             | Command::MoveWorkspace { .. }
             | Command::SwapMonitors(..)
             | Command::FocusWindow(_) => unreachable!("handled above"),
+        }
+    }
+}
+
+impl Tiling {
+    /// The layout messages on the split above a tile.
+    fn layout_command(&mut self, world: &World, subject: WindowId, cmd: LayoutCommand) -> Effect {
+        let Some(&ws) = self.placed.get(&subject) else {
+            return Effect::None;
+        };
+        let Some(area) = self.area_of_ws(world, ws) else {
+            return Effect::None;
+        };
+        let gaps = self.gaps_of(ws);
+        let cfg = &self.config.dwindle;
+        let Some(tree) = self.trees.get_mut(&ws) else {
+            return Effect::None;
+        };
+        let d = &mut tree.dwindle;
+        let changed = match cmd {
+            LayoutCommand::ToggleSplit => d.toggle_split(subject, area, gaps, cfg),
+            LayoutCommand::SwapSplit => d.swap_split(subject),
+            LayoutCommand::RotateSplit(turns) => d.rotate_split(subject, turns, area, gaps, cfg),
+            LayoutCommand::SplitRatio { value, exact } => {
+                d.split_ratio(subject, value.get(), exact, area, gaps, cfg)
+            }
+            LayoutCommand::MoveToRoot { unstable } => {
+                d.move_to_root(subject, unstable, area, gaps, cfg)
+            }
+            LayoutCommand::Preselect(_) => false,
+        };
+        if changed {
+            Effect::Relayout
+        } else {
+            Effect::None
         }
     }
 }

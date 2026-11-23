@@ -3,7 +3,7 @@ use super::types::{Effect, MonitorRef, Workspace};
 use crate::border::outset;
 use crate::event::WindowId;
 use crate::geometry::{Point, Rect};
-use crate::layout::{self, Direction, neighbor};
+use crate::layout::{self, Direction, InsertOptions, neighbor};
 use crate::workspace::hidden;
 use crate::world::{Manage, World};
 
@@ -185,11 +185,34 @@ impl Tiling {
         {
             return Effect::None;
         }
+        // Onto a sibling that is a single window, the two change places across their
+        // split, as in Hyprland: for this move only, not as a preselect.
+        let mut override_dir = None;
+        if to == ws
+            && let Some(area) = self.area_of_ws(world, ws)
+            && let Some(tree) = self.trees.get(&ws)
+            && tree.dwindle.sibling_in_direction(
+                subject,
+                dir,
+                area,
+                self.gaps_of(ws),
+                &self.config.dwindle,
+            )
+        {
+            override_dir = Some(dir);
+        }
         if let Some(tree) = self.trees.get_mut(&ws) {
             tree.dwindle.remove(subject);
         }
         self.placed.remove(&subject);
-        self.insert(world, to, subject, None, Some(focal));
+        let opts = InsertOptions {
+            near: None,
+            pointer: Some(focal),
+            override_dir,
+            is_drag: false,
+            has_focal: true,
+        };
+        self.insert_with(world, to, subject, opts);
         self.recent.insert(to, subject);
         self.settle(Some(ws));
         self.settle(Some(to));

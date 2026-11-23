@@ -3,14 +3,14 @@
 use super::lua::{Config, Notices};
 pub use crate::decor::Dim;
 use meguri_core::{
-    Animation, Binding, BorderAngle, Color, Filter, FollowMouse, FollowSettings, GapRule, Gaps,
-    Glow, Gradient, MonitorRef, MonitorSettings, ShadowRule, Sides, SpecialSettings, Style,
-    StyleRule, WindowRule, Workspace, switch, workspace,
+    Animation, Binding, BorderAngle, Color, DwindleConfig, Filter, FollowMouse, FollowSettings,
+    ForceSplit, GapRule, Gaps, Glow, Gradient, MonitorRef, MonitorSettings, ShadowRule, Sides,
+    SpecialSettings, SplitBias, Style, StyleRule, WindowRule, Workspace, switch, workspace,
 };
 use meguri_sys::input::Modifiers;
 use std::time::Duration;
 
-pub(super) const USED: [&str; 37] = [
+pub(super) const USED: [&str; 46] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -48,6 +48,15 @@ pub(super) const USED: [&str; 37] = [
     "decoration.dim_special",
     "decoration.dim_around",
     "decoration.blur.special",
+    "dwindle.preserve_split",
+    "dwindle.smart_split",
+    "dwindle.precise_mouse_move",
+    "dwindle.split_width_multiplier",
+    "dwindle.force_split",
+    "dwindle.default_split_ratio",
+    "dwindle.split_bias",
+    "dwindle.use_active_for_splits",
+    "dwindle.permanent_direction_override",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +79,7 @@ pub struct Settings {
     pub opacity: Opacity,
     pub shadows: Shadows,
     pub dim: Dim,
+    pub dwindle: DwindleConfig,
 }
 
 /// Which windows have their shadow: all, unless `decoration.shadow.enabled` is false,
@@ -348,6 +358,27 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             fade_in: fade(&workspaces.special_in),
             fade_out: fade(&workspaces.special_out),
         };
+        // As the opacities: a number that is not one is the default, 1.
+        let mut finite = |key: &str| {
+            let v = store.float(key);
+            if v.is_finite() {
+                v
+            } else {
+                note(format!("{key} = {v} (not a number: 1 is used)"));
+                1.0
+            }
+        };
+        let dwindle = DwindleConfig {
+            preserve_split: store.bool("dwindle.preserve_split"),
+            smart_split: store.bool("dwindle.smart_split"),
+            precise_mouse_move: store.bool("dwindle.precise_mouse_move"),
+            split_width_multiplier: finite("dwindle.split_width_multiplier"),
+            force_split: ForceSplit::from_number(store.int("dwindle.force_split")),
+            default_split_ratio: finite("dwindle.default_split_ratio"),
+            split_bias: SplitBias::from_number(store.int("dwindle.split_bias")),
+            use_active_for_splits: store.bool("dwindle.use_active_for_splits"),
+            permanent_direction_override: store.bool("dwindle.permanent_direction_override"),
+        };
         let mode = FollowMouse::from_number(store.int("input.follow_mouse"));
         if mode == FollowMouse::Separate {
             note("input.follow_mouse = 3 (a click still focuses, as macOS has it)".into());
@@ -417,6 +448,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 rules: shadow_rules,
             },
             dim,
+            dwindle,
         }
     })
 }
@@ -491,6 +523,7 @@ mod tests {
                     fade_out: Animation::default().duration,
                     ..Dim::default()
                 },
+                dwindle: DwindleConfig::default(),
             }
         );
 
@@ -605,6 +638,62 @@ mod tests {
             r#"hl.animation({ leaf = "specialWorkspaceIn", enabled = true, speed = 2, bezier = "linear" })"#,
         );
         assert_eq!(s.dim.fade_in, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn dwindle_takes_hyprland_s_keys() {
+        let (s, notices) = settings_of(
+            r#"hl.config({ dwindle = {
+                preserve_split = true,
+                smart_split = true,
+                precise_mouse_move = true,
+                split_width_multiplier = 1.5,
+                force_split = "right",
+                default_split_ratio = 1.2,
+                split_bias = "current",
+                use_active_for_splits = false,
+                permanent_direction_override = true,
+            } })"#,
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(
+            s.dwindle,
+            DwindleConfig {
+                preserve_split: true,
+                smart_split: true,
+                precise_mouse_move: true,
+                split_width_multiplier: 1.5,
+                force_split: ForceSplit::Right,
+                default_split_ratio: 1.2,
+                split_bias: SplitBias::Current,
+                use_active_for_splits: false,
+                permanent_direction_override: true,
+            }
+        );
+        let (s, notices) = settings_of(r#"hl.config({ dwindle = { force_split = "left" } })"#);
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(s.dwindle.force_split, ForceSplit::Left);
+
+        let (s, notices) = settings_of(
+            "hl.config({ dwindle = { split_width_multiplier = 0/0, default_split_ratio = 0/0 } })",
+        );
+        assert_eq!(s.dwindle.split_width_multiplier, 1.0, "not a number");
+        assert_eq!(s.dwindle.default_split_ratio, 1.0, "not a number");
+        for key in [
+            "dwindle.split_width_multiplier",
+            "dwindle.default_split_ratio",
+        ] {
+            assert!(
+                notices[NO_EFFECT].iter().any(|n| n.starts_with(key)),
+                "{key}: {notices:?}"
+            );
+        }
+
+        let (_, notices) = settings_of("hl.config({ dwindle = { smart_resizing = false } })");
+        assert!(
+            notices[NO_EFFECT].contains("dwindle.smart_resizing"),
+            "{notices:?}"
+        );
     }
 
     #[test]

@@ -221,7 +221,10 @@ impl Tiling {
             };
             let gaps = self.gaps_of(ws);
             let tree = self.trees.get_mut(&ws).expect("placed windows have a tree");
-            return if tree.dwindle.resize(subject, area, gaps, dx, dy) {
+            return if tree
+                .dwindle
+                .resize(subject, area, gaps, &self.config.dwindle, dx, dy)
+            {
                 Effect::Relayout
             } else {
                 Effect::None

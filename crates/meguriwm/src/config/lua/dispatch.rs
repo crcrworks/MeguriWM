@@ -2,7 +2,7 @@
 
 use super::userdata::DspUd;
 use super::*;
-use meguri_core::WorkspaceParse;
+use meguri_core::{LayoutCommand, LayoutMsgError, UnsupportedLayoutMsg, WorkspaceParse};
 
 pub(super) type Factory = fn(&Lua, MultiValue) -> mlua::Result<Value>;
 
@@ -15,7 +15,7 @@ pub(super) const FACTORIES: [(&str, Option<Factory>); 53] = [
     ("pass", None),
     ("send_shortcut", None),
     ("send_key_state", None),
-    ("layout", None),
+    ("layout", Some(layout)),
     ("dpms", None),
     ("event", None),
     ("global", None),
@@ -198,6 +198,32 @@ fn submap(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
     let name = args.front().and_then(string_of).unwrap_or_default();
     let name = if name == "reset" { String::new() } else { name };
     dispatcher(lua, Dsp::Submap(name), "submap")
+}
+
+/// `hl.dsp.layout(msg)`: a dwindle `layoutmsg`.
+fn layout(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.layout", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let Some(msg) = args.front().and_then(string_of) else {
+        error(lua, "hl.layout: expected message as first argument");
+        return Ok(Value::Nil);
+    };
+    match LayoutCommand::parse(&msg) {
+        Ok(cmd) => dispatcher(lua, Dsp::Command(Command::Layout(cmd)), "layout"),
+        Err(LayoutMsgError::Unsupported(UnsupportedLayoutMsg::WindowSelector)) => {
+            unsupported(lua, WINDOW_SELECTORS, "layout")
+        }
+        Err(LayoutMsgError::Unsupported(UnsupportedLayoutMsg::OtherLayout)) => unsupported(
+            lua,
+            "layout messages for layouts other than dwindle",
+            "layout",
+        ),
+        Err(LayoutMsgError::Invalid(reason)) => {
+            error(lua, format!("hl.layout: {reason}"));
+            Ok(Value::Nil)
+        }
+    }
 }
 
 fn focus(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
