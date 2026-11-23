@@ -360,6 +360,33 @@ pub struct BarConfig {
     pub env: BTreeMap<String, String>,
     pub scroll_threshold: f64,
     pub scroll_momentum: bool,
+    pub intervals: StatsIntervals,
+}
+
+/// Sampling periods of the polled `sys.*` providers, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatsIntervals {
+    pub cpu_ms: u32,
+    pub memory_ms: u32,
+    pub gpu_ms: u32,
+    pub disk_ms: u32,
+}
+
+impl StatsIntervals {
+    /// `host_statistics` gives a process only a few new readings a second.
+    pub const MIN_MS: u32 = 250;
+    pub const MAX_MS: u32 = 3_600_000;
+}
+
+impl Default for StatsIntervals {
+    fn default() -> Self {
+        Self {
+            cpu_ms: 2000,
+            memory_ms: 2000,
+            gpu_ms: 2000,
+            disk_ms: 10_000,
+        }
+    }
 }
 
 impl Default for BarConfig {
@@ -386,6 +413,7 @@ impl Default for BarConfig {
             env: BTreeMap::new(),
             scroll_threshold: 20.0,
             scroll_momentum: false,
+            intervals: StatsIntervals::default(),
         }
     }
 }
@@ -761,6 +789,10 @@ pub enum ProviderKind {
     Battery,
     Audio,
     FrontmostApp,
+    Cpu,
+    Memory,
+    Disk,
+    Gpu,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -800,6 +832,78 @@ pub struct FrontmostAppData {
     pub name: String,
 }
 
+/// Shares of all CPU time since the previous sample, in percent.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CpuData {
+    /// `user + system`.
+    pub percent: f64,
+    /// Includes `nice`.
+    pub user: f64,
+    pub system: f64,
+    pub idle: f64,
+    pub cores: u32,
+}
+
+/// Bytes, counted the way Activity Monitor does.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MemoryData {
+    pub total: u64,
+    /// `app + wired + compressed`.
+    pub used: u64,
+    pub app: u64,
+    pub wired: u64,
+    pub compressed: u64,
+    /// File-backed and purgeable pages the system can drop at will.
+    pub cached: u64,
+    /// `total - used`, so it counts `cached` as available.
+    pub free: u64,
+    pub percent: f64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub pressure: MemoryPressure,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemoryPressure {
+    #[default]
+    Normal,
+    Warn,
+    Critical,
+}
+
+impl MemoryPressure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Warn => "warn",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// The volume holding `/`, in bytes. On APFS `total` and `free` are the
+/// container's, so `used` counts every volume in it (as Finder does).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DiskData {
+    pub total: u64,
+    pub used: u64,
+    pub free: u64,
+    pub percent: f64,
+}
+
+/// Driver-reported statistics of the first GPU that has them; fields the
+/// driver lacks are `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GpuData {
+    pub percent: f64,
+    pub renderer: Option<f64>,
+    pub tiler: Option<f64>,
+    /// Bytes of system memory the GPU has in use.
+    pub memory_used: Option<u64>,
+    /// Bytes of system memory the GPU driver has allocated.
+    pub memory_allocated: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SysState {
     pub clock: ClockData,
@@ -807,6 +911,10 @@ pub struct SysState {
     pub low_power_mode: bool,
     pub audio: AudioData,
     pub frontmost_app: Option<FrontmostAppData>,
+    pub cpu: Option<CpuData>,
+    pub memory: Option<MemoryData>,
+    pub disk: Option<DiskData>,
+    pub gpu: Option<GpuData>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -819,6 +927,11 @@ pub enum ProviderEvent {
     },
     Audio(AudioData),
     FrontmostApp(Option<FrontmostAppData>),
+    Cpu(CpuData),
+    Memory(MemoryData),
+    Disk(Option<DiskData>),
+    /// `None` when no GPU reports statistics.
+    Gpu(Option<GpuData>),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

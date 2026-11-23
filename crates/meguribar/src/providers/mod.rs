@@ -1,6 +1,7 @@
-//! Native event-driven providers (`sys.*`) and the `bar.exec` runner
+//! Native providers (`sys.*`) and the `bar.exec` runner
 //! (`docs/design/bar.md` §7).
 //!
+//! Event-driven where the OS notifies changes; `stats` polls the rest.
 //! Every provider is started lazily by [`ProviderManager::set_active`] and
 //! fully torn down (timers cancelled, observers and listeners removed,
 //! threads joined) as soon as it leaves the active set.
@@ -11,6 +12,7 @@ mod cf;
 mod clock;
 pub mod exec;
 mod frontmost_app;
+mod stats;
 #[cfg(test)]
 mod tests;
 
@@ -23,7 +25,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNotificationName};
 
-use crate::model::{ProviderEvent, ProviderKind, SysState};
+use crate::model::{ProviderEvent, ProviderKind, StatsIntervals, SysState};
 
 pub use exec::ExecRunner;
 
@@ -78,6 +80,11 @@ pub struct ProviderManager {
     battery: Option<battery::BatteryProvider>,
     audio: Option<audio::AudioProvider>,
     frontmost_app: Option<frontmost_app::FrontmostAppProvider>,
+    cpu: Option<stats::Sampler>,
+    memory: Option<stats::Sampler>,
+    disk: Option<stats::Sampler>,
+    gpu: Option<stats::Sampler>,
+    intervals: StatsIntervals,
 }
 
 impl ProviderManager {
@@ -99,11 +106,16 @@ impl ProviderManager {
             battery: None,
             audio: None,
             frontmost_app: None,
+            cpu: None,
+            memory: None,
+            disk: None,
+            gpu: None,
+            intervals: StatsIntervals::default(),
         }
     }
 
-    /// Starts newly requested providers (each emits its initial value before
-    /// this returns) and stops every provider not in `active`.
+    /// Starts newly requested providers (each but `Cpu` emits its initial value
+    /// before this returns) and stops every provider not in `active`.
     pub fn set_active(&mut self, active: HashSet<ProviderKind>) {
         let want = |k| active.contains(&k);
         let emit = &self.emit;
@@ -129,6 +141,35 @@ impl ProviderManager {
             want(ProviderKind::FrontmostApp),
             || frontmost_app::FrontmostAppProvider::start(Arc::clone(emit)),
         );
+        let iv = self.intervals;
+        toggle(&mut self.cpu, want(ProviderKind::Cpu), || {
+            stats::start_cpu(Arc::clone(emit), ms(iv.cpu_ms))
+        });
+        toggle(&mut self.memory, want(ProviderKind::Memory), || {
+            stats::start_memory(Arc::clone(emit), ms(iv.memory_ms))
+        });
+        toggle(&mut self.disk, want(ProviderKind::Disk), || {
+            stats::start_disk(Arc::clone(emit), ms(iv.disk_ms))
+        });
+        toggle(&mut self.gpu, want(ProviderKind::Gpu), || {
+            stats::start_gpu(Arc::clone(emit), ms(iv.gpu_ms))
+        });
+    }
+
+    /// Sampling periods for the polled providers: running ones switch at once,
+    /// later ones start with them.
+    pub fn set_intervals(&mut self, intervals: StatsIntervals) {
+        self.intervals = intervals;
+        for (slot, period) in [
+            (&self.cpu, intervals.cpu_ms),
+            (&self.memory, intervals.memory_ms),
+            (&self.disk, intervals.disk_ms),
+            (&self.gpu, intervals.gpu_ms),
+        ] {
+            if let Some(s) = slot {
+                s.set_period(ms(period));
+            }
+        }
     }
 
     pub fn active(&self) -> HashSet<ProviderKind> {
@@ -138,6 +179,10 @@ impl ProviderManager {
             (ProviderKind::Battery, self.battery.is_some()),
             (ProviderKind::Audio, self.audio.is_some()),
             (ProviderKind::FrontmostApp, self.frontmost_app.is_some()),
+            (ProviderKind::Cpu, self.cpu.is_some()),
+            (ProviderKind::Memory, self.memory.is_some()),
+            (ProviderKind::Disk, self.disk.is_some()),
+            (ProviderKind::Gpu, self.gpu.is_some()),
         ]
         .into_iter()
         .filter_map(|(k, on)| on.then_some(k))
@@ -176,6 +221,10 @@ impl Drop for ProviderManager {
     }
 }
 
+fn ms(v: u32) -> std::time::Duration {
+    std::time::Duration::from_millis(u64::from(v))
+}
+
 fn toggle<T>(slot: &mut Option<T>, want: bool, start: impl FnOnce() -> T) {
     match (slot.is_some(), want) {
         (false, true) => *slot = Some(start()),
@@ -196,5 +245,9 @@ fn apply_event(state: &mut SysState, event: &ProviderEvent) {
         }
         ProviderEvent::Audio(a) => state.audio = a.clone(),
         ProviderEvent::FrontmostApp(app) => state.frontmost_app = app.clone(),
+        ProviderEvent::Cpu(c) => state.cpu = Some(*c),
+        ProviderEvent::Memory(m) => state.memory = Some(*m),
+        ProviderEvent::Disk(d) => state.disk = *d,
+        ProviderEvent::Gpu(g) => state.gpu = *g,
     }
 }

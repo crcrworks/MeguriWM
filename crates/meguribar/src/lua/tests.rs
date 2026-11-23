@@ -25,6 +25,7 @@ struct Log {
     snapshots: Vec<BarSnapshot>,
     wm: Vec<WmCommand>,
     providers: Vec<HashSet<ProviderKind>>,
+    intervals: Vec<StatsIntervals>,
     execs: Vec<ExecRequest>,
     cancels: usize,
     audio: Vec<String>,
@@ -50,6 +51,9 @@ impl RuntimeHost for FakeHost {
     }
     fn set_providers(&self, a: HashSet<ProviderKind>) {
         self.log().providers.push(a);
+    }
+    fn set_stats_intervals(&self, i: StatsIntervals) {
+        self.log().intervals.push(i);
     }
     fn submit_exec(&self, r: ExecRequest) {
         self.log().execs.push(r);
@@ -2126,4 +2130,119 @@ fn default_volume_icon_and_inverted_scroll() {
         host.log().audio,
         vec!["step 5".to_owned(), "step -5".to_owned()]
     );
+}
+
+const STATS: &str = r#"
+local w = bar.widget({
+  per_monitor = false,
+  subscribe = { "sys.cpu", "sys.memory", "sys.disk", "sys.gpu" },
+  render = function(ctx)
+    local s = ctx.sys
+    local function pct(t) return t and string.format("%.0f", t.percent) or "-" end
+    return bar.text(string.format("c%s m%s/%d d%s g%s %s", pct(s.cpu), pct(s.memory),
+      s.memory and math.tointeger(s.memory.total) or 0, pct(s.disk), pct(s.gpu),
+      s.memory and s.memory.pressure or "-"))
+  end,
+})
+bar.layout(function() return { left = w } end)
+"#;
+
+#[test]
+fn stats_reach_ctx_sys_and_start_their_providers() {
+    let (mut e, host, _) = engine_with(STATS, vec![monitor("A", true)]);
+    assert_eq!(
+        e.active_providers(),
+        &set(&[
+            ProviderKind::Cpu,
+            ProviderKind::Memory,
+            ProviderKind::Disk,
+            ProviderKind::Gpu
+        ])
+    );
+    assert!(texts(&last(&host), "A").contains(&"c- m-/0 d- g- -".to_owned()));
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Cpu(CpuData {
+        percent: 12.4,
+        user: 8.0,
+        system: 4.4,
+        idle: 87.6,
+        cores: 8,
+    })));
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Memory(MemoryData {
+        total: 16 << 30,
+        used: 8 << 30,
+        percent: 50.0,
+        pressure: MemoryPressure::Warn,
+        ..MemoryData::default()
+    })));
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Disk(Some(DiskData {
+        total: 100,
+        used: 81,
+        free: 19,
+        percent: 81.0,
+    }))));
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Gpu(Some(GpuData {
+        percent: 33.0,
+        ..GpuData::default()
+    }))));
+    let t = texts(&last(&host), "A");
+    assert!(
+        t.contains(&format!("c12 m50/{} d81 g33 warn", 16u64 << 30)),
+        "{t:?}"
+    );
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Gpu(None)));
+    let t = texts(&last(&host), "A");
+    assert!(t.iter().any(|s| s.contains(" g- ")), "{t:?}");
+}
+
+#[test]
+fn restarted_cpu_reads_nil_until_its_first_sample() {
+    let (mut e, host, path) = engine_with(STATS, vec![monitor("A", true)]);
+    e.handle(LuaMsg::ProviderEvent(ProviderEvent::Cpu(CpuData {
+        percent: 42.0,
+        ..CpuData::default()
+    })));
+    assert!(
+        texts(&last(&host), "A")
+            .iter()
+            .any(|t| t.starts_with("c42 "))
+    );
+    write(&path, V2);
+    e.handle(LuaMsg::Reload);
+    assert!(!e.active_providers().contains(&ProviderKind::Cpu));
+    write(&path, STATS);
+    e.handle(LuaMsg::Reload);
+    assert!(e.active_providers().contains(&ProviderKind::Cpu));
+    let t = texts(&last(&host), "A");
+    assert!(t.iter().any(|t| t.starts_with("c- ")), "{t:?}");
+}
+
+#[test]
+fn intervals_are_read_clamped_and_sent_before_providers() {
+    let (mut e, host, path) = engine_with(
+        &format!(
+            "bar.config({{ intervals = {{ cpu = 1000, disk = 5.5, gpu = 1, memory = 1e12, net = 3 }} }})\n{STATS}"
+        ),
+        vec![monitor("A", true)],
+    );
+    let want = StatsIntervals {
+        cpu_ms: 1000,
+        memory_ms: StatsIntervals::MAX_MS,
+        gpu_ms: StatsIntervals::MIN_MS,
+        disk_ms: StatsIntervals::MIN_MS,
+    };
+    assert_eq!(host.log().intervals, vec![want]);
+    assert!(
+        host.log().warns.iter().any(|w| w.contains("intervals.net")),
+        "{:?}",
+        host.log().warns
+    );
+
+    // Left out of the config: back to the defaults.
+    write(&path, STATS);
+    e.handle(LuaMsg::Reload);
+    assert_eq!(host.log().intervals, vec![want, StatsIntervals::default()]);
+
+    write(&path, "bar.config({ intervals = { cpu = \"fast\" } })");
+    e.handle(LuaMsg::Reload);
+    assert_eq!(host.log().intervals.len(), 2, "a failed load keeps the old");
 }

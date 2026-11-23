@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::exec::{ExecRunner, OUTPUT_CAP, reap, trim_partial_utf8};
-use super::{ProviderManager, audio, battery, clock, frontmost_app};
+use super::{ProviderManager, audio, battery, clock, frontmost_app, stats};
 use crate::model::{ExecDedupe, ExecRequest, ExecResult, ProviderEvent, ProviderKind};
 
 const LONG: Duration = Duration::from_secs(10);
@@ -395,8 +395,9 @@ fn exec_does_not_leak_parent_fds() {
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
         assert_eq!(flags & libc::FD_CLOEXEC, 0, "test fd must be inheritable");
     }
-    let probe =
-        |fd: i32| format!("if {{ : >&{fd}; }} 2>/dev/null; then echo leaked; else echo clean; fi");
+    // Not a redirect: that makes the shell save stderr at fd 10+, which reads
+    // as a leak whenever the pipe landed on 10 or 11.
+    let probe = |fd: i32| format!("if [ -e /dev/fd/{fd} ]; then echo leaked; else echo clean; fi");
 
     // Control: an ordinary spawn does inherit the descriptor.
     let out = std::process::Command::new("/bin/sh")
@@ -658,6 +659,186 @@ fn frontmost_app_smoke() {
     }
 }
 
+// --- cpu / memory / disk / gpu ---------------------------------------------
+
+#[test]
+fn cpu_first_sample_arrives_quickly_then_stops() {
+    let (mut mgr, rx) = manager();
+    mgr.set_active(HashSet::from([ProviderKind::Cpu]));
+    // Well before a full period: a repeated reading is retried after `CPU_FIRST`.
+    let ProviderEvent::Cpu(c) = rx.recv_timeout(Duration::from_millis(1500)).unwrap() else {
+        panic!("expected cpu event");
+    };
+    assert!((0.0..=100.0).contains(&c.percent), "{c:?}");
+    assert!((c.user + c.system + c.idle - 100.0).abs() < 0.01, "{c:?}");
+    assert!(c.cores > 0);
+    assert_eq!(mgr.snapshot().cpu, Some(c));
+    mgr.set_active(HashSet::new());
+    while rx.try_recv().is_ok() {}
+    assert!(rx.recv_timeout(Duration::from_millis(2500)).is_err());
+}
+
+#[test]
+fn cpu_sampler_measures_a_busy_thread() {
+    let mut s = stats::CpuSampler::new();
+    // `host_statistics` answers a few times a second per process and repeats
+    // its last reading in between, so other tests may leave nothing new yet.
+    for _ in 0..10 {
+        let until = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < until {
+            std::hint::black_box(0u64);
+        }
+        if let Some(c) = s.sample() {
+            // One spinning thread is at least a share of one core.
+            assert!(c.percent > 0.0, "{c:?}");
+            return;
+        }
+    }
+    panic!("no new CPU reading in 3s");
+}
+
+fn counting_sampler(
+    period: Duration,
+    soon: Option<Duration>,
+    skip_first: bool,
+) -> (stats::Sampler, Receiver<ProviderEvent>) {
+    let (tx, rx) = mpsc::channel();
+    let tx = std::sync::Mutex::new(tx);
+    let mut n = 0u32;
+    let mut skip = skip_first;
+    let sampler = stats::Sampler::spawn(
+        "test-sampler",
+        std::sync::Arc::new(move |e| {
+            let _ = tx.lock().unwrap().send(e);
+        }),
+        period,
+        soon,
+        None,
+        move || {
+            if std::mem::take(&mut skip) {
+                return None;
+            }
+            n += 1;
+            Some(ProviderEvent::Cpu(crate::model::CpuData {
+                cores: n,
+                ..Default::default()
+            }))
+        },
+    );
+    (sampler, rx)
+}
+
+#[test]
+fn sampler_period_changes_take_effect_at_once() {
+    let (s, rx) = counting_sampler(Duration::from_secs(60), None, false);
+    assert_silent_event(&rx, Duration::from_millis(200));
+    // Already more than 50ms since the start: the next reading comes now.
+    s.set_period(Duration::from_millis(50));
+    for want in 1..=3 {
+        match rx.recv_timeout(Duration::from_millis(500)).unwrap() {
+            ProviderEvent::Cpu(c) => assert_eq!(c.cores, want),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    s.set_period(Duration::from_secs(60));
+    while rx.try_recv().is_ok() {}
+    assert_silent_event(&rx, Duration::from_millis(300));
+    drop(s);
+}
+
+#[test]
+fn sampler_retries_soon_after_nothing_new() {
+    let (_s, rx) = counting_sampler(
+        Duration::from_secs(60),
+        Some(Duration::from_millis(50)),
+        true,
+    );
+    // The first call (after 50ms) has nothing; the retry 50ms later does.
+    match rx.recv_timeout(Duration::from_millis(500)).unwrap() {
+        ProviderEvent::Cpu(c) => assert_eq!(c.cores, 1),
+        other => panic!("unexpected {other:?}"),
+    }
+    // Then a full period.
+    assert_silent_event(&rx, Duration::from_millis(300));
+}
+
+fn assert_silent_event(rx: &Receiver<ProviderEvent>, for_: Duration) {
+    match rx.recv_timeout(for_) {
+        Err(RecvTimeoutError::Timeout) => {}
+        other => panic!("unexpected event: {other:?}"),
+    }
+}
+
+#[test]
+fn intervals_reach_running_and_later_samplers() {
+    let (mut mgr, rx) = manager();
+    mgr.set_active(HashSet::from([ProviderKind::Disk]));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(100)),
+        Ok(ProviderEvent::Disk(_))
+    ));
+    let iv = crate::model::StatsIntervals {
+        disk_ms: 250,
+        ..Default::default()
+    };
+    mgr.set_intervals(iv);
+    mgr.set_active(HashSet::from([ProviderKind::Disk, ProviderKind::Memory]));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(100)),
+        Ok(ProviderEvent::Memory(_))
+    ));
+    drop(mgr);
+}
+
+#[test]
+fn memory_counts_like_activity_monitor() {
+    let m = stats::memory_for_test(100, 10, 20, 5, 40, 16384, 1 << 30);
+    assert_eq!(m.app, 90 * 16384);
+    assert_eq!(m.wired, 20 * 16384);
+    assert_eq!(m.compressed, 5 * 16384);
+    assert_eq!(m.cached, 50 * 16384);
+    assert_eq!(m.used, 115 * 16384);
+    assert_eq!(m.free, (1 << 30) - 115 * 16384);
+    assert!((m.percent - 115.0 * 16384.0 / f64::from(1u32 << 30) * 100.0).abs() < 1e-9);
+}
+
+#[test]
+fn memory_smoke() {
+    let m = stats::read_memory_now();
+    assert!(m.total > 0);
+    assert!(m.used > 0 && m.used <= m.total, "{m:?}");
+    assert!((0.0..=100.0).contains(&m.percent));
+    let (mut mgr, rx) = manager();
+    mgr.set_active(HashSet::from([ProviderKind::Memory]));
+    match rx.recv_timeout(Duration::from_millis(100)).unwrap() {
+        ProviderEvent::Memory(m) => assert!(m.total > 0),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn disk_smoke() {
+    let d = stats::read_disk().expect("statfs /");
+    assert!(d.total > 0 && d.used + d.free == d.total, "{d:?}");
+    assert!((0.0..=100.0).contains(&d.percent));
+}
+
+#[test]
+fn gpu_smoke() {
+    let mut r = stats::GpuReader::default();
+    if let Some(g) = r.read() {
+        assert!((0.0..=100.0).contains(&g.percent), "{g:?}");
+        // A second read reuses the cached services.
+        assert!(r.read().is_some());
+    }
+    let (mut mgr, rx) = manager();
+    mgr.set_active(HashSet::from([ProviderKind::Gpu]));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(500)).unwrap(),
+        ProviderEvent::Gpu(_)
+    ));
+}
+
 #[test]
 fn manager_toggles_providers_lazily() {
     let (mut mgr, rx) = manager();
@@ -670,6 +851,9 @@ fn manager_toggles_providers_lazily() {
         ProviderKind::Battery,
         ProviderKind::Audio,
         ProviderKind::FrontmostApp,
+        ProviderKind::Memory,
+        ProviderKind::Disk,
+        ProviderKind::Gpu,
     ]);
     for _ in 0..5 {
         mgr.set_active(all.clone());
@@ -687,6 +871,10 @@ fn manager_toggles_providers_lazily() {
             ProviderEvent::Battery { .. } => ProviderKind::Battery,
             ProviderEvent::Audio(_) => ProviderKind::Audio,
             ProviderEvent::FrontmostApp(_) => ProviderKind::FrontmostApp,
+            ProviderEvent::Cpu(_) => ProviderKind::Cpu,
+            ProviderEvent::Memory(_) => ProviderKind::Memory,
+            ProviderEvent::Disk(_) => ProviderKind::Disk,
+            ProviderEvent::Gpu(_) => ProviderKind::Gpu,
         })
         .collect();
     assert_eq!(kinds, all);

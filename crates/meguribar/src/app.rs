@@ -27,7 +27,7 @@ use crate::layout::{self, ComputedLayout};
 use crate::lua::{self, Limits, LuaMsg, LuaRuntime, RuntimeHost, RuntimeOptions};
 use crate::model::{
     BarConfig, BarSnapshot, Color, Edges, ExecRequest, FontSpec, MonitorInfo, MonitorRoot,
-    NodeKind, ProviderEvent, ProviderKind, UiNode, WmCommand,
+    NodeKind, ProviderEvent, ProviderKind, StatsIntervals, UiNode, WmCommand,
 };
 use crate::providers::{ExecRunner, ProviderManager};
 use crate::render::{CoreTextMeasurer, IconCache, PanelRenderer};
@@ -366,6 +366,9 @@ impl RuntimeHost for AppHost {
     }
     fn set_providers(&self, active: HashSet<ProviderKind>) {
         self.providers().set_active(active);
+    }
+    fn set_stats_intervals(&self, intervals: StatsIntervals) {
+        self.providers().set_intervals(intervals);
     }
     fn submit_exec(&self, req: ExecRequest) {
         self.exec.submit(req);

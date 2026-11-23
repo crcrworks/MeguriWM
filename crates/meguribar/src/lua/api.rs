@@ -26,7 +26,7 @@ use super::{
 };
 use crate::model::{
     BarAnchor, BarConfig, BarLevel, BarPosition, ExecDedupe, ExecRequest, MonitorInfo, NotchCenter,
-    NotchMode, SysState, WmCommand,
+    NotchMode, StatsIntervals, SysState, WmCommand,
 };
 
 /// Named registry slot of the hidden table of Lua-side runtime data.
@@ -458,6 +458,7 @@ const CONFIG_KEYS: &[&str] = &[
     "env",
     "scroll_threshold",
     "scroll_momentum",
+    "intervals",
 ];
 
 pub(super) fn apply_config(t: &Table, c: &mut BarConfig) -> mlua::Result<Vec<String>> {
@@ -555,6 +556,9 @@ pub(super) fn apply_config(t: &Table, c: &mut BarConfig) -> mlua::Result<Vec<Str
     if let Some(f) = opt_table(t, "font")? {
         font_fields(&f, &mut c.font)?;
     }
+    if let Some(i) = opt_table(t, "intervals")? {
+        interval_fields(&i, &mut c.intervals, &mut unknown)?;
+    }
     if let Some(env) = opt_table(t, "env")? {
         for pair in env.pairs::<String, Value>() {
             let (k, v) = pair?;
@@ -581,6 +585,52 @@ pub(super) fn apply_config(t: &Table, c: &mut BarConfig) -> mlua::Result<Vec<Str
         }
     }
     Ok(unknown)
+}
+
+/// `intervals = { cpu = ms, memory = ms, gpu = ms, disk = ms }`, clamped to
+/// [`StatsIntervals::MIN_MS`]..=[`StatsIntervals::MAX_MS`].
+fn interval_fields(
+    t: &Table,
+    iv: &mut StatsIntervals,
+    unknown: &mut Vec<String>,
+) -> mlua::Result<()> {
+    for pair in t.pairs::<Value, Value>() {
+        let (k, _) = pair?;
+        match &k {
+            Value::String(s)
+                if ["cpu", "memory", "gpu", "disk"].contains(&s.to_str()?.as_ref()) => {}
+            other => unknown.push(format!(
+                "bar.config: unknown key intervals.{}",
+                other.to_string()?
+            )),
+        }
+    }
+    for (key, slot) in [
+        ("cpu", &mut iv.cpu_ms),
+        ("memory", &mut iv.memory_ms),
+        ("gpu", &mut iv.gpu_ms),
+        ("disk", &mut iv.disk_ms),
+    ] {
+        match t.raw_get::<Value>(key)? {
+            Value::Nil => {}
+            Value::Integer(n) => *slot = clamp_interval(n as f64),
+            Value::Number(n) if n.is_finite() => *slot = clamp_interval(n),
+            other => {
+                return Err(err(format!(
+                    "bar.config: intervals.{key} must be a number of milliseconds, got {}",
+                    other.type_name()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn clamp_interval(ms: f64) -> u32 {
+    ms.clamp(
+        f64::from(StatsIntervals::MIN_MS),
+        f64::from(StatsIntervals::MAX_MS),
+    ) as u32
 }
 
 fn bar_config(lua: &Lua, t: Table) -> mlua::Result<()> {
@@ -947,7 +997,7 @@ pub(super) fn wm_value(
 }
 
 pub(super) fn sys_value(lua: &Lua, s: &SysState) -> mlua::Result<Table> {
-    let t = lua.create_table_with_capacity(0, 5)?;
+    let t = lua.create_table_with_capacity(0, 9)?;
     let c = &s.clock;
     let clock = lua.create_table_with_capacity(0, 8)?;
     clock.raw_set("unix", c.unix)?;
@@ -981,6 +1031,47 @@ pub(super) fn sys_value(lua: &Lua, s: &SysState) -> mlua::Result<Table> {
         ft.raw_set("bundle_id", f.bundle_id.as_deref())?;
         ft.raw_set("name", f.name.as_str())?;
         t.raw_set("frontmost_app", ft)?;
+    }
+    if let Some(c) = &s.cpu {
+        let ct = lua.create_table_with_capacity(0, 5)?;
+        ct.raw_set("percent", c.percent)?;
+        ct.raw_set("user", c.user)?;
+        ct.raw_set("system", c.system)?;
+        ct.raw_set("idle", c.idle)?;
+        ct.raw_set("cores", c.cores)?;
+        t.raw_set("cpu", ct)?;
+    }
+    if let Some(m) = &s.memory {
+        let mt = lua.create_table_with_capacity(0, 11)?;
+        mt.raw_set("total", m.total)?;
+        mt.raw_set("used", m.used)?;
+        mt.raw_set("app", m.app)?;
+        mt.raw_set("wired", m.wired)?;
+        mt.raw_set("compressed", m.compressed)?;
+        mt.raw_set("cached", m.cached)?;
+        mt.raw_set("free", m.free)?;
+        mt.raw_set("percent", m.percent)?;
+        mt.raw_set("swap_total", m.swap_total)?;
+        mt.raw_set("swap_used", m.swap_used)?;
+        mt.raw_set("pressure", m.pressure.as_str())?;
+        t.raw_set("memory", mt)?;
+    }
+    if let Some(d) = &s.disk {
+        let dt = lua.create_table_with_capacity(0, 4)?;
+        dt.raw_set("total", d.total)?;
+        dt.raw_set("used", d.used)?;
+        dt.raw_set("free", d.free)?;
+        dt.raw_set("percent", d.percent)?;
+        t.raw_set("disk", dt)?;
+    }
+    if let Some(g) = &s.gpu {
+        let gt = lua.create_table_with_capacity(0, 5)?;
+        gt.raw_set("percent", g.percent)?;
+        gt.raw_set("renderer", g.renderer)?;
+        gt.raw_set("tiler", g.tiler)?;
+        gt.raw_set("memory_used", g.memory_used)?;
+        gt.raw_set("memory_allocated", g.memory_allocated)?;
+        t.raw_set("gpu", gt)?;
     }
     Ok(t)
 }

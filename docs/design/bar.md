@@ -48,7 +48,7 @@ crates/
       render/        # BarRootView / NSGlassEffectView / NSVisualEffectView / ContentHostView (CALayer)
       lua/           # mlua 5.5 ランタイム・ウィジェット状態・ハンドラ表・原子的リロード
       wm.rs          # MeguriWM IPC クライアント・kqueue 再接続・reserve.set 管理
-      providers/     # ネイティブプロバイダ（clock, battery, audio, frontmost_app, posix_spawn exec）
+      providers/     # ネイティブプロバイダ（clock, battery, audio, frontmost_app, cpu/memory/disk/gpu, posix_spawn exec）
       default.lua    # 組み込み既定バー設定
 ```
 
@@ -285,6 +285,8 @@ bar.config({
   glass_spacing = 8,            -- NSGlassEffectContainerView の融合距離
   font = { family = "SF Pro Text", size = 12, weight = "medium" },
   env = { PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" },
+  -- sys.cpu / memory / gpu / disk の取得間隔（ms、250〜3600000 に丸める）
+  intervals = { cpu = 2000, memory = 2000, gpu = 2000, disk = 10000 },
 })
 
 local workspaces = bar.widget({
@@ -391,7 +393,7 @@ end)
 
 ## 7. ネイティブプロバイダと `bar.exec`
 
-未使用プロバイダは起動せず、設定リロードで購読が 0 件になったらリスナーを解除する。
+未使用プロバイダは起動せず、設定リロードで購読が 0 件になったらリスナーを解除する。変更通知のない `sys.cpu` / `sys.memory` / `sys.disk` / `sys.gpu` は、それぞれ utility QoS のスレッドで一定間隔に読み、前回と値が違うときだけイベントを出す。間隔は `bar.config({ intervals = { cpu, memory, gpu, disk } })`（ms）で変えられ、動いているスレッドは止めずにすぐ新しい間隔に切り替わる（前回の読み取りから新しい間隔が経っていればその場で読む）。`sys` や `sys.*` のような広い購読はこの 4 つも起動する点に注意。
 
 | プロバイダ | macOS API と注意点 | 更新方式 |
 |---|---|---|
@@ -400,6 +402,10 @@ end)
 | `sys.battery` | `IOKit`（`IOPSNotificationCreateRunLoopSource` + `IOPSCopyPowerSourcesInfo`）。バッテリー非搭載 Mac では `nil`。低電力モード状態（`NSProcessInfoPowerStateDidChangeNotification`）も提供 | 完全イベント駆動 |
 | `sys.audio` | `CoreAudio`: `kAudioHardwarePropertyDefaultOutputDevice` で既定デバイス変更に追従してリスナーを付け替え、音量は **`kAudioHardwareServiceDeviceProperty_VirtualMainVolume`** で取得。音量操作不可デバイスでは `percent = nil, settable = false` | 完全イベント駆動 |
 | `sys.frontmost_app` | **`NSWorkspace::sharedWorkspace().notificationCenter()`** へ `NSWorkspaceDidActivateApplicationNotification` を登録（既定の `NSNotificationCenter` には届かない） | 完全イベント駆動 |
+| `sys.cpu` | `host_statistics(HOST_CPU_LOAD_INFO)` のティック差分。`{ percent, user, system, idle, cores }`（`user` は nice 込み、`percent = user + system`）。差分のため最初の値は開始 250ms 後（間隔がそれより短ければその間隔）で、それまで `nil`（購読が 0 件になると値を捨てるので、再開時も `nil` から）。`host_statistics` はプロセスあたり毎秒数回しか新しい値を返さないため、前回と同じティックなら何も出さない | 既定 2 秒ポーリング |
+| `sys.memory` | `host_statistics64(HOST_VM_INFO64)` + `hw.memsize` / `vm.swapusage` / `kern.memorystatus_vm_pressure_level`。アクティビティモニタと同じ数え方で `used = app + wired + compressed`（`app` は internal − purgeable）。`{ total, used, app, wired, compressed, cached, free, percent, swap_total, swap_used, pressure }`（バイト、`free = total − used` でキャッシュも空きに数える、`pressure` は `"normal"` / `"warn"` / `"critical"`） | 既定 2 秒ポーリング |
+| `sys.disk` | `/` の `statfs`。APFS ではコンテナ全体の容量と空きになり、`df` と揃う（Finder の「利用可能」は purgeable を含むぶん多い）。`{ total, used, free, percent }`（バイト） | 既定 10 秒ポーリング |
+| `sys.gpu` | `IOAccelerator` の `PerformanceStatistics`（root 不要）。`{ percent, renderer, tiler, memory_used, memory_allocated }`（メモリはバイト）。統計を出す最初の GPU を覚えて読み、`percent` は `Device Utilization %`。ドライバにない項目は `nil`、統計を出す GPU がなければ `sys.gpu` 自体が `nil`（探し直しは 30 秒おき） | 既定 2 秒ポーリング |
 
 ### `bar.exec` の実行仕様
 

@@ -30,7 +30,7 @@ use super::{
 use crate::model::{
     AlignItems, BarConfig, BarSnapshot, ClickButton, ClockData, Color, ExecResult, FontSpec,
     InputEvent, Modifiers, MonitorInfo, MonitorRoot, MonitorTree, NodeKind, ProviderEvent,
-    ProviderKind, SysState, UiNode, WmCommand, WmUpdate,
+    ProviderKind, StatsIntervals, SysState, UiNode, WmCommand, WmUpdate,
 };
 
 /// Time limits of Lua code run by the runtime.
@@ -58,12 +58,16 @@ const MAX_ROUNDS: usize = 8;
 /// The watchdog checks the clock every this many VM instructions.
 const HOOK_EVERY: u32 = 10_000;
 
-pub(super) const PROVIDER_EVENTS: [(ProviderKind, &str); 5] = [
+pub(super) const PROVIDER_EVENTS: [(ProviderKind, &str); 9] = [
     (ProviderKind::ClockSecond, "sys.clock.second"),
     (ProviderKind::ClockMinute, "sys.clock.minute"),
     (ProviderKind::Battery, "sys.battery"),
     (ProviderKind::Audio, "sys.audio"),
     (ProviderKind::FrontmostApp, "sys.frontmost_app"),
+    (ProviderKind::Cpu, "sys.cpu"),
+    (ProviderKind::Memory, "sys.memory"),
+    (ProviderKind::Disk, "sys.disk"),
+    (ProviderKind::Gpu, "sys.gpu"),
 ];
 
 /// `*` matches any run of characters and `?` one; a pattern without either
@@ -553,6 +557,10 @@ impl State {
 
     pub fn config(&self) -> BarConfig {
         shared(&self.lua).config.clone()
+    }
+
+    pub fn intervals(&self) -> StatsIntervals {
+        shared(&self.lua).config.intervals
     }
 
     fn host(&self) -> Rc<dyn RuntimeHost> {
@@ -1393,6 +1401,8 @@ pub struct Engine {
     wm: Option<StateDto>,
     sys: SysState,
     providers: HashSet<ProviderKind>,
+    /// Last sent to the host; it starts with the defaults.
+    intervals: StatsIntervals,
     last: Option<BarSnapshot>,
     error_banner: Option<String>,
     snapshot_dirty: bool,
@@ -1435,6 +1445,7 @@ impl Engine {
             wm: None,
             sys,
             providers: HashSet::new(),
+            intervals: StatsIntervals::default(),
             last: None,
             error_banner: None,
             snapshot_dirty: true,
@@ -1554,12 +1565,29 @@ impl Engine {
     }
 
     fn update_providers(&mut self) {
+        // Before the providers, so the ones starting now take the new periods.
+        let intervals = self
+            .state
+            .as_ref()
+            .map_or_else(StatsIntervals::default, State::intervals);
+        if intervals != self.intervals {
+            self.intervals = intervals;
+            self.host().set_stats_intervals(intervals);
+        }
         let now = self
             .state
             .as_ref()
             .map(State::providers)
             .unwrap_or_default();
         if now != self.providers {
+            // CPU's first reading comes later; until then a restarted one must
+            // read as nil, not as the value from before it stopped.
+            if !now.contains(&ProviderKind::Cpu)
+                && self.sys.cpu.take().is_some()
+                && let Some(s) = self.state.as_mut()
+            {
+                s.invalidate_sys();
+            }
             self.providers = now.clone();
             self.host().set_providers(now);
         }
@@ -1692,6 +1720,22 @@ impl Engine {
             ProviderEvent::FrontmostApp(f) => {
                 self.sys.frontmost_app = f;
                 "sys.frontmost_app"
+            }
+            ProviderEvent::Cpu(c) => {
+                self.sys.cpu = Some(c);
+                "sys.cpu"
+            }
+            ProviderEvent::Memory(m) => {
+                self.sys.memory = Some(m);
+                "sys.memory"
+            }
+            ProviderEvent::Disk(d) => {
+                self.sys.disk = d;
+                "sys.disk"
+            }
+            ProviderEvent::Gpu(g) => {
+                self.sys.gpu = g;
+                "sys.gpu"
             }
         };
         let env = env!(self);

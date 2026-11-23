@@ -30,7 +30,7 @@ pub use watch::{CONFIG_ENV, ConfigSource, ConfigWatch, QUIET, resolve_config_pat
 
 use crate::model::{
     BarSnapshot, ExecRequest, ExecResult, InputEvent, MonitorInfo, ProviderEvent, ProviderKind,
-    WmCommand, WmUpdate,
+    StatsIntervals, WmCommand, WmUpdate,
 };
 
 /// The built-in config, run when no user config exists.
@@ -41,6 +41,8 @@ pub trait RuntimeHost: Send + 'static {
     fn push_snapshot(&self, snapshot: BarSnapshot);
     fn send_wm(&self, cmd: WmCommand);
     fn set_providers(&self, active: HashSet<ProviderKind>);
+    /// Sent before `set_providers` whenever `bar.config`'s `intervals` change.
+    fn set_stats_intervals(&self, intervals: StatsIntervals);
     fn submit_exec(&self, req: ExecRequest);
     fn cancel_all_exec(&self);
     fn format_time(&self, unix: i64, pattern: &str) -> String;
@@ -203,6 +205,7 @@ impl RuntimeHost for NullHost {
     fn push_snapshot(&self, _: BarSnapshot) {}
     fn send_wm(&self, _: WmCommand) {}
     fn set_providers(&self, _: HashSet<ProviderKind>) {}
+    fn set_stats_intervals(&self, _: StatsIntervals) {}
     fn submit_exec(&self, _: ExecRequest) {}
     fn cancel_all_exec(&self) {}
     fn format_time(&self, unix: i64, _: &str) -> String {
