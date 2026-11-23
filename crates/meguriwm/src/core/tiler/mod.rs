@@ -305,6 +305,9 @@ impl Tiler {
             });
         }
         if std::mem::take(&mut self.ready_owed) {
+            // `state.reset` is an event of its own: numbered after the batch, so a
+            // subscriber that already saw `seq` does not take it for a repeat.
+            self.seq += 1;
             let state = self.ipc_state(world);
             ipc.send(IpcFeed::Ready {
                 seq: self.seq,

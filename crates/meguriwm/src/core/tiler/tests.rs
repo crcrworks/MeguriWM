@@ -1647,9 +1647,12 @@ fn without_subscribers_events_are_numbered_but_not_fed_and_ready_still_is() {
     let [IpcFeed::Ready { seq, state }] = fed.as_slice() else {
         panic!("{fed:?}");
     };
-    assert_eq!(*seq, 2, "window.open and workspace.changed were numbered");
+    assert_eq!(
+        *seq, 3,
+        "window.open and workspace.changed were numbered, then state.reset"
+    );
     assert!(state.ready);
-    assert_eq!(state.seq, 2);
+    assert_eq!(state.seq, 3);
     // The displays are still fed: the server follows them.
     assert!(rig.tiler.tiling.set_reserved(&rig.world, reserve_top(40.0)));
     observed_all(&mut rig, &events);
