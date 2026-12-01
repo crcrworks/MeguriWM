@@ -3,7 +3,9 @@ use super::floating::MIN_FLOATING;
 use super::types::{Effect, Grab, Workspace};
 use crate::event::WindowId;
 use crate::geometry::{Point, Rect, Size};
-use crate::layout::{Direction, InsertOptions, Shape};
+use crate::layout::{Direction, InsertOptions};
+use crate::scrolling::ResizeEdge;
+use crate::session::SavedLayout;
 use crate::workspace::hidden;
 use crate::world::World;
 
@@ -11,9 +13,9 @@ use crate::world::World;
 pub(super) struct DragState {
     current: Option<Drag>,
     picked_up: Option<WindowId>,
-    /// The tile a move carries, its workspace and the shape of its tree before it
-    /// was lifted out, which a session saves instead.
-    pub(super) lifted: Option<(WindowId, Workspace, Shape)>,
+    /// The tile a move carries, its workspace and the layout (tree or tape) before
+    /// it was lifted out, which a session saves instead.
+    pub(super) lifted: Option<(WindowId, Workspace, SavedLayout)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,6 +65,12 @@ enum Dragged {
     },
     Floating {
         frame: Rect,
+    },
+    /// A tile of a tape: its column's width and its share of the column's height,
+    /// by how far the pointer went since the last move (`applied` of it so far).
+    Scrolled {
+        workspace: Workspace,
+        applied: [f64; 2],
     },
 }
 
@@ -129,7 +137,7 @@ impl Tiling {
         let Some(w) = world.window(id) else {
             return false;
         };
-        if !self.in_scope(world, w.pid) || self.is_parked(id) || self.under_special(id) {
+        if !self.in_scope(world, w.pid) || self.is_physically_parked(id) || self.under_special(id) {
             return false;
         }
         let began = match grab {
@@ -184,12 +192,22 @@ impl Tiling {
                 Direction::Down
             },
         ];
-        let kind = if let Some(&workspace) = self.placed.get(&id) {
+        let kind = if let Some(workspace) = self.tape_of(id) {
+            if self.area_of_ws(world, workspace).is_none() {
+                return false;
+            }
+            Dragged::Scrolled {
+                workspace,
+                applied: [0.0; 2],
+            }
+        } else if let Some(&workspace) = self.placed.get(&id) {
             let Some(area) = self.area_of_ws(world, workspace) else {
                 return false;
             };
             let gaps = self.gaps_of(workspace);
-            let tree = &self.trees[&workspace].dwindle;
+            let Some(tree) = self.trees.get(&workspace).and_then(|t| t.dwindle()) else {
+                return false;
+            };
             let edges = SIDES.map(|side| tree.edge(id, area, gaps, &self.config.dwindle, side));
             Dragged::Tile { workspace, edges }
         } else if let Some(w) = self.resizable_floating(world, id) {
@@ -262,7 +280,7 @@ impl Tiling {
         };
         let Some(w) = world
             .window(id)
-            .filter(|_| still && !self.parked.contains(&id))
+            .filter(|_| still && !self.is_physically_parked(id))
         else {
             self.drag.current = None;
             return Effect::None;
@@ -283,12 +301,10 @@ impl Tiling {
             if m.tile
                 && let Some(ws) = self.placed.remove(&id)
             {
-                if let Some(tree) = self.trees.get_mut(&ws) {
-                    if let Some(shape) = tree.dwindle.shape() {
-                        self.drag.lifted = Some((id, ws, shape));
-                    }
-                    tree.dwindle.remove(id);
+                if let Some(layout) = self.trees.get(&ws).and_then(|t| t.save()) {
+                    self.drag.lifted = Some((id, ws, layout));
                 }
+                self.remove_tile(world, ws, id);
                 self.floating.insert(id, ws);
             }
             self.drag.picked_up = Some(id);
@@ -319,11 +335,13 @@ impl Tiling {
             Dragged::Tile { workspace, edges } => {
                 let area = self.area_of_ws(world, workspace);
                 let gaps = self.gaps_of(workspace);
-                let (Some(area), Some(tree)) = (area, self.trees.get_mut(&workspace)) else {
+                let parked = self.is_physically_parked(id);
+                let tree = self.trees.get_mut(&workspace).and_then(|t| t.dwindle_mut());
+                let (Some(area), Some(tree)) = (area, tree) else {
                     self.drag.current = None;
                     return Effect::None;
                 };
-                if self.placed.get(&id) != Some(&workspace) || self.parked.contains(&id) {
+                if self.placed.get(&id) != Some(&workspace) || parked {
                     self.drag.current = None;
                     return Effect::None;
                 }
@@ -333,7 +351,7 @@ impl Tiling {
                     let other = opposite(side);
                     match (edge(side), edge(other)) {
                         (Some(from), keep) => {
-                            changed |= tree.dwindle.set_edge(
+                            changed |= tree.set_edge(
                                 id,
                                 area,
                                 gaps,
@@ -343,7 +361,7 @@ impl Tiling {
                             );
                             // Moving a split further up moves the splits below it.
                             if let Some(keep) = keep {
-                                changed |= tree.dwindle.set_edge(
+                                changed |= tree.set_edge(
                                     id,
                                     area,
                                     gaps,
@@ -354,7 +372,7 @@ impl Tiling {
                             }
                         }
                         (None, Some(from)) => {
-                            changed |= tree.dwindle.set_edge(
+                            changed |= tree.set_edge(
                                 id,
                                 area,
                                 gaps,
@@ -372,8 +390,55 @@ impl Tiling {
                     Effect::None
                 }
             }
+            Dragged::Scrolled { workspace, applied } => {
+                let area = self.area_of_ws(world, workspace);
+                let gaps = self.gaps_of(workspace);
+                let parked = self.is_physically_parked(id);
+                let s = self
+                    .trees
+                    .get_mut(&workspace)
+                    .and_then(|t| t.scrolling_mut());
+                let (Some(area), Some(s)) = (area, s) else {
+                    self.drag.current = None;
+                    return Effect::None;
+                };
+                if self.placed.get(&id) != Some(&workspace) || parked {
+                    self.drag.current = None;
+                    return Effect::None;
+                }
+                let cfg = &self.config.scrolling;
+                let edges = [
+                    if drag.sides[0] == Direction::Left {
+                        ResizeEdge::Left
+                    } else {
+                        ResizeEdge::Right
+                    },
+                    if drag.sides[1] == Direction::Up {
+                        ResizeEdge::Top
+                    } else {
+                        ResizeEdge::Bottom
+                    },
+                ];
+                let mut changed = false;
+                for i in 0..2 {
+                    let delta = travel[i] - applied[i];
+                    changed |= s.drag_resize_edge(id, edges[i], delta, area, gaps, cfg);
+                }
+                self.drag.current = Some(Drag::Resize(Resizing {
+                    kind: Dragged::Scrolled {
+                        workspace,
+                        applied: travel,
+                    },
+                    ..drag
+                }));
+                if changed {
+                    Effect::Relayout
+                } else {
+                    Effect::None
+                }
+            }
             Dragged::Floating { frame } => {
-                if self.resizable_floating(world, id).is_none() || self.parked.contains(&id) {
+                if self.resizable_floating(world, id).is_none() || self.is_physically_parked(id) {
                     self.drag.current = None;
                     return Effect::None;
                 }

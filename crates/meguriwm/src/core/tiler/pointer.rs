@@ -8,7 +8,9 @@ use crate::{
     observe::app::AppHandle,
     place::Companions,
 };
-use meguri_core::{Hovered, Pid, Point, Tiling, WindowId, World, in_front_at, workspace::hidden};
+use meguri_core::{
+    FocusTrigger, Hovered, Pid, Point, Tiling, WindowId, World, in_front_at, workspace::hidden,
+};
 use meguri_sys::{
     process,
     thread::{Qos, set_current_qos},
@@ -17,6 +19,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, mpsc},
     thread,
+    time::Instant,
 };
 
 impl Tiler {
@@ -46,6 +49,10 @@ impl Tiler {
             actions.push(Action::MonitorFocused(m));
         }
         if !moved || !self.hover.settings().wants_moves() || self.tiling.dragging().is_some() {
+            return;
+        }
+        // A column the camera carries under the pointer is not one it went to.
+        if !self.camera_still(Instant::now()) {
             return;
         }
         // A launcher, Control Center or an authentication dialog in front keeps
@@ -83,6 +90,14 @@ impl Tiler {
             actions.push(Action::FollowedMouse(id));
             self.reraise = None;
             self.request_focus(world, id, false, true, actions);
+            // Its tape brings it into view as far as `scrolling.follow_focus` says
+            // for the pointer's focus.
+            if self
+                .tiling
+                .focus_scrolling_window(id, FocusTrigger::Soft, world)
+            {
+                self.lay_out_again();
+            }
         }
     }
 
@@ -219,7 +234,10 @@ impl Tiler {
 fn hovered(tiling: &Tiling, world: &World, id: WindowId) -> Option<Hovered> {
     let w = world.window(id)?;
     tiling.workspace_of(id)?;
-    if tiling.is_parked(id) || hidden(w.frame, world.displays()) || tiling.under_special(id) {
+    if tiling.is_physically_parked(id)
+        || hidden(w.frame, world.displays())
+        || tiling.under_special(id)
+    {
         return None;
     }
     Some(Hovered {

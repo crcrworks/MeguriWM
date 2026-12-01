@@ -366,6 +366,156 @@ impl Motion {
     }
 }
 
+/// The camera of a scrolling workspace by default: critically damped (ratio 1),
+/// as Niri's.
+pub const DEFAULT_CAMERA_SPRING: Spring = Spring {
+    stiffness: 800.0,
+    damping: 56.568_542_494_923_804, // 2 * sqrt(800)
+    mass: 1.0,
+};
+
+/// Closer than this to its goal, a camera's velocity is not divided by the distance:
+/// the spring starts from where it is as from its goal, pushed by the velocity alone.
+const CAMERA_NEAR: f64 = 0.5;
+/// Slower than this (points per second), a camera close to its goal just lands there.
+const CAMERA_STILL: f64 = 1.0;
+/// At rest once its spring holds no more energy than this far from its goal holds
+/// still: a damped spring only loses energy, so it never gets farther again.
+const CAMERA_REST: f64 = 0.1;
+
+/// One scalar camera on a spring, in points and points per second, so that a new
+/// goal keeps the velocity it moves at whatever the distance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraSpring {
+    from: f64,
+    to: f64,
+    /// The velocity per second as a share of `to - from` (`Spring::at` moves from 0
+    /// to 1), not clamped: a fast start near the goal is a large share.
+    v0_norm: f64,
+    /// Near its goal, the velocity it was pushed with, in points per second.
+    impulse: f64,
+    start: Instant,
+    settle: Duration,
+    spring: Spring,
+}
+
+impl CameraSpring {
+    pub fn start(from: f64, to: f64, v_phys: f64, spring: Spring, now: Instant) -> Self {
+        let mut camera = Self {
+            from,
+            to,
+            v0_norm: 0.0,
+            impulse: 0.0,
+            start: now,
+            settle: Duration::ZERO,
+            spring,
+        };
+        // What is not a number settles at once on what is, never on NaN.
+        if !(from.is_finite() && to.is_finite() && v_phys.is_finite()) {
+            let at = [to, from]
+                .into_iter()
+                .find(|x| x.is_finite())
+                .unwrap_or(0.0);
+            camera.from = at;
+            camera.to = at;
+            return camera;
+        }
+        let distance = to - from;
+        if distance.abs() >= CAMERA_NEAR {
+            camera.v0_norm = v_phys / distance;
+        } else if v_phys.abs() > CAMERA_STILL {
+            camera.impulse = v_phys;
+        } else {
+            return camera;
+        }
+        camera.settle = camera.settles();
+        camera
+    }
+
+    /// The camera and its velocity in points per second; at its goal and still once settled.
+    pub fn sample(&self, now: Instant) -> (f64, f64) {
+        let spent = now.saturating_duration_since(self.start);
+        if spent >= self.settle {
+            return (self.to, 0.0);
+        }
+        self.at(spent.as_secs_f64())
+    }
+
+    /// From where it is and as fast as it moves now, so a new goal shows no step in
+    /// either.
+    pub fn retarget(&mut self, new_to: f64, now: Instant) {
+        let (x, v) = self.sample(now);
+        *self = Self::start(x, new_to, v, self.spring, now);
+    }
+
+    pub fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= self.settle
+    }
+
+    pub fn ends_at(&self) -> Instant {
+        self.start + self.settle
+    }
+
+    pub fn target(&self) -> f64 {
+        self.to
+    }
+
+    pub fn from(&self) -> f64 {
+        self.from
+    }
+
+    pub fn spring(&self) -> Spring {
+        self.spring
+    }
+
+    fn at(&self, t: f64) -> (f64, f64) {
+        if self.impulse != 0.0 {
+            // The spring is linear in its start: the way from `from` at rest, plus
+            // the response to the push alone (`t e^(-gamma t)` times it when
+            // critically damped).
+            let (k, vk) = self.spring.at(0.0, t);
+            let (k1, vk1) = self.spring.at(1.0, t);
+            let distance = self.to - self.from;
+            return (
+                self.from + distance * k + self.impulse * (k1 - k),
+                distance * vk + self.impulse * (vk1 - vk),
+            );
+        }
+        let distance = self.to - self.from;
+        let (k, vk) = self.spring.at(self.v0_norm, t);
+        (self.from + distance * k, distance * vk)
+    }
+
+    /// The first millisecond its energy is down to that of resting [`CAMERA_REST`]
+    /// away: found by halving, as the energy of a damped spring never grows. Measured
+    /// in points, so a fast start of a short way does not count as settled while it
+    /// still swings far.
+    fn settles(&self) -> Duration {
+        let mass = self.spring.mass.max(0.0001);
+        let stiffness = self.spring.stiffness.max(0.0001);
+        let rest = stiffness * CAMERA_REST * CAMERA_REST;
+        let calm = |ms: u64| {
+            let (x, v) = self.at(ms as f64 / 1000.0);
+            let off = x - self.to;
+            stiffness * off * off + mass * v * v <= rest
+        };
+        let limit = SPRING_LIMIT.as_millis() as u64;
+        if !calm(limit) {
+            return SPRING_LIMIT;
+        }
+        let (mut lo, mut hi) = (0, limit);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if calm(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Duration::from_millis(hi)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,5 +769,142 @@ mod tests {
         let m = Motion::new(Rect::new(0.0, 0.0, 5.0, 5.0), to, t0);
         assert_eq!(m.at(&a, t0), to);
         assert!(m.done(&a, t0));
+    }
+    fn camera_derivative_matches(c: &CameraSpring, t0: Instant, at_ms: f64) {
+        let t = t0 + Duration::from_secs_f64(at_ms / 1000.0);
+        let dt = Duration::from_micros(10);
+        let (_, v) = c.sample(t);
+        let (x0, _) = c.sample(t - dt);
+        let (x1, _) = c.sample(t + dt);
+        let numeric = (x1 - x0) / (2.0 * dt.as_secs_f64());
+        assert!(
+            (numeric - v).abs() <= 1e-3 * v.abs().max(100.0),
+            "at {at_ms} ms: {numeric} vs {v}"
+        );
+    }
+
+    #[test]
+    fn the_default_camera_spring_is_critically_damped() {
+        let s = DEFAULT_CAMERA_SPRING;
+        assert!((s.damping - 2.0 * (s.stiffness * s.mass).sqrt()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_camera_starts_with_the_velocity_it_is_given_and_lands_on_its_goal() {
+        let t0 = Instant::now();
+        for v in [0.0, 3000.0, -3000.0, 40_000.0] {
+            let c = CameraSpring::start(100.0, 1100.0, v, DEFAULT_CAMERA_SPRING, t0);
+            let (x, v0) = c.sample(t0);
+            assert_eq!(x, 100.0);
+            assert!((v0 - v).abs() < 1e-9, "{v0} vs {v}");
+            for ms in [1.0, 16.0, 50.0, 120.0] {
+                camera_derivative_matches(&c, t0, ms);
+            }
+            assert!(c.done(c.ends_at()) && !c.done(c.ends_at() - Duration::from_millis(1)));
+            let (x, v) = c.sample(c.ends_at() - Duration::from_millis(1));
+            assert!((x - 1100.0).abs() < 0.5 && v.abs() < 30.0, "{x} {v}");
+            assert_eq!(c.sample(c.ends_at()), (1100.0, 0.0));
+            assert_eq!((c.from(), c.target()), (100.0, 1100.0));
+        }
+    }
+
+    #[test]
+    fn a_camera_given_what_is_not_a_number_settles_on_what_is() {
+        let t0 = Instant::now();
+        for (from, to, v, at) in [
+            (f64::NAN, 100.0, 0.0, 100.0),
+            (0.0, f64::INFINITY, 500.0, 0.0),
+            (0.0, 100.0, f64::NAN, 100.0),
+            (f64::NAN, f64::NAN, f64::NAN, 0.0),
+        ] {
+            let c = CameraSpring::start(from, to, v, DEFAULT_CAMERA_SPRING, t0);
+            assert!(c.done(t0));
+            assert_eq!(c.sample(t0), (at, 0.0));
+            assert_eq!(c.sample(ms(t0, 50)), (at, 0.0));
+        }
+    }
+
+    #[test]
+    fn a_camera_thrown_away_from_its_goal_turns_back() {
+        let t0 = Instant::now();
+        let c = CameraSpring::start(0.0, 1000.0, -5000.0, DEFAULT_CAMERA_SPRING, t0);
+        let (x, v) = c.sample(ms(t0, 3));
+        assert!(x < 0.0 && v < 0.0, "{x} {v}");
+        let lowest = (0..300)
+            .map(|t| c.sample(ms(t0, t)).0)
+            .fold(f64::INFINITY, f64::min);
+        assert!(lowest < 0.0);
+        assert_eq!(c.sample(c.ends_at()).0, 1000.0);
+    }
+
+    #[test]
+    fn a_new_goal_keeps_the_cameras_position_and_velocity_in_points() {
+        let t0 = Instant::now();
+        let mut c = CameraSpring::start(0.0, 1000.0, 0.0, DEFAULT_CAMERA_SPRING, t0);
+        let mid = ms(t0, 40);
+        let (x, v) = c.sample(mid);
+        assert!(v > 100.0);
+        for goal in [5000.0, x + 0.2, -3000.0] {
+            let mut d = c;
+            d.retarget(goal, mid);
+            let (x2, v2) = d.sample(mid);
+            assert!((x2 - x).abs() < 1e-9, "{goal}");
+            assert!((v2 - v).abs() < 1e-6 * v.abs(), "{goal}: {v2} vs {v}");
+            camera_derivative_matches(&d, mid, 0.5);
+            assert_eq!(d.sample(d.ends_at()).0, goal);
+        }
+        c.retarget(2000.0, mid);
+        assert_eq!(c.from(), x);
+    }
+
+    #[test]
+    fn a_push_at_the_goal_overshoots_and_comes_back() {
+        let t0 = Instant::now();
+        let c = CameraSpring::start(500.0, 500.0, 2000.0, DEFAULT_CAMERA_SPRING, t0);
+        assert_eq!(c.sample(t0), (500.0, 2000.0));
+        let gamma = DEFAULT_CAMERA_SPRING.damping / 2.0;
+        for t in [5u64, 20, 35, 80] {
+            let s = t as f64 / 1000.0;
+            let (x, _) = c.sample(ms(t0, t));
+            let expected = 500.0 + 2000.0 * s * (-gamma * s).exp();
+            assert!((x - expected).abs() < 1e-6, "{t}: {x} vs {expected}");
+            camera_derivative_matches(&c, t0, t as f64);
+        }
+        assert!(!c.done(ms(t0, 100)));
+        assert_eq!(c.sample(c.ends_at()), (500.0, 0.0));
+        // A little way off still starts where it is.
+        let c = CameraSpring::start(500.3, 500.0, -2000.0, DEFAULT_CAMERA_SPRING, t0);
+        assert_eq!(c.sample(t0).0, 500.3);
+        assert!(c.sample(ms(t0, 20)).0 < 500.0);
+    }
+
+    #[test]
+    fn a_camera_at_rest_near_its_goal_is_already_there() {
+        let t0 = Instant::now();
+        let c = CameraSpring::start(500.2, 500.0, 0.5, DEFAULT_CAMERA_SPRING, t0);
+        assert!(c.done(t0));
+        assert_eq!(c.sample(t0), (500.0, 0.0));
+        let c = CameraSpring::start(f64::NAN, 10.0, 100.0, DEFAULT_CAMERA_SPRING, t0);
+        assert_eq!(c.sample(t0), (10.0, 0.0));
+    }
+
+    #[test]
+    fn a_fast_start_over_a_short_way_does_not_settle_before_it_swings_back() {
+        let t0 = Instant::now();
+        // 5000 pt/s over 1 pt is 5000 times the way per second.
+        let c = CameraSpring::start(0.0, 1.0, 5000.0, DEFAULT_CAMERA_SPRING, t0);
+        let farthest = (0..200)
+            .map(|t| c.sample(ms(t0, t)).0)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(farthest > 50.0, "{farthest}");
+        assert!(c.ends_at() > ms(t0, 150));
+        for t in 0..400 {
+            let at = c.ends_at() + Duration::from_millis(t);
+            let (x, v) = c.at(at.duration_since(t0).as_secs_f64());
+            assert!(
+                (x - 1.0).abs() <= CAMERA_REST + 1e-9 && v.abs() < 3.0,
+                "{t}"
+            );
+        }
     }
 }

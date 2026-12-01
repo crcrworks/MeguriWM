@@ -162,10 +162,27 @@ impl Core {
         };
         let held = self.settling.holding();
         match self.settling.offer(now, self.world.displays(), displays) {
-            Some(displays) => batch
-                .changes
-                .extend(self.world.apply(Event::DisplaysChanged(displays))),
-            None if !held => batch.actions.push(Action::DisplaysSettling),
+            Some(displays) => {
+                batch
+                    .changes
+                    .extend(self.world.apply(Event::DisplaysChanged(displays)));
+                // The first displays end a change begun before them: nothing waits
+                // for its deadline any more.
+                if held {
+                    batch.actions.push(Action::DisplaysSettled);
+                    if let Some(tiler) = &mut self.tiler {
+                        tiler.tiling.set_displays_settled(true);
+                        tiler.lay_out_again();
+                    }
+                }
+            }
+            None if !held => {
+                batch.actions.push(Action::DisplaysSettling);
+                if let Some(tiler) = &mut self.tiler {
+                    tiler.tiling.set_displays_settled(false);
+                    tiler.abandon_swipe();
+                }
+            }
             None => {}
         }
     }
@@ -173,6 +190,10 @@ impl Core {
     pub(super) fn displays_changing(&mut self, now: Instant, actions: &mut Vec<Action>) {
         if self.settling.begin(now) {
             actions.push(Action::DisplaysSettling);
+            if let Some(tiler) = &mut self.tiler {
+                tiler.tiling.set_displays_settled(false);
+                tiler.abandon_swipe();
+            }
         }
     }
 
@@ -187,6 +208,8 @@ impl Core {
             }
             batch.actions.push(Action::DisplaysSettled);
             if let Some(tiler) = &mut self.tiler {
+                // The tapes take the new widths once, now that they are final.
+                tiler.tiling.set_displays_settled(true);
                 tiler.lay_out_again();
             }
         }
@@ -703,5 +726,28 @@ mod tests {
         assert_eq!(settling.due(t + SETTLE), Some(Some(Vec::new())));
         assert!(settling.offer(t, &[], one.clone()).is_none());
         assert_eq!(settling.due(t + SETTLE), Some(Some(one)));
+    }
+
+    #[test]
+    fn a_change_announced_before_the_first_displays_ends_with_them() {
+        let display = meguri_core::Display {
+            id: meguri_core::DisplayId(1),
+            monitor: meguri_core::Monitor::named("A"),
+            name: String::new(),
+            bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+            visible: Rect::new(0.0, 0.0, 800.0, 600.0),
+            current_space: None,
+            scale: 1.0,
+            fullscreen_space: false,
+        };
+        let t = Instant::now();
+        let mut settling = Settling::default();
+        assert!(settling.begin(t));
+        assert!(settling.holding());
+        // The first go in at once, and nothing is held any more: the core takes
+        // that for the end of the change (the tapes are settled again).
+        assert!(settling.offer(t, &[], vec![display]).is_some());
+        assert!(!settling.holding());
+        assert_eq!(settling.deadline(), None);
     }
 }

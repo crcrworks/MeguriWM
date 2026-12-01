@@ -8,6 +8,7 @@ use super::{
     motion::{Held, Moving, Pause},
     point_in, show_with,
     stand_in::{Fade, StandIns},
+    viewport::Viewport,
 };
 use crate::bridge::Request;
 use meguri_core::{Animation, Point, Rect, WindowId};
@@ -31,6 +32,10 @@ struct Cx<'a, C> {
     paints: &'a mut Paints,
     companions: &'a mut C,
     episodes: &'a mut HashMap<WindowId, Episode>,
+    /// The display bounds windows are cut to: their episodes' clips are cut there too,
+    /// and their companions shown elsewhere are clipped there by the bridge.
+    viewport: &'a HashMap<WindowId, Viewport>,
+    companion_clips: &'a mut HashMap<WindowId, (u32, Rect)>,
     /// The bridge sets alphas: clipped stand-ins fade out with motions.
     fades: bool,
 }
@@ -40,6 +45,7 @@ impl<C: Companions> Cx<'_, C> {
     fn episode(&mut self, id: WindowId) -> Option<Episode> {
         let e = self.episodes.get_mut(&id)?;
         e.refresh(self.stand_ins.plate_seen(id));
+        e.viewport = self.viewport.get(&id).map(|v| v.rect);
         Some(*e)
     }
 
@@ -47,6 +53,29 @@ impl<C: Companions> Cx<'_, C> {
         self.updates.push(WindowUpdate {
             fit: Fit::Scale,
             clip: Clip::Keep,
+            window,
+            move_to: None,
+            show: show_with(rect, alpha),
+            sublevel: None,
+        });
+    }
+
+    /// Shows `window`, the companion of `id`, at `rect`: cut to the viewport of `id`
+    /// if it has one, so that the border's own cut is not needed meanwhile.
+    fn show_companion(&mut self, id: WindowId, window: u32, rect: Rect, alpha: Option<f32>) {
+        let clip = match self.viewport.get(&id) {
+            // The bridge has it clipped there already.
+            Some(v) if self.companion_clips.get(&id) == Some(&(window, v.rect)) => Clip::Keep,
+            Some(v) => {
+                self.companion_clips.insert(id, (window, v.rect));
+                v.clip()
+            }
+            None if self.companion_clips.remove(&id).is_some() => Clip::Release,
+            None => Clip::Keep,
+        };
+        self.updates.push(WindowUpdate {
+            fit: Fit::Scale,
+            clip,
             window,
             move_to: None,
             show: show_with(rect, alpha),
@@ -107,7 +136,7 @@ impl<C: Companions> Cx<'_, C> {
             let alpha = h.faded.then_some(1.0);
             self.show(id.0, rect, self.attrs.faded(id, alpha));
             if let Some(c) = c {
-                self.show(c.window, c.frame(h.rect), alpha);
+                self.show_companion(id, c.window, c.frame(h.rect), alpha);
                 self.companions.fit(id, h.rect.size, own.map(|f| f.size));
                 self.shown.insert(id, c.window);
             }
@@ -131,7 +160,7 @@ impl<C: Companions> Cx<'_, C> {
         if h.shown != Some(look) {
             h.shown = Some(look);
             if let Some(c) = c {
-                self.show(c.window, c.frame(h.rect), None);
+                self.show_companion(id, c.window, c.frame(h.rect), None);
                 self.companions.fit(id, h.rect.size, None);
                 self.shown.insert(id, c.window);
             }
@@ -189,7 +218,7 @@ impl<C: Companions> Cx<'_, C> {
             self.updates
                 .push(e.window(id, h.rect, self.attrs.faded(id, alpha), move_to, None));
             if let Some(c) = c {
-                self.show(c.window, c.frame(h.rect), alpha);
+                self.show_companion(id, c.window, c.frame(h.rect), alpha);
                 self.companions.fit(id, h.rect.size, None);
                 self.shown.insert(id, c.window);
             }
@@ -238,7 +267,7 @@ impl<C: Companions> Cx<'_, C> {
         self.stand_ins
             .frame_clipped(id, r, sublevel, &e, at, self.updates, self.advanced);
         if let Some(c) = self.companion(id, m) {
-            self.show(c.window, c.frame(r), alpha);
+            self.show_companion(id, c.window, c.frame(r), alpha);
             self.companions.fit(id, r.size, None);
             self.shown.insert(id, c.window);
         }
@@ -287,7 +316,7 @@ impl<C: Companions> Cx<'_, C> {
             self.stand_in(id, r, hide);
         }
         if let Some(c) = self.companion(id, m) {
-            self.show(c.window, c.frame(r), alpha);
+            self.show_companion(id, c.window, c.frame(r), alpha);
             self.companions.fit(id, r.size, own.map(|f| f.size));
             self.shown.insert(id, c.window);
         }
@@ -332,13 +361,19 @@ impl Placer {
             &mut updates,
             &mut advanced,
         );
+        self.frame_cameras(at, &frame, companions, &mut updates, &mut advanced);
+        // Those its camera put to rest peeking in stay shown there, not reset.
+        for (id, size, own) in self.sync_peeks(&frame, companions, true, &mut updates) {
+            companions.fit(id, size, own);
+        }
         let mut plates = Vec::new();
         self.frame_early_plates(&frame, &mut updates, &mut plates);
-        // Only a window held, or on its way (with a workspace only clipped), or
-        // pictured early for a pass held back, keeps its stand-in.
+        // Only a window held, or on its way (with a workspace only clipped, or on a
+        // camera), or pictured early for a pass held back, keeps its stand-in.
         self.stand_ins.retain(|id| {
             self.held.contains_key(&id)
                 || self.early.contains(&id)
+                || self.camera_shown.contains(&id)
                 || self
                     .motions
                     .get(&id)
@@ -350,6 +385,7 @@ impl Placer {
                 || self.motions.contains_key(id)
                 || self.resets.contains(id)
                 || self.early.contains(id)
+                || self.camera_shown.contains(id)
         });
         self.stand_ins.leave(&mut updates);
         self.reset_shown(&frame, companions, &mut updates);
@@ -362,6 +398,10 @@ impl Placer {
             let room = MAX_MOVES.saturating_sub(updates.len());
             self.attrs.fade_frame(&fade, at, room, &mut updates);
         }
+        // The viewport clips owed, last: after the resets that took them off.
+        let clips_from = updates.len();
+        let mut roles = Vec::new();
+        self.viewport_tail(&mut updates, &mut roles);
         if updates.is_empty() {
             // Only held windows, shown as they were: the clock runs, so the core
             // owes no frame.
@@ -375,14 +415,14 @@ impl Placer {
             return;
         }
         let batch = self.batch();
-        let sending = self.sending(batch, &updates, updates.len());
+        let sending = self.sending(batch, &updates, updates.len(), clips_from);
         if self.send(Request::Update {
             batch,
             updates,
             verify: false,
             statuses,
         }) {
-            self.frame = Some(sending);
+            self.frame = Some((sending, roles));
             self.last_frame = sending.sent;
             self.stats.frames += 1;
             self.stand_ins.advance(&advanced, batch);
@@ -426,6 +466,8 @@ impl Placer {
             paints: &mut self.stats.paints,
             companions,
             episodes: &mut self.episodes,
+            viewport: &self.viewport,
+            companion_clips: &mut self.companion_clips,
             fades: self.fades,
         };
         self.held
@@ -454,9 +496,12 @@ impl Placer {
             show: Show::Reset,
             sublevel: None,
         };
-        for id in self.resets.drain(..) {
-            // A reset takes the clip off too.
+        let mut resets = std::mem::take(&mut self.resets);
+        for id in resets.drain(..) {
+            // A reset takes the clip off too: a viewport's is owed again, after it.
             self.episodes.remove(&id);
+            self.unclipped(id);
+            self.companion_clips.remove(&id);
             let later = frame(id).is_some_and(|f| companions.settle(id, f));
             updates.push(reset(id.0));
             if let Some(c) = self.companions.remove(&id) {
@@ -467,6 +512,7 @@ impl Placer {
                 }
             }
         }
+        self.resets = resets;
     }
 
     /// The bridge showed a frame. A window it could not show (gone, or its app
@@ -481,12 +527,20 @@ impl Placer {
         statuses: &[MoveStatus],
         now: Instant,
     ) {
-        if let Some(f) = self.frame.take() {
-            self.stats.slowest = self
-                .stats
-                .slowest
-                .max(now.saturating_duration_since(f.sent));
-        }
+        let Some((f, roles)) = self.frame.take() else {
+            return;
+        };
+        self.stats.slowest = self
+            .stats
+            .slowest
+            .max(now.saturating_duration_since(f.sent));
+        // The viewport clips at its end are answered apart: a clip the bridge could
+        // not apply is not a reset to send again.
+        let from = (f.clips_from as usize).min(updates.len());
+        let (updates, tail) = updates.split_at(from);
+        let (statuses, tail_statuses) = statuses.split_at(from.min(statuses.len()));
+        self.viewport_answered(&roles, tail_statuses);
+        let down = statuses.len() < updates.len() || tail_statuses.len() < tail.len();
         let mut refused = Vec::new();
         let mut unplated = Vec::new();
         let mut stayed = Vec::new();
@@ -520,10 +574,39 @@ impl Placer {
                 // ordered out first.
                 (Show::Away, MoveStatus::Moved) => {}
                 (Show::Away, _) => stayed.push(u.window),
-                (Show::At { .. } | Show::Faded { .. }, MoveStatus::Moved) => {}
-                (Show::At { .. } | Show::Faded { .. }, _) => {
+                (Show::At { .. } | Show::Faded { .. }, MoveStatus::Moved) => self.peek_shown(id),
+                (Show::At { .. } | Show::Faded { .. }, status) => {
+                    let retry_release = u.clip == Clip::Release
+                        && matches!(status, MoveStatus::NotApplied | MoveStatus::Failed(_));
+                    // A companion not shown may not be clipped (or unclipped) either:
+                    // sent again by the next frame that shows it.
+                    if retry_release
+                        && let Some(&owner) = self
+                            .companions
+                            .iter()
+                            .find(|&(_, &c)| c == u.window)
+                            .map(|(id, _)| id)
+                    {
+                        self.companion_clips
+                            .insert(owner, (u.window, super::viewport::UNKNOWN));
+                    } else {
+                        self.companion_clips.retain(|_, (c, _)| *c != u.window);
+                    }
                     if self.motions.remove(&id).is_some() | self.held.remove(&id).is_some() {
                         self.resets.push(id);
+                    } else if self.camera_shown.remove(&id) {
+                        // Shown again by the next frame of its camera, if it can be;
+                        // its clip (or release) was not applied either.
+                        if retry_release {
+                            self.viewport_sent.insert(id, super::viewport::UNKNOWN);
+                        } else {
+                            self.unclipped(id);
+                        }
+                        self.resets.push(id);
+                    } else if self.peek_failed(id, &u.show, status) {
+                        if retry_release {
+                            self.viewport_sent.insert(id, super::viewport::UNKNOWN);
+                        }
                     } else if let Some(covered) = self.stand_ins.owner(u.window) {
                         refused.push(covered);
                     } else if let Some(plated) = self.stand_ins.plate_owner(u.window) {
@@ -550,7 +633,7 @@ impl Placer {
         for order in paused {
             self.paused_moved(order, now);
         }
-        if statuses.len() < updates.len() {
+        if down {
             self.went_down();
         }
     }

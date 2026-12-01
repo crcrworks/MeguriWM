@@ -70,6 +70,7 @@ fn workspace(id: &str, monitor: &str) -> WorkspaceDto {
         focused: false,
         window_count: 0,
         last_window: None,
+        tiled_layout: "dwindle".into(),
     }
 }
 
@@ -85,8 +86,10 @@ fn window(id: u32, ws: &str, monitor: &str) -> WindowDto {
         floating: false,
         pinned: false,
         mapped: true,
+        offscreen: false,
         fullscreen: false,
         focused: false,
+        layout: None,
     }
 }
 

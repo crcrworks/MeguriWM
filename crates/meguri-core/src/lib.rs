@@ -9,6 +9,7 @@ pub mod hover;
 pub mod layout;
 pub mod monitor;
 pub mod rule;
+pub mod scrolling;
 pub mod session;
 pub mod stacking;
 pub mod switch;
@@ -26,17 +27,21 @@ pub use event::{
 pub use geometry::{Point, Rect, Size};
 pub use hover::{FollowMouse, FollowSettings, Hover, Hovered};
 pub use layout::{
-    Direction, Dwindle, DwindleConfig, ForceSplit, Gaps, InsertOptions, LayoutCommand,
-    LayoutMsgError, Shape, Sides, SplitBias, SplitRatioArg, UnsupportedLayoutMsg,
+    ColResizeArg, Direction, Dwindle, DwindleCommand, DwindleConfig, FiniteF64, ForceSplit, Gaps,
+    InsertOptions, LayoutCommand, LayoutKind, LayoutMsgError, ScrollMoveArg, ScrollingCommand,
+    Shape, Sides, SplitBias, SplitRatioArg, UnsupportedLayoutMsg,
 };
 pub use monitor::{MonitorRef, monitor_near, resolve_monitor};
-pub use rule::{Facts, Filter, GapRule, ShadowRule, StyleRule};
+pub use rule::{Facts, Filter, GapRule, LayoutRule, ShadowRule, StyleRule};
+pub use scrolling::{ColumnWidth, FocusTrigger, Scrolling, ScrollingConfig, WindowLayoutInfo};
+pub use session::SavedLayout;
 pub use stacking::{Layer, Stacked, floats_to_raise, in_front_at};
 pub use switch::Slide;
 pub use tiling::{
     Binding, Command, Effect, Grab, Insets, MonitorReserve, MonitorSettings, PointerSource,
-    ReservedMap, Scope, Settings, Shift, SpecialSettings, Switch, Target, Tiling, TilingConfig,
-    Toggle, WorkArea, WorkspaceParse, WorkspaceRef, class_of, resolve_workspace, work_area,
+    ReservedMap, Scope, ScrollHint, ScrollingCamera, Settings, Shift, SpecialSettings, Switch,
+    Target, Tiling, TilingConfig, Toggle, WorkArea, WorkspaceLayout, WorkspaceParse, WorkspaceRef,
+    class_of, resolve_workspace, work_area,
 };
 pub use window_rule::WindowRule;
 pub use workspace::{Label, Special, Workspace};

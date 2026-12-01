@@ -7,7 +7,7 @@
 use super::EPSILON;
 use crate::cover::Edges;
 use meguri_core::{Rect, Size, WindowId};
-use meguri_dock::{Anchor, Axes, Clip, Fit, Show, WindowUpdate};
+use meguri_dock::{Anchor, Axes, Clip, Corners, Fit, Show, WindowUpdate};
 use std::time::{Duration, Instant};
 
 /// The corner radius until the border or the stand-in thread gives the window's own.
@@ -63,6 +63,9 @@ pub(super) struct Episode {
     /// Its stand-in fades out once its window is drawn (animations on). Without, it
     /// goes in a frame.
     pub(super) fades: bool,
+    /// The display's bounds its window is cut to as well (a window peeking in, or on
+    /// a moving camera): its clips are cut there too, square where they are.
+    pub(super) viewport: Option<Rect>,
 }
 
 impl Episode {
@@ -105,6 +108,7 @@ impl Episode {
             stretched: false,
             animates,
             fades: animates,
+            viewport: None,
         }
     }
 
@@ -244,15 +248,41 @@ impl Episode {
         }
     }
 
-    fn clip(&self, r: Rect) -> Clip {
-        Clip::To {
+    /// The clip to `r`, its corners rounded, cut by [`Episode::viewport`] too: the
+    /// corners on a side the display cuts are square. Nothing of it shows outside
+    /// the display.
+    pub(super) fn clip(&self, r: Rect) -> Clip {
+        let to = |r: Rect| Clip::To {
             x: r.origin.x,
             y: r.origin.y,
             width: r.size.width.max(1.0),
             height: r.size.height.max(1.0),
             radius: self.radius.max(0.0),
             scale: self.scale,
+        };
+        let Some(v) = self.viewport else {
+            return to(r);
+        };
+        if !r.intersects(&v) {
+            // Off the display: a pixel beside it, which shows nothing of it.
+            return to(Rect::new(r.origin.x - 2.0, r.origin.y - 2.0, 1.0, 1.0));
         }
+        let c = r.intersection(&v);
+        let cut = |a: f64, b: f64| a > b + 0.01;
+        let mut rounded = Corners::ALL;
+        if cut(r.max_x(), c.max_x()) {
+            rounded = rounded.and(Corners::LEFT);
+        }
+        if cut(c.origin.x, r.origin.x) {
+            rounded = rounded.and(Corners::RIGHT);
+        }
+        if cut(c.origin.y, r.origin.y) {
+            rounded = rounded.and(Corners::BOTTOM);
+        }
+        if cut(r.max_y(), c.max_y()) {
+            rounded = rounded.and(Corners::TOP);
+        }
+        to(c).with_corners(rounded)
     }
 
     /// The window `id` shown at `rect`.

@@ -101,7 +101,7 @@ fn a_slow_frame_is_reported_with_where_its_time_went() {
 
     p.frame(t0 + ms(100), None, |_| None, &mut ());
     let (batch, updates, _) = update(&rx);
-    let sent = p.frame.expect("a frame with the bridge").sent;
+    let sent = p.frame.as_ref().expect("a frame with the bridge").0.sent;
     p.reply(
         Reply::Updated {
             batch,
@@ -678,4 +678,43 @@ fn a_companion_settled_while_its_window_moves_again_is_left_to_the_motion() {
     p.companion_settled(A);
     assert!(p.resets.is_empty());
     assert_eq!(p.companions.get(&A), Some(&RING));
+}
+
+#[test]
+fn a_fade_sends_only_the_frames_that_change_its_8_bit_alpha() {
+    let (mut p, rx) = animated();
+    let fade = Animation {
+        duration: ms(800),
+        ..Animation::default()
+    };
+    p.set_switch_fade(Some(fade));
+    let t0 = Instant::now();
+    p.rest_at([B], |_| Rest::At(0.95), t0);
+    let step = |a: f32| (a * 255.0).round() as u8;
+    let mut sent = Vec::new();
+    let mut frames = 0;
+    let mut at = t0;
+    while p.animating() {
+        p.frame(at, None, |_| None, &mut ());
+        frames += 1;
+        if let Ok(Request::Update { batch, updates, .. }) = rx.try_recv() {
+            let [(w, Show::Opacity { alpha })] = shows(&updates)[..] else {
+                panic!("{updates:?}");
+            };
+            assert_eq!(w, B.0);
+            sent.push(alpha);
+            answer(&mut p, batch, updates, moved(1), at);
+        }
+        at += ms(8);
+        assert!(frames < 200, "the fade ends");
+    }
+    assert!(frames > 100, "{frames} frames");
+    assert_eq!(sent.last(), Some(&0.95), "lands on its alpha");
+    assert_eq!(p.opacity(B), 0.95);
+    // The first frame, one per step down to 242, and the end.
+    let steps: Vec<u8> = sent.iter().map(|&a| step(a)).collect();
+    assert!(sent.len() <= 15, "{} sent: {steps:?}", sent.len());
+    for pair in steps[..steps.len() - 1].windows(2) {
+        assert_ne!(pair[0], pair[1], "{steps:?}");
+    }
 }

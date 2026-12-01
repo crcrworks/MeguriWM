@@ -181,9 +181,149 @@ pub enum Clip {
         radius: f64,
         scale: f64,
     },
+    /// As [`Clip::To`], with only the `rounded` corners rounded and the others square:
+    /// a window cut by a display edge keeps the corners away from it. With
+    /// [`Corners::ALL`] it is [`Clip::To`]; with [`Corners::NONE`] it is a radius of 0.
+    Cornered {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        radius: f64,
+        scale: f64,
+        rounded: Corners,
+    },
     /// The whole window again. [`Show::Reset`] and [`Show::Away`] also release a window
     /// this connection clipped.
     Release,
+}
+
+impl Clip {
+    /// This clip with only the `rounded` corners rounded; [`Clip::Keep`] and
+    /// [`Clip::Release`] stay as they are.
+    pub fn with_corners(self, rounded: Corners) -> Self {
+        match self {
+            Clip::To {
+                x,
+                y,
+                width,
+                height,
+                radius,
+                scale,
+            }
+            | Clip::Cornered {
+                x,
+                y,
+                width,
+                height,
+                radius,
+                scale,
+                ..
+            } => {
+                if rounded == Corners::ALL {
+                    Clip::To {
+                        x,
+                        y,
+                        width,
+                        height,
+                        radius,
+                        scale,
+                    }
+                } else {
+                    Clip::Cornered {
+                        x,
+                        y,
+                        width,
+                        height,
+                        radius,
+                        scale,
+                        rounded,
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// The rectangle (x, y, width, height), radius, scale and rounded corners it clips
+    /// to, if it clips.
+    fn region(&self) -> Option<([f64; 4], f64, f64, Corners)> {
+        match *self {
+            Clip::To {
+                x,
+                y,
+                width,
+                height,
+                radius,
+                scale,
+            } => Some(([x, y, width, height], radius, scale, Corners::ALL)),
+            Clip::Cornered {
+                x,
+                y,
+                width,
+                height,
+                radius,
+                scale,
+                rounded,
+            } => Some(([x, y, width, height], radius, scale, rounded)),
+            Clip::Keep | Clip::Release => None,
+        }
+    }
+}
+
+/// The corners of a [`Clip::Cornered`] that are rounded, in global top-left-origin
+/// points (top is the smaller y).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Corners {
+    pub top_left: bool,
+    pub top_right: bool,
+    pub bottom_left: bool,
+    pub bottom_right: bool,
+}
+
+impl Corners {
+    pub const ALL: Self = Self::of(true, true, true, true);
+    pub const NONE: Self = Self::of(false, false, false, false);
+    /// The left two: for a window cut by a display edge on its right.
+    pub const LEFT: Self = Self::of(true, false, true, false);
+    /// The right two: for a window cut by a display edge on its left.
+    pub const RIGHT: Self = Self::of(false, true, false, true);
+    pub const TOP: Self = Self::of(true, true, false, false);
+    pub const BOTTOM: Self = Self::of(false, false, true, true);
+
+    const fn of(top_left: bool, top_right: bool, bottom_left: bool, bottom_right: bool) -> Self {
+        Self {
+            top_left,
+            top_right,
+            bottom_left,
+            bottom_right,
+        }
+    }
+
+    /// Only the corners rounded in both.
+    pub const fn and(self, other: Self) -> Self {
+        Self::of(
+            self.top_left && other.top_left,
+            self.top_right && other.top_right,
+            self.bottom_left && other.bottom_left,
+            self.bottom_right && other.bottom_right,
+        )
+    }
+
+    /// The square ones as the anchor word's bits (0 when all are rounded).
+    pub(crate) fn square_bits(self) -> u32 {
+        let bit = |rounded: bool, bit: u32| if rounded { 0 } else { bit };
+        bit(self.top_left, protocol::CLIP_SQUARE_TL)
+            | bit(self.top_right, protocol::CLIP_SQUARE_TR)
+            | bit(self.bottom_left, protocol::CLIP_SQUARE_BL)
+            | bit(self.bottom_right, protocol::CLIP_SQUARE_BR)
+    }
+}
+
+impl Default for Corners {
+    fn default() -> Self {
+        Self::ALL
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -492,15 +632,7 @@ fn check_update(hello: &DockInfo, u: &WindowUpdate) -> Result<()> {
             "a reset, a raise, a group, a shadow or an opacity does not clip the window",
         ));
     }
-    if let Clip::To {
-        x,
-        y,
-        width,
-        height,
-        radius,
-        scale,
-    } = u.clip
-    {
+    if let Some(([x, y, width, height], radius, scale, _)) = u.clip.region() {
         // As the bridge reads them: the radius and scale go as f32.
         let (radius, scale) = (radius as f32, scale as f32);
         if !([x, y, width, height, x + width, y + height]
@@ -627,23 +759,18 @@ fn encode_update(u: &WindowUpdate, body: &mut Vec<u8>) -> Result<()> {
             )
         }
     };
-    let (clip, [cx, cy, cw, ch], radius, scale) = match u.clip {
-        Clip::Keep => (0, [0.0; 4], 0.0, 0.0),
-        Clip::To {
-            x,
-            y,
-            width,
-            height,
-            radius,
-            scale,
-        } => (
+    let (clip, [cx, cy, cw, ch], radius, scale, square) = match (u.clip, u.clip.region()) {
+        (_, Some((rect, radius, scale, rounded))) => (
             protocol::UPDATE_CLIP,
-            [x, y, width, height],
+            rect,
             radius as f32,
             scale as f32,
+            rounded.square_bits(),
         ),
-        Clip::Release => (protocol::UPDATE_UNCLIP, [0.0; 4], 0.0, 0.0),
+        (Clip::Release, None) => (protocol::UPDATE_UNCLIP, [0.0; 4], 0.0, 0.0, 0),
+        _ => (0, [0.0; 4], 0.0, 0.0, 0),
     };
+    let anchor = anchor | square;
     let flag = |on: bool, op: u32| if on { op } else { 0 };
     let ops = show
         | fit
@@ -904,6 +1031,110 @@ mod tests {
             }
         }
         assert!(check_updates(&every(), &[WindowUpdate::shown(7, below(0))]).is_err());
+    }
+
+    #[test]
+    fn square_corners_go_in_the_anchor_word_and_all_rounded_is_the_plain_clip() {
+        let anchor = protocol::ANCHOR_RIGHT | protocol::FILL_X;
+        // All rounded: byte for byte the clip without corners.
+        assert_eq!(
+            encoded(with(AT, SHIFT, CLIP.with_corners(Corners::ALL))),
+            encoded(with(AT, SHIFT, CLIP))
+        );
+        assert_eq!(Corners::default(), Corners::ALL);
+        let square = protocol::CLIP_SQUARE_TL
+            | protocol::CLIP_SQUARE_TR
+            | protocol::CLIP_SQUARE_BL
+            | protocol::CLIP_SQUARE_BR;
+        let one = |top_left, top_right, bottom_left, bottom_right| Corners {
+            top_left,
+            top_right,
+            bottom_left,
+            bottom_right,
+        };
+        for (rounded, bits) in [
+            (Corners::ALL, 0),
+            (Corners::NONE, square),
+            (
+                Corners::LEFT,
+                protocol::CLIP_SQUARE_TR | protocol::CLIP_SQUARE_BR,
+            ),
+            (
+                Corners::RIGHT,
+                protocol::CLIP_SQUARE_TL | protocol::CLIP_SQUARE_BL,
+            ),
+            (
+                Corners::TOP,
+                protocol::CLIP_SQUARE_BL | protocol::CLIP_SQUARE_BR,
+            ),
+            (
+                Corners::BOTTOM,
+                protocol::CLIP_SQUARE_TL | protocol::CLIP_SQUARE_TR,
+            ),
+            (
+                one(true, false, false, false),
+                square & !protocol::CLIP_SQUARE_TL,
+            ),
+            (
+                one(false, false, false, true),
+                square & !protocol::CLIP_SQUARE_BR,
+            ),
+        ] {
+            let b = encoded(with(AT, SHIFT, CLIP.with_corners(rounded)));
+            assert_eq!(word(&b, 108), anchor | bits, "{rounded:?}");
+            assert_eq!(word(&b, 4) & protocol::UPDATE_CLIP, protocol::UPDATE_CLIP);
+            let rect: Vec<f64> = [68, 76, 84, 92].map(|at| f64_at(&b, at)).into();
+            assert_eq!(rect, [10.0, 20.0, 30.0, 40.0]);
+            assert_eq!((f32_at(&b, 100), f32_at(&b, 104)), (12.0, 2.0));
+            // Kept apart from the anchor and fill bits.
+            assert_eq!(bits & (protocol::ANCHOR_RIGHT | protocol::ANCHOR_BOTTOM), 0);
+            assert_eq!(bits & (protocol::FILL_X | protocol::FILL_Y), 0);
+            assert!(
+                check_updates(&every(), &[with(AT, SHIFT, CLIP.with_corners(rounded))]).is_ok()
+            );
+        }
+        assert_eq!(
+            Corners::LEFT.and(Corners::TOP),
+            one(true, false, false, false)
+        );
+        // Corners again replace the earlier ones; no clip stays no clip.
+        assert_eq!(
+            CLIP.with_corners(Corners::LEFT)
+                .with_corners(Corners::RIGHT),
+            CLIP.with_corners(Corners::RIGHT)
+        );
+        assert_eq!(CLIP.with_corners(Corners::ALL), CLIP);
+        assert_eq!(
+            CLIP.with_corners(Corners::LEFT).with_corners(Corners::ALL),
+            CLIP
+        );
+        assert_eq!(Clip::Keep.with_corners(Corners::LEFT), Clip::Keep);
+        assert_eq!(Clip::Release.with_corners(Corners::LEFT), Clip::Release);
+        let b = encoded(with(AT, SHIFT, Clip::Release));
+        assert_eq!(word(&b, 108), anchor);
+        // A cornered clip is checked as any clip.
+        let bad = Clip::To {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 1.0,
+            radius: 0.0,
+            scale: 1.0,
+        };
+        assert!(
+            check_updates(
+                &every(),
+                &[with(AT, Fit::Scale, bad.with_corners(Corners::LEFT))]
+            )
+            .is_err()
+        );
+        assert!(
+            check_updates(
+                &bridge(0),
+                &[with(AT, Fit::Scale, CLIP.with_corners(Corners::LEFT))]
+            )
+            .is_err()
+        );
     }
 
     #[test]

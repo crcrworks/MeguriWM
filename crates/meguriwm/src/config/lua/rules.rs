@@ -4,7 +4,12 @@ use super::dispatch::workspace;
 use super::userdata::{WindowRuleUd, WorkspaceRuleUd};
 use super::*;
 use crate::config::value::parse_color;
-use meguri_core::{Color, Gradient, border::MAX_STOPS, window_rule::BorderColor};
+use meguri_core::{
+    Color, Gradient,
+    border::MAX_STOPS,
+    scrolling::{ColumnWidth, MIN_COL_RATIO},
+    window_rule::BorderColor,
+};
 
 const WORKSPACE_RULE_FIELDS: [(&str, value::Kind); 15] = {
     use value::Kind;
@@ -62,6 +67,7 @@ pub(super) fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Val
     }
     let (mut gaps_in, mut gaps_out, mut animation) = (None, None, None);
     let (mut monitor, mut default, mut no_shadow) = (None, None, None);
+    let mut layout = None;
     for (key, v) in pairs {
         match key.as_str() {
             "workspace" | "enabled" => {}
@@ -112,6 +118,9 @@ pub(super) fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Val
                     Ok(value::Value::Str(m)) if name == "monitor" => monitor = Some(m),
                     Ok(value::Value::Bool(b)) if name == "default" => default = Some(b),
                     Ok(value::Value::Bool(b)) if name == "no_shadow" => no_shadow = Some(b),
+                    Ok(value::Value::Str(l)) if name == "layout" => {
+                        layout = workspace_layout(lua, &workspace, &l);
+                    }
                     Ok(_) => {
                         if name == "on_created_empty" {
                             st(lua)
@@ -140,13 +149,15 @@ pub(super) fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Val
                     || animation.is_some()
                     || monitor.is_some()
                     || default.is_some()
-                    || no_shadow.is_some();
+                    || no_shadow.is_some()
+                    || layout.is_some();
                 r.gaps_in = gaps_in.or(r.gaps_in);
                 r.gaps_out = gaps_out.or(r.gaps_out);
                 r.animation = animation.or(r.animation.take());
                 r.monitor = monitor.or(r.monitor.take());
                 r.default = default.or(r.default);
                 r.no_shadow = no_shadow.or(r.no_shadow);
+                r.layout = layout.or(r.layout);
                 (i, changed && !loading)
             }
             None => {
@@ -162,6 +173,7 @@ pub(super) fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Val
                     monitor,
                     default,
                     no_shadow,
+                    layout,
                 });
                 drop(s);
                 // Hyprland logs a bad filter each time it matches the rule.
@@ -185,11 +197,44 @@ pub(super) fn hl_workspace_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Val
     ))
 }
 
+/// The `layout` of a workspace rule: `dwindle` or `scrolling`, for a static filter
+/// only, as a window coming or going must not switch a workspace's layout. None
+/// (told) for any other.
+fn workspace_layout(lua: &Lua, workspace: &str, name: &str) -> Option<LayoutKind> {
+    let Some(kind) = LayoutKind::parse(name) else {
+        notice(
+            lua,
+            NO_EFFECT,
+            format!(
+                "layout = \"{name}\" of hl.workspace_rule (MeguriWM lays out as dwindle or \
+                 scrolling)"
+            ),
+        );
+        return None;
+    };
+    match Filter::parse(workspace) {
+        Ok(f) if f.is_static() => Some(kind),
+        // The filter's own error is told as the rule is made.
+        Err(_) => None,
+        Ok(_) => {
+            error(
+                lua,
+                format!(
+                    "hl.workspace_rule: field 'layout': the workspace '{workspace}' is chosen by \
+                     what it holds or where it is; a layout takes a static selector (a number, \
+                     a name, special, r[..] or n[..])"
+                ),
+            );
+            None
+        }
+    }
+}
+
 /// The effects of `hl.window_rule` other than those MeguriWM acts on (`float`,
 /// `tile`, `pin`, `center`, `workspace`, `move`, `size`, `no_shadow`, `dim_around`,
-/// `border_size` and `border_color`), with their kinds, as Hyprland's
-/// `WINDOW_RULE_EFFECT_DESCS`.
-const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 49] = {
+/// `border_size`, `border_color` and `scrolling_width`), with their kinds, as
+/// Hyprland's `WINDOW_RULE_EFFECT_DESCS`.
+const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 48] = {
     use value::Kind;
     const STR: Kind = Kind::Str { choices: &[] };
     const INT: Kind = Kind::Int {
@@ -208,13 +253,6 @@ const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 49] = {
         ("suppress_event", STR),
         ("content", STR),
         ("no_close_for", INT),
-        (
-            "scrolling_width",
-            Kind::Float {
-                min: None,
-                max: None,
-            },
-        ),
         (
             "rounding",
             Kind::Int {
@@ -546,6 +584,7 @@ pub(super) fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value>
                     })
                 })
             }
+            "scrolling_width" => scrolling_width(&v),
             "move" => expression_vec2(&v).map(|e| Some(Static::Move(e))),
             "size" => expression_vec2(&v).map(|e| Some(Static::Size(e))),
             "workspace" => match value::parse(value::Kind::Str { choices: &[] }, &v) {
@@ -613,6 +652,27 @@ pub(super) fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value>
         host.reconfigure();
     }
     Ok(Value::UserData(lua.create_userdata(WindowRuleUd(index))?))
+}
+
+/// `scrolling_width`: a share of the screen, kept within `MIN_COL_RATIO..=1`; an
+/// empty string takes back that of rules before.
+fn scrolling_width(v: &Value) -> Result<Option<Static>, String> {
+    if let Value::String(s) = v
+        && s.to_string_lossy().trim().is_empty()
+    {
+        return Ok(Some(Static::ScrollingWidth(None)));
+    }
+    let kind = value::Kind::Float {
+        min: None,
+        max: None,
+    };
+    match value::parse(kind, v)? {
+        value::Value::Float(w) if w.is_finite() => Ok(Some(Static::ScrollingWidth(Some(
+            ColumnWidth::Proportion(w.clamp(MIN_COL_RATIO, 1.0)),
+        )))),
+        value::Value::Float(w) => Err(format!("{w} is not a width")),
+        _ => Ok(None),
+    }
 }
 
 const BORDER_SIZE: value::Kind = value::Kind::Int {

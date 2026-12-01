@@ -1,8 +1,8 @@
 mod harness;
 
 use crate::{
-    Anchor, Axes, BUILD_ID, Clip, Error, Fit, Move, MoveOptions, MoveStatus, Show, WindowUpdate,
-    artifacts::Artifacts, client::DockClient, native, protocol,
+    Anchor, Axes, BUILD_ID, Clip, Corners, Error, Fit, Move, MoveOptions, MoveStatus, Show,
+    WindowUpdate, artifacts::Artifacts, client::DockClient, native, protocol,
 };
 use MoveStatus::{Moved, NotApplied, Refused};
 use harness::*;
@@ -807,7 +807,17 @@ fn the_payload_refuses_a_clip_without_a_rectangle_radius_scale_or_known_anchor()
         (rect, 0.0, 4.5, 0, 1),
         (rect, 0.0, f32::INFINITY, 0, 1),
         (rect, 0.0, 1.0, 4, 1),
-        (rect, 0.0, 1.0, 16, 1),
+        (rect, 0.0, 1.0, 256, 1),
+        // Square corners, any of them, with a clip.
+        (rect, 1.0, 2.0, protocol::CLIP_SQUARE_TL, 0),
+        (
+            rect,
+            1.0,
+            2.0,
+            protocol::CLIP_SQUARE_TR | protocol::CLIP_SQUARE_BR,
+            0,
+        ),
+        (rect, 1.0, 2.0, 0xf0 | protocol::ANCHOR_RIGHT, 0),
     ] {
         assert_eq!(
             status(clip, radius, scale, anchor),
@@ -815,6 +825,18 @@ fn the_payload_refuses_a_clip_without_a_rectangle_radius_scale_or_known_anchor()
             "clip {clip:?} radius {radius} scale {scale} anchor {anchor}"
         );
     }
+    // Square corners only for a clip.
+    assert_eq!(
+        host.raw_update(&[clip_entry(
+            own.0,
+            protocol::UPDATE_UNCLIP,
+            rect,
+            0.0,
+            1.0,
+            protocol::CLIP_SQUARE_TL
+        )]),
+        [1]
+    );
     // The rest is read only for a clip.
     let release = clip_entry(own.0, protocol::UPDATE_UNCLIP, [f64::NAN; 4], -1.0, 0.0, 0);
     assert_eq!(
@@ -961,10 +983,19 @@ fn rows(rects: &[[f64; 4]], clip: [f64; 4], scale: f64) -> Vec<f64> {
 
 #[test]
 fn a_rounded_clip_is_rows_cut_by_the_corner_on_whole_pixels() {
-    // No radius: the clip itself, fractions and all.
+    // No radius: the clip itself, widened to whole pixels as a rounded one is.
     let clip = [10.25, 20.5, 30.75, 40.0];
     for radius in [0.0, -3.0, f64::NAN] {
-        assert_eq!(clip_rects(clip, radius, 2.0), [clip], "{radius}");
+        assert_eq!(
+            clip_rects(clip, radius, 2.0),
+            [[10.0, 20.5, 31.0, 40.0]],
+            "{radius}"
+        );
+        assert_eq!(
+            clip_rects(clip, radius, 1.0),
+            [[10.0, 20.0, 31.0, 41.0]],
+            "{radius}"
+        );
     }
 
     // 24 points at 1x: 24 rows a corner, each cut where the arc crosses its middle.
@@ -1032,4 +1063,140 @@ fn a_rounded_clip_is_rows_cut_by_the_corner_on_whole_pixels() {
             }
         }
     }
+}
+
+/// Rows in order, touching, filling `clip` (on whole pixels of `scale`); each row's insets
+/// from the left and from the right.
+fn sided_rows(rects: &[[f64; 4]], clip: [f64; 4], scale: f64) -> Vec<(f64, f64)> {
+    let [x, y, w, h] = clip;
+    let mut at = y;
+    let insets = rects
+        .iter()
+        .map(|&[rx, ry, rw, rh]| {
+            assert!((ry - at).abs() < 1e-9, "{rects:?}");
+            assert!(rw > 0.0 && rh > 0.0, "{rects:?}");
+            for edge in [rx, ry, rx + rw, ry + rh] {
+                assert!(on_grid(edge, scale), "{edge} in {rects:?}");
+            }
+            at = ry + rh;
+            let (left, right) = (rx - x, x + w - (rx + rw));
+            assert!(left >= 0.0 && right >= 0.0, "{rects:?}");
+            (left, right)
+        })
+        .collect();
+    assert!((at - (y + h)).abs() < 1e-9, "{rects:?}");
+    insets
+}
+
+#[test]
+fn a_clip_rounds_only_the_corners_it_is_not_told_to_leave_square() {
+    let (tl, tr, bl, br) = (
+        protocol::CLIP_SQUARE_TL,
+        protocol::CLIP_SQUARE_TR,
+        protocol::CLIP_SQUARE_BL,
+        protocol::CLIP_SQUARE_BR,
+    );
+    for (clip, on_grid_clip, r, scale) in [
+        (
+            [0.0, 0.0, 200.0, 100.0],
+            [0.0, 0.0, 200.0, 100.0],
+            24.0,
+            1.0,
+        ),
+        // Fractional: widened to whole pixels first.
+        ([0.3, 0.6, 50.0, 50.0], [0.0, 0.5, 50.5, 50.5], 10.0, 2.0),
+        (
+            [-1520.0, 220.0, 640.0, 420.0],
+            [-1520.0, 220.0, 640.0, 420.0],
+            10.25,
+            2.0,
+        ),
+    ] {
+        let all = clip_rects(clip, r, scale);
+        let insets = rows(&all, on_grid_clip, scale);
+        let n = (all.len() - 1) / 2;
+        // No square corner: as before the corners could be square.
+        assert_eq!(cornered_clip_rects(clip, r, scale, 0), all);
+
+        // The left two only (a display edge on the right): the same rows, cut on the left.
+        let left = cornered_clip_rects(clip, r, scale, tr | br);
+        assert_eq!(left.len(), all.len());
+        let sides = sided_rows(&left, on_grid_clip, scale);
+        assert!(sides.iter().all(|&(_, right)| right == 0.0), "{sides:?}");
+        assert_eq!(sides.iter().map(|s| s.0).collect::<Vec<_>>(), insets);
+
+        // The right two only (a display edge on the left).
+        let right = cornered_clip_rects(clip, r, scale, tl | bl);
+        let sides = sided_rows(&right, on_grid_clip, scale);
+        assert!(sides.iter().all(|&(left, _)| left == 0.0), "{sides:?}");
+        assert_eq!(sides.iter().map(|s| s.1).collect::<Vec<_>>(), insets);
+        // Mirrors of each other.
+        for (l, r) in left.iter().zip(&right) {
+            assert_eq!((l[1], l[2], l[3]), (r[1], r[2], r[3]));
+        }
+
+        // The top two only: the top rows, then the rest in one.
+        let top = cornered_clip_rects(clip, r, scale, bl | br);
+        assert_eq!(top.len(), n + 1);
+        let sides = sided_rows(&top, on_grid_clip, scale);
+        assert_eq!(top[..n], all[..n]);
+        assert_eq!(sides[n], (0.0, 0.0));
+
+        // One corner, top left: the top rows cut on the left alone.
+        let one = cornered_clip_rects(clip, r, scale, tr | bl | br);
+        assert_eq!(one.len(), n + 1);
+        let sides = sided_rows(&one, on_grid_clip, scale);
+        for (i, &(left, right)) in sides[..n].iter().enumerate() {
+            assert_eq!((left, right), (insets[i], 0.0), "row {i}");
+        }
+        assert!(sides[0].0 > 0.0);
+        assert_eq!(sides[n], (0.0, 0.0));
+
+        // One corner, bottom right: the rest in one, then the bottom rows cut on the right.
+        let one = cornered_clip_rects(clip, r, scale, tl | tr | bl);
+        assert_eq!(one.len(), n + 1);
+        let sides = sided_rows(&one, on_grid_clip, scale);
+        assert_eq!(sides[0], (0.0, 0.0));
+        for (i, &(left, right)) in sides[1..].iter().enumerate() {
+            assert_eq!((left, right), (0.0, insets[n + 1 + i]), "row {i}");
+        }
+
+        // None: the clip on whole pixels, as a radius of 0.
+        assert_eq!(
+            cornered_clip_rects(clip, r, scale, tl | tr | bl | br),
+            [on_grid_clip]
+        );
+        assert_eq!(clip_rects(clip, 0.0, scale), [on_grid_clip]);
+    }
+    // Bits besides the corners are not the clip's.
+    let clip = [0.0, 0.0, 200.0, 100.0];
+    assert_eq!(
+        cornered_clip_rects(clip, 24.0, 1.0, tr | br | protocol::ANCHOR_RIGHT | 256),
+        cornered_clip_rects(clip, 24.0, 1.0, tr | br)
+    );
+}
+
+#[test]
+fn a_cornered_clip_goes_to_the_bridge_as_any_clip() {
+    let host = Host::start();
+    let mut client = host.client();
+    let own = OwnWindow::new();
+    let cornered = |rounded| WindowUpdate {
+        clip: clip(own.0).clip.with_corners(rounded),
+        ..entry(own.0, Show::Keep)
+    };
+    for rounded in [
+        Corners::ALL,
+        Corners::LEFT,
+        Corners::RIGHT,
+        Corners::NONE,
+        Corners::LEFT.and(Corners::TOP),
+    ] {
+        assert_eq!(
+            update(&mut client, &[cornered(rounded)]),
+            [Moved],
+            "{rounded:?}"
+        );
+    }
+    assert_eq!(update(&mut client, &[unclip(own.0)]), [Moved]);
 }

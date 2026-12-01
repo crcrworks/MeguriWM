@@ -2,14 +2,17 @@
 //! them, and shows them elsewhere by transforms while they animate or a drag has them.
 
 mod attrs;
+mod camera;
 mod clip;
 mod defer;
 mod frame;
 mod motion;
+mod peek;
 mod schedule;
 mod stand_in;
 #[cfg(test)]
 mod tests;
+mod viewport;
 
 pub use attrs::{Rest, Shadow, Want};
 pub use motion::Follow;
@@ -20,14 +23,18 @@ use crate::{
     observe::app::AppHandle,
 };
 use attrs::Attrs;
+use camera::Cam;
 use clip::Episode;
-use meguri_core::{Animation, Pid, Point, Rect, Size, Slide, Target, WindowId, World};
+use meguri_core::{
+    Animation, Pid, Point, Rect, ScrollHint, ScrollingCamera, Size, Slide, Target, WindowId,
+    Workspace, World,
+};
 use meguri_dock::{DockClient, MAX_CLIPPED, Move, MoveStatus, Show, WindowUpdate};
 use motion::{Held, Moving};
 use schedule::{Order, Schedule};
 use stand_in::StandIns;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -150,6 +157,20 @@ pub enum Placed {
         frame: Rect,
         took: Duration,
     },
+    /// Its app kept `id` `width` wide when told to make it narrower: as narrow as it
+    /// goes. Once per target.
+    MinWidth {
+        id: WindowId,
+        width: f64,
+    },
+}
+
+/// What the placer can show besides moving frames: windows elsewhere by transforms
+/// (an animation and a bridge that updates windows), and windows cut to a rectangle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacerCaps {
+    pub can_transform: bool,
+    pub can_clip: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +263,9 @@ pub struct Placing<'a, C> {
     /// The pointer while the left button is held for someone else's drag (an app's,
     /// or one of its windows'): sends wait for its release.
     pub press: Option<Point>,
+    /// The tiles of scrolling workspaces, and the cameras of those shown.
+    pub scroll_hints: &'a BTreeMap<WindowId, ScrollHint>,
+    pub cameras: &'a [ScrollingCamera],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -252,6 +276,8 @@ struct Sending {
     entries: u32,
     shown: u32,
     resets: u32,
+    /// Entries from here on are viewport clips ([`viewport::ClipRole`]).
+    clips_from: u32,
 }
 
 enum Link {
@@ -272,9 +298,9 @@ pub struct Placer {
     layers: bool,
     groups: bool,
     shades: bool,
-    /// Windows whose size changes are shown clipped at their own size, not scaled
-    /// ([`clip`]).
-    clips: bool,
+    /// `can_clip`: windows whose size changes are shown clipped at their own size,
+    /// not scaled ([`clip`]), and windows cut by a viewport are clipped to it.
+    caps: PlacerCaps,
     /// Clipped, a resize drag shows only the borders where it has the windows, which
     /// stay as they are until it ends.
     outline: bool,
@@ -287,7 +313,7 @@ pub struct Placer {
     schedule: Schedule,
     next_batch: u64,
     /// Moves and updates handed to the bridge thread and not answered yet, in order.
-    in_flight: VecDeque<(Sending, Vec<Order>)>,
+    in_flight: VecDeque<(Sending, Vec<Order>, Vec<viewport::ClipRole>)>,
     animation: Option<Animation>,
     slides: HashMap<WindowId, Slide>,
     motions: HashMap<WindowId, Moving>,
@@ -318,8 +344,30 @@ pub struct Placer {
     /// Resizes of drags' pauses ([`Order::paused`]).
     #[cfg(test)]
     paused: Vec<(WindowId, Rect)>,
-    /// The frame with the bridge.
-    frame: Option<Sending>,
+    /// The frame with the bridge, and the viewport clips at its end.
+    frame: Option<(Sending, Vec<viewport::ClipRole>)>,
+    /// Viewport clips: wanted (the display's bounds, and its backing scale), as the
+    /// bridge has them (sent), refused at that rectangle, and failed so far.
+    viewport: HashMap<WindowId, viewport::Viewport>,
+    viewport_sent: HashMap<WindowId, Rect>,
+    viewport_refused: HashMap<WindowId, Option<Rect>>,
+    viewport_failures: HashMap<WindowId, u32>,
+    /// Windows whose companions the bridge shows clipped with them: the companion, and
+    /// the rectangle it is clipped to.
+    companion_clips: HashMap<WindowId, (u32, Rect)>,
+    /// The cameras of scrolling workspaces, and the windows their frames show.
+    cameras: HashMap<Workspace, Cam>,
+    camera_shown: HashSet<WindowId>,
+    /// Tiles peeking in at rest whose frames are parked (`ScrollHint::peek_transform`):
+    /// wanted shown at their place (and display), as the bridge shows them, and those
+    /// it refused there ([`peek`]).
+    peeking: HashMap<WindowId, peek::Peek>,
+    peeking_shown: HashMap<WindowId, peek::Shown>,
+    peeking_refused: HashMap<WindowId, (Rect, Rect, bool)>,
+    /// How often the bridge could not apply the show of a tile peeking in.
+    peeking_failures: HashMap<WindowId, u32>,
+    /// The displays of the last pass: whether a window's frame is parked.
+    displays: Vec<meguri_core::Display>,
     last_tick: Option<Instant>,
     slow: Vec<Placed>,
     last_frame: Instant,
@@ -349,16 +397,18 @@ impl Placer {
                 "meguriwm: the Dock bridge cannot clip windows (capability bit 7); using scaled resizes"
             );
         }
-        Self {
+        let clips = hello.can_clip() && !no_clip;
+        let mut p = Self {
             raises: hello.can_update(),
             fades: hello.can_fade(),
             layers: hello.can_layer(),
             groups: hello.can_group(),
             shades: hello.can_shade(),
-            clips: hello.can_clip() && !no_clip,
             outline: drag_outline,
             ..Self::with_link(Link::Ready(dock), animation)
-        }
+        };
+        p.caps.can_clip = clips && p.raises;
+        p
     }
 
     fn with_link(link: Link, animation: Option<Animation>) -> Self {
@@ -370,7 +420,10 @@ impl Placer {
             layers: true,
             groups: true,
             shades: true,
-            clips: false,
+            caps: PlacerCaps {
+                can_transform: animation.is_some(),
+                can_clip: false,
+            },
             outline: false,
             regroup: false,
             kick: false,
@@ -399,6 +452,18 @@ impl Placer {
             #[cfg(test)]
             paused: Vec::new(),
             frame: None,
+            viewport: HashMap::new(),
+            viewport_sent: HashMap::new(),
+            viewport_refused: HashMap::new(),
+            viewport_failures: HashMap::new(),
+            companion_clips: HashMap::new(),
+            cameras: HashMap::new(),
+            camera_shown: HashSet::new(),
+            peeking: HashMap::new(),
+            peeking_shown: HashMap::new(),
+            peeking_refused: HashMap::new(),
+            peeking_failures: HashMap::new(),
+            displays: Vec::new(),
             last_tick: None,
             slow: Vec::new(),
             last_frame: Instant::now(),
@@ -418,8 +483,12 @@ impl Placer {
 
     #[cfg(test)]
     pub(crate) fn with_clips(mut self, clips: bool) -> Self {
-        self.clips = clips;
+        self.caps.can_clip = clips;
         self
+    }
+
+    pub fn caps(&self) -> PlacerCaps {
+        self.caps
     }
 
     #[cfg(test)]
@@ -456,9 +525,15 @@ impl Placer {
         (updates, statuses)
     }
 
-    fn sending(&self, batch: u64, updates: &[WindowUpdate], entries: usize) -> Sending {
+    fn sending(
+        &self,
+        batch: u64,
+        updates: &[WindowUpdate],
+        entries: usize,
+        clips_from: usize,
+    ) -> Sending {
         let (mut shown, mut resets) = (0, 0);
-        for u in updates {
+        for u in &updates[..clips_from.min(updates.len())] {
             match u.show {
                 Show::At { .. } | Show::Faded { .. } | Show::Above { .. } | Show::Below { .. } => {
                     shown += 1
@@ -474,6 +549,7 @@ impl Placer {
             entries: entries as u32,
             shown,
             resets,
+            clips_from: clips_from as u32,
         }
     }
 
@@ -513,6 +589,8 @@ impl Placer {
             follow,
             dropped,
             press,
+            scroll_hints,
+            cameras,
         } = pass;
         self.kick = false;
         if !self.up {
@@ -520,6 +598,8 @@ impl Placer {
             self.slides.clear();
             return;
         }
+        self.refresh_viewport(world, cameras, scroll_hints);
+        self.track_cameras(world, cameras, scroll_hints, now);
         if self.managed.as_deref() != Some(pids) && self.send(Request::Manage(pids.to_vec())) {
             self.managed = Some(pids.to_vec());
             self.attrs.rescoped();
@@ -543,11 +623,19 @@ impl Placer {
         // without a drag then.
         let shows_drag = follow == Follow::Drag || (carried.is_some() && dropped.is_none());
         let frame = |id| world.window(id).map(|w| w.frame);
+        // A swipe shows its tape by the camera alone: its windows are sent once it
+        // lets go.
+        let swiped = match follow {
+            Follow::Scroll(ws) => self.cameras.get(&ws).filter(|c| c.scroll.is_some()),
+            _ => None,
+        };
+        let swiping = |id| swiped.is_some_and(|c| c.has(id));
         self.schedule.plan(
             targets,
             world.displays(),
             frame,
             press.is_some() || shows_drag,
+            &swiping,
             carried,
             now,
             &mut sends,
@@ -586,6 +674,7 @@ impl Placer {
             }
             None => self.place(&sends, apps, now, out),
         }
+        self.send_viewport(&frame, companions);
         self.sends = sends;
         self.slides.clear();
         self.resize_unblocked(apps, now);
@@ -622,13 +711,13 @@ impl Placer {
             return;
         }
         let batch = self.batch();
-        let sending = self.sending(batch, &[], moves.len());
+        let sending = self.sending(batch, &[], moves.len(), 0);
         if self.send(Request::Move {
             batch,
             moves,
             statuses,
         }) {
-            self.in_flight.push_back((sending, moved));
+            self.in_flight.push_back((sending, moved, Vec::new()));
         } else {
             for s in &moved {
                 self.schedule.forget(s.id);
@@ -654,14 +743,21 @@ impl Placer {
         {
             app.resize(s.id, s.frame);
             // Also a pause's: the app reports the latest frame it was given.
-            self.schedule.resize_requested(s.id, s.frame, now);
+            let before = (!s.paused).then_some(s.from.size.width);
+            self.schedule.resize_requested(s.id, s.frame, before, now);
         }
     }
 
     /// The episode of `id`, stretched or not by how far its plate got.
     fn episode(&mut self, id: WindowId) -> Option<Episode> {
+        let viewport = self
+            .caps
+            .can_clip
+            .then(|| self.viewport_wanted(id))
+            .flatten();
         let e = self.episodes.get_mut(&id)?;
         e.refresh(self.stand_ins.plate_seen(id));
+        e.viewport = viewport;
         Some(*e)
     }
 
@@ -745,6 +841,9 @@ impl Placer {
         self.episodes.clear();
         self.drop_deferred();
         self.frame = None;
+        self.forget_clips();
+        self.drop_cameras();
+        self.forget_peeks();
     }
 
     /// Starts showing `id` clipped from `from` to `to` while its size changes, asking
@@ -763,7 +862,7 @@ impl Placer {
         begin: Begin,
         now: Instant,
     ) -> bool {
-        if !self.clips {
+        if !self.caps.can_clip {
             return false;
         }
         if self.episodes.contains_key(&id) {
@@ -788,8 +887,13 @@ impl Placer {
         if !clip::resizes(own.size, to.size)
             || !showable(from)
             || self.stand_ins.has(id)
-            // The window, and its stand-in and plate with covers, for every episode.
-            || (self.episodes.len() + 1) * (1 + 2 * covers) > MAX_CLIPPED
+            // The window, and its stand-in and plate with covers, for every episode;
+            // and the windows cut by viewports, with their companions on a camera.
+            || (self.episodes.len() + 1) * (1 + 2 * covers)
+                + self.viewport_sent.len()
+                + 2 * self.camera_shown.len()
+                + 2 * self.peeking_shown.len()
+                > MAX_CLIPPED
             || !self.room_for(slots)
         {
             return false;
@@ -821,6 +925,9 @@ impl Placer {
                 self.regroup = true;
                 // A new connection: the old one gave everything back when it closed.
                 self.attrs.reconnected();
+                self.forget_clips();
+                self.drop_cameras();
+                self.forget_peeks();
             }
             Reply::Moved {
                 batch,
@@ -828,7 +935,7 @@ impl Placer {
                 statuses,
                 timing,
             } => {
-                if let Some((sending, orders)) = self.answered(batch) {
+                if let Some((sending, orders, _)) = self.answered(batch) {
                     self.note_reply(Carried::Move, &sending, timing, now);
                     self.placed(&orders, &statuses, apps, now, out);
                     self.spare_orders.push(orders);
@@ -845,12 +952,27 @@ impl Placer {
                 // Unanswered entries: the connection went down. Said here too for
                 // updates neither placing nor showing a frame (raises, sublevels).
                 let down = statuses.len() < updates.len();
-                if let Some(sending) = self.frame.filter(|f| f.batch == batch) {
+                if let Some(sending) = self
+                    .frame
+                    .as_ref()
+                    .map(|f| f.0)
+                    .filter(|f| f.batch == batch)
+                {
                     self.note_reply(Carried::Frame, &sending, timing, now);
                     self.framed(batch, &updates, &statuses, now);
-                } else if let Some((sending, orders)) = self.answered(batch) {
+                } else if let Some((sending, orders, roles)) = self.answered(batch) {
                     self.note_reply(Carried::Place, &sending, timing, now);
-                    self.placed(&orders, &statuses, apps, now, out);
+                    let from = (sending.clips_from as usize).min(updates.len());
+                    self.placed(
+                        &orders,
+                        &statuses[..from.min(statuses.len())],
+                        apps,
+                        now,
+                        out,
+                    );
+                    self.peeks_answered(&updates[..from], &statuses[..from.min(statuses.len())]);
+                    let tail = statuses.get(from..).unwrap_or(&[]);
+                    self.viewport_answered(&roles, tail);
                     self.spare_orders.push(orders);
                 }
                 if down && self.up {
@@ -865,8 +987,8 @@ impl Placer {
         self.finish(now, out);
     }
 
-    fn answered(&mut self, batch: u64) -> Option<(Sending, Vec<Order>)> {
-        let index = self.in_flight.iter().position(|(s, _)| s.batch == batch)?;
+    fn answered(&mut self, batch: u64) -> Option<(Sending, Vec<Order>, Vec<viewport::ClipRole>)> {
+        let index = self.in_flight.iter().position(|(s, ..)| s.batch == batch)?;
         self.in_flight.remove(index)
     }
 
@@ -891,6 +1013,9 @@ impl Placer {
                     out.push(Placed::MoveFailed { id: s.id, status });
                     if self.motions.remove(&s.id).is_some() | self.held.remove(&s.id).is_some() {
                         self.resets.push(s.id);
+                    }
+                    if self.camera_shown.contains(&s.id) {
+                        self.unclipped(s.id);
                     }
                 }
             }

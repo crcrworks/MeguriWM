@@ -633,7 +633,10 @@ static bool update_values_valid(const uint8_t *e, uint32_t op) {
             return false;
     }
     uint32_t anchor = mg_u32(e + AT_ANCHOR), fills = anchor & (MG_FILL_X | MG_FILL_Y);
-    if (anchor & ~(MG_ANCHOR_RIGHT | MG_ANCHOR_BOTTOM | MG_FILL_X | MG_FILL_Y))
+    if (anchor & ~(MG_ANCHOR_RIGHT | MG_ANCHOR_BOTTOM | MG_FILL_X | MG_FILL_Y | MG_CLIP_SQUARE))
+        return false;
+    // Square corners only for a clip.
+    if ((anchor & MG_CLIP_SQUARE) && !(op & MG_UPDATE_CLIP))
         return false;
     // FILL names the axes it stretches, and only FILL does.
     return (op & MG_UPDATE_FILL) ? fills != 0 : fills == 0;
@@ -824,7 +827,8 @@ static void make_clip_regions(Update *u) {
         CGRect clip = {{mg_f64(e + AT_CLIP), mg_f64(e + AT_CLIP + 8)},
                        {mg_f64(e + AT_CLIP + 16), mg_f64(e + AT_CLIP + 24)}};
         CGRect rects[MG_CLIP_MAX_RECTS];
-        uint32_t n = mg_clip_rects(clip, mg_f32(e + AT_RADIUS), mg_f32(e + AT_SCALE), rects);
+        uint32_t n = mg_clip_rects_cornered(clip, mg_f32(e + AT_RADIUS), mg_f32(e + AT_SCALE),
+                                            mg_u32(e + AT_ANCHOR) & MG_CLIP_SQUARE, rects);
         CFTypeRef region = NULL;
         // None should not come; the plain rect then, which WindowServer widens to a pixel.
         int error = n > 1 ? sky.region_rects(rects, n, &region)

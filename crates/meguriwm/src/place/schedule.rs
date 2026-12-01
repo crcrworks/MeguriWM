@@ -19,6 +19,8 @@ pub(super) struct Order {
     pub(super) pid: Pid,
     pub(super) id: WindowId,
     pub(super) frame: Rect,
+    /// Where the window was as the pass planned it.
+    pub(super) from: Rect,
     pub(super) moved: bool,
     pub(super) resized: bool,
     pub(super) attempt: u32,
@@ -58,6 +60,10 @@ pub(super) struct Sent {
     /// older request would still land.
     ax_pending: Option<Rect>,
     ax_since: Option<Instant>,
+    /// The width it was told to shrink from, for this target; and whether its app
+    /// keeping it wider was reported ([`Placed::MinWidth`]).
+    shrunk_from: Option<f64>,
+    min_reported: bool,
 }
 
 impl Sent {
@@ -70,6 +76,27 @@ impl Sent {
             reached_at: None,
             ax_pending: None,
             ax_since: None,
+            shrunk_from: None,
+            min_reported: false,
+        }
+    }
+}
+
+impl Sent {
+    /// Its app keeps it `current` wide, wider than `t` though told to shrink to it:
+    /// [`Placed::MinWidth`], once per target.
+    fn report_min(&mut self, t: &Target, current: Rect, out: &mut Vec<Placed>) {
+        if !self.min_reported
+            && self
+                .shrunk_from
+                .is_some_and(|b| t.frame.size.width < b - EPSILON)
+            && current.size.width > t.frame.size.width + 2.0
+        {
+            self.min_reported = true;
+            out.push(Placed::MinWidth {
+                id: t.id,
+                width: current.size.width,
+            });
         }
     }
 }
@@ -92,6 +119,7 @@ impl Schedule {
         displays: &[Display],
         frame: impl Fn(WindowId) -> Option<Rect>,
         dragging: bool,
+        swiping: &impl Fn(WindowId) -> bool,
         carried: Option<WindowId>,
         now: Instant,
         sends: &mut Vec<Order>,
@@ -106,6 +134,8 @@ impl Schedule {
                 self.pause(t.id);
                 continue;
             };
+            // A swipe holds its tape's windows back as a drag does.
+            let dragging = dragging || swiping(t.id);
             let Some((attempt, stale_ax)) = self.attempt(t, current, dragging, now, out) else {
                 continue;
             };
@@ -116,6 +146,10 @@ impl Schedule {
             };
             let resized = !same_size(current, t.frame) || stale_ax || crosses;
             let s = self.sent.entry(t.id).or_insert_with(|| Sent::new(t.frame));
+            if !s.target.approx_eq(&t.frame, EPSILON) {
+                s.shrunk_from = None;
+                s.min_reported = false;
+            }
             s.target = t.frame;
             s.deadline = Some(now + SETTLE);
             s.attempts = attempt;
@@ -125,6 +159,7 @@ impl Schedule {
                 pid: t.pid,
                 id: t.id,
                 frame: t.frame,
+                from: current,
                 moved,
                 resized,
                 attempt,
@@ -149,6 +184,9 @@ impl Schedule {
             if reached {
                 s.reached_at.get_or_insert(now);
                 s.deadline = None;
+                // Narrow enough: a later width (its app's, or the user's) is no
+                // minimum of this target.
+                s.shrunk_from = None;
                 return None;
             }
             // Left the target. After a stay of SETTLE that is someone else's doing
@@ -158,10 +196,25 @@ impl Schedule {
                 s.attempts = 0;
                 s.gave_up = false;
             }
+            // Told to shrink, and done with it, its app kept it wider: as narrow as
+            // it goes. Not while a drag holds it, nor for a size its app chose. Only
+            // once it is seen narrower than it was: until then the frame may be the
+            // one from before the resize. One that does not shrink at all is told
+            // as it is given up.
+            if !dragging
+                && s.ax_pending.is_none()
+                && s.shrunk_from
+                    .is_some_and(|b| current.size.width < b - EPSILON)
+            {
+                s.report_min(t, current, out);
+            }
             if s.gave_up || s.deadline.is_some_and(|d| now < d) {
                 return None;
             }
             if s.attempts >= ATTEMPTS {
+                if !dragging && s.ax_pending.is_none() {
+                    s.report_min(t, current, out);
+                }
                 s.gave_up = true;
                 s.deadline = None;
                 out.push(Placed::GaveUp {
@@ -214,6 +267,10 @@ impl Schedule {
 
     /// Whether `frame` is still the target of `id`: a resize decided before a move
     /// completed is dropped if the layout moved on meanwhile.
+    pub(super) fn target(&self, id: WindowId) -> Option<Rect> {
+        self.sent.get(&id).map(|s| s.target)
+    }
+
     pub(super) fn is_target(&self, id: WindowId, frame: Rect) -> bool {
         self.sent
             .get(&id)
@@ -232,8 +289,22 @@ impl Schedule {
         }
     }
 
-    pub(super) fn resize_requested(&mut self, id: WindowId, frame: Rect, now: Instant) {
+    /// The AX thread is to give `id` `frame`, from `before_w` wide (`None`: not from
+    /// a width this target was planned at, as a drag's pause).
+    pub(super) fn resize_requested(
+        &mut self,
+        id: WindowId,
+        frame: Rect,
+        before_w: Option<f64>,
+        now: Instant,
+    ) {
         if let Some(s) = self.sent.get_mut(&id) {
+            if let Some(b) = before_w
+                && s.target.approx_eq(&frame, EPSILON)
+                && frame.size.width < b - EPSILON
+            {
+                s.shrunk_from = Some(b);
+            }
             s.ax_pending = Some(frame);
             s.ax_since = Some(now);
             if s.deadline.is_some() {
@@ -331,6 +402,7 @@ mod tests {
                 &self.displays,
                 |id| frames.get(&id).copied(),
                 dragging,
+                &|_| false,
                 None,
                 now,
                 &mut sends,
@@ -427,7 +499,7 @@ mod tests {
         let mut b = Bench::new(&[(A, FULL)]);
         let t = [target(A, LEFT)];
         b.pass(0, &t, false);
-        b.schedule.resize_requested(A, LEFT, b.at(0));
+        b.schedule.resize_requested(A, LEFT, None, b.at(0));
         assert_eq!(b.wake_ms(), Some(2000));
         assert!(b.pass(600, &t, false).is_empty());
         assert_eq!(
@@ -446,11 +518,11 @@ mod tests {
         // B closes and A's target is full again, which it still has.
         let mut b = Bench::new(&[(A, FULL)]);
         b.pass(0, &[target(A, LEFT)], false);
-        b.schedule.resize_requested(A, LEFT, b.at(0));
+        b.schedule.resize_requested(A, LEFT, None, b.at(0));
         let sends = b.pass(20, &[target(A, FULL)], false);
         assert_eq!(sends.len(), 1, "the stale left resize must be replaced");
         assert!(!sends[0].moved && sends[0].resized);
-        b.schedule.resize_requested(A, FULL, b.at(20));
+        b.schedule.resize_requested(A, FULL, None, b.at(20));
         // The stale request finishing does not clear the newer one.
         b.schedule.resized(A, LEFT, b.at(25));
         assert_eq!(b.wake_ms(), Some(2020));
@@ -478,5 +550,134 @@ mod tests {
         b.pass(10, &[target(A, FULL)], false);
         assert!(!b.schedule.sent.contains_key(&B));
         assert_eq!(b.wake_ms(), None, "A already has its target");
+    }
+
+    fn min_widths(b: &Bench) -> Vec<(WindowId, f64)> {
+        b.out
+            .iter()
+            .filter_map(|p| match *p {
+                Placed::MinWidth { id, width } => Some((id, width)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A told to shrink from FULL to LEFT, its app done with that.
+    fn shrunk(before: Option<f64>) -> Bench {
+        let mut b = Bench::new(&[(A, FULL)]);
+        let sends = b.pass(0, &[target(A, LEFT)], false);
+        assert_eq!(sends[0].from, FULL);
+        b.schedule.resize_requested(A, LEFT, before, b.at(0));
+        assert!(b.pass(5, &[target(A, LEFT)], false).is_empty());
+        assert!(min_widths(&b).is_empty(), "with the AX thread still");
+        b.schedule.resized(A, LEFT, b.at(10));
+        b
+    }
+
+    #[test]
+    fn a_window_kept_wider_than_told_is_as_narrow_as_it_goes_once() {
+        let mut b = shrunk(Some(FULL.size.width));
+        b.frames.insert(A, Rect::new(0.0, 0.0, 700.0, 400.0));
+        let t = [target(A, LEFT)];
+        b.pass(20, &t, false);
+        assert_eq!(min_widths(&b), [(A, 700.0)]);
+        for ms in [30, 510, 1020] {
+            b.pass(ms, &t, false);
+            assert!(min_widths(&b).is_empty(), "once per target ({ms})");
+        }
+        // A new target that shrinks it again may find it so again.
+        let narrower = Rect::new(0.0, 0.0, 300.0, 400.0);
+        b.pass(1100, &[target(A, narrower)], false);
+        b.schedule
+            .resize_requested(A, narrower, Some(700.0), b.at(1100));
+        b.schedule.resized(A, narrower, b.at(1110));
+        b.frames.insert(A, Rect::new(0.0, 0.0, 600.0, 400.0));
+        b.pass(1120, &[target(A, narrower)], false);
+        assert_eq!(min_widths(&b), [(A, 600.0)]);
+    }
+
+    #[test]
+    fn a_frame_still_as_wide_as_before_the_resize_is_no_minimum_until_given_up() {
+        // The resize is done, but the frame seen is the one from before it.
+        let mut b = shrunk(Some(FULL.size.width));
+        let t = [target(A, LEFT)];
+        b.pass(20, &t, false);
+        assert!(min_widths(&b).is_empty(), "the frame may be stale");
+        for ms in [510, 1010] {
+            assert_eq!(b.pass(ms, &t, false).len(), 1, "sent again at {ms}");
+            assert!(min_widths(&b).is_empty(), "{ms}");
+        }
+        // Never narrower at all: as narrow as it goes, told as it is given up.
+        b.pass(1510, &t, false);
+        assert!(b.gave_up());
+        assert_eq!(min_widths(&b), [(A, FULL.size.width)]);
+    }
+
+    #[test]
+    fn a_window_grown_after_reaching_its_target_is_no_minimum() {
+        let mut b = shrunk(Some(FULL.size.width));
+        let t = [target(A, LEFT)];
+        b.frames.insert(A, LEFT);
+        b.pass(20, &t, false);
+        assert!(min_widths(&b).is_empty());
+        // Its app (or the user) widens it later: not a refusal of the shrink.
+        b.frames.insert(A, Rect::new(0.0, 0.0, 700.0, 400.0));
+        for ms in [600, 1200, 1800, 2400] {
+            b.pass(ms, &t, false);
+            assert!(min_widths(&b).is_empty(), "{ms}");
+        }
+    }
+
+    #[test]
+    fn a_window_slightly_off_or_grown_is_not_at_its_minimum() {
+        let mut b = shrunk(Some(FULL.size.width));
+        b.frames.insert(A, Rect::new(0.0, 0.0, 501.5, 400.0));
+        b.pass(20, &[target(A, LEFT)], false);
+        assert!(min_widths(&b).is_empty(), "within its steps");
+        // Grown: no shrink to reject.
+        let mut b = Bench::new(&[(A, LEFT)]);
+        b.pass(0, &[target(A, FULL)], false);
+        b.schedule
+            .resize_requested(A, FULL, Some(LEFT.size.width), b.at(0));
+        b.schedule.resized(A, FULL, b.at(10));
+        b.pass(20, &[target(A, FULL)], false);
+        assert!(min_widths(&b).is_empty());
+    }
+
+    #[test]
+    fn a_minimum_is_not_told_during_a_drag_nor_for_a_size_not_asked_by_a_target() {
+        let mut b = shrunk(Some(FULL.size.width));
+        b.frames.insert(A, Rect::new(0.0, 0.0, 700.0, 400.0));
+        b.pass(20, &[target(A, LEFT)], true);
+        assert!(min_widths(&b).is_empty(), "a drag holds it");
+        b.pass(30, &[target(A, LEFT)], false);
+        assert_eq!(min_widths(&b), [(A, 700.0)], "once it ends");
+        // A pause's resize (or none at all) tells nothing of a minimum.
+        let mut b = shrunk(None);
+        b.frames.insert(A, Rect::new(0.0, 0.0, 700.0, 400.0));
+        b.pass(20, &[target(A, LEFT)], false);
+        assert!(min_widths(&b).is_empty());
+    }
+
+    #[test]
+    fn a_swiped_window_is_held_back_as_a_dragged_one() {
+        let mut b = Bench::new(&[(A, FULL), (B, FULL)]);
+        let t = [target(A, LEFT), target(B, RIGHT)];
+        let mut sends = Vec::new();
+        let frames = b.frames.clone();
+        b.schedule.plan(
+            &t,
+            &b.displays,
+            |id| frames.get(&id).copied(),
+            false,
+            &|id| id == A,
+            None,
+            b.at(0),
+            &mut sends,
+            &mut b.out,
+        );
+        let ids: Vec<WindowId> = sends.iter().map(|s| s.id).collect();
+        assert_eq!(ids, [B]);
+        assert_eq!(b.wake_ms(), Some(50), "polled as a drag");
     }
 }

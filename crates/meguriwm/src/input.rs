@@ -196,7 +196,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
                 "window selectors are not supported; give a window id instead".into()
             }
             LayoutMsgError::Unsupported(UnsupportedLayoutMsg::OtherLayout) => {
-                "only dwindle layout messages are supported".into()
+                "only dwindle and scrolling layout messages are supported".into()
             }
         })?;
         return Ok(Line::Command(Command::Layout(cmd), subject));
@@ -410,29 +410,47 @@ mod tests {
 
     #[test]
     fn layout_messages_take_a_window_first() {
-        use meguri_core::SplitRatioArg;
-        let layout = |c, w: Option<u32>| Ok(Line::Command(Command::Layout(c), w.map(WindowId)));
-        let ratio = |v: f64, exact| LayoutCommand::SplitRatio {
-            value: SplitRatioArg::new(v).unwrap(),
-            exact,
+        use meguri_core::{
+            DwindleCommand as D, FiniteF64, ScrollMoveArg, ScrollingCommand as S, SplitRatioArg,
+            layout::{ColResizeArg, ScrollFocusArg},
         };
+        let layout = |c, w: Option<u32>| Ok(Line::Command(Command::Layout(c), w.map(WindowId)));
+        let ratio = |v: f64, exact| {
+            LayoutCommand::Dwindle(D::SplitRatio {
+                value: SplitRatioArg::new(v).unwrap(),
+                exact,
+            })
+        };
+        let f = |v: f64| FiniteF64::new(v).unwrap();
         for (line, cmd, wid) in [
-            ("layoutmsg togglesplit", LayoutCommand::ToggleSplit, None),
+            (
+                "layoutmsg togglesplit",
+                LayoutCommand::Dwindle(D::ToggleSplit),
+                None,
+            ),
             (
                 "layoutmsg 42 togglesplit",
-                LayoutCommand::ToggleSplit,
+                LayoutCommand::Dwindle(D::ToggleSplit),
                 Some(42),
             ),
-            ("layoutmsg swapsplit", LayoutCommand::SwapSplit, None),
-            ("layoutmsg 7 swapsplit", LayoutCommand::SwapSplit, Some(7)),
+            (
+                "layoutmsg swapsplit",
+                LayoutCommand::Dwindle(D::SwapSplit),
+                None,
+            ),
+            (
+                "layoutmsg 7 swapsplit",
+                LayoutCommand::Dwindle(D::SwapSplit),
+                Some(7),
+            ),
             (
                 "layoutmsg rotatesplit 90",
-                LayoutCommand::RotateSplit(1),
+                LayoutCommand::Dwindle(D::RotateSplit(1)),
                 None,
             ),
             (
                 "layoutmsg 3 rotatesplit 90",
-                LayoutCommand::RotateSplit(1),
+                LayoutCommand::Dwindle(D::RotateSplit(1)),
                 Some(3),
             ),
             ("layoutmsg splitratio +0.2", ratio(0.2, false), None),
@@ -445,23 +463,61 @@ mod tests {
             ),
             (
                 "layoutmsg preselect d",
-                LayoutCommand::Preselect(Some(Direction::Down)),
+                LayoutCommand::Dwindle(D::Preselect(Some(Direction::Down))),
                 None,
             ),
             (
                 "layoutmsg 1 preselect l",
-                LayoutCommand::Preselect(Some(Direction::Left)),
+                LayoutCommand::Dwindle(D::Preselect(Some(Direction::Left))),
                 Some(1),
             ),
             (
                 "layoutmsg movetoroot active unstable",
-                LayoutCommand::MoveToRoot { unstable: true },
+                LayoutCommand::Dwindle(D::MoveToRoot { unstable: true }),
                 None,
             ),
             (
                 "layoutmsg 8 movetoroot",
-                LayoutCommand::MoveToRoot { unstable: false },
+                LayoutCommand::Dwindle(D::MoveToRoot { unstable: false }),
                 Some(8),
+            ),
+            (
+                "layoutmsg move +col",
+                LayoutCommand::Scrolling(S::Move(ScrollMoveArg::NextCol)),
+                None,
+            ),
+            (
+                "layoutmsg 12 move -200",
+                LayoutCommand::Scrolling(S::Move(ScrollMoveArg::DeltaPx(f(-200.0)))),
+                Some(12),
+            ),
+            (
+                "layoutmsg move 0.5w",
+                LayoutCommand::Scrolling(S::Move(ScrollMoveArg::DeltaRatio(f(0.5)))),
+                None,
+            ),
+            (
+                "layoutmsg focus last",
+                LayoutCommand::Scrolling(S::Focus(ScrollFocusArg::Last)),
+                None,
+            ),
+            (
+                "layoutmsg 6 colresize all 0.5",
+                LayoutCommand::Scrolling(S::ColResize {
+                    arg: ColResizeArg::ExactRatio(f(0.5)),
+                    all: true,
+                }),
+                Some(6),
+            ),
+            (
+                "layoutmsg swapcol r",
+                LayoutCommand::Scrolling(S::SwapCol(true)),
+                None,
+            ),
+            (
+                "layoutmsg inhibit_scroll off",
+                LayoutCommand::Scrolling(S::InhibitScroll(meguri_core::Toggle::Off)),
+                None,
             ),
         ] {
             assert_eq!(parse(line), layout(cmd, wid), "{line:?}");
@@ -480,6 +536,10 @@ mod tests {
             "layoutmsg mfact 0.6",
             "layoutmsg movetoroot class:foo",
             "layoutmsg movetoroot unstable",
+            "layoutmsg move",
+            "layoutmsg move +row",
+            "layoutmsg focus col 0",
+            "layoutmsg fit nowhere",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

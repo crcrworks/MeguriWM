@@ -45,6 +45,12 @@ pub(crate) const ANCHOR_RIGHT: u32 = 1;
 pub(crate) const ANCHOR_BOTTOM: u32 = 2;
 pub(crate) const FILL_X: u32 = 4;
 pub(crate) const FILL_Y: u32 = 8;
+/// In the anchor word, only with [`UPDATE_CLIP`]: the corners left square. 0 rounds all
+/// four, as before the bits were there.
+pub(crate) const CLIP_SQUARE_TL: u32 = 16;
+pub(crate) const CLIP_SQUARE_TR: u32 = 32;
+pub(crate) const CLIP_SQUARE_BL: u32 = 64;
+pub(crate) const CLIP_SQUARE_BR: u32 = 128;
 pub const MAX_LAYERED: usize = 512;
 pub const MAX_RESTED: usize = 512;
 pub const MAX_SHADED: usize = 512;
@@ -144,6 +150,38 @@ mod tests {
             b[offset] ^= 1;
             assert!(response_header(&b, HELLO, 41, HELLO_SIZE).is_err());
         }
+    }
+    /// The value protocol.h defines for `name`.
+    fn native(name: &str) -> u32 {
+        let header = include_str!("../native/protocol.h");
+        let line = header
+            .lines()
+            .find(|l| l.split_whitespace().take(2).eq(["#define", name]))
+            .unwrap_or_else(|| panic!("{name} is not in protocol.h"));
+        let v = line.split_whitespace().nth(2).unwrap();
+        v.trim_end_matches('u').parse().unwrap()
+    }
+    #[test]
+    fn the_anchor_word_agrees_with_the_bridge_and_its_bits_stay_apart() {
+        let bits = [
+            (ANCHOR_RIGHT, "MG_ANCHOR_RIGHT"),
+            (ANCHOR_BOTTOM, "MG_ANCHOR_BOTTOM"),
+            (FILL_X, "MG_FILL_X"),
+            (FILL_Y, "MG_FILL_Y"),
+            (CLIP_SQUARE_TL, "MG_CLIP_SQUARE_TL"),
+            (CLIP_SQUARE_TR, "MG_CLIP_SQUARE_TR"),
+            (CLIP_SQUARE_BL, "MG_CLIP_SQUARE_BL"),
+            (CLIP_SQUARE_BR, "MG_CLIP_SQUARE_BR"),
+        ];
+        let mut seen = 0;
+        for (bit, name) in bits {
+            assert_eq!(bit, native(name), "{name}");
+            assert_eq!(bit.count_ones(), 1, "{name}");
+            assert_eq!(seen & bit, 0, "{name}");
+            seen |= bit;
+        }
+        assert_eq!(native("MG_UPDATE_CLIP"), UPDATE_CLIP);
+        assert_eq!(native("MG_UPDATE_ENTRY") as usize, UPDATE_ENTRY);
     }
     #[test]
     fn hello_rejects_invalid_build() {

@@ -54,6 +54,8 @@ pub mod attr {
         fullscreen = "AXFullScreen";
         position = "AXPosition";
         size = "AXSize";
+        /// Not every app has it.
+        minimum_size = "AXMinimumSize";
         enhanced_user_interface = "AXEnhancedUserInterface";
         main = "AXMain";
     }
@@ -299,6 +301,18 @@ impl Element {
         self.set(attr::position(), &value)
     }
 
+    /// The size the app has its window at now. One IPC.
+    pub fn size(&self) -> Option<CGSize> {
+        value_size(self.copy(attr::size()).ok()??)
+    }
+
+    /// The smallest size the app says its window takes, if it says. One IPC; an app
+    /// without the attribute, or an answer that is no size, gives `None`.
+    pub fn minimum_size(&self) -> Option<CGSize> {
+        let size = self.copy(attr::minimum_size()).ok()??;
+        value_size(size).filter(|s| plausible_minimum_size(*s))
+    }
+
     pub fn window_id(&self) -> Option<u32> {
         let mut id = 0u32;
         // SAFETY: valid out-pointer on a live element.
@@ -390,6 +404,37 @@ impl Observer {
         unsafe {
             let source = self.0.run_loop_source();
             run_loop.add_source(Some(&source), kCFRunLoopCommonModes);
+        }
+    }
+}
+
+/// Larger than any display arrangement; an answer past it (or not positive, or not
+/// finite) is the app's mistake and would break layout and the Dock's coordinate
+/// checks.
+const MAX_MINIMUM_SIZE: f64 = 100_000.0;
+
+fn plausible_minimum_size(s: CGSize) -> bool {
+    let ok = |v: f64| v.is_finite() && 0.0 < v && v <= MAX_MINIMUM_SIZE;
+    ok(s.width) && ok(s.height)
+}
+
+#[cfg(test)]
+mod minimum_size_tests {
+    use super::*;
+
+    #[test]
+    fn only_positive_bounded_minimum_sizes_count() {
+        let s = CGSize::new;
+        assert!(plausible_minimum_size(s(200.0, 100.0)));
+        assert!(plausible_minimum_size(s(MAX_MINIMUM_SIZE, 1.0)));
+        for bad in [
+            s(0.0, 100.0),
+            s(100.0, -1.0),
+            s(100_000.5, 10.0),
+            s(f64::NAN, 10.0),
+            s(10.0, f64::INFINITY),
+        ] {
+            assert!(!plausible_minimum_size(bad), "{bad:?}");
         }
     }
 }

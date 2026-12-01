@@ -23,30 +23,30 @@ static inline double mg_clip_inset(double r, uint32_t n, uint32_t i) {
     return r - sqrt(fmax(r * r - d * d, 0));
 }
 
-// A row from `top` to `bottom` cut symmetrically by `inset` on both sides; nothing if it
-// has no area. Snaps the non-negative offset so negative origins stay symmetric.
-static inline uint32_t mg_clip_row(CGRect clip, double scale, double inset, double top,
-                                   double bottom, CGRect *out) {
-    double ins = fmin(fmax(mg_clip_snap(inset, scale), 0.0), clip.size.width / 2.0);
-    double left = clip.origin.x + ins;
-    double right = clip.origin.x + clip.size.width - ins;
-    if (!(right > left && bottom > top))
+// A row from `top` to `bottom` cut by `left` and `right` from the sides; nothing if it has
+// no area. Snaps the non-negative offsets so negative origins stay symmetric.
+static inline uint32_t mg_clip_row(CGRect clip, double scale, double left, double right,
+                                   double top, double bottom, CGRect *out) {
+    double half = clip.size.width / 2.0;
+    double l = clip.origin.x + fmin(fmax(mg_clip_snap(left, scale), 0.0), half);
+    double r = clip.origin.x + clip.size.width - fmin(fmax(mg_clip_snap(right, scale), 0.0), half);
+    if (!(r > l && bottom > top))
         return 0;
-    *out = CGRectMake(left, top, right - left, bottom - top);
+    *out = CGRectMake(l, top, r - l, bottom - top);
     return 1;
 }
 
-// The rects for `clip` (w, h > 0) with corners of `radius`, in steps of 1 / `scale` points:
-// n rows per corner, n = min(ceil(r * scale), MG_CLIP_MAX_ROWS), then the middle, then the
-// bottom rows mirrored. A radius of 0 or less is `clip` itself. Otherwise `clip` is first
-// widened to whole pixels, as WindowServer would show it, and every edge is a whole pixel.
-// Returns how many (0 should not happen, but leaves the caller to send `clip` itself).
-static inline uint32_t mg_clip_rects(CGRect clip, double radius, double scale,
-                                     CGRect out[MG_CLIP_MAX_RECTS]) {
-    if (!(radius > 0)) {
-        out[0] = clip;
-        return 1;
-    }
+// The rects for `clip` (w, h > 0) with corners of `radius`, in steps of 1 / `scale` points.
+// `clip` is first widened to whole pixels, as WindowServer would show it, so every edge is
+// a whole pixel, rounded corners or not. A radius of 0 or less, or every corner in `square`
+// (MG_CLIP_SQUARE_*), is that rect alone. Otherwise n rows per rounded side,
+// n = min(ceil(r * scale), MG_CLIP_MAX_ROWS), with a square corner leaving its side of the
+// row uncut, then the middle, then the bottom rows mirrored; a side with both corners square
+// has no rows of its own. Returns how many (0 should not happen, but leaves the caller to
+// send `clip` itself).
+static inline uint32_t mg_clip_rects_cornered(CGRect clip, double radius, double scale,
+                                              uint32_t square,
+                                              CGRect out[MG_CLIP_MAX_RECTS]) {
     // Off by a rounding error is still on the pixel.
     const double slack = 1e-6;
     double x = floor(clip.origin.x * scale + slack) / scale;
@@ -54,30 +54,45 @@ static inline uint32_t mg_clip_rects(CGRect clip, double radius, double scale,
     double w = ceil((clip.origin.x + clip.size.width) * scale - slack) / scale - x;
     double h = ceil((clip.origin.y + clip.size.height) * scale - slack) / scale - y;
     clip = CGRectMake(x, y, w, h);
+    square &= MG_CLIP_SQUARE;
+    if (!(radius > 0) || square == MG_CLIP_SQUARE) {
+        out[0] = clip;
+        return 1;
+    }
     double r = fmin(radius, fmin(w, h) / 2);
     uint32_t n = (uint32_t)fmin(ceil(r * scale), MG_CLIP_MAX_ROWS), count = 0;
     double row = r / n, top = y, bottom = y + h;
+    bool tl = !(square & MG_CLIP_SQUARE_TL), tr = !(square & MG_CLIP_SQUARE_TR),
+         bl = !(square & MG_CLIP_SQUARE_BL), br = !(square & MG_CLIP_SQUARE_BR);
     // Mirror non-negative offsets from top and bottom so fractional radii and negative
     // origins stay vertically symmetric.
     double half_h = floor(h * scale / 2.0 + slack) / scale;
     double mid_off = mg_clip_edge(r, scale, 0.0, half_h);
-    double middle_top = top + mid_off;
-    double middle_bottom = bottom - mid_off;
-    for (uint32_t i = 0; i < n; i++) {
+    double middle_top = (tl || tr) ? top + mid_off : top;
+    double middle_bottom = (bl || br) ? bottom - mid_off : bottom;
+    for (uint32_t i = 0; (tl || tr) && i < n; i++) {
         double from_off = i ? mg_clip_edge(i * row, scale, 0.0, mid_off) : 0.0;
         double to_off = i + 1 < n ? mg_clip_edge((i + 1) * row, scale, 0.0, mid_off) : mid_off;
-        count += mg_clip_row(clip, scale, mg_clip_inset(r, n, i), top + from_off, top + to_off,
-                             out + count);
+        double inset = mg_clip_inset(r, n, i);
+        count += mg_clip_row(clip, scale, tl ? inset : 0.0, tr ? inset : 0.0, top + from_off,
+                             top + to_off, out + count);
     }
-    count += mg_clip_row(clip, scale, 0.0, middle_top, middle_bottom, out + count);
+    count += mg_clip_row(clip, scale, 0.0, 0.0, middle_top, middle_bottom, out + count);
     // Bottom up from the middle, so the rects stay in order from the top.
-    for (uint32_t i = n; i-- > 0;) {
+    for (uint32_t i = n; (bl || br) && i-- > 0;) {
         double from_off = i ? mg_clip_edge(i * row, scale, 0.0, mid_off) : 0.0;
         double to_off = i + 1 < n ? mg_clip_edge((i + 1) * row, scale, 0.0, mid_off) : mid_off;
-        count += mg_clip_row(clip, scale, mg_clip_inset(r, n, i), bottom - to_off,
+        double inset = mg_clip_inset(r, n, i);
+        count += mg_clip_row(clip, scale, bl ? inset : 0.0, br ? inset : 0.0, bottom - to_off,
                              bottom - from_off, out + count);
     }
     return count;
+}
+
+// As mg_clip_rects_cornered with every corner rounded.
+static inline uint32_t mg_clip_rects(CGRect clip, double radius, double scale,
+                                     CGRect out[MG_CLIP_MAX_RECTS]) {
+    return mg_clip_rects_cornered(clip, radius, scale, 0, out);
 }
 
 // The visual rect `v` (x, y, w, h) shown by a translation alone, the window (bounds `b`) at

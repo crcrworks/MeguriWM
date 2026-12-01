@@ -43,7 +43,8 @@
 #define MG_MOVE_TOLERANCE 1.0
 // UPDATE: flags (4, only MG_MOVE_VERIFY) + count (4, as MOVE) + count x {wid (4), ops (4),
 // above (4), origin x, y and visual rect x, y, w, h (f64 each), alpha (f32), sublevel (i32),
-// clip rect x, y, w, h (f64 each), radius (f32), scale (f32), anchor (u32)}.
+// clip rect x, y, w, h (f64 each), radius (f32), scale (f32), anchor (u32, also the
+// square corners of a CLIP)}.
 // One transaction: moves, then transforms (a move shifts the transform), then clips, then
 // sublevels, then orders (an order stays within its sublevel); orders go in entry order.
 // Reply as MOVE.
@@ -117,6 +118,15 @@
 // In the anchor word: the axes FILL stretches. Set only with FILL.
 #define MG_FILL_X 4u
 #define MG_FILL_Y 8u
+// In the anchor word, only with CLIP: the corners of the clip rect left square (top-left,
+// top-right, bottom-left, bottom-right in global top-left-origin points). 0 rounds all four,
+// as before; all four is the rect alone, on whole pixels as a radius of 0.
+#define MG_CLIP_SQUARE_TL 16u
+#define MG_CLIP_SQUARE_TR 32u
+#define MG_CLIP_SQUARE_BL 64u
+#define MG_CLIP_SQUARE_BR 128u
+#define MG_CLIP_SQUARE                                                                     \
+    (MG_CLIP_SQUARE_TL | MG_CLIP_SQUARE_TR | MG_CLIP_SQUARE_BL | MG_CLIP_SQUARE_BR)
 #define MG_MAX_CLIPPED 256u
 // Steps per rounded corner: a clip region has at most 2 * MG_CLIP_MAX_ROWS + 1 rects.
 #define MG_CLIP_MAX_ROWS 64u

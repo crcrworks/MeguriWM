@@ -127,6 +127,8 @@ impl Tiling {
                 {
                     self.hide_special(m, s);
                 }
+                // Its tape brings it into view, before its workspace slides in.
+                self.follow_scroll(world, f);
                 // A special workspace opens, as Hyprland opens one with a window
                 // focused in it; its window has the focus already.
                 if !self.is_shown(ws)

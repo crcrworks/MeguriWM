@@ -688,7 +688,9 @@ mod tests {
             floating: false,
             pinned: false,
             mapped: true,
+            offscreen: false,
             fullscreen: false,
+            layout: None,
         }
     }
 

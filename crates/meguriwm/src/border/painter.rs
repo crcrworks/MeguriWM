@@ -117,6 +117,9 @@ struct Painted {
     radius: f64,
     color: Look,
     scale: f64,
+    /// The part of the screen the ring may show in (global top-left points), as a
+    /// viewport cuts its window ([`Op::Cut`]); None shows all of it.
+    cut: Option<Rect>,
 }
 
 /// The ring's geometry as the painter sets it.
@@ -369,6 +372,11 @@ impl Painter {
                     p.fit(shape, shown, corners);
                 }
             }
+            Op::Cut { id, to } => {
+                if let Some(p) = self.painted.get_mut(&id) {
+                    p.set_cut(shape, to);
+                }
+            }
             Op::Spin { id } => {
                 if let Some(Painted {
                     surface: Surface::Ca(b),
@@ -446,8 +454,12 @@ impl Painter {
             radius,
             color,
             scale,
+            cut: None,
         };
         if let Surface::Ca(b) = &mut p.surface {
+            // Ordered out and transparent until raised (`Op::Raise { show: true }`): no
+            // turn may run for a border nobody sees, as one parked while it is `ready`.
+            b.set_visible(false);
             b.set_spin(spin(self.spin));
         }
         p.draw(self.shape());
@@ -561,6 +573,27 @@ impl Painted {
             radius,
             width: shape.width,
             color: self.color.border.first().components(),
+            cut: self.local_cut(shape),
+        }
+    }
+
+    /// [`Painted::cut`] in the overlay's own top-left points.
+    fn local_cut(&self, shape: Shape) -> Option<CGRect> {
+        let origin = outset(self.around, shape.width).origin;
+        self.cut.map(|c| cg(c.offset(-origin.x, -origin.y)))
+    }
+
+    /// Shows the ring only within `to` (global points) from now on.
+    fn set_cut(&mut self, shape: Shape, to: Option<Rect>) {
+        if self.cut == to {
+            return;
+        }
+        self.cut = to;
+        let (local, ring) = (self.local_cut(shape), self.cpu_ring(shape));
+        match &mut self.surface {
+            Surface::Ca(b) => b.set_cut(local),
+            // On screen: the old ring or the new, never a cleared one.
+            Surface::Cpu(o) => o.draw_frozen(ring),
         }
     }
 
@@ -639,6 +672,7 @@ impl Painted {
     fn place(&mut self, tx: Option<&Transaction>, shape: Shape, frame: Rect, color: Look) {
         let to = cg(outset(frame, shape.width));
         let was_fitted = self.fitted;
+        let was_cut = self.local_cut(shape);
         if !self.around.size.approx_eq(&frame.size, EPSILON) {
             let was = (self.around, self.curved, self.color, self.fitted);
             self.around = frame;
@@ -672,6 +706,13 @@ impl Painted {
             } else {
                 self.redraw(shape, color, frame.size);
             }
+        }
+        // The cut stays where it is on screen, so it moves within the overlay.
+        let (cut, ring) = (self.local_cut(shape), self.cpu_ring(shape));
+        match &mut self.surface {
+            Surface::Ca(b) => b.set_cut(cut),
+            Surface::Cpu(o) if cut != was_cut => o.draw_frozen(ring),
+            Surface::Cpu(_) => {}
         }
         if let Some(tx) = tx {
             tx.move_to(self.surface.id(), to.origin);

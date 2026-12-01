@@ -215,16 +215,18 @@ impl Tiling {
     }
 
     pub(super) fn resize(&mut self, world: &World, subject: WindowId, dx: f64, dy: f64) -> Effect {
+        if let Some(effect) = self.scroll_resize(world, subject, dx, dy) {
+            return effect;
+        }
         if let Some(&ws) = self.placed.get(&subject) {
             let Some(area) = self.area_of_ws(world, ws) else {
                 return Effect::None;
             };
             let gaps = self.gaps_of(ws);
-            let tree = self.trees.get_mut(&ws).expect("placed windows have a tree");
-            return if tree
-                .dwindle
-                .resize(subject, area, gaps, &self.config.dwindle, dx, dy)
-            {
+            let Some(tree) = self.trees.get_mut(&ws).and_then(|t| t.dwindle_mut()) else {
+                return Effect::None;
+            };
+            return if tree.resize(subject, area, gaps, &self.config.dwindle, dx, dy) {
                 Effect::Relayout
             } else {
                 Effect::None
@@ -296,8 +298,15 @@ impl Tiling {
             if tileable {
                 self.floated.insert(subject);
             }
-            if let Some(t) = self.targets.iter().find(|t| t.id == subject) {
-                let frame = self.floated_frame(world, window, t.frame);
+            // A tile of a tape from its place there, not the corner it is parked in.
+            let tile = self.tape_tile_rect(subject).or_else(|| {
+                self.targets
+                    .iter()
+                    .find(|t| t.id == subject)
+                    .map(|t| t.frame)
+            });
+            if let Some(tile) = tile {
+                let frame = self.floated_frame(world, window, tile);
                 if frame != window.frame {
                     self.resize_floating(subject, frame);
                 }

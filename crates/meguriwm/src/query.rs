@@ -1,9 +1,10 @@
 //! The core makes a [`Snapshot`] only when the config thread asks for one.
 
 use meguri_core::{
-    ActivationPolicy, Display, Insets, Monitor, Pid, Rect, Special, Tiling, WindowId, WorkArea,
-    Workspace, World, class_of, workspace::display_at,
+    ActivationPolicy, Display, Insets, LayoutKind, Monitor, Pid, Rect, Special, Tiling, WindowId,
+    WorkArea, Workspace, World, class_of, workspace::display_at,
 };
+use meguri_ipc::{WindowLayoutColumnDto, WindowLayoutDto};
 use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -12,8 +13,9 @@ pub struct WindowInfo {
     pub pid: Pid,
     pub class: String,
     pub title: String,
-    /// Where the layout has it: a tile where it is laid out, a window of a hidden
-    /// workspace where it goes back to when it is shown, else where it is.
+    /// Where the layout has it: a tile where it is laid out (a column of a tape out
+    /// of view where it shows when scrolled to), a window of a hidden workspace where
+    /// it goes back to when it is shown, else where it is.
     pub frame: Rect,
     pub workspace: Option<Workspace>,
     pub monitor: Option<Monitor>,
@@ -21,7 +23,11 @@ pub struct WindowInfo {
     pub pinned: bool,
     /// Not away from its workspace (minimized, its app hidden, on another Space).
     pub mapped: bool,
+    /// A tile of a tape shown whose column is out of view, parked off the displays.
+    pub offscreen: bool,
     pub fullscreen: bool,
+    /// For a tile: its layout and, on a tape, its column (`win.layout`).
+    pub layout: Option<WindowLayoutDto>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +35,11 @@ pub struct WorkspaceInfo {
     pub workspace: Workspace,
     pub monitor: Monitor,
     pub last_window: Option<WindowId>,
+    pub tiled_layout: LayoutKind,
+    /// Where the camera of a tape is, as `hl.get_scrolling_offset` has it: of a tape
+    /// shown, 0 for one with no columns; `None` for a workspace that is no tape, or a
+    /// tape with columns not shown.
+    pub scrolling_offset: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -184,14 +195,27 @@ impl Snapshot {
             let Some(app) = world.app(w.pid) else {
                 continue;
             };
-            let frame = unparked
+            // A tile of a tape is where its column shows: out of view, it is parked.
+            let frame = tiling
+                .scroll_hints()
                 .get(&w.id)
-                .or_else(|| targets.get(&w.id).filter(|_| !tiling.is_parked(w.id)))
-                .copied()
+                .map(|h| h.logical)
+                .or_else(|| unparked.get(&w.id).copied())
+                .or_else(|| {
+                    targets
+                        .get(&w.id)
+                        .filter(|_| !tiling.is_physically_parked(w.id))
+                        .copied()
+                })
                 .unwrap_or(w.frame);
             let monitor = workspace
                 .and_then(|ws| tiling.monitor_of(ws))
                 .or_else(|| display_at(displays, frame).map(|d| d.monitor));
+            let floating = away.is_none() && !tiling.is_tiled(w.id);
+            let layout = (away.is_none() && !floating)
+                .then(|| tiling.window_layout_info(w.id, world))
+                .flatten()
+                .map(|(kind, info)| layout_dto(kind, info));
             windows.push(WindowInfo {
                 id: w.id,
                 pid: w.pid,
@@ -200,10 +224,12 @@ impl Snapshot {
                 frame,
                 workspace,
                 monitor,
-                floating: away.is_none() && !tiling.is_tiled(w.id),
+                floating,
                 pinned: tiling.is_pinned(w.id),
                 mapped: away.is_none(),
+                offscreen: tiling.is_viewport_offscreen(w.id),
                 fullscreen: w.fullscreen(),
+                layout,
             });
         }
         let has = |id: WindowId| windows.iter().any(|w| w.id == id);
@@ -225,6 +251,8 @@ impl Snapshot {
                 workspace,
                 monitor,
                 last_window: tiling.recent(workspace).filter(|&id| has(id)),
+                tiled_layout: tiling.workspace_layout_kind(workspace),
+                scrolling_offset: scrolling_offset(tiling, workspace),
             })
             .collect();
         let monitors = laid_out
@@ -282,6 +310,43 @@ impl Snapshot {
                 Workspace::Number(n) => m.shown == Some(n),
                 Workspace::Special(s) => m.special == Some(s),
             })
+    }
+}
+
+/// [`WorkspaceInfo::scrolling_offset`], as [`Tiling::get_scrolling_offset`] gives it
+/// for the tape in front.
+fn scrolling_offset(tiling: &Tiling, ws: Workspace) -> Option<f64> {
+    if tiling.workspace_layout_kind(ws) != LayoutKind::Scrolling {
+        return None;
+    }
+    match tiling
+        .scrolling_cameras()
+        .iter()
+        .find(|c| c.workspace == ws)
+    {
+        Some(c) if c.columns > 0 => Some(c.camera_x),
+        Some(_) => Some(0.0),
+        None => tiling.workspace_layout(ws).is_none().then_some(0.0),
+    }
+}
+
+fn layout_dto(kind: LayoutKind, info: Option<meguri_core::WindowLayoutInfo>) -> WindowLayoutDto {
+    let name = kind.as_str().to_owned();
+    match info {
+        Some(info) => WindowLayoutDto {
+            name,
+            column: Some(WindowLayoutColumnDto {
+                index: info.column_index,
+                width: info.width,
+                windows: info.windows.iter().map(|id| id.0).collect(),
+            }),
+            index_in_column: Some(info.index_in_column),
+        },
+        None => WindowLayoutDto {
+            name,
+            column: None,
+            index_in_column: None,
+        },
     }
 }
 

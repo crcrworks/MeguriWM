@@ -8,7 +8,7 @@ mod native_tests;
 mod protocol;
 
 pub use client::{
-    Anchor, Axes, Clip, DockClient, DockInfo, Fit, Move, MoveOptions, MoveStatus, Show,
+    Anchor, Axes, Clip, Corners, DockClient, DockInfo, Fit, Move, MoveOptions, MoveStatus, Show,
     WindowUpdate,
 };
 pub use error::{Error, Result};

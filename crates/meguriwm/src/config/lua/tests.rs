@@ -590,26 +590,55 @@ fn unsupported_dispatchers_and_options_leave_their_bindings_out() {
 }
 
 #[test]
-fn layout_messages_become_dwindle_commands() {
-    use meguri_core::{LayoutCommand as L, SplitRatioArg};
-    let ratio = |v: f64, exact| L::SplitRatio {
-        value: SplitRatioArg::new(v).unwrap(),
-        exact,
+fn layout_messages_become_dwindle_and_scrolling_commands() {
+    use meguri_core::{
+        DwindleCommand as D, FiniteF64, LayoutCommand as L, ScrollMoveArg, ScrollingCommand as S,
+        SplitRatioArg,
+        layout::{ColResizeArg, FitMode, ScrollFocusArg},
     };
+    let ratio = |v: f64, exact| {
+        L::Dwindle(D::SplitRatio {
+            value: SplitRatioArg::new(v).unwrap(),
+            exact,
+        })
+    };
+    let f = |v: f64| FiniteF64::new(v).unwrap();
     let cases = [
-        ("togglesplit", L::ToggleSplit),
-        ("swapsplit", L::SwapSplit),
-        ("rotatesplit", L::RotateSplit(1)),
-        ("rotatesplit 270", L::RotateSplit(3)),
-        ("preselect d", L::Preselect(Some(Direction::Down))),
-        ("preselect clear", L::Preselect(None)),
+        ("togglesplit", L::Dwindle(D::ToggleSplit)),
+        ("swapsplit", L::Dwindle(D::SwapSplit)),
+        ("rotatesplit", L::Dwindle(D::RotateSplit(1))),
+        ("rotatesplit 270", L::Dwindle(D::RotateSplit(3))),
+        (
+            "preselect d",
+            L::Dwindle(D::Preselect(Some(Direction::Down))),
+        ),
+        ("preselect clear", L::Dwindle(D::Preselect(None))),
         ("splitratio +0.2", ratio(0.2, false)),
         ("splitratio 1.5 exact", ratio(1.5, true)),
-        ("movetoroot", L::MoveToRoot { unstable: false }),
+        ("movetoroot", L::Dwindle(D::MoveToRoot { unstable: false })),
         (
             "movetoroot active unstable",
-            L::MoveToRoot { unstable: true },
+            L::Dwindle(D::MoveToRoot { unstable: true }),
         ),
+        ("move +col", L::Scrolling(S::Move(ScrollMoveArg::NextCol))),
+        (
+            "move -0.5w",
+            L::Scrolling(S::Move(ScrollMoveArg::DeltaRatio(f(-0.5)))),
+        ),
+        ("focus last", L::Scrolling(S::Focus(ScrollFocusArg::Last))),
+        (
+            "focus l",
+            L::Scrolling(S::Focus(ScrollFocusArg::Dir(Direction::Left))),
+        ),
+        (
+            "colresize +conf",
+            L::Scrolling(S::ColResize {
+                arg: ColResizeArg::NextConf,
+                all: false,
+            }),
+        ),
+        ("fit visible", L::Scrolling(S::Fit(FitMode::Visible))),
+        ("center", L::Scrolling(S::Center)),
     ];
     let text: String = cases
         .iter()
@@ -644,7 +673,6 @@ fn layout_messages_of_other_layouts_and_window_selectors_leave_their_bindings_ou
     let msgs = [
         "swapwithmaster",
         "mfact 0.6",
-        "move +col",
         "movetoroot class:foo",
         "movetoroot unstable",
     ];
@@ -667,7 +695,7 @@ fn layout_messages_of_other_layouts_and_window_selectors_leave_their_bindings_ou
     assert_eq!(
         notices[LEFT_OUT],
         BTreeSet::from([
-            "layout messages for layouts other than dwindle".to_owned(),
+            "layout messages for layouts other than dwindle and scrolling".to_owned(),
             "window selectors in hl.dsp (only the focused window)".to_owned(),
         ]),
         "{notices:?}"
@@ -682,7 +710,8 @@ fn layout_message_mistakes_are_errors() {
             r#""togglesplit", "x""#,
             "hl.layout: expected at most 1 argument, got 2",
         ),
-        (r#""nope""#, "hl.layout: Unknown dwindle layoutmsg: nope"),
+        (r#""nope""#, "hl.layout: Unknown layoutmsg: nope"),
+        (r#""move""#, "hl.layout: move requires an arg"),
         (r#""preselect""#, "hl.layout: No direction for preselect"),
         (r#""rotatesplit abc""#, "hl.layout: Invalid angle argument"),
         (
@@ -915,7 +944,13 @@ fn state() -> Snapshot {
         floating,
         pinned: false,
         mapped,
+        offscreen: false,
         fullscreen: false,
+        layout: (mapped && !floating).then(|| meguri_ipc::WindowLayoutDto {
+            name: "dwindle".into(),
+            column: None,
+            index_in_column: None,
+        }),
     };
     Snapshot {
         windows: vec![
@@ -929,16 +964,22 @@ fn state() -> Snapshot {
                 workspace: one,
                 monitor: a,
                 last_window: Some(WindowId(2)),
+                tiled_layout: meguri_core::LayoutKind::Dwindle,
+                scrolling_offset: None,
             },
             WorkspaceInfo {
                 workspace: two,
                 monitor: b,
                 last_window: None,
+                tiled_layout: meguri_core::LayoutKind::Dwindle,
+                scrolling_offset: None,
             },
             WorkspaceInfo {
                 workspace: scratch,
                 monitor: a,
                 last_window: None,
+                tiled_layout: meguri_core::LayoutKind::Dwindle,
+                scrolling_offset: None,
             },
         ],
         monitors: vec![
@@ -1639,4 +1680,222 @@ fn a_monitor_reserves_what_bars_reserve_too() {
     config
         .eval("assert(reserved.top == 65 and reserved.bottom == 75 and reserved.left == 0)")
         .unwrap();
+}
+
+/// [`state`] with workspace 1 and the special one open over it as tapes.
+fn scrolling_state() -> Snapshot {
+    use meguri_core::{LayoutKind, Special, Workspace};
+    use meguri_ipc::{WindowLayoutColumnDto, WindowLayoutDto};
+    let mut s = state();
+    for ws in &mut s.workspaces {
+        if ws.workspace == Workspace::numbered(1) {
+            ws.tiled_layout = LayoutKind::Scrolling;
+            ws.scrolling_offset = Some(100.0);
+        } else if ws.workspace == Workspace::special(Special::named("scratch")) {
+            ws.tiled_layout = LayoutKind::Scrolling;
+            ws.scrolling_offset = Some(-50.0);
+        }
+    }
+    let one = s
+        .windows
+        .iter_mut()
+        .find(|w| w.id == meguri_core::WindowId(1))
+        .unwrap();
+    one.layout = Some(WindowLayoutDto {
+        name: "scrolling".into(),
+        column: Some(WindowLayoutColumnDto {
+            index: 1,
+            width: 0.5,
+            windows: vec![3, 1],
+        }),
+        index_in_column: Some(1),
+    });
+    // A column on the special tape too.
+    let mut five = s.windows[0].clone();
+    five.id = meguri_core::WindowId(5);
+    five.pid = meguri_core::Pid(105);
+    five.workspace = Some(Workspace::special(Special::named("scratch")));
+    s.windows.push(five);
+    s
+}
+
+#[test]
+fn the_scrolling_offset_is_that_of_the_tape_in_front_the_special_one_first() {
+    let (config, host) = load_with(
+        r#"
+        assert(hl.get_scrolling_offset() == -50)
+        assert(hl.set_scrolling_offset(-80.5) == true)
+        assert(hl.set_scrolling_offset(1/0) == false)
+        assert(hl.set_scrolling_offset(0/0) == false)
+        assert(hl.set_scrolling_offset("12") == false)
+        assert(hl.set_scrolling_offset() == false)
+        "#,
+        scrolling_state(),
+    );
+    // Only what is not finite is an error (Hyprland's `§2.8`).
+    assert_errors(
+        &config,
+        &[
+            "set_scrolling_offset: expected a finite number, got inf",
+            "set_scrolling_offset: expected a finite number, got NaN",
+        ],
+    );
+    assert_eq!(
+        *host.commands.borrow(),
+        [Command::SetScrollingOffset(
+            meguri_core::FiniteF64::new(-80.5).unwrap()
+        )]
+    );
+    assert!(
+        !notices(&config)
+            .get(NO_EFFECT)
+            .is_some_and(|n| n.iter().any(|n| n.contains("scrolling_offset"))),
+        "they do something now"
+    );
+
+    let mut shown = scrolling_state();
+    shown.monitors[0].special = None;
+    let (config, _) = load_with("assert(hl.get_scrolling_offset() == 100)", shown.clone());
+    assert_errors(&config, &[]);
+
+    // A tape with nothing on it has its camera at 0, as the layout's, which it
+    // does not move.
+    let mut empty = shown.clone();
+    let one = meguri_core::Workspace::numbered(1);
+    empty.windows.retain(|w| w.workspace != Some(one));
+    for ws in &mut empty.workspaces {
+        if ws.workspace == one {
+            ws.scrolling_offset = Some(0.0);
+        }
+    }
+    let (config, host) = load_with(
+        r#"
+        assert(hl.get_scrolling_offset() == 0)
+        assert(hl.set_scrolling_offset(10) == false)
+        "#,
+        empty,
+    );
+    assert_errors(&config, &[]);
+    assert!(host.commands.borrow().is_empty(), "an empty tape");
+
+    // A workspace laid out as dwindle has no camera.
+    for ws in &mut shown.workspaces {
+        ws.tiled_layout = meguri_core::LayoutKind::Dwindle;
+        ws.scrolling_offset = None;
+    }
+    for (state, what) in [(shown, "dwindle"), (state(), "dwindle")] {
+        let (config, host) = load_with(
+            r#"
+            assert(hl.get_scrolling_offset() == nil)
+            assert(hl.set_scrolling_offset(10) == false)
+            "#,
+            state,
+        );
+        assert_errors(&config, &[]);
+        assert!(host.commands.borrow().is_empty(), "{what}");
+    }
+    let (config, _) =
+        load("assert(hl.get_scrolling_offset() == nil and hl.set_scrolling_offset(1) == false)");
+    assert_errors(&config, &[]);
+}
+
+#[test]
+fn a_tile_of_a_tape_has_its_column_as_hyprland_reports_it() {
+    let (config, _) = load_with(
+        r#"
+        local w = hl.get_window("pid:101")
+        local l = w.layout
+        assert(l.name == "scrolling" and l.index_in_column == 1)
+        assert(l.column.index == 1 and l.column.width == 0.5)
+        assert(#l.column.windows == 2)
+        assert(l.column.windows[1].title == "Mozilla" and l.column.windows[2] == w)
+        assert(hl.get_window("pid:103").layout.name == "dwindle")
+        assert(hl.get_window("pid:103").layout.column == nil)
+        assert(hl.get_window("pid:102").layout == nil, "floating")
+        assert(hl.get_windows({ mapped = false })[1].layout == nil, "not mapped")
+        assert(w.workspace.tiled_layout == "scrolling")
+        assert(hl.get_workspace(2).tiled_layout == "dwindle")
+        "#,
+        scrolling_state(),
+    );
+    assert_errors(&config, &[]);
+}
+
+#[test]
+fn a_workspace_rule_chooses_a_layout_by_a_static_selector_only() {
+    let (config, _) = load(
+        r#"
+        hl.workspace_rule({ workspace = "r[1-3]", layout = "scrolling" })
+        hl.workspace_rule({ workspace = "4", layout = "dwindle", gaps_in = 2 })
+        hl.workspace_rule({ workspace = "w[tv1]", layout = "scrolling" })
+        hl.workspace_rule({ workspace = "5", layout = "master" })
+        "#,
+    );
+    assert_errors(&config, &["'w[tv1]' is chosen by what it holds"]);
+    let layouts: Vec<_> = config.workspace_rules(|rules| {
+        rules
+            .iter()
+            .map(|r| (r.workspace.clone(), r.layout))
+            .collect()
+    });
+    use meguri_core::LayoutKind::{Dwindle, Scrolling};
+    assert_eq!(
+        layouts,
+        [
+            ("r[1-3]".to_owned(), Some(Scrolling)),
+            ("4".to_owned(), Some(Dwindle)),
+            ("w[tv1]".to_owned(), None),
+            ("5".to_owned(), None),
+        ]
+    );
+    let notices = notices(&config);
+    assert!(
+        notices[NO_EFFECT]
+            .iter()
+            .any(|n| n.starts_with("layout = \"master\"")),
+        "{notices:?}"
+    );
+    assert!(
+        !notices[NO_EFFECT]
+            .iter()
+            .any(|n| n == "layout of hl.workspace_rule"),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn a_window_rule_s_scrolling_width_is_a_share_kept_within_bounds() {
+    use meguri_core::scrolling::{ColumnWidth, MIN_COL_RATIO};
+    let (config, _) = load(
+        r#"
+        hl.window_rule({ match = { class = "a" }, scrolling_width = 0.4 })
+        hl.window_rule({ match = { class = "b" }, scrolling_width = 3 })
+        hl.window_rule({ match = { class = "c" }, scrolling_width = -1 })
+        hl.window_rule({ match = { class = "d" }, scrolling_width = "" })
+        hl.window_rule({ match = { class = "e" }, scrolling_width = 0/0 })
+        hl.window_rule({ match = { class = "f" }, scrolling_width = "wide" })
+        "#,
+    );
+    assert_eq!(config.errors().len(), 2, "{:?}", config.errors());
+    let widths: Vec<_> =
+        config.window_rules(|rules| rules.iter().map(|r| r.rule.statics.clone()).collect());
+    let w = |p| vec![Static::ScrollingWidth(Some(ColumnWidth::Proportion(p)))];
+    assert_eq!(
+        widths,
+        [
+            w(0.4),
+            w(1.0),
+            w(MIN_COL_RATIO),
+            vec![Static::ScrollingWidth(None)],
+            vec![],
+            vec![],
+        ]
+    );
+    let notices = notices(&config);
+    assert!(
+        !notices
+            .get(NO_EFFECT)
+            .is_some_and(|n| n.iter().any(|n| n.starts_with("scrolling_width"))),
+        "{notices:?}"
+    );
 }

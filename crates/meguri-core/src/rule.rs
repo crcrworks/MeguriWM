@@ -3,7 +3,7 @@
 //! still parsed, and matches as Hyprland's would with none of it.
 
 use crate::event::{Display, Monitor};
-use crate::layout::{Gaps, Sides};
+use crate::layout::{Gaps, LayoutKind, Sides};
 use crate::monitor::{MonitorRef, resolve_monitor};
 use crate::workspace::{Special, Workspace as WorkspaceId};
 use std::borrow::Borrow;
@@ -146,6 +146,24 @@ impl Facts<'_> {
 }
 
 impl Filter {
+    /// Whether it names workspaces by what they are, not by what is in or around
+    /// them (`w[...]`, `f[...]`, `s[...]`, `m[...]`): only such a filter may choose a
+    /// workspace's layout, which a window coming or going must not switch.
+    pub fn is_static(&self) -> bool {
+        match self {
+            Self::All | Self::Number(_) | Self::Name(_) | Self::Special(_) => true,
+            Self::Statements(statements) => statements.iter().all(|s| {
+                matches!(
+                    s,
+                    Statement::Range(..)
+                        | Statement::Named(_)
+                        | Statement::Prefix(_)
+                        | Statement::Suffix(_)
+                )
+            }),
+        }
+    }
+
     pub fn parse(filter: &str) -> Result<Filter, String> {
         let filter = filter.trim_matches(is_space);
         if filter.is_empty() {
@@ -410,6 +428,23 @@ pub struct GapRule {
     pub outer: Option<Sides>,
 }
 
+/// `workspace_rule({ layout = ... })`: of a static filter only ([`Filter::is_static`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutRule {
+    pub filter: Filter,
+    pub layout: LayoutKind,
+}
+
+impl LayoutRule {
+    /// An error for a filter on what a workspace holds or where it is.
+    pub fn new(filter: Filter, layout: LayoutKind) -> Result<Self, String> {
+        if !filter.is_static() {
+            return Err("a workspace's layout takes only a static workspace selector".into());
+        }
+        Ok(Self { filter, layout })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct StyleRule {
     pub filter: Filter,
@@ -436,6 +471,27 @@ pub fn style<'a>(rules: &'a [StyleRule], ws: &Facts) -> Option<&'a str> {
         .rev()
         .find(|r| r.filter.matches(ws))
         .map(|r| r.style.as_str())
+}
+
+/// The layout of workspace `ws`: the last matching rule's, else `base`. Rules are
+/// static, so only the workspace itself is matched.
+pub fn layout(rules: &[LayoutRule], base: LayoutKind, ws: WorkspaceId) -> LayoutKind {
+    if rules.is_empty() {
+        return base;
+    }
+    let facts = Facts {
+        id: ws,
+        tiled: 0,
+        floating: 0,
+        pinned: 0,
+        monitor: None,
+        screens: Screens::default(),
+    };
+    rules
+        .iter()
+        .rev()
+        .find(|r| r.filter.matches(&facts))
+        .map_or(base, |r| r.layout)
 }
 
 /// Later matching rules win, as Hyprland merges matching rules.
@@ -589,6 +645,44 @@ mod tests {
         assert!(!matches("m[+x]", on(dell, dell, 0)));
         assert!(!matches("m[desc:DELL]", facts(1, 0, 0)));
         assert!(Filter::parse("m[]").is_err());
+    }
+
+    #[test]
+    fn only_static_filters_choose_a_layout() {
+        for f in [
+            "",
+            "1",
+            "name:web",
+            "web",
+            "special",
+            "special:magic",
+            "r[1-3]",
+            "n[s:a]",
+        ] {
+            assert!(Filter::parse(f).unwrap().is_static(), "{f}");
+        }
+        for f in ["w[tv1]", "f[1]", "s[true]", "m[1]", "r[1-3] w[1]"] {
+            assert!(!Filter::parse(f).unwrap().is_static(), "{f}");
+        }
+        let rule = |f: &str, layout| LayoutRule::new(Filter::parse(f).unwrap(), layout);
+        assert!(rule("w[tv1]", LayoutKind::Scrolling).is_err());
+        let rules = vec![
+            rule("r[1-5]", LayoutKind::Scrolling).unwrap(),
+            rule("3", LayoutKind::Dwindle).unwrap(),
+            rule("special:magic", LayoutKind::Scrolling).unwrap(),
+        ];
+        let at = |ws| layout(&rules, LayoutKind::Dwindle, ws);
+        assert_eq!(at(WorkspaceId::Number(1)), LayoutKind::Scrolling);
+        assert_eq!(at(WorkspaceId::Number(3)), LayoutKind::Dwindle);
+        assert_eq!(at(WorkspaceId::Number(6)), LayoutKind::Dwindle);
+        assert_eq!(
+            at(WorkspaceId::Special(Special::named("magic"))),
+            LayoutKind::Scrolling
+        );
+        assert_eq!(
+            layout(&[], LayoutKind::Scrolling, WorkspaceId::Number(9)),
+            LayoutKind::Scrolling
+        );
     }
 
     #[test]

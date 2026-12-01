@@ -242,7 +242,10 @@ unsafe fn start_tiler(core: *mut Core, inbox: &Arc<Inbox>, startup: Startup) {
                 }
                 this.borders = Some(borders);
             }
-            Err(e) => eprintln!("meguriwm: no borders: {e}"),
+            Err(e) => {
+                eprintln!("meguriwm: no borders: {e}");
+                tiler.no_borders();
+            }
         }
     }
 }
@@ -271,21 +274,25 @@ impl Core {
                 .min()
                 .map_or(Duration::ZERO, |stamp| at.saturating_duration_since(stamp)),
         };
-        // The pointer moving alone only decides what to focus.
+        // The pointer moving alone only decides what to focus; a swipe of a tape only
+        // moves its camera, which the placer shows by frames, until it ends (and
+        // the layout it then asks for is due at once).
         if !pending
             && inputs
                 .iter()
-                .all(|s| matches!(s.input, Input::Pointer { .. }))
+                .all(|s| matches!(s.input, Input::Pointer { .. } | Input::Scroll(_)))
         {
-            let moves: Vec<Move> = inputs
-                .drain(..)
-                .filter_map(|s| match s.input {
-                    Input::Pointer { at, under } => Some((s.at, at, under)),
-                    _ => None,
-                })
-                .collect();
+            let mut moves: Vec<Move> = Vec::new();
+            let mut actions = Vec::new();
+            for s in inputs.drain(..) {
+                match s.input {
+                    Input::Pointer { at, under } => moves.push((s.at, at, under)),
+                    Input::Scroll(event) => self.scroll(event, &mut actions),
+                    _ => {}
+                }
+            }
             self.inputs = inputs;
-            self.follow_pointer(&moves, taken);
+            self.follow_pointer(&moves, actions, taken);
             return;
         }
         let mut batch = Batch::default();
@@ -296,8 +303,7 @@ impl Core {
         self.process(batch, taken);
     }
 
-    fn follow_pointer(&mut self, moves: &[Move], taken: Taken) {
-        let mut actions = Vec::new();
+    fn follow_pointer(&mut self, moves: &[Move], mut actions: Vec<Action>, taken: Taken) {
         let live = self.live();
         if let Some(tiler) = &mut self.tiler {
             if live {
@@ -306,6 +312,7 @@ impl Core {
             }
             tiler.raise_in_apps(&self.apps);
         }
+        self.sync_clock();
         if !actions.is_empty() {
             let stats = BatchStats {
                 inputs: taken.inputs,
@@ -377,7 +384,20 @@ impl Core {
             Input::Resized { id, frame } => {
                 if let Some(tiler) = &mut self.tiler {
                     let placed = tiler.placer.resized(id, frame, Instant::now());
-                    batch.actions.extend(placed.map(Action::Placed));
+                    tiler.take_placed(&self.world, placed, &mut batch.actions);
+                }
+            }
+            Input::MinWidth { id, width } => {
+                if let Some(tiler) = &mut self.tiler {
+                    tiler.on_min_width(&self.world, id, width);
+                }
+            }
+            Input::Scroll(event) => self.scroll(event, &mut batch.actions),
+            Input::Click(click) => {
+                if let Some(tiler) = &mut self.tiler
+                    && self.world.is_synced()
+                {
+                    tiler.on_click(&self.world, self.cid, click);
                 }
             }
             Input::Bridge(reply) => self.bridge_reply(reply, &mut batch.actions),
@@ -404,8 +424,22 @@ impl Core {
         let placer = &mut tiler.placer;
         let mut placed = Vec::new();
         placer.reply(reply, &self.apps, Instant::now(), &mut placed);
-        actions.extend(placed.into_iter().map(Action::Placed));
-        actions.extend(placer.take_slow().map(Action::Placed));
+        placed.extend(placer.take_slow());
+        tiler.take_placed(&self.world, placed, actions);
+    }
+
+    /// Only once the windows are laid out: a swipe moves the camera of a layout.
+    /// Meanwhile (the displays settling) a swipe under way is given up, its end
+    /// included, so that nothing stays held for it.
+    fn scroll(&mut self, event: meguri_sys::input::ScrollEvent, actions: &mut Vec<Action>) {
+        let live = self.live();
+        if let Some(tiler) = &mut self.tiler {
+            if live {
+                tiler.on_scroll(&self.world, event, actions);
+            } else {
+                tiler.abandon_swipe();
+            }
+        }
     }
 
     fn cover_reply(&mut self, reply: cover::Reply) {
@@ -421,6 +455,9 @@ impl Core {
 
     fn process(&mut self, mut batch: Batch, taken: Taken) {
         let begin = taken.at;
+        if let Some(tiler) = &mut self.tiler {
+            tiler.expire(&self.world, begin, &mut batch.actions);
+        }
         self.settle_displays(begin, &mut batch);
         let (listing, query) = self.read_windows(begin, &mut batch.changes);
         let commands = std::mem::take(&mut batch.commands);

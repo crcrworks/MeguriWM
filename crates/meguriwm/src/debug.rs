@@ -6,9 +6,10 @@ use crate::{
     place::{Carried, Paints, Placed},
 };
 use meguri_core::{
-    App, Change, Command, Direction, Display, Effect, FloatReason, Grab, IgnoreReason,
-    LayoutCommand, Manage, MonitorRef, Observation, Pid, Rect, Switch, Toggle, Window, WindowId,
-    WorkspaceRef, World,
+    App, Change, ColResizeArg, Command, Direction, Display, DwindleCommand, Effect, FloatReason,
+    Grab, IgnoreReason, LayoutCommand, Manage, MonitorRef, Observation, Pid, Rect, ScrollMoveArg,
+    ScrollingCommand, Switch, Toggle, Window, WindowId, WorkspaceRef, World,
+    layout::{FitMode, MoveColTarget, ScrollFocusArg},
 };
 use meguri_dock::MoveStatus;
 use meguri_dock::{Error, Result};
@@ -354,6 +355,7 @@ fn action_line(out: &mut String, action: &Action) {
                 Effect::None => "none".to_owned(),
                 Effect::Relayout => "relayout".to_owned(),
                 Effect::Focus(id) => format!("focus {id}"),
+                Effect::FocusAndRelayout(id) => format!("focus {id}, relayout"),
                 Effect::Switched(None) => "switched".to_owned(),
                 Effect::Switched(Some(id)) => format!("switched, focus {id}"),
             }
@@ -445,6 +447,9 @@ fn action_line(out: &mut String, action: &Action) {
         Action::Placed(Placed::Resized { id, frame, took }) => {
             write!(out, "resized {id} {frame} ax={}", ms(*took))
         }
+        Action::Placed(Placed::MinWidth { id, width }) => {
+            write!(out, "min-width {id} {width:.0}")
+        }
     };
 }
 
@@ -492,35 +497,129 @@ pub fn command_label(command: Command) -> String {
         Command::Resize { x, y } => format!("resize{x:+}{y:+}"),
         Command::FocusWindow(id) => format!("focuswindow-{id}"),
         Command::Layout(cmd) => layout_label(cmd),
+        Command::SetScrollingOffset(offset) => format!("setscrollingoffset-{}", offset.get()),
     }
 }
 
 fn layout_label(cmd: LayoutCommand) -> String {
     match cmd {
-        LayoutCommand::ToggleSplit => "layoutmsg-togglesplit".to_owned(),
-        LayoutCommand::SwapSplit => "layoutmsg-swapsplit".to_owned(),
-        LayoutCommand::RotateSplit(turns) => {
+        LayoutCommand::Dwindle(cmd) => dwindle_label(cmd),
+        LayoutCommand::Scrolling(cmd) => format!("layoutmsg-{}", scrolling_label(cmd)),
+    }
+}
+
+fn dwindle_label(cmd: DwindleCommand) -> String {
+    match cmd {
+        DwindleCommand::ToggleSplit => "layoutmsg-togglesplit".to_owned(),
+        DwindleCommand::SwapSplit => "layoutmsg-swapsplit".to_owned(),
+        DwindleCommand::RotateSplit(turns) => {
             format!("layoutmsg-rotatesplit-{}", u32::from(turns) * 90)
         }
-        LayoutCommand::Preselect(None) => "layoutmsg-preselect-clear".to_owned(),
-        LayoutCommand::Preselect(Some(d)) => format!(
-            "layoutmsg-preselect-{}",
-            match d {
-                Direction::Up => "u",
-                Direction::Down => "d",
-                Direction::Left => "l",
-                Direction::Right => "r",
-            }
-        ),
-        LayoutCommand::SplitRatio { value, exact: true } => {
+        DwindleCommand::Preselect(None) => "layoutmsg-preselect-clear".to_owned(),
+        DwindleCommand::Preselect(Some(d)) => format!("layoutmsg-preselect-{}", side_label(d)),
+        DwindleCommand::SplitRatio { value, exact: true } => {
             format!("layoutmsg-splitratio-exact-{}", value.get())
         }
-        LayoutCommand::SplitRatio {
+        DwindleCommand::SplitRatio {
             value,
             exact: false,
         } => format!("layoutmsg-splitratio{:+}", value.get()),
-        LayoutCommand::MoveToRoot { unstable: false } => "layoutmsg-movetoroot".to_owned(),
-        LayoutCommand::MoveToRoot { unstable: true } => "layoutmsg-movetoroot-unstable".to_owned(),
+        DwindleCommand::MoveToRoot { unstable: false } => "layoutmsg-movetoroot".to_owned(),
+        DwindleCommand::MoveToRoot { unstable: true } => "layoutmsg-movetoroot-unstable".to_owned(),
+    }
+}
+
+fn side_label(d: Direction) -> &'static str {
+    match d {
+        Direction::Up => "u",
+        Direction::Down => "d",
+        Direction::Left => "l",
+        Direction::Right => "r",
+    }
+}
+
+fn lr(right: bool) -> &'static str {
+    if right { "r" } else { "l" }
+}
+
+fn resize_label(arg: ColResizeArg) -> String {
+    match arg {
+        ColResizeArg::ExactRatio(v) => v.get().to_string(),
+        ColResizeArg::DeltaRatio(v) => format!("{:+}", v.get()),
+        ColResizeArg::ExactPx(v) => format!("{}px", v.get()),
+        ColResizeArg::DeltaPx(v) => format!("{:+}px", v.get()),
+        ColResizeArg::NextConf => "+conf".to_owned(),
+        ColResizeArg::PrevConf => "-conf".to_owned(),
+    }
+}
+
+fn scrolling_label(cmd: ScrollingCommand) -> String {
+    match cmd {
+        ScrollingCommand::Focus(to) => match to {
+            ScrollFocusArg::Dir(d) => format!("focus-{}", side_label(d)),
+            ScrollFocusArg::First => "focus-first".to_owned(),
+            ScrollFocusArg::Last => "focus-last".to_owned(),
+            ScrollFocusArg::Col(n) => format!("focus-col-{n}"),
+        },
+        ScrollingCommand::Move(by) => match by {
+            ScrollMoveArg::NextCol => "move+col".to_owned(),
+            ScrollMoveArg::PrevCol => "move-col".to_owned(),
+            ScrollMoveArg::DeltaPx(v) => format!("move{:+}", v.get()),
+            ScrollMoveArg::DeltaRatio(v) => format!("move{:+}w", v.get()),
+        },
+        ScrollingCommand::ColResize { arg, all: false } => {
+            format!("colresize-{}", resize_label(arg))
+        }
+        ScrollingCommand::ColResize { arg, all: true } => {
+            format!("colresize-all-{}", resize_label(arg))
+        }
+        ScrollingCommand::ToggleMax => "togglemax".to_owned(),
+        ScrollingCommand::Fit(mode) => format!(
+            "fit-{}",
+            match mode {
+                FitMode::Active => "active",
+                FitMode::All => "all",
+                FitMode::ToEnd => "toend",
+                FitMode::ToBeg => "tobeg",
+                FitMode::Visible => "visible",
+                FitMode::Expand => "expand",
+            }
+        ),
+        ScrollingCommand::SwapCol(right) => format!("swapcol-{}", lr(right)),
+        ScrollingCommand::MoveCol(to) => match to {
+            MoveColTarget::Left => "movecol-l".to_owned(),
+            MoveColTarget::Right => "movecol-r".to_owned(),
+            MoveColTarget::First => "movecol-first".to_owned(),
+            MoveColTarget::Last => "movecol-last".to_owned(),
+            MoveColTarget::Index(n) => format!("movecol-{n}"),
+        },
+        ScrollingCommand::MoveColToWorkspace { to, follow } => format!(
+            "movecoltoworkspace{}-{}",
+            if follow { "" } else { "silent" },
+            workspace_label(to)
+        ),
+        ScrollingCommand::MoveColToMonitor { to, follow } => format!(
+            "movecoltomonitor{}-{}",
+            if follow { "" } else { "silent" },
+            monitor_label(to)
+        ),
+        ScrollingCommand::Promote => "promote".to_owned(),
+        ScrollingCommand::Expel { right } => format!("expel-{}", lr(right)),
+        ScrollingCommand::Consume { right } => format!("consume-{}", lr(right)),
+        ScrollingCommand::ConsumeOrExpel { right } => format!("consume_or_expel-{}", lr(right)),
+        ScrollingCommand::Center => "center".to_owned(),
+        ScrollingCommand::CenterVisible => "centervisible".to_owned(),
+        ScrollingCommand::FitIntoView => "fit_into_view".to_owned(),
+        ScrollingCommand::InhibitScroll(t) => format!(
+            "inhibit_scroll-{}",
+            match t {
+                Toggle::Toggle => "toggle",
+                Toggle::On => "on",
+                Toggle::Off => "off",
+            }
+        ),
+        ScrollingCommand::ResetHeight => "resetheight".to_owned(),
+        ScrollingCommand::RowResize(arg) => format!("rowresize-{}", resize_label(arg)),
     }
 }
 

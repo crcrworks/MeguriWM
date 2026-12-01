@@ -7,7 +7,8 @@ use super::{
 };
 use crate::{bridge::Request, observe::app::AppHandle};
 use meguri_core::{
-    Animation, Motion, Pid, Point, Rect, Size, Slide, Target, WindowId, World, workspace::hidden,
+    Animation, Motion, Pid, Point, Rect, Size, Slide, Target, WindowId, Workspace, World,
+    workspace::hidden,
 };
 use meguri_dock::{Clip, Fit, MAX_MOVES, MAX_SHOWN, MoveStatus, Show, WindowUpdate};
 use std::{collections::HashMap, time::Instant};
@@ -94,6 +95,9 @@ pub enum Follow {
     Drag,
     Release,
     Move(WindowId),
+    /// A swipe holds the camera of this scrolling workspace
+    /// ([`Placer::set_scroll_camera`]): its windows are sent once it lets go.
+    Scroll(Workspace),
 }
 
 impl Follow {
@@ -288,7 +292,10 @@ impl Placer {
 
     pub fn stop_animating(&mut self) {
         self.animation = None;
+        self.caps.can_transform = false;
         self.cut();
+        self.stop_cameras();
+        self.stop_peeks();
         self.stand_ins.drop_all();
         self.episodes.clear();
         // Placed at once by the next pass.
@@ -311,6 +318,11 @@ impl Placer {
     /// window is shown, though the window is at its place already, so that it does
     /// not come on screen around it there.
     pub fn keeps_border_out(&self, id: WindowId, parked: bool) -> bool {
+        // On a camera, coming in from where it is parked as with its workspace; one
+        // on screen already keeps its border meanwhile.
+        if self.camera_shown.contains(&id) || self.peeks(id) {
+            return parked && !self.companions.contains_key(&id);
+        }
         match self.motions.get(&id).and_then(|m| m.slide) {
             Some(s) if s.incoming => !self.companions.contains_key(&id),
             Some(_) => false,
@@ -325,6 +337,9 @@ impl Placer {
             || !self.resets.is_empty()
             || !self.stand_ins.is_empty()
             || self.attrs.fading()
+            || !self.camera_shown.is_empty()
+            || self.cameras.values().any(|c| c.moving())
+            || self.peeks_owed()
     }
 
     /// Whether a held window changed size since it was last shown (`frame` gives
@@ -350,7 +365,11 @@ impl Placer {
     /// Whether `id` is shown elsewhere than its frame, or will be until its reset
     /// goes out: its companion must not follow its frame meanwhile.
     pub fn shown_elsewhere(&self, id: WindowId) -> bool {
-        self.motions.contains_key(&id) || self.held.contains_key(&id) || self.resets.contains(&id)
+        self.motions.contains_key(&id)
+            || self.held.contains_key(&id)
+            || self.resets.contains(&id)
+            || self.camera_shown.contains(&id)
+            || self.peeking_shown.contains_key(&id)
     }
 
     /// The visual size a held window is currently shown at, and the own size Dock scales
@@ -367,9 +386,14 @@ impl Placer {
     /// frame resets it, unless `id` moves again, whose frames show it again.
     pub fn companion_settled(&mut self, id: WindowId) {
         if let Some(c) = self.settling.remove(&id) {
-            if self.motions.contains_key(&id) || self.held.contains_key(&id) {
+            if self.motions.contains_key(&id)
+                || self.held.contains_key(&id)
+                || self.camera_shown.contains(&id)
+                || self.peeking_shown.contains_key(&id)
+            {
                 self.companions.insert(id, c);
             } else {
+                self.companion_clips.retain(|_, (w, _)| *w != c);
                 self.resets.push(WindowId(c));
             }
         }
@@ -398,6 +422,8 @@ impl Placer {
             .count();
         self.motions.len()
             + coming
+            + self.camera_shown.len()
+            + self.peeking_shown.len()
             + self.held.len()
             + self.resets.len()
             + self.companions.len()
@@ -497,7 +523,7 @@ impl Placer {
             return;
         }
         // Only a resize drag is shown by borders alone.
-        let outline = self.clips && self.outline && carried.is_none();
+        let outline = self.caps.can_clip && self.outline && carried.is_none();
         for t in targets {
             self.hold_dragged(world, t, companions, outline, now);
         }
@@ -535,6 +561,7 @@ impl Placer {
                     pid: h.pid?,
                     id,
                     frame: h.rect,
+                    from: own,
                     moved: false,
                     resized: true,
                     attempt: 0,
@@ -638,7 +665,7 @@ impl Placer {
                     && !self.stand_ins.has(t.id)
                     // Of its size until now, the drag resizes it from here.
                     && !self.begin_dragged(world, t, last, companions, now)
-                    && self.clips
+                    && self.caps.can_clip
                     && world
                         .window(t.id)
                         .is_some_and(|w| clip::resizes(w.frame.size, t.frame.size))
@@ -657,12 +684,14 @@ impl Placer {
         let displays = world.displays();
         // Only windows the drag moves are held: one whose target was sent (on
         // its way, resized slowly, or given up) is left to its placement. A
-        // window parked or coming back waits for the drag to end.
+        // window parked or coming back waits for the drag to end, unless a camera
+        // shows it sliding in.
+        let parked =
+            !self.camera_moving(t.id) && (hidden(t.frame, displays) || hidden(frame, displays));
         if frame.approx_eq(&t.frame, EPSILON)
             || self.schedule.is_target(t.id, t.frame)
             || !showable(t.frame)
-            || hidden(t.frame, displays)
-            || hidden(frame, displays)
+            || parked
             || !self.room_for(2 + usize::from(self.stand_ins.enabled()))
         {
             return;
@@ -686,7 +715,7 @@ impl Placer {
         }
         if self.episodes.contains_key(&t.id) {
             self.retarget_episode(world, t.id, Some(shown), t.frame, now);
-        } else if !self.clips {
+        } else if !self.caps.can_clip {
             self.ask_cover(world, t.id, waits, now);
         } else if !self.begin_dragged(world, t, frame, companions, now)
             && clip::resizes(frame.size, t.frame.size)
@@ -808,23 +837,28 @@ impl Placer {
             mut updates,
             statuses,
             orders,
-            along,
+            mut along,
         } = sent;
+        // Entry for entry with the orders: their statuses answer them one to one.
+        self.peek_orders(&orders, &mut updates, pass.companions, &mut along);
         updates.extend(along);
+        let clips_from = updates.len();
+        let mut roles = Vec::new();
+        self.viewport_tail(&mut updates, &mut roles);
         if updates.is_empty() {
             self.spare_updates.push((updates, statuses));
             self.spare_orders.push(orders);
             return;
         }
         let batch = self.batch();
-        let sending = self.sending(batch, &updates, updates.len());
+        let sending = self.sending(batch, &updates, updates.len(), clips_from);
         if self.send(Request::Update {
             batch,
             updates,
             verify: true,
             statuses,
         }) {
-            self.in_flight.push_back((sending, orders));
+            self.in_flight.push_back((sending, orders, roles));
         } else {
             for s in &orders {
                 self.schedule.forget(s.id);
@@ -839,6 +873,13 @@ impl Placer {
         sent: &mut Outgoing,
     ) {
         let world = pass.world;
+        // A workspace's slide shows it rather than its camera.
+        let slides = self.slides.contains_key(&s.id)
+            || self.motions.get(&s.id).is_some_and(|m| m.slide.is_some());
+        if self.camera_moving(s.id) && !self.held.contains_key(&s.id) && !slides {
+            self.send_on_camera(s, pass, sent);
+            return;
+        }
         let room = self.room();
         // Parking a window or bringing it back from its corner (a workspace
         // switch) is instant, as in rift: a motion would cross the screen.
@@ -867,6 +908,65 @@ impl Placer {
             self.send_held(s, unmoving, pass, sent);
         } else {
             self.send_moving(s, jump, room, pass, sent);
+        }
+    }
+
+    /// A window on a tape whose camera moves: its frames show it where the camera has
+    /// it, so the move changes nothing on screen. One not near the display is moved
+    /// as it is, unless it is to be on screen: it would show there before its camera
+    /// brings it in. One resized is shown clipped on the tape, its app resized under
+    /// its stand-in, as on its way.
+    fn send_on_camera(
+        &mut self,
+        s: &Order,
+        pass: &mut Pass<'_, impl Companions>,
+        sent: &mut Outgoing,
+    ) {
+        let (world, now) = (pass.world, pass.now);
+        let keep = !hidden(s.frame, world.displays());
+        let shown = self.camera_show(s.id, now, keep);
+        if s.resized
+            && let Some((from, _)) = shown
+            && let Some(to) = self
+                .cameras
+                .values()
+                .find(|c| c.has(s.id))
+                .and_then(|c| c.rest_at(s.id, c.cx(now)))
+        {
+            if self.episodes.contains_key(&s.id) {
+                self.retarget_episode(world, s.id, Some(from), to, now);
+            } else if self.camera_shown.contains(&s.id) || self.room_for(2) {
+                let companion = pass.companions.companion(s.id);
+                self.start_episode(world, s.id, from, to, companion, Begin::OnWay, now);
+            }
+        }
+        if !s.moved {
+            pass.out.push(s.placed());
+            self.resize_or_wait(s, pass.apps, now);
+            return;
+        }
+        match shown {
+            Some((r, mut clip)) if self.camera_shown.contains(&s.id) || self.room_for(2) => {
+                self.shows(s.id);
+                self.camera_shown.insert(s.id);
+                // An episode clips it to its own rounded cut, not to the bounds.
+                if self.episodes.contains_key(&s.id) {
+                    self.viewport_sent.remove(&s.id);
+                } else if let Clip::To { .. } = clip
+                    && let Some(v) = self.viewport_wanted(s.id)
+                {
+                    self.viewport_sent.insert(s.id, v);
+                } else if matches!(clip, Clip::Keep) && self.viewport_sent.remove(&s.id).is_some() {
+                    // No display beside it any more: unclipped at once.
+                    clip = Clip::Release;
+                }
+                let alpha = self.attrs.faded(s.id, None);
+                match self.episode(s.id) {
+                    Some(e) => sent.push_update(s, e.window(s.id, r, alpha, s.origin(), None)),
+                    None => sent.push_with(s, show_with(r, alpha), clip),
+                }
+            }
+            _ => sent.push(s, Show::Keep),
         }
     }
 
@@ -952,7 +1052,11 @@ impl Placer {
     /// `id` is shown scaled from now on: its clip goes with that show.
     fn unclip(&mut self, id: WindowId) -> Clip {
         match self.episodes.remove(&id) {
-            Some(_) => Clip::Release,
+            Some(_) => {
+                // Its viewport's clip goes too: owed again at the end of the batch.
+                self.unclipped(id);
+                Clip::Release
+            }
             None => Clip::Keep,
         }
     }
@@ -1002,7 +1106,7 @@ impl Placer {
                         // long ago: it is waited for from now, as at a pause.
                         self.stand_ins.plate_patience_from(s.id, now);
                     }
-                } else if self.clips {
+                } else if self.caps.can_clip {
                     // Shown by its border alone, or of its size until the drag's
                     // last step; or held by an earlier resize without motions.
                     let begin = if dragged {

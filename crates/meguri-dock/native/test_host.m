@@ -9,13 +9,18 @@
 int main(int argc, char **argv) {
     @autoreleasepool {
         @try {
-            // --clip-rects x y w h radius scale: the payload's clip rects, one per line.
-            if (argc == 8 && !strcmp(argv[1], "--clip-rects")) {
+            // --clip-rects x y w h radius scale [square]: the payload's clip rects, one per
+            // line, with the corners MG_CLIP_SQUARE_* names in `square` left square.
+            if ((argc == 8 || argc == 9) && !strcmp(argv[1], "--clip-rects")) {
                 double v[6];
                 for (int i = 0; i < 6; i++)
                     v[i] = strtod(argv[i + 2], NULL);
                 CGRect rects[MG_CLIP_MAX_RECTS];
-                uint32_t n = mg_clip_rects(CGRectMake(v[0], v[1], v[2], v[3]), v[4], v[5], rects);
+                uint32_t square = argc == 9 ? (uint32_t)strtoul(argv[8], NULL, 10) : 0;
+                uint32_t n = argc == 9 ? mg_clip_rects_cornered(CGRectMake(v[0], v[1], v[2], v[3]),
+                                                                v[4], v[5], square, rects)
+                                       : mg_clip_rects(CGRectMake(v[0], v[1], v[2], v[3]), v[4],
+                                                       v[5], rects);
                 for (uint32_t i = 0; i < n; i++)
                     printf("%.17g %.17g %.17g %.17g\n", rects[i].origin.x, rects[i].origin.y,
                            rects[i].size.width, rects[i].size.height);

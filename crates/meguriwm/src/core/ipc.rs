@@ -203,6 +203,7 @@ impl Dispatched {
         let effect = match effect {
             Effect::None => DispatchEffect::None,
             Effect::Focus(_) => DispatchEffect::Focus,
+            Effect::FocusAndRelayout(_) => DispatchEffect::FocusAndRelayout,
             Effect::Relayout => DispatchEffect::Relayout,
             Effect::Switched(_) => DispatchEffect::Switched,
         };

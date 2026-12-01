@@ -151,6 +151,7 @@ fn workspace(id: &str, monitor: &str, shown: bool) -> WorkspaceDto {
         focused: shown && monitor == "A",
         window_count: 1,
         last_window: None,
+        tiled_layout: "dwindle".into(),
     }
 }
 
@@ -180,8 +181,10 @@ fn wm_state(active_on_a: &str) -> StateDto {
             floating: false,
             pinned: false,
             mapped: true,
+            offscreen: false,
             fullscreen: false,
             focused: true,
+            layout: None,
         }],
         focused_window: Some(7),
         focused_monitor: Some("A".into()),

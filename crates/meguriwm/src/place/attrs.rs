@@ -326,9 +326,17 @@ impl Attrs {
             if room == 0 {
                 return true;
             }
-            room -= 1;
             let done = at >= f.start + fade.duration;
             let alpha = if done { f.to } else { f.at(fade, at) };
+            // A frame that shows the same 8-bit alpha as the last one sent is
+            // skipped: WindowServer composites the window again for every alpha it
+            // is given, and a 0.95 to 1 fade has only 13 steps in 96 frames at
+            // 120 Hz. The first frame of a fade and its end are always sent.
+            let prev = opacities.get(id).copied().unwrap_or(1.0);
+            if !done && at > f.start && quantize_alpha(alpha) == quantize_alpha(prev) {
+                return true;
+            }
+            room -= 1;
             updates.push(update(*id, Show::Opacity { alpha }, None));
             if alpha == 1.0 {
                 opacities.remove(id);
@@ -338,6 +346,11 @@ impl Attrs {
             !done
         });
     }
+}
+
+/// The alpha as the window's 8-bit compositing has it.
+fn quantize_alpha(alpha: f32) -> u8 {
+    (alpha.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn update(id: WindowId, show: Show, sublevel: Option<i32>) -> WindowUpdate {
@@ -421,6 +434,10 @@ impl Placer {
     /// companion left out (warned of once) is ordered over its window again when the
     /// window is reordered, as without a group.
     pub fn group(&mut self, companions: &[(WindowId, u32)]) {
+        // Made (or the bridge is back): a tile peeking in without it takes it along.
+        for &(id, _) in companions {
+            self.peek_companion_made(id);
+        }
         if !self.up || !self.groups {
             return;
         }

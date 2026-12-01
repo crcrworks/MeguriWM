@@ -9,8 +9,9 @@
 use std::collections::HashSet;
 
 use meguri_core::{
-    Command, Direction, Label, LayoutCommand, LayoutMsgError, MonitorRef, Special, Toggle,
-    UnsupportedLayoutMsg, WindowId, WorkspaceParse, WorkspaceRef,
+    Command, Direction, FiniteF64, Label, LayoutCommand, LayoutMsgError, MonitorRef,
+    ScrollingCommand, Special, Toggle, UnsupportedLayoutMsg, WindowId, WorkspaceParse,
+    WorkspaceRef,
 };
 use meguri_ipc::{DispatchRequest, ErrorCode};
 use serde_json::{Map, Value};
@@ -260,6 +261,15 @@ pub fn parse(req: &DispatchRequest, cx: &mut Context<'_>) -> Result<Action, Fail
                     "layout msg longer than {MAX_LAYOUT_MSG} bytes"
                 )));
             }
+            // The selectors of a scrolling message go the way of the others, so that
+            // no name from a client is interned before it is checked.
+            let words: Vec<&str> = msg.split_whitespace().collect();
+            let text = |s: &str| Value::String(s.to_owned());
+            let (to_workspace, to_monitor) = match words.as_slice() {
+                ["movecoltoworkspace", ws, ..] => (Some(workspace(&text(ws), cx)?), None),
+                ["movecoltomonitor", m, ..] => (None, Some(monitor(&text(m), cx)?)),
+                _ => (None, None),
+            };
             let cmd = LayoutCommand::parse(msg).map_err(|e| match e {
                 LayoutMsgError::Invalid(e) => invalid(e),
                 LayoutMsgError::Unsupported(UnsupportedLayoutMsg::WindowSelector) => (
@@ -268,13 +278,36 @@ pub fn parse(req: &DispatchRequest, cx: &mut Context<'_>) -> Result<Action, Fail
                 ),
                 LayoutMsgError::Unsupported(UnsupportedLayoutMsg::OtherLayout) => (
                     ErrorCode::Unavailable,
-                    "only dwindle layout messages are supported".into(),
+                    "only dwindle and scrolling layout messages are supported".into(),
                 ),
             })?;
+            let cmd = match cmd {
+                LayoutCommand::Scrolling(ScrollingCommand::MoveColToWorkspace { to, follow }) => {
+                    LayoutCommand::Scrolling(ScrollingCommand::MoveColToWorkspace {
+                        to: to_workspace.unwrap_or(to),
+                        follow,
+                    })
+                }
+                LayoutCommand::Scrolling(ScrollingCommand::MoveColToMonitor { to, follow }) => {
+                    LayoutCommand::Scrolling(ScrollingCommand::MoveColToMonitor {
+                        to: to_monitor.unwrap_or(to),
+                        follow,
+                    })
+                }
+                cmd => cmd,
+            };
             Ok(Action::Core {
                 command: Command::Layout(cmd),
                 subject: a.window_id("id")?,
             })
+        }
+        "set_scrolling_offset" => {
+            let offset = a
+                .get("offset")
+                .as_f64()
+                .and_then(FiniteF64::new)
+                .ok_or_else(|| invalid("`offset` must be a finite number"))?;
+            core(Command::SetScrollingOffset(offset))
         }
         "reload_config" => Ok(Action::Reload),
         "notify" => {
@@ -618,23 +651,26 @@ mod tests {
 
     #[test]
     fn layout_takes_a_dwindle_message_and_a_subject() {
+        use meguri_core::DwindleCommand as D;
         assert_eq!(
             run("layout", json!({"msg": "togglesplit"})),
             Ok(Action::Core {
-                command: Command::Layout(LayoutCommand::ToggleSplit),
+                command: Command::Layout(LayoutCommand::Dwindle(D::ToggleSplit)),
                 subject: None,
             })
         );
         assert_eq!(
             run("layout", json!({"msg": "preselect d", "id": 9})),
             Ok(Action::Core {
-                command: Command::Layout(LayoutCommand::Preselect(Some(Direction::Down))),
+                command: Command::Layout(LayoutCommand::Dwindle(D::Preselect(Some(
+                    Direction::Down
+                )))),
                 subject: Some(WindowId(9)),
             })
         );
         assert_eq!(
             command("layout", json!({"msg": "movetoroot active unstable"})),
-            Command::Layout(LayoutCommand::MoveToRoot { unstable: true })
+            Command::Layout(LayoutCommand::Dwindle(D::MoveToRoot { unstable: true }))
         );
         let long = format!("togglesplit{}", " ".repeat(MAX_LAYOUT_MSG));
         assert_eq!(code("layout", json!({"msg": long})), ErrorCode::InvalidArgs);
@@ -658,6 +694,82 @@ mod tests {
                 code("layout", json!({"msg": msg})),
                 ErrorCode::Unavailable,
                 "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_takes_a_scrolling_message_and_its_selectors_are_checked() {
+        use meguri_core::{ScrollMoveArg, ScrollingCommand as S, layout::ScrollFocusArg};
+        let scrolling = |c| Command::Layout(LayoutCommand::Scrolling(c));
+        assert_eq!(
+            run("layout", json!({"msg": "move +col", "id": 4})),
+            Ok(Action::Core {
+                command: scrolling(S::Move(ScrollMoveArg::NextCol)),
+                subject: Some(WindowId(4)),
+            })
+        );
+        assert_eq!(
+            command("layout", json!({"msg": "focus last"})),
+            scrolling(S::Focus(ScrollFocusArg::Last))
+        );
+        assert_eq!(
+            command("layout", json!({"msg": "move -0.5w"})),
+            scrolling(S::Move(ScrollMoveArg::DeltaRatio(
+                FiniteF64::new(-0.5).unwrap()
+            )))
+        );
+        assert_eq!(
+            command("layout", json!({"msg": "movecoltoworkspace 3 silent"})),
+            scrolling(S::MoveColToWorkspace {
+                to: WorkspaceRef::Number(3),
+                follow: false,
+            })
+        );
+        assert_eq!(
+            command(
+                "layout",
+                json!({"msg": "movecoltomonitor dispatch-test-uuid"})
+            ),
+            scrolling(S::MoveColToMonitor {
+                to: MonitorRef::Named(Label::new("DISPATCH-TEST-UUID")),
+                follow: true,
+            }),
+            "a display is handed on as the UUID the core reported"
+        );
+        assert_eq!(
+            code("layout", json!({"msg": "movecoltomonitor Nowhere"})),
+            ErrorCode::NotFound
+        );
+        for msg in ["move", "focus", "colresize nope", "inhibit_scroll maybe"] {
+            assert_eq!(
+                code("layout", json!({"msg": msg})),
+                ErrorCode::InvalidArgs,
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_scrolling_offset_takes_a_finite_number() {
+        assert_eq!(
+            command("set_scrolling_offset", json!({"offset": -120.5})),
+            Command::SetScrollingOffset(FiniteF64::new(-120.5).unwrap())
+        );
+        assert_eq!(
+            command("set_scrolling_offset", json!({"offset": 300})),
+            Command::SetScrollingOffset(FiniteF64::new(300.0).unwrap())
+        );
+        for args in [
+            json!({}),
+            json!({"offset": "1"}),
+            json!({"offset": null}),
+            json!(5),
+        ] {
+            assert_eq!(
+                code("set_scrolling_offset", args.clone()),
+                ErrorCode::InvalidArgs,
+                "{args}"
             );
         }
     }

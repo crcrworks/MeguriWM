@@ -365,6 +365,7 @@ mod tests {
             eprintln!("CAContext or the surface calls are missing: skipped");
             return;
         }
+        let _guard = crate::overlay::lock_overlays();
         let overlays = Overlays::new().expect("a connection");
         let frame = CGRect::new(CGPoint::new(-2000.0, -2000.0), CGSize::new(100.0, 80.0));
         let mut released = Vec::new();
@@ -402,6 +403,7 @@ mod tests {
             eprintln!("CAContext or the surface calls are missing: skipped");
             return;
         }
+        let _guard = crate::overlay::lock_overlays();
         let overlays = Overlays::new().expect("a connection");
         let frame = CGRect::new(CGPoint::new(-2000.0, -2000.0), CGSize::new(1.0, 1.0));
         let mut o = overlays.create_ca(frame, 2.0).expect("a CA overlay");

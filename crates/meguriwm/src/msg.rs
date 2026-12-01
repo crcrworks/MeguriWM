@@ -53,7 +53,9 @@ pub enum MsgCommand {
     Reserves,
     /// Run a dispatcher, e.g. `dispatch focus --args '{"workspace":"2"}'`.
     Dispatch {
-        /// The dispatcher: focus, window.focus_id, window.move, layout, submap, ...
+        /// The dispatcher: focus, window.focus_id, window.move, layout (a dwindle or
+        /// scrolling message, `{"msg":"move +col"}`), set_scrolling_offset
+        /// (`{"offset":-120}`), submap, ...
         name: String,
         /// Its arguments as a JSON object (default `{}`).
         #[arg(long, value_name = "JSON")]

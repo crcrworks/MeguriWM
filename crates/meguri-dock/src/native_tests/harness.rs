@@ -422,6 +422,20 @@ pub(super) fn raw_update_on(s: &mut UnixStream, entries: &[Vec<u8>]) -> Vec<u32>
 
 /// The payload's clip rects for `clip` with `radius` and `scale`, as `[x, y, w, h]`.
 pub(super) fn clip_rects(clip: [f64; 4], radius: f64, scale: f64) -> Vec<[f64; 4]> {
+    clip_rects_with(clip, radius, scale, None)
+}
+
+/// As [`clip_rects`], with the corners `square` (MG_CLIP_SQUARE_*) left square.
+pub(super) fn cornered_clip_rects(
+    clip: [f64; 4],
+    radius: f64,
+    scale: f64,
+    square: u32,
+) -> Vec<[f64; 4]> {
+    clip_rects_with(clip, radius, scale, Some(square))
+}
+
+fn clip_rects_with(clip: [f64; 4], radius: f64, scale: f64, square: Option<u32>) -> Vec<[f64; 4]> {
     let out = Command::new(concat!(env!("OUT_DIR"), "/meguri-test-host"))
         .arg("--clip-rects")
         .args(
@@ -429,6 +443,7 @@ pub(super) fn clip_rects(clip: [f64; 4], radius: f64, scale: f64) -> Vec<[f64; 4
                 .chain([&radius, &scale])
                 .map(|v| format!("{v:?}")),
         )
+        .args(square.map(|s| s.to_string()))
         .output()
         .unwrap();
     assert!(out.status.success());

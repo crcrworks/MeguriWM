@@ -8,6 +8,7 @@ mod drag;
 mod drag_clip;
 mod motion;
 mod plate;
+mod scrolling;
 mod stand_ins;
 
 use super::*;
@@ -261,7 +262,13 @@ fn placing<'a, C>(
         follow: Follow::No,
         dropped: None,
         press,
+        scroll_hints: no_hints(),
+        cameras: &[],
     }
+}
+
+fn no_hints() -> &'static BTreeMap<WindowId, ScrollHint> {
+    Box::leak(Box::default())
 }
 
 fn no_apps() -> &'static HashMap<meguri_core::Pid, crate::observe::app::AppHandle> {

@@ -214,7 +214,8 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
   "shown": true,
   "focused": true,
   "window_count": 3,
-  "last_window": 421
+  "last_window": 421,
+  "tiled_layout": "scrolling" // "dwindle" | "scrolling"。古いサーバーは省く（クライアントは "dwindle" とみなす）
 }
 
 // Window
@@ -229,8 +230,18 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
   "floating": false,
   "pinned": false,
   "mapped": true,
+  "offscreen": false,     // 表示中の Scrolling ワークスペースで画面外の列にあり隅へ退避中（mapped は true のまま）。古いサーバーは省く
   "fullscreen": false,
-  "focused": true
+  "focused": true,
+  "layout": {             // タイルのみ。浮動・離脱中のウィンドウでは省く
+    "name": "scrolling",  // "dwindle" | "scrolling"
+    "column": {           // Scrolling のときのみ（WindowLayoutColumnDto）
+      "index": 0,         // 0 始まりの列番号
+      "width": 0.5,       // work 幅に対する列幅の割合
+      "windows": [421, 422] // 列内のウィンドウ（上から）
+    },
+    "index_in_column": 0  // 0 始まりの列内の位置。Scrolling のときのみ
+  }
 }
 
 // FrontmostApp（管理対象外アプリも含む前面 Regular アプリ）
@@ -243,6 +254,7 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 ```
 
 - **ワークスペース表記の統一**: 番号ワークスペースもスペシャルワークスペースも、DTO・イベント・`dispatch` 引数すべてで文字列（`"1"`〜`"10"`, `"special:<name>"`）に統一する。既存の `dispatch.rs` のセレクタ解析は `WorkspaceRef::parse(&str)` として `meguri-core` へ切り出し、Lua と IPC で共用する。
+- **Scrolling のフィールド**: `WorkspaceDto.tiled_layout` はワークスペースのレイアウト（ウィンドウがなければ最初のタイルが入ったときのもの）。`WindowDto.offscreen` は `Tiling::is_viewport_offscreen`（[workspace.md](../development/workspace.md#隅に置いた-2-種類のウィンドウ)）で、`mapped`（`away.is_none()`）とは独立に立つ。`offscreen` の窓の `frame` は隅の退避位置ではなく、テープ上の論理位置（スクロールすれば見える位置）を返す。`WindowDto.layout`（`WindowLayoutDto`）は Lua の `win.layout`（Hyprland 実スキーマ）と同じ内容で、dwindle のタイルは `{ "name": "dwindle" }` のみ、Scrolling のタイルは `column`（`WindowLayoutColumnDto`）と `index_in_column` を持つ（[config.md](../development/config.md#何を返すか)）。いずれも `serde(default)` 付きで、古いサーバーの応答も読める。
 - **`os_reserved` と `ipc_reserved` の分離**: Lua の `monitor.reserved`（[objects.rs](../../crates/meguriwm/src/config/lua/objects.rs#L414-L421)）との混同を避けるため、OS 由来（`bounds` と `visible` の差）を `os_reserved`、IPC 予約反映後の `bounds` 端からの最終距離を `ipc_reserved` として明示する。なお Lua の `monitor.reserved` は `effective_visible` 基準（`bounds - effective_visible`）へ更新する。
 
 ### 5.2 ディスパッチ系（`dispatch`）
@@ -253,7 +265,7 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 {"id": 5, "op": "dispatch", "name": "window.focus_id", "args": {"id": 421}}
 ```
 
-- `wait`（任意、既定 `false`）: `false` なら検証通過＆コアへの投入完了時点で `{ "queued": true }` を即返却。`true` ならコアの該当バッチ処理完了を待って `{ "effect": "none"|"focus"|"relayout"|"switched", "seq": 1044 }` を返す（CLI での結果確認用）。
+- `wait`（任意、既定 `false`）: `false` なら検証通過＆コアへの投入完了時点で `{ "queued": true }` を即返却。`true` ならコアの該当バッチ処理完了を待って `{ "effect": "none"|"focus"|"relayout"|"switched"|"focus_and_relayout", "seq": 1044 }` を返す（CLI での結果確認用）。`effect` は `DispatchEffect`（`snake_case`）で、コアの `Effect` に 1 対 1 で対応する。`focus_and_relayout`（`DispatchEffect::FocusAndRelayout`）は、フォーカスの移動に伴って Scrolling ワークスペースのカメラが動き、フォーカスと同じバッチで再配置したことを表す（`window.focus` や `layout` の `focus l` で画面外の列へ移ったときなど）。
   - コアを経由しないディスパッチャでは `wait` の意味が異なる。`reload_config` と `notify` は `wait: true` でも完了を待たず、投入した時点で `{ "effect": "none", "seq": <最新のコア seq> }` を即返す（リロード結果は `config.reloaded` イベントで知る）。`submap` は Config スレッドが切替を適用した時点で返る（存在しない名前ならその時点で `not_found`）。
 - **read-your-writes**: コアの `Inbox` に入る操作については、`dispatch` の直後に同一接続で送った `query.*` がその `dispatch` の結果を含むことを保証する（ただし `ready == false` またはディスプレイ再構成 settling 中はコア側でコマンドが延期される。[core/mod.rs](../../crates/meguriwm/src/core/mod.rs#L447-L453)）。
 
@@ -268,7 +280,8 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 | `window.float` | `{ action?: "toggle"\|"on"\|"off", id? }` | Core (`Inbox`) | 浮動切替 |
 | `window.pin` | `{ action?: "toggle"\|"on"\|"off", id? }` | Core (`Inbox`) | ピン留め切替 |
 | `window.resize` | `{ x, y, relative: true, id? }` | Core (`Inbox`) | リサイズ |
-| `layout` | `{ msg: string, id?: WindowId }` | Core (`Inbox`) | dwindle のレイアウトメッセージ（Hyprland の `layoutmsg`。`togglesplit` / `swapsplit` / `rotatesplit` / `preselect` / `splitratio` / `movetoroot`。[tiling.md](../development/tiling.md#レイアウトメッセージ)）。`msg` は 256 バイトまで。書式の誤りは `invalid_args`、ほかのレイアウトのメッセージと `movetoroot` のウィンドウセレクタ（`active` 以外。代わりに `id` を渡す）は `unavailable` |
+| `layout` | `{ msg: string, id?: WindowId }` | Core (`Inbox`) | Hyprland の `layoutmsg`。dwindle（`togglesplit` / `swapsplit` / `rotatesplit` / `preselect` / `splitratio` / `movetoroot`。[tiling.md](../development/tiling.md#レイアウトメッセージ)）と Scrolling（`focus` / `move` / `colresize` / `rowresize` / `resetheight` / `togglemax` / `fit` / `swapcol` / `movecol` / `movecoltoworkspace` / `movecoltomonitor` / `promote` / `expel` / `consume` / `consume_or_expel` / `center` / `centervisible` / `fit_into_view` / `inhibit_scroll`。[tiling.md](../development/tiling.md#scrolling-のレイアウトメッセージ)）の両方を受け付ける。dwindle のメッセージは dwindle のタイルに、Scrolling のメッセージは Scrolling のワークスペースにだけ効き、それ以外では `effect: "none"`。`msg` は 256 バイトまで。書式の誤り（`focus` の向きなし、`colresize nope`、`inhibit_scroll maybe` など）は `invalid_args`、master / monocle のメッセージと `movetoroot` のウィンドウセレクタ（`active` 以外。代わりに `id` を渡す）は `unavailable`。`movecoltoworkspace` / `movecoltomonitor` の行き先は、`focus` / `window.move` の `workspace` / `monitor` と同じ検証を通す（知らないモニタは `not_found`） |
+| `set_scrolling_offset` | `{ offset: number }` | Core (`Inbox`) | Lua の `hl.set_scrolling_offset(n)` と同じ。フォーカス中モニタの前面ワークスペース（スペシャルワークスペースが開いていればそちら）が列のある Scrolling なら、カメラ位置（`work` 左端に見せるテープ上の点）を `offset` にする。`inhibit_scroll` 中も負値も反映する。`offset` が有限の数でなければ `invalid_args`。対象が Scrolling でなければ何もしない（`effect: "none"`） |
 | `workspace.move` | `{ workspace?, monitor }` | Core (`Inbox`) | ワークスペースを他モニタへ移動 |
 | `workspace.swap_monitors` | `{ monitor1, monitor2 }` | Core (`Inbox`) | モニタ間のワークスペース入替 |
 | `workspace.toggle_special` | `{ name? }` | Core (`Inbox`) | スペシャルワークスペース開閉 |
@@ -276,7 +289,7 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 | `reload_config` | `{}` | Config (`Msg::Reload`) | MeguriWM 設定リロード |
 | `notify` | `{ text, color?, duration_ms?, icon? }` | `Arc<Hud>` | 既存 HUD 通知を表示 |
 
-- すべての `window.*` 操作と `layout` は任意の `id` を受け取り、既存の `Inbox::command(cmd, subject)` に乗せる（省略時はフォーカス中ウィンドウ。`layout` の `preselect` は、そのウィンドウのワークスペースに効く）。
+- すべての `window.*` 操作と `layout` は任意の `id` を受け取り、既存の `Inbox::command(cmd, subject)` に乗せる（省略時はフォーカス中ウィンドウ。`layout` の `preselect` は、そのウィンドウのワークスペースに効く）。Scrolling のメッセージは `id` のウィンドウのテープに効き、それがテープのタイルでなければ（浮動のウィンドウ、ウィンドウなし）、そのモニタ（なければフォーカス中のモニタ）の前面ワークスペース（スペシャル優先）が Scrolling ならそのテープに効く。
 
 ### 5.3 イベント購読系（`subscribe` / `unsubscribe`）
 

@@ -4,6 +4,7 @@
 use crate::border::Gradient;
 use crate::geometry::{Point, Rect, Size};
 use crate::rule::{Facts, Filter};
+use crate::scrolling::ColumnWidth;
 use crate::tiling::WorkspaceRef;
 use regex::Regex;
 
@@ -156,6 +157,10 @@ pub enum Static {
     Move(Option<Vec2>),
     /// `center`: `false` takes back a `move` and centres nothing.
     Center(bool),
+    /// `scrolling_width`: the width of the column it opens in on a scrolling
+    /// workspace, kept within `MIN_COL_RATIO..=1` as a share; `None` takes back that
+    /// of rules before.
+    ScrollingWidth(Option<ColumnWidth>),
 }
 
 /// A dynamic effect of a rule, as written: one matched again whenever what its
@@ -289,6 +294,7 @@ pub struct Statics {
     pub pin: Option<bool>,
     pub size: Option<Vec2>,
     pub position: Position,
+    pub scrolling_width: Option<ColumnWidth>,
 }
 
 impl Statics {
@@ -311,6 +317,7 @@ pub fn statics(rules: &[WindowRule], w: &Subject) -> Statics {
                 Static::Move(None) => out.position = Position::Kept,
                 Static::Center(true) => out.position = Position::Center,
                 Static::Center(false) => out.position = Position::Kept,
+                Static::ScrollingWidth(w) => out.scrolling_width = w.map(ColumnWidth::clamped),
             }
         }
     }
@@ -1037,6 +1044,31 @@ mod tests {
         assert_eq!((s.active, s.inactive), (Some(red), Some(red)));
         let s = side(&[rule(false, Some(red), None)], &subject("a", ""));
         assert_eq!((s.active, s.inactive), (Some(red), Some(red)));
+    }
+
+    #[test]
+    fn a_scrolling_width_is_kept_within_a_share_of_the_screen() {
+        let rules = [
+            rule(
+                ".*",
+                vec![Static::ScrollingWidth(Some(ColumnWidth::Proportion(3.0)))],
+            ),
+            rule(
+                "b",
+                vec![Static::ScrollingWidth(Some(ColumnWidth::Proportion(-1.0)))],
+            ),
+            rule("c", vec![Static::ScrollingWidth(None)]),
+        ];
+        assert_eq!(
+            statics(&rules, &subject("a", "")).scrolling_width,
+            Some(ColumnWidth::Proportion(1.0))
+        );
+        assert_eq!(
+            statics(&rules, &subject("b", "")).scrolling_width,
+            Some(ColumnWidth::Proportion(crate::scrolling::MIN_COL_RATIO))
+        );
+        assert_eq!(statics(&rules, &subject("c", "")).scrolling_width, None);
+        assert!(!statics(&rules, &subject("a", "")).is_empty());
     }
 
     #[test]

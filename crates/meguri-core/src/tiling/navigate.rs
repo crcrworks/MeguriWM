@@ -14,7 +14,10 @@ impl Tiling {
         subject: WindowId,
         dir: Direction,
     ) -> Effect {
-        let from = self.frame_of(world, subject);
+        if let Some(effect) = self.scroll_focus_toward(world, subject, dir) {
+            return effect;
+        }
+        let from = self.logical_frame_of(world, subject);
         let home = self
             .workspace_of(subject)
             .and_then(|ws| self.monitor_of(ws))
@@ -25,9 +28,14 @@ impl Tiling {
                 .or_else(|| self.monitor_at(world, *frame))
         };
         let (here, others): (Vec<_>, Vec<_>) = self
-            .candidates(world, subject)
+            .direction_candidates(world, Some(subject))
             .into_iter()
             .partition(|c| monitor(c) == home);
+        // On another display, only what shows there.
+        let others: Vec<_> = others
+            .into_iter()
+            .filter(|(id, _)| !self.is_viewport_offscreen(*id))
+            .collect();
         let fallback = self.config.monitors.direction_fallback;
         let found = neighbor(from, dir, here.iter().copied())
             .or_else(|| fallback.then(|| neighbor(from, dir, others)).flatten());
@@ -37,8 +45,14 @@ impl Tiling {
                 .and_then(|ws| self.monitor_of(ws))
                 .or(home);
             self.focused = to;
+            let camera =
+                self.focus_scrolling_window(id, crate::scrolling::FocusTrigger::Hard, world);
             self.warp_to_window(id, false);
-            return Effect::Focus(id);
+            return if camera {
+                Effect::FocusAndRelayout(id)
+            } else {
+                Effect::Focus(id)
+            };
         }
         let Some(home) = home else {
             return Effect::None;
@@ -93,6 +107,9 @@ impl Tiling {
         subject: WindowId,
         dir: Direction,
     ) -> Effect {
+        if let Some(effect) = self.scroll_move_toward(world, subject, dir) {
+            return effect;
+        }
         let frame = self.frame_of(world, subject);
         let Some(ws) = self.workspace_of(subject) else {
             return Effect::None;
@@ -177,12 +194,7 @@ impl Tiling {
             };
             to
         };
-        if to == ws
-            && self
-                .trees
-                .get(&ws)
-                .is_none_or(|t| t.dwindle.windows().len() < 2)
-        {
+        if to == ws && self.trees.get(&ws).is_none_or(|t| t.windows().len() < 2) {
             return Effect::None;
         }
         // Onto a sibling that is a single window, the two change places across their
@@ -190,20 +202,12 @@ impl Tiling {
         let mut override_dir = None;
         if to == ws
             && let Some(area) = self.area_of_ws(world, ws)
-            && let Some(tree) = self.trees.get(&ws)
-            && tree.dwindle.sibling_in_direction(
-                subject,
-                dir,
-                area,
-                self.gaps_of(ws),
-                &self.config.dwindle,
-            )
+            && let Some(tree) = self.trees.get(&ws).and_then(|t| t.dwindle())
+            && tree.sibling_in_direction(subject, dir, area, self.gaps_of(ws), &self.config.dwindle)
         {
             override_dir = Some(dir);
         }
-        if let Some(tree) = self.trees.get_mut(&ws) {
-            tree.dwindle.remove(subject);
-        }
+        self.remove_tile(world, ws, subject);
         self.placed.remove(&subject);
         let opts = InsertOptions {
             near: None,
@@ -224,9 +228,14 @@ impl Tiling {
     }
 
     /// On a Space with a special workspace open, only its windows, as Hyprland moves
-    /// the focus within the focused window's workspace on its monitor.
-    fn candidates(&self, world: &World, subject: WindowId) -> Vec<(WindowId, Rect)> {
-        let from = self.workspace_of(subject);
+    /// the focus within the focused window's workspace on its monitor. A tile of a
+    /// tape shown is where it is on the tape, in view or not.
+    pub(super) fn direction_candidates(
+        &self,
+        world: &World,
+        subject: Option<WindowId>,
+    ) -> Vec<(WindowId, Rect)> {
+        let from = subject.and_then(|s| self.workspace_of(s));
         let home = from.and_then(|ws| self.monitor_of(ws));
         let allowed = |id: WindowId| {
             let Some(ws) = self.workspace_of(id) else {
@@ -245,17 +254,25 @@ impl Tiling {
             .targets
             .iter()
             .filter(|t| {
-                t.id != subject && !self.is_parked(t.id) && self.is_tiled(t.id) && allowed(t.id)
+                Some(t.id) != subject
+                    && !self.is_workspace_hidden(t.id)
+                    && self.is_tiled(t.id)
+                    && allowed(t.id)
             })
-            .map(|t| (t.id, t.frame))
+            .map(|t| {
+                (
+                    t.id,
+                    self.scroll_hints.get(&t.id).map_or(t.frame, |h| h.logical),
+                )
+            })
             .collect();
         out.extend(
             world
                 .windows()
                 .filter(|w| {
-                    w.id != subject
+                    Some(w.id) != subject
                         && !self.is_tiled(w.id)
-                        && !self.is_parked(w.id)
+                        && !self.is_physically_parked(w.id)
                         && self.in_scope(world, w.pid)
                         && matches!(world.manage(w.id), Some(Manage::Float(_)))
                         && !hidden(w.frame, world.displays())
@@ -269,6 +286,9 @@ impl Tiling {
 
 impl Tiling {
     pub(super) fn swap(&mut self, world: &World, subject: WindowId, dir: Direction) -> Effect {
+        if let Some(effect) = self.scroll_swap(world, subject, dir) {
+            return effect;
+        }
         let Some(&ws) = self.placed.get(&subject) else {
             return Effect::None;
         };
@@ -281,8 +301,10 @@ impl Tiling {
         let Some(other) = neighbor(from, dir, same_tree) else {
             return Effect::None;
         };
-        let tree = self.trees.get_mut(&ws).expect("placed windows have a tree");
-        if tree.dwindle.swap(subject, other) {
+        let Some(tree) = self.trees.get_mut(&ws).and_then(|t| t.dwindle_mut()) else {
+            return Effect::None;
+        };
+        if tree.swap(subject, other) {
             // As Hyprland's `swapwindow`, the pointer goes along with it.
             self.warp_to_window(subject, false);
             Effect::Relayout

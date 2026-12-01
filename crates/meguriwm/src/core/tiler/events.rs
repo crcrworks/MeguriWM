@@ -6,9 +6,10 @@ mod wire;
 
 use crate::query::{FrontmostAppInfo, MonitorInfo, WindowInfo};
 use meguri_core::{
-    Monitor, Rect, Special, Target, Tiling, WindowId, Workspace, World, class_of,
+    LayoutKind, Monitor, Rect, Special, Target, Tiling, WindowId, Workspace, World, class_of,
     workspace::display_at,
 };
+use meguri_ipc::protocol::{WindowLayoutColumnDto, WindowLayoutDto};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -89,6 +90,7 @@ struct WorkspaceSeen {
     monitor: Monitor,
     windows: u32,
     last_window: Option<WindowId>,
+    tiled_layout: LayoutKind,
 }
 
 impl WorkspaceSeen {
@@ -97,6 +99,7 @@ impl WorkspaceSeen {
         self.workspace == other.workspace
             && self.monitor == other.monitor
             && self.windows == other.windows
+            && self.tiled_layout == other.tiled_layout
     }
 }
 
@@ -345,6 +348,7 @@ impl Observer {
                     last_window: tiling
                         .recent(workspace)
                         .filter(|id| self.windows.contains_key(id)),
+                    tiled_layout: tiling.workspace_layout_kind(workspace),
                 }
             }));
         for seen in self.windows.values() {
@@ -367,7 +371,9 @@ impl Observer {
 
     /// The windows of [`crate::query::Snapshot`]. A parked window has the frame it
     /// would show (its tile in the hidden workspace), as the snapshot gives it: laid
-    /// out once as it is first seen parked, then kept while it stays parked.
+    /// out once as it is first seen parked, then kept while it stays parked. A column
+    /// of a tape shown but out of view has where it is on the tape now, which moves
+    /// with the camera, so it is never kept.
     fn windows(&mut self, world: &World, tiling: &Tiling, report: bool) {
         self.mark = !self.mark;
         let mark = self.mark;
@@ -389,7 +395,19 @@ impl Observer {
             let Some(app) = world.app(w.pid) else {
                 continue;
             };
-            let parked = tiling.is_parked(w.id);
+            let parked = tiling.is_workspace_hidden(w.id);
+            let offscreen = tiling.is_viewport_offscreen(w.id);
+            // Where its tape has it, in view or not: a column the camera is bringing
+            // in is not where its frame was.
+            let on_tape = (!parked)
+                .then(|| {
+                    tiling
+                        .scroll_hints()
+                        .get(&w.id)
+                        .filter(|h| h.on_active_tape)
+                        .map(|h| h.logical)
+                })
+                .flatten();
             let floating = away.is_none() && !tiling.is_tiled(w.id);
             let pinned = tiling.is_pinned(w.id);
             let mapped = away.is_none();
@@ -400,7 +418,10 @@ impl Observer {
                     .or_else(|| display_at(displays, frame).map(|d| d.monitor))
             };
             let Some(seen) = self.windows.get_mut(&w.id) else {
-                let frame = if parked {
+                let layout = layout_of(tiling, world, w.id);
+                let frame = if let Some(logical) = on_tape {
+                    logical
+                } else if parked || offscreen {
                     unparked_frame(w.id, w.frame)
                 } else {
                     w.frame
@@ -420,6 +441,8 @@ impl Observer {
                             pinned,
                             mapped,
                             fullscreen: w.fullscreen(),
+                            offscreen,
+                            layout,
                         },
                         parked,
                         mark,
@@ -431,7 +454,11 @@ impl Observer {
                 continue;
             };
             seen.mark = mark;
-            let frame = if !parked {
+            let frame = if let Some(logical) = on_tape {
+                logical
+            } else if offscreen && !parked {
+                unparked_frame(w.id, w.frame)
+            } else if !parked {
                 w.frame
             } else if !seen.parked {
                 unparked_frame(w.id, w.frame)
@@ -477,6 +504,8 @@ impl Observer {
             info.pinned = pinned;
             info.mapped = mapped;
             info.fullscreen = fullscreen;
+            info.offscreen = offscreen;
+            refresh_layout(&mut info.layout, tiling, world, w.id);
         }
         let first = self.events.len();
         for (_, seen) in self.windows.extract_if(|_, seen| seen.mark != mark) {
@@ -497,4 +526,67 @@ impl Observer {
                 .map(|seen| CoreEvent::WindowOpen(seen.info.clone())),
         );
     }
+}
+
+/// [`layout_of`] into `slot`, keeping what it holds: no allocation each batch for a
+/// window whose place did not change.
+fn refresh_layout(
+    slot: &mut Option<WindowLayoutDto>,
+    tiling: &Tiling,
+    world: &World,
+    id: WindowId,
+) {
+    let Some((kind, info)) = tiling.window_layout_info(id, world) else {
+        *slot = None;
+        return;
+    };
+    let name = kind.as_str();
+    let dto = slot.get_or_insert_with(|| WindowLayoutDto {
+        name: name.to_owned(),
+        column: None,
+        index_in_column: None,
+    });
+    if dto.name != name {
+        name.clone_into(&mut dto.name);
+    }
+    match info {
+        Some(info) => {
+            let column = dto.column.get_or_insert_with(|| WindowLayoutColumnDto {
+                index: 0,
+                width: 0.0,
+                windows: Vec::new(),
+            });
+            column.index = info.column_index;
+            column.width = info.width;
+            column.windows.clear();
+            column.windows.extend(info.windows.iter().map(|w| w.0));
+            dto.index_in_column = Some(info.index_in_column);
+        }
+        None => {
+            dto.column = None;
+            dto.index_in_column = None;
+        }
+    }
+}
+
+/// Where a tile is in its workspace's layout, as Hyprland's `win.layout` has it:
+/// `None` for a window that is not tiled.
+pub(super) fn layout_of(tiling: &Tiling, world: &World, id: WindowId) -> Option<WindowLayoutDto> {
+    let (kind, info) = tiling.window_layout_info(id, world)?;
+    let (column, index_in_column) = match info {
+        Some(info) => (
+            Some(WindowLayoutColumnDto {
+                index: info.column_index,
+                width: info.width,
+                windows: info.windows.iter().map(|w| w.0).collect(),
+            }),
+            Some(info.index_in_column),
+        ),
+        None => (None, None),
+    };
+    Some(WindowLayoutDto {
+        name: kind.as_str().to_owned(),
+        column,
+        index_in_column,
+    })
 }

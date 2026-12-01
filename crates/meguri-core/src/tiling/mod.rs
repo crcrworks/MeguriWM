@@ -8,11 +8,13 @@
 mod drag;
 mod floating;
 mod focus;
+mod layouts;
 mod monitor;
 mod navigate;
 mod query;
 mod reserve;
 mod rules;
+mod scroll;
 mod session;
 mod types;
 mod workspaces;
@@ -20,13 +22,15 @@ mod workspaces;
 #[cfg(test)]
 mod tests;
 
+pub use layouts::WorkspaceLayout;
 pub use reserve::{
     Insets, MIN_HEIGHT, MIN_WIDTH, MonitorReserve, ReservedMap, WorkArea, work_area,
 };
 pub use rules::class_of;
 pub use types::{
-    Binding, Command, Effect, Grab, MonitorSettings, PointerSource, Scope, Settings, Shift,
-    SpecialSettings, Switch, Target, TilingConfig, Toggle, WorkspaceParse, WorkspaceRef,
+    Binding, Command, Effect, Grab, MonitorSettings, PointerSource, Scope, ScrollHint,
+    ScrollingCamera, Settings, Shift, SpecialSettings, Switch, Target, TilingConfig, Toggle,
+    WorkspaceParse, WorkspaceRef,
 };
 pub use workspaces::resolve_workspace;
 
@@ -39,18 +43,14 @@ use self::session::Saved;
 use crate::border::outset;
 use crate::event::{Monitor, SpaceId, WindowId};
 use crate::geometry::{Point, Rect};
-use crate::layout::{Direction, Dwindle, Gaps, InsertOptions, LayoutCommand};
+use crate::layout::{Direction, DwindleCommand, Gaps, InsertOptions, LayoutCommand, LayoutKind};
 use crate::monitor::MonitorRef;
 use crate::rule::Screen;
+use crate::scrolling::ScrollingPlacement;
 use crate::workspace::{Special, Workspace, hidden};
 use crate::world::World;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-#[derive(Debug, Default)]
-struct Tree {
-    dwindle: Dwindle,
-}
 
 struct Pointer(PointerSource);
 
@@ -70,7 +70,7 @@ pub struct Tiling {
     /// from IPC clients, not from it. Shared with [`Tiling::surfaces`] iterators.
     reserved: Arc<ReservedMap>,
     rules: Rules,
-    trees: BTreeMap<Workspace, Tree>,
+    trees: BTreeMap<Workspace, WorkspaceLayout>,
     placed: BTreeMap<WindowId, Workspace>,
     floating: BTreeMap<WindowId, Workspace>,
     away: BTreeMap<WindowId, Workspace>,
@@ -100,7 +100,24 @@ pub struct Tiling {
     drag: DragState,
     saved: Saved,
     warp: Option<Warp>,
-    parked: BTreeSet<WindowId>,
+    /// Windows of workspaces not shown, parked in a corner: no command, candidate
+    /// or border is theirs.
+    workspace_hidden: BTreeSet<WindowId>,
+    /// Tiles of a tape shown whose column is out of view, parked in a corner too:
+    /// still of their workspace, for the layout messages, focus and the session.
+    viewport_offscreen: BTreeSet<WindowId>,
+    /// Every tile of a tape shown, where it is on the display.
+    scroll_hints: BTreeMap<WindowId, ScrollHint>,
+    cameras: Vec<ScrollingCamera>,
+    /// Off while the displays are still being rearranged: a tape keeps its camera
+    /// until they settle, then follows the new width once.
+    displays_settled: bool,
+    /// The left button is down: a window of a tape it focuses scrolls into view
+    /// only as it is let go of ([`Tiling::focus_scrolling_window`]).
+    pointer_held: bool,
+    /// Tapes taken up from the session, to bring their active column into view
+    /// at the next layout (their display may be another width now).
+    refit: BTreeSet<Workspace>,
     /// How much higher than a bottom corner each window's app lifted it when parked
     /// ([`crate::workspace::lift`]).
     lifts: BTreeMap<WindowId, f64>,
@@ -120,6 +137,7 @@ struct Scratch {
     frames: Vec<(WindowId, Rect)>,
     others: Vec<Rect>,
     hidden: Vec<(Workspace, Gaps)>,
+    placements: Vec<ScrollingPlacement>,
 }
 
 impl Tiling {
@@ -154,7 +172,13 @@ impl Tiling {
             drag: DragState::default(),
             saved: Saved::default(),
             warp: None,
-            parked: BTreeSet::new(),
+            workspace_hidden: BTreeSet::new(),
+            viewport_offscreen: BTreeSet::new(),
+            scroll_hints: BTreeMap::new(),
+            cameras: Vec::new(),
+            displays_settled: true,
+            pointer_held: false,
+            refit: BTreeSet::new(),
             lifts: BTreeMap::new(),
             switches: Vec::new(),
             shifts: Vec::new(),
@@ -189,6 +213,9 @@ impl Tiling {
         self.tiled.retain(|id| world.window(*id).is_some());
         self.away.retain(|id, _| world.window(*id).is_some());
         self.sync_monitors(world);
+        // A reload since the last update: windows arriving or moving now go into the
+        // layout it gives.
+        self.migrate_layouts(world);
         if !self.saved.windows.is_empty() {
             self.take_up_saved(world);
         }
@@ -204,13 +231,22 @@ impl Tiling {
             let Some(ws) = self.placed.remove(&id) else {
                 continue;
             };
-            if let Some(tree) = self.trees.get_mut(&ws) {
-                tree.dwindle.remove(id);
-            }
             if self.wants_float(world, id) {
+                self.float_from_tape(world, id);
+                self.remove_tile(world, ws, id);
                 self.floating.insert(id, ws);
             } else if world.window(id).is_some() {
+                // Minimized, hidden or on another Space: a tape keeps its place.
+                self.tile_away(world, ws, id);
                 self.away.insert(id, ws);
+            } else {
+                self.remove_tile(world, ws, id);
+            }
+        }
+        let away = &self.away;
+        for tree in self.trees.values_mut() {
+            if let WorkspaceLayout::Scrolling(s) = tree {
+                s.retain_away(|id| away.contains_key(&id));
             }
         }
         let stale: Vec<WindowId> = self
@@ -227,6 +263,7 @@ impl Tiling {
             }
         }
         let focused = world.focused_window();
+        let before = self.tapes_before();
         let new: Vec<WindowId> = world
             .windows()
             .map(|w| w.id)
@@ -256,18 +293,18 @@ impl Tiling {
                     ws
                 }
             };
-            if self.saved.shapes.get(&ws).is_some_and(|s| !s.contains(id)) {
+            if self.saved.layouts.get(&ws).is_some_and(|s| !s.contains(id)) {
                 strangers.push((ws, id));
                 continue;
             }
             self.insert(world, ws, id, active, None);
             self.arrived(world, id);
         }
-        if !self.saved.shapes.is_empty() {
-            self.reshape();
+        if !self.saved.layouts.is_empty() {
+            self.reshape(&before);
         }
         for (ws, id) in strangers {
-            self.saved.shapes.remove(&ws);
+            self.saved.layouts.remove(&ws);
             self.insert(world, ws, id, active, None);
             self.arrived(world, id);
         }
@@ -317,7 +354,7 @@ impl Tiling {
         self.updated = true;
         self.focus.seen = focused;
         self.close_emptied(world);
-        self.trees.retain(|_, t| !t.dwindle.is_empty());
+        self.trees.retain(|_, t| !t.is_vacant());
         self.forget_empty(world);
         self.lay_out(world);
         &self.targets
@@ -343,6 +380,12 @@ impl Tiling {
     /// `dwindle.permanent_direction_override`; a direction given in `opts` leaves
     /// it alone.
     fn insert_with(&mut self, world: &World, ws: Workspace, id: WindowId, mut opts: InsertOptions) {
+        // Never into a layout a reload has done away with, where it would be lost.
+        self.migrate_layout(world, ws);
+        if self.workspace_layout_kind(ws) == LayoutKind::Scrolling {
+            self.insert_scrolling(world, ws, id, opts);
+            return;
+        }
         let area = self.area_of_ws(world, ws);
         // As Hyprland's dwindle, the boxes of the layout so far decide where the
         // window goes: their gaps do not count it yet.
@@ -352,15 +395,19 @@ impl Tiling {
             opts.override_dir = self.preselect.get(&ws).copied();
             used_preselect = opts.override_dir.is_some();
         }
-        let tree = self.trees.entry(ws).or_default();
+        let tree = self
+            .trees
+            .entry(ws)
+            .or_insert_with(|| WorkspaceLayout::new(LayoutKind::Dwindle));
+        let Some(dwindle) = tree.dwindle_mut() else {
+            return;
+        };
         opts.pointer = match area {
-            Some(_) if !tree.dwindle.is_empty() => opts.pointer.or_else(|| (self.pointer.0)()),
+            Some(_) if !dwindle.is_empty() => opts.pointer.or_else(|| (self.pointer.0)()),
             _ => None,
         };
         let area = area.unwrap_or_default();
-        let split = tree
-            .dwindle
-            .insert(id, opts, area, gaps, &self.config.dwindle);
+        let split = dwindle.insert(id, opts, area, gaps, &self.config.dwindle);
         if split && used_preselect && !self.config.dwindle.permanent_direction_override {
             self.preselect.remove(&ws);
         }
@@ -368,8 +415,12 @@ impl Tiling {
     }
 
     fn lay_out(&mut self, world: &World) {
+        self.migrate_layouts(world);
         self.targets.clear();
-        self.parked.clear();
+        self.workspace_hidden.clear();
+        self.viewport_offscreen.clear();
+        self.scroll_hints.clear();
+        self.cameras.clear();
         self.lifts.retain(|id, _| world.window(*id).is_some());
         let displays = world.displays();
         let carried = self.carried(world);
@@ -386,25 +437,31 @@ impl Tiling {
                 Workspace::Special(s) => special == Some(s),
             };
             let open = special.map(Workspace::special);
-            for ws in number.map(Workspace::numbered).into_iter().chain(open) {
-                let gaps = self.gaps_of(ws);
-                if let Some(tree) = self.trees.get_mut(&ws) {
-                    tree.dwindle.sync_splits(area, gaps, &self.config.dwindle);
-                    self.scratch.frames.clear();
-                    tree.dwindle
-                        .layout(area, gaps, &self.config.dwindle, &mut self.scratch.frames);
-                    push_tiles(
-                        world,
-                        &self.scratch.frames,
-                        self.settings.border,
-                        &mut self.targets,
-                    );
-                }
-            }
             self.scratch.others.clear();
             self.scratch
                 .others
                 .extend(displays.iter().filter(|o| o.id != d.id).map(|o| o.bounds));
+            let front = self.active(m);
+            for ws in number.map(Workspace::numbered).into_iter().chain(open) {
+                let gaps = self.gaps_of(ws);
+                match self.trees.get_mut(&ws) {
+                    Some(WorkspaceLayout::Dwindle(dwindle)) => {
+                        dwindle.sync_splits(area, gaps, &self.config.dwindle);
+                        self.scratch.frames.clear();
+                        dwindle.layout(area, gaps, &self.config.dwindle, &mut self.scratch.frames);
+                        push_tiles(
+                            world,
+                            &self.scratch.frames,
+                            self.settings.border,
+                            &mut self.targets,
+                        );
+                    }
+                    Some(WorkspaceLayout::Scrolling(_)) => {
+                        self.lay_out_tape(world, d, area, ws, gaps, front == Some(ws));
+                    }
+                    None => {}
+                }
+            }
             // Hidden workspaces keep the orientations they would be laid out with, for
             // a reload of the configuration and for the session.
             let mut hidden_here = std::mem::take(&mut self.scratch.hidden);
@@ -416,8 +473,8 @@ impl Tiling {
                     .map(|&ws| (ws, self.gaps_of(ws))),
             );
             for &(ws, gaps) in &hidden_here {
-                if let Some(tree) = self.trees.get_mut(&ws) {
-                    tree.dwindle.sync_splits(area, gaps, &self.config.dwindle);
+                if let Some(WorkspaceLayout::Dwindle(dwindle)) = self.trees.get_mut(&ws) {
+                    dwindle.sync_splits(area, gaps, &self.config.dwindle);
                 }
             }
             self.scratch.hidden = hidden_here;
@@ -425,7 +482,7 @@ impl Tiling {
                 if self.homes.get(ws) != Some(&m) || shown(ws) {
                     continue;
                 }
-                for id in tree.dwindle.windows() {
+                for id in tree.windows() {
                     if let Some(w) = world.window(id) {
                         self.targets.push(Target {
                             id,
@@ -439,7 +496,7 @@ impl Tiling {
                                 &mut self.lifts,
                             ),
                         });
-                        self.parked.insert(id);
+                        self.workspace_hidden.insert(id);
                     }
                 }
             }
@@ -511,7 +568,7 @@ impl Tiling {
                         &mut self.lifts,
                     ),
                 });
-                self.parked.insert(id);
+                self.workspace_hidden.insert(id);
             }
         }
         self.floats.anchors = anchors;
@@ -531,18 +588,37 @@ impl Tiling {
 
     /// Where the parked windows go when MeguriWM stops: every hidden workspace laid
     /// out as if shown on its display (so windows of different workspaces overlap),
+    /// the columns of a tape shown that are out of view brought inside the display,
     /// and floating windows where they were. Only parked windows get a target.
     pub fn unparked(&self, world: &World) -> Vec<Target> {
         let mut out = Vec::new();
         let mut frames = Vec::new();
         for (d, area) in self.surfaces(world.displays()) {
             for (ws, tree) in &self.trees {
-                if self.homes.get(ws) != Some(&d.monitor) || self.is_shown(*ws) {
+                if self.homes.get(ws) != Some(&d.monitor) {
+                    continue;
+                }
+                let shown = self.is_shown(*ws);
+                if shown
+                    && (tree.kind() == LayoutKind::Dwindle
+                        || !tree
+                            .windows()
+                            .iter()
+                            .any(|id| self.is_viewport_offscreen(*id)))
+                {
                     continue;
                 }
                 frames.clear();
-                tree.dwindle
-                    .layout(area, self.gaps_of(*ws), &self.config.dwindle, &mut frames);
+                tree.rest_frames(
+                    area,
+                    self.gaps_of(*ws),
+                    &self.config.dwindle,
+                    &self.config.scrolling,
+                    &mut frames,
+                );
+                if shown {
+                    frames.retain(|(id, _)| self.is_viewport_offscreen(*id));
+                }
                 push_tiles(world, &frames, self.settings.border, &mut out);
             }
         }
@@ -558,11 +634,21 @@ impl Tiling {
                 });
             }
         }
-        out.retain(|t| self.parked.contains(&t.id));
+        out.retain(|t| self.is_physically_parked(t.id));
         out
     }
 
     pub fn command(
+        &mut self,
+        world: &World,
+        command: Command,
+        subject: Option<WindowId>,
+    ) -> Effect {
+        let effect = self.command_inner(world, command, subject);
+        self.bring_into_view(world, effect)
+    }
+
+    fn command_inner(
         &mut self,
         world: &World,
         command: Command,
@@ -586,7 +672,17 @@ impl Tiling {
             }
             Command::SwapMonitors(a, b) => return self.swap_monitors(world, a, b, subject),
             Command::FocusWindow(id) => return self.focus_window(world, id),
-            Command::Layout(LayoutCommand::Preselect(dir)) => {
+            Command::Layout(LayoutCommand::Scrolling(cmd)) => {
+                return self.scrolling_command(world, cmd, subject);
+            }
+            Command::SetScrollingOffset(offset) => {
+                return if self.set_scrolling_offset(offset.get(), world) {
+                    Effect::Relayout
+                } else {
+                    Effect::None
+                };
+            }
+            Command::Layout(LayoutCommand::Dwindle(DwindleCommand::Preselect(dir))) => {
                 let ws = match subject {
                     Some(id) => self.workspace_of(id),
                     None => self
@@ -631,7 +727,10 @@ impl Tiling {
         let subject = Some(subject);
         let before = subject.and_then(|id| self.placed.get(&id).copied());
         let effect = self.act(world, command, subject);
-        if !matches!(effect, Effect::None | Effect::Focus(_)) {
+        if !matches!(
+            effect,
+            Effect::None | Effect::Focus(_) | Effect::FocusAndRelayout(_)
+        ) {
             let after = subject.and_then(|id| self.placed.get(&id).copied());
             self.settle(before);
             self.settle(after);
@@ -646,7 +745,8 @@ impl Tiling {
         let Some(window) = world.window(subject) else {
             return Effect::None;
         };
-        if !self.in_scope(world, window.pid) || self.is_parked(subject) {
+        // A tile of a tape out of view takes commands, which bring it into view.
+        if !self.in_scope(world, window.pid) || self.is_workspace_hidden(subject) {
             return Effect::None;
         }
         match command {
@@ -673,8 +773,12 @@ impl Tiling {
             Command::Pin(toggle) => self.set_pin(subject, toggle),
             Command::MoveToWorkspace { to, follow } => self.move_to(world, subject, to, follow),
             Command::Resize { x, y } => self.resize(world, subject, f64::from(x), f64::from(y)),
-            Command::Layout(LayoutCommand::Preselect(_)) => unreachable!("handled above"),
-            Command::Layout(cmd) => self.layout_command(world, subject, cmd),
+            Command::Layout(LayoutCommand::Dwindle(DwindleCommand::Preselect(_)))
+            | Command::Layout(LayoutCommand::Scrolling(_))
+            | Command::SetScrollingOffset(_) => unreachable!("handled above"),
+            Command::Layout(LayoutCommand::Dwindle(cmd)) => {
+                self.layout_command(world, subject, cmd)
+            }
             Command::Workspace(_)
             | Command::WorkspaceHere(_)
             | Command::ToggleSpecial(_)
@@ -688,7 +792,7 @@ impl Tiling {
 
 impl Tiling {
     /// The layout messages on the split above a tile.
-    fn layout_command(&mut self, world: &World, subject: WindowId, cmd: LayoutCommand) -> Effect {
+    fn layout_command(&mut self, world: &World, subject: WindowId, cmd: DwindleCommand) -> Effect {
         let Some(&ws) = self.placed.get(&subject) else {
             return Effect::None;
         };
@@ -697,21 +801,24 @@ impl Tiling {
         };
         let gaps = self.gaps_of(ws);
         let cfg = &self.config.dwindle;
-        let Some(tree) = self.trees.get_mut(&ws) else {
+        let Some(d) = self
+            .trees
+            .get_mut(&ws)
+            .and_then(WorkspaceLayout::dwindle_mut)
+        else {
             return Effect::None;
         };
-        let d = &mut tree.dwindle;
         let changed = match cmd {
-            LayoutCommand::ToggleSplit => d.toggle_split(subject, area, gaps, cfg),
-            LayoutCommand::SwapSplit => d.swap_split(subject),
-            LayoutCommand::RotateSplit(turns) => d.rotate_split(subject, turns, area, gaps, cfg),
-            LayoutCommand::SplitRatio { value, exact } => {
+            DwindleCommand::ToggleSplit => d.toggle_split(subject, area, gaps, cfg),
+            DwindleCommand::SwapSplit => d.swap_split(subject),
+            DwindleCommand::RotateSplit(turns) => d.rotate_split(subject, turns, area, gaps, cfg),
+            DwindleCommand::SplitRatio { value, exact } => {
                 d.split_ratio(subject, value.get(), exact, area, gaps, cfg)
             }
-            LayoutCommand::MoveToRoot { unstable } => {
+            DwindleCommand::MoveToRoot { unstable } => {
                 d.move_to_root(subject, unstable, area, gaps, cfg)
             }
-            LayoutCommand::Preselect(_) => false,
+            DwindleCommand::Preselect(_) => false,
         };
         if changed {
             Effect::Relayout

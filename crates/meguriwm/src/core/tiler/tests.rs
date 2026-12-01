@@ -1,4 +1,5 @@
 use super::pointer::FocusRequest;
+use super::swipe::Clicked;
 use super::*;
 use crate::{border, bridge, core::inbox::Move};
 use meguri_core::{
@@ -1722,4 +1723,563 @@ fn notifications_go_clear_of_what_is_reserved() {
     rig.tiler.tiling.set_reserved(&rig.world, reserve_top(40.0));
     let hud = rig.tiler.scene(&rig.world, 0).hud.unwrap();
     assert_eq!(hud.area, Rect::new(0.0, 70.0, 1000.0, 560.0));
+}
+
+/// The rig with its workspaces laid out as tapes, and windows 2 and 3 opened after
+/// window 1: three columns of half the width, the last one out of view.
+fn tape_rig() -> Rig {
+    let mut rig = Rig::new();
+    rig.reconfigure(|c| c.layout = meguri_core::LayoutKind::Scrolling);
+    rig.apply(Event::AppActivated(PID));
+    rig.add([
+        window(2, 0, None, Rect::new(0.0, 30.0, 500.0, 600.0)),
+        window(3, 0, None, Rect::new(0.0, 30.0, 500.0, 600.0)),
+    ]);
+    rig.tiler.tiling.update(&rig.world);
+    rig
+}
+
+fn scroll(phase: input::ScrollPhase, delta_x: f64, at: Instant) -> input::ScrollEvent {
+    input::ScrollEvent {
+        continuous: true,
+        phase,
+        momentum: input::MomentumPhase::None,
+        delta_x,
+        delta_y: 0.0,
+        modifiers: Modifiers::OPTION,
+        location: CGPoint::new(500.0, 300.0),
+        at,
+    }
+}
+
+#[test]
+fn the_scroll_tap_takes_the_displays_showing_a_tape() {
+    let mut rig = Rig::new();
+    rig.tiler.laid_out(&rig.world, false);
+    assert!(rig.tiler.handles.scroll.get().bounds.is_empty());
+    let mut rig = tape_rig();
+    rig.tiler.laid_out(&rig.world, false);
+    let target = rig.tiler.handles.scroll.get();
+    assert_eq!(target.bounds.len(), 1);
+    assert_eq!(target.bounds[0].size.width, 1000.0);
+    assert!(target.trackpad_enabled && target.wheel_enabled);
+}
+
+#[test]
+fn a_swipe_follows_the_fingers_and_lays_out_once_let_go() {
+    use input::ScrollPhase::{Began, Changed, Ended};
+    let mut rig = tape_rig();
+    let t0 = Instant::now();
+    let mut actions = Vec::new();
+    rig.tiler
+        .on_scroll(&rig.world, scroll(Began, 0.0, t0), &mut actions);
+    assert_eq!(
+        rig.tiler.swiping(),
+        Some(meguri_core::Workspace::numbered(1))
+    );
+    let start = rig.tiler.gesture.as_ref().unwrap().camera_x;
+    rig.tiler.reconfigured = false;
+    for i in 1..=6 {
+        let at = t0 + Duration::from_millis(i * 8);
+        rig.tiler
+            .on_scroll(&rig.world, scroll(Changed, -10.0, at), &mut actions);
+    }
+    let gesture = rig.tiler.gesture.clone().unwrap();
+    assert!(gesture.camera_x > start, "{gesture:?}");
+    assert!(gesture.velocity_at(t0 + Duration::from_millis(48)) > 0.0);
+    assert!(!rig.tiler.reconfigured, "no layout while the fingers move");
+    rig.tiler.on_scroll(
+        &rig.world,
+        scroll(Ended, 0.0, t0 + Duration::from_millis(56)),
+        &mut actions,
+    );
+    assert_eq!(rig.tiler.swiping(), None);
+    assert!(rig.tiler.reconfigured, "laid out again as it lands");
+    // The momentum that follows does nothing.
+    rig.tiler.reconfigured = false;
+    let mut momentum = scroll(
+        input::ScrollPhase::None,
+        -30.0,
+        t0 + Duration::from_millis(70),
+    );
+    momentum.momentum = input::MomentumPhase::Continue;
+    rig.tiler.on_scroll(&rig.world, momentum, &mut actions);
+    assert_eq!(rig.tiler.swiping(), None);
+    assert!(!rig.tiler.reconfigured);
+}
+
+#[test]
+fn a_swipe_off_a_tape_does_nothing() {
+    let mut rig = Rig::new();
+    let mut actions = Vec::new();
+    rig.tiler.on_scroll(
+        &rig.world,
+        scroll(input::ScrollPhase::Began, -10.0, Instant::now()),
+        &mut actions,
+    );
+    assert_eq!(rig.tiler.swiping(), None);
+}
+
+#[test]
+fn a_wheel_notch_focuses_the_next_column() {
+    let mut rig = tape_rig();
+    let active = rig.tiler.tiling.scrolling_cameras()[0].active_window;
+    assert!(active.is_some());
+    let mut notch = scroll(input::ScrollPhase::None, 0.0, Instant::now());
+    notch.continuous = false;
+    notch.delta_y = -1.0;
+    let mut actions = Vec::new();
+    rig.tiler.on_scroll(&rig.world, notch, &mut actions);
+    assert_eq!(
+        rig.tiler.early,
+        [(
+            Command::Layout(meguri_core::LayoutCommand::Scrolling(
+                meguri_core::ScrollingCommand::Focus(meguri_core::scrolling::ScrollFocusArg::Dir(
+                    meguri_core::Direction::Right
+                ))
+            )),
+            active
+        )]
+    );
+    rig.tiler.early.clear();
+    rig.tiler.wheels.wheel = false;
+    rig.tiler.on_scroll(&rig.world, notch, &mut actions);
+    assert!(rig.tiler.early.is_empty());
+}
+
+/// [`tape_rig`] with a second display on the right, whose tape holds window 4.
+fn two_tape_rig() -> Rig {
+    let mut rig = tape_rig();
+    let first = rig.world.displays()[0].clone();
+    let second = Display {
+        id: DisplayId(2),
+        monitor: Monitor::named("tape-second"),
+        bounds: Rect::new(1000.0, 0.0, 1000.0, 630.0),
+        visible: Rect::new(1000.0, 30.0, 1000.0, 600.0),
+        current_space: Some(SpaceId(8)),
+        ..first.clone()
+    };
+    let focus_second = Command::FocusMonitor(meguri_core::MonitorRef::Named(
+        meguri_core::Label::new(&second.monitor.uuid()),
+    ));
+    rig.apply(Event::DisplaysChanged(vec![first, second]));
+    // Opened while the second display is focused: on its workspace.
+    rig.tiler.tiling.command(&rig.world, focus_second, None);
+    rig.add([window(4, 0, None, Rect::new(1000.0, 30.0, 1000.0, 600.0))]);
+    rig.tiler.tiling.update(&rig.world);
+    rig
+}
+
+#[test]
+fn a_wheel_notch_scrolls_the_tape_under_the_pointer_not_the_focused_one() {
+    let mut rig = two_tape_rig();
+    rig.key(1);
+    rig.tiler.tiling.update(&rig.world);
+    assert_eq!(
+        rig.tiler.tiling.focused_window(&rig.world),
+        Some(WindowId(1))
+    );
+    assert_eq!(
+        rig.tiler.tiling.focused_monitor(),
+        Some(rig.world.displays()[0].monitor)
+    );
+    let cameras = rig.tiler.tiling.scrolling_cameras();
+    let second = cameras
+        .iter()
+        .find(|c| c.bounds.origin.x == 1000.0)
+        .expect("a tape on the second display");
+    assert_eq!(second.active_window, Some(WindowId(4)));
+    let first = cameras
+        .iter()
+        .find(|c| c.bounds.origin.x == 0.0)
+        .and_then(|c| c.active_window);
+    assert_ne!(first, Some(WindowId(4)));
+    let mut notch = scroll(input::ScrollPhase::None, 0.0, Instant::now());
+    notch.continuous = false;
+    notch.delta_y = 1.0;
+    notch.location = CGPoint::new(1500.0, 300.0);
+    let mut actions = Vec::new();
+    rig.tiler.on_scroll(&rig.world, notch, &mut actions);
+    let subjects: Vec<_> = rig.tiler.early.iter().map(|(_, s)| *s).collect();
+    assert_eq!(subjects, [Some(WindowId(4))], "the second display's tape");
+    // Over the first one, its own.
+    rig.tiler.early.clear();
+    notch.location = CGPoint::new(500.0, 300.0);
+    rig.tiler.on_scroll(&rig.world, notch, &mut actions);
+    let subjects: Vec<_> = rig.tiler.early.iter().map(|(_, s)| *s).collect();
+    assert_eq!(subjects, [first]);
+    // Off every display, nothing.
+    rig.tiler.early.clear();
+    notch.location = CGPoint::new(5000.0, 300.0);
+    rig.tiler.on_scroll(&rig.world, notch, &mut actions);
+    assert!(rig.tiler.early.is_empty());
+}
+
+#[test]
+fn a_click_brings_in_only_the_tile_it_is_on() {
+    let mut rig = tape_rig();
+    rig.key(1);
+    rig.tiler.tiling.update(&rig.world);
+    let hints = rig.tiler.tiling.scroll_hints().clone();
+    let on = |id: u32| {
+        let r = hints[&WindowId(id)].logical;
+        Point {
+            x: r.origin.x + r.size.width / 2.0,
+            y: r.origin.y + r.size.height / 2.0,
+        }
+    };
+    let in_view: Vec<u32> = [1, 2, 3]
+        .into_iter()
+        .filter(|&id| !rig.tiler.tiling.is_physically_parked(WindowId(id)))
+        .collect();
+    let &[a, b, ..] = in_view.as_slice() else {
+        panic!("two columns in view: {in_view:?}");
+    };
+    let world = &rig.world;
+    let tiler = &rig.tiler;
+    // On the tile WindowServer found.
+    assert_eq!(
+        tiler.clicked_tile(world, Some(WindowId(b)), false, on(b)),
+        Some(Clicked::Visible(WindowId(b)))
+    );
+    // Not where that tile is not.
+    assert_eq!(
+        tiler.clicked_tile(world, Some(WindowId(b)), false, on(a)),
+        None
+    );
+    // A window that is no tile (a bar, the Dock, a menu, a floating window) is
+    // what is clicked: not the tile focused.
+    assert_eq!(
+        tiler.clicked_tile(world, Some(WindowId(99)), false, on(1)),
+        None
+    );
+    // Nothing found: the tile focused, if the click is on it.
+    assert_eq!(
+        tiler.clicked_tile(world, None, false, on(1)),
+        Some(Clicked::Visible(WindowId(1)))
+    );
+    let away = Point {
+        x: 5000.0,
+        y: 300.0,
+    };
+    assert_eq!(tiler.clicked_tile(world, None, false, away), None);
+}
+
+#[test]
+fn a_click_on_a_floating_window_scrolls_no_tile() {
+    let mut rig = tape_rig();
+    rig.key(1);
+    rig.add([window(5, 3, None, Rect::new(100.0, 100.0, 200.0, 200.0))]);
+    let id = WindowId(5);
+    assert!(!rig.tiler.tiling.is_tiled(id), "floating");
+    let at = Point { x: 150.0, y: 150.0 };
+    assert_eq!(
+        rig.tiler.clicked_tile(&rig.world, Some(id), false, at),
+        None
+    );
+}
+
+#[test]
+fn the_pointer_focuses_nothing_while_a_swipe_holds_the_camera() {
+    use input::ScrollPhase::{Began, Changed};
+    let mut rig = tape_rig();
+    rig.follow(FollowSettings {
+        mode: meguri_core::FollowMouse::Follow,
+        ..FollowSettings::default()
+    });
+    let t0 = Instant::now();
+    assert!(rig.tiler.camera_still(t0));
+    let mut actions = Vec::new();
+    rig.tiler
+        .on_scroll(&rig.world, scroll(Began, 0.0, t0), &mut actions);
+    rig.tiler.on_scroll(
+        &rig.world,
+        scroll(Changed, -10.0, t0 + Duration::from_millis(8)),
+        &mut actions,
+    );
+    assert!(!rig.tiler.camera_still(Instant::now()));
+    rig.point(300.0, &[(100.0, Some(1)), (600.0, Some(2))]);
+    assert_eq!(rig.focus_requests(), [], "a swipe under way");
+    rig.tiler.abandon_swipe();
+    // No camera moves (nor stopped moving) in the placer: no cooldown of the
+    // tiler's own on top of its.
+    assert!(!rig.tiler.placer.camera_animating(Instant::now()));
+    assert!(rig.tiler.camera_still(Instant::now()));
+}
+
+#[test]
+fn a_layout_during_a_swipe_is_saved_once_it_ends() {
+    use input::ScrollPhase::{Began, Changed, Ended};
+    let mut rig = tape_rig();
+    let t0 = Instant::now();
+    let mut actions = Vec::new();
+    assert!(rig.tiler.saves_layout(false));
+    assert!(!rig.tiler.saves_layout(true), "quitting saves it itself");
+    for (phase, end) in [(Ended, true), (Changed, false)] {
+        rig.tiler
+            .on_scroll(&rig.world, scroll(Began, 0.0, t0), &mut actions);
+        rig.tiler.on_scroll(
+            &rig.world,
+            scroll(Changed, -10.0, t0 + Duration::from_millis(8)),
+            &mut actions,
+        );
+        assert!(!rig.tiler.saves_layout(false), "not during the swipe");
+        rig.tiler.reconfigured = false;
+        if end {
+            rig.tiler.on_scroll(
+                &rig.world,
+                scroll(phase, 0.0, t0 + Duration::from_millis(16)),
+                &mut actions,
+            );
+        } else {
+            rig.tiler.abandon_swipe();
+        }
+        assert!(rig.tiler.reconfigured, "laid out again, ended: {end}");
+        assert!(rig.tiler.saves_layout(false), "and saved, ended: {end}");
+    }
+}
+
+#[test]
+fn a_swipe_whose_end_never_comes_is_given_up() {
+    use input::ScrollPhase::{Began, Changed};
+    let mut rig = tape_rig();
+    let t0 = Instant::now();
+    let mut actions = Vec::new();
+    rig.tiler
+        .on_scroll(&rig.world, scroll(Began, 0.0, t0), &mut actions);
+    rig.tiler.on_scroll(
+        &rig.world,
+        scroll(Changed, -10.0, t0 + Duration::from_millis(8)),
+        &mut actions,
+    );
+    let deadline = t0 + Duration::from_millis(8) + swipe::GESTURE_TIMEOUT;
+    assert_eq!(rig.tiler.expiry(), Some(deadline));
+    assert!(rig.tiler.due(deadline));
+    rig.tiler.expire(
+        &rig.world,
+        deadline - Duration::from_millis(1),
+        &mut actions,
+    );
+    assert!(rig.tiler.swiping().is_some());
+    rig.tiler.reconfigured = false;
+    rig.tiler.expire(&rig.world, deadline, &mut actions);
+    assert_eq!(rig.tiler.swiping(), None);
+    assert!(rig.tiler.reconfigured);
+    assert_eq!(rig.tiler.expiry(), None);
+}
+
+#[test]
+fn a_swipe_landing_on_a_tape_no_longer_shown_focuses_nothing_there() {
+    use input::ScrollPhase::{Began, Changed, Ended};
+    let mut rig = tape_rig();
+    rig.key(1);
+    let t0 = Instant::now();
+    let mut actions = Vec::new();
+    rig.tiler
+        .on_scroll(&rig.world, scroll(Began, 0.0, t0), &mut actions);
+    for i in 1..=6 {
+        rig.tiler.on_scroll(
+            &rig.world,
+            scroll(Changed, -60.0, t0 + Duration::from_millis(i * 8)),
+            &mut actions,
+        );
+    }
+    // Its tape is no longer shown (switched away from meanwhile).
+    rig.tiler.gesture.as_mut().unwrap().ws = meguri_core::Workspace::numbered(9);
+    assert!(
+        !rig.tiler
+            .tiling
+            .scrolling_cameras()
+            .iter()
+            .any(|c| c.workspace == meguri_core::Workspace::numbered(9))
+    );
+    let _ = rig.focus_requests();
+    rig.tiler.reconfigured = false;
+    rig.tiler.on_scroll(
+        &rig.world,
+        scroll(Ended, 0.0, t0 + Duration::from_millis(56)),
+        &mut actions,
+    );
+    assert_eq!(rig.tiler.swiping(), None);
+    assert_eq!(rig.focus_requests(), [], "nothing of a hidden tape focused");
+    assert!(rig.tiler.swipe_warp.is_none());
+    assert!(rig.tiler.reconfigured, "given up");
+}
+
+#[test]
+fn the_focus_a_drag_gave_scrolls_no_tape_right_after_it_is_let_go_of() {
+    let mut rig = tape_rig();
+    let at = CGPoint::new(100.0, 300.0);
+    rig.tiler.on_click(&rig.world, 0, input::Click::Down(at));
+    rig.tiler
+        .on_click(&rig.world, 0, input::Click::Up { at, dragged: true });
+    let released = rig.tiler.drag_released_at.expect("held a little longer");
+    assert_eq!(rig.tiler.expiry(), Some(released + swipe::DRAG_FOCUS_GRACE));
+    let mut actions = Vec::new();
+    rig.tiler.expire(
+        &rig.world,
+        released + swipe::DRAG_FOCUS_GRACE - Duration::from_millis(1),
+        &mut actions,
+    );
+    assert!(rig.tiler.drag_released_at.is_some());
+    rig.tiler
+        .expire(&rig.world, released + swipe::DRAG_FOCUS_GRACE, &mut actions);
+    assert!(rig.tiler.drag_released_at.is_none());
+    assert_eq!(rig.tiler.expiry(), None);
+    // Pressed again meanwhile: held as any press is.
+    rig.tiler
+        .on_click(&rig.world, 0, input::Click::Up { at, dragged: true });
+    rig.tiler.on_click(&rig.world, 0, input::Click::Down(at));
+    assert!(rig.tiler.drag_released_at.is_none());
+}
+
+#[test]
+fn the_narrowest_an_app_goes_waits_for_its_window_to_be_on_a_tape() {
+    let mut rig = Rig::new();
+    rig.tiler.on_min_width(&rig.world, WindowId(1), 400.0);
+    assert_eq!(
+        rig.tiler.min_widths.get(&WindowId(1)),
+        Some(&400.0),
+        "a tree"
+    );
+    rig.tiler.on_min_width(&rig.world, WindowId(99), 400.0);
+    assert!(
+        !rig.tiler.min_widths.contains_key(&WindowId(99)),
+        "no window"
+    );
+    rig.tiler.on_min_width(&rig.world, WindowId(1), f64::NAN);
+    rig.reconfigure(|c| c.layout = meguri_core::LayoutKind::Scrolling);
+    rig.tiler.tiling.update(&rig.world);
+    rig.tiler.report_min_widths(&rig.world);
+    assert!(rig.tiler.min_widths.is_empty(), "told once on a tape");
+}
+
+#[test]
+fn a_tile_of_a_tape_tells_its_column() {
+    let (mut rig, events) = reporting();
+    rig.reconfigure(|c| c.layout = meguri_core::LayoutKind::Scrolling);
+    rig.add([window(2, 0, None, Rect::new(0.0, 30.0, 500.0, 600.0))]);
+    observed_all(&mut rig, &events);
+    let layout = info(&rig, 2).layout.expect("tiled");
+    assert_eq!(layout.name, "scrolling");
+    assert_eq!(layout.index_in_column, Some(0));
+    assert!(layout.column.is_some_and(|c| c.windows == [2]));
+}
+
+/// A tape whose third column peeks in at rest from where it is parked, shown on
+/// 990..1000 of the display.
+fn peeking_rig() -> Rig {
+    let mut rig = tape_rig();
+    rig.reconfigure(|c| {
+        c.can_clip = true;
+        c.can_transform = true;
+    });
+    rig.key(1);
+    rig.tiler.tiling.update(&rig.world);
+    let h = rig.tiler.tiling.scroll_hints()[&WindowId(3)];
+    assert!(h.peek_transform && rig.tiler.tiling.is_physically_parked(WindowId(3)));
+    rig
+}
+
+#[test]
+fn a_click_over_the_desktop_on_a_column_peeking_in_brings_it_in() {
+    let mut rig = peeking_rig();
+    let strip = Point { x: 995.0, y: 300.0 };
+    let tiler = &rig.tiler;
+    let world = &rig.world;
+    assert_eq!(
+        tiler.clicked_tile(world, None, false, strip),
+        Some(Clicked::Peek(WindowId(3)))
+    );
+    assert_eq!(
+        tiler.clicked_tile(world, Some(WindowId(77)), true, strip),
+        Some(Clicked::Peek(WindowId(3))),
+        "the desktop under it"
+    );
+    // A bar, a floating window or another app's window there takes the click.
+    assert_eq!(
+        tiler.clicked_tile(world, Some(WindowId(77)), false, strip),
+        None
+    );
+    // Off the strip it shows in: beside the display, or where the column is not.
+    let beside = Point {
+        x: 1010.0,
+        y: 300.0,
+    };
+    assert_eq!(tiler.clicked_tile(world, None, false, beside), None);
+    let above = Point { x: 995.0, y: 20.0 };
+    assert_ne!(
+        tiler.clicked_tile(world, None, true, above),
+        Some(Clicked::Peek(WindowId(3)))
+    );
+    // A tile at its frame over the desktop is not what WindowServer found.
+    let on_first = Point { x: 200.0, y: 300.0 };
+    assert_eq!(
+        tiler.clicked_tile(world, Some(WindowId(77)), true, on_first),
+        None
+    );
+    // Let go of there, the column is focused as by a command, which scrolls it in.
+    rig.tiler.early.clear();
+    rig.tiler.reconfigured = false;
+    let clicked = rig.tiler.clicked_tile(&rig.world, None, false, strip);
+    rig.tiler.click_on(&rig.world, clicked);
+    let queued: Vec<_> = rig.tiler.early.iter().map(|(c, _)| *c).collect();
+    assert_eq!(queued, [Command::FocusWindow(WindowId(3))]);
+    assert!(rig.tiler.reconfigured);
+    // That command brings it in whole.
+    rig.tiler
+        .tiling
+        .command(&rig.world, Command::FocusWindow(WindowId(3)), None);
+    rig.tiler.tiling.update(&rig.world);
+    let h = rig.tiler.tiling.scroll_hints()[&WindowId(3)];
+    assert!(!h.peek_transform && h.viewport_clip.is_none(), "{h:?}");
+    assert!(!rig.tiler.tiling.is_physically_parked(WindowId(3)));
+}
+
+#[test]
+fn a_click_on_a_column_peeking_in_found_where_it_shows_brings_it_in_too() {
+    let rig = peeking_rig();
+    let strip = Point { x: 995.0, y: 300.0 };
+    // WindowServer hit-testing it as transformed: found where it shows.
+    assert_eq!(
+        rig.tiler
+            .clicked_tile(&rig.world, Some(WindowId(3)), false, strip),
+        Some(Clicked::Peek(WindowId(3)))
+    );
+    // Found off the strip it shows in, it is not clicked there.
+    let beside = Point {
+        x: 1010.0,
+        y: 300.0,
+    };
+    assert_eq!(
+        rig.tiler
+            .clicked_tile(&rig.world, Some(WindowId(3)), false, beside),
+        None
+    );
+}
+
+#[test]
+fn a_click_on_a_column_peeking_in_on_a_tape_that_scrolls_no_more_focuses_nothing() {
+    use meguri_core::{LayoutCommand, ScrollingCommand};
+    let mut rig = peeking_rig();
+    let inhibit = Command::Layout(LayoutCommand::Scrolling(ScrollingCommand::InhibitScroll(
+        Toggle::On,
+    )));
+    rig.tiler.tiling.command(&rig.world, inhibit, None);
+    rig.tiler.tiling.update(&rig.world);
+    let h = rig.tiler.tiling.scroll_hints()[&WindowId(3)];
+    assert!(h.peek_transform && rig.tiler.tiling.scroll_inhibited(h.workspace));
+    rig.tiler.early.clear();
+    rig.tiler.reconfigured = false;
+    let strip = Point { x: 995.0, y: 300.0 };
+    for under in [None, Some(WindowId(3))] {
+        let clicked = rig.tiler.clicked_tile(&rig.world, under, false, strip);
+        assert_eq!(clicked, Some(Clicked::Peek(WindowId(3))));
+        rig.tiler.click_on(&rig.world, clicked);
+    }
+    assert!(
+        rig.tiler.early.is_empty(),
+        "left in its corner, not focused"
+    );
+    assert!(!rig.tiler.reconfigured);
 }

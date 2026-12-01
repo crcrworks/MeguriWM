@@ -27,6 +27,11 @@ const FIT_EPSILON: f64 = 0.1;
 /// How long fades may stop before the core ticks them itself (the display link
 /// stops while its display sleeps).
 const TICK_SLACK: Duration = Duration::from_millis(50);
+/// How often a fade recolours mid-way (about 60 Hz, as `borderangle` turns at
+/// most): each recolour flushes every gradient layer of the border, and at 120 Hz
+/// a focus move redrew two borders twice as often as anyone sees. The colour the
+/// fade ends at is sent at once.
+const RECOLOR_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Op {
@@ -85,6 +90,12 @@ pub(crate) enum Op {
         shown: Size,
         corners: Size,
     },
+    /// Shows the ring only within `to` (global top-left points): a viewport cuts its
+    /// window there. None shows all of it. Kept through places and reshapes.
+    Cut {
+        id: WindowId,
+        to: Option<Rect>,
+    },
     Release {
         id: WindowId,
     },
@@ -131,6 +142,21 @@ pub trait Placement {
     fn rule(&self, _id: WindowId, _focused: Option<WindowId>) -> Option<BorderColor> {
         Some(BorderColor::default())
     }
+    /// The part of the screen `id` may show in (its display's bounds) when a viewport
+    /// cuts it there: its border is cut there too.
+    fn viewport_clip(&self, _id: WindowId) -> Option<Rect> {
+        None
+    }
+    /// Whether the placer clips the border of `id` with its window while it shows it
+    /// elsewhere: its own cut is not needed then.
+    fn companion_clipped(&self, _id: WindowId) -> bool {
+        false
+    }
+    /// Whether `id` is parked in a corner yet shown peeking in on its display: its
+    /// border is made ordered out even without a viewport clip (single display).
+    fn peeks(&self, _id: WindowId) -> bool {
+        false
+    }
 }
 
 pub struct Borders {
@@ -143,6 +169,8 @@ pub struct Borders {
     failed: HashSet<WindowId>,
     warned: bool,
     last_tick: Instant,
+    /// When a tick last recoloured a fade mid-way; `None` with no fade under way.
+    last_recolor: Option<Instant>,
     ungrouped: Vec<WindowId>,
     /// An answer to any but the last [`Op::Make`] of a window is not about the
     /// border it has now.
@@ -172,6 +200,9 @@ struct Border {
     /// Ordered out by a window rule. No companion then: a slide's alphas would bring
     /// it back as it ends, and nothing would order it out again.
     ruled_out: bool,
+    /// What [`Placement::viewport_clip`] said last, and the cut sent ([`Op::Cut`]).
+    viewport: Option<Rect>,
+    cut: Option<Rect>,
 }
 
 impl Borders {
@@ -206,6 +237,7 @@ impl Borders {
             failed: HashSet::new(),
             warned: false,
             last_tick: Instant::now(),
+            last_recolor: None,
             ungrouped: Vec::new(),
             makes: 0,
         }
@@ -256,10 +288,16 @@ impl Borders {
         let layered = placement.dock_layered();
         for w in world.windows() {
             let id = w.id;
-            let wanted = placement.in_scope(w.pid)
-                && matches!(world.manage(id), Some(Manage::Tile | Manage::Float(_)))
-                && !placement.parked(id);
-            if !wanted {
+            let managed = placement.in_scope(w.pid)
+                && matches!(world.manage(id), Some(Manage::Tile | Manage::Float(_)));
+            let parked = managed && placement.parked(id);
+            // Parked, but shown elsewhere cut to its display (a tile peeking in from
+            // its corner): its border is made all the same, ordered out, for the
+            // placer to show it with its window. One parked otherwise has none made.
+            let ready = parked
+                && placement.away(id)
+                && (placement.peeks(id) || placement.viewport_clip(id).is_some());
+            if !managed || (parked && !ready) {
                 self.hide(id);
                 continue;
             }
@@ -280,12 +318,35 @@ impl Borders {
             if !self.keep_or_make(w, scale_at(world, w.frame), away, goal, now) {
                 continue;
             }
+            if parked {
+                if let Some(b) = self.borders.get_mut(&id) {
+                    b.ruled_out = false;
+                }
+                self.hide(id);
+                continue;
+            }
             let made = self.makes != makes;
             let ca = self.ca;
             let Some(b) = self.borders.get_mut(&id) else {
                 continue;
             };
             b.ruled_out = false;
+            b.viewport = placement.viewport_clip(id);
+            // Shown elsewhere, its cut stays as it is, unless the placer clips it
+            // along with its window.
+            let want = if away {
+                if placement.companion_clipped(id) {
+                    None
+                } else {
+                    b.cut
+                }
+            } else {
+                needed_cut(b.viewport, w.frame, self.style.width)
+            };
+            if want != b.cut {
+                b.cut = want;
+                self.ops.push(Op::Cut { id, to: want });
+            }
             b.fade.set(&self.style.fade, goal, now);
             // As Hyprland's `onWindowMap` and `onWindowFocus`: a turn for each new
             // border, and for one focused (the painter lets one under way run on).
@@ -373,6 +434,8 @@ impl Borders {
                 radius: painter::FALLBACK_RADIUS,
                 active: false,
                 ruled_out: false,
+                viewport: None,
+                cut: None,
             },
         );
         true
@@ -381,13 +444,27 @@ impl Borders {
     /// `now`: when the display shows the frame, for a display frame.
     pub fn tick(&mut self, now: Instant) {
         let now = self.at(now);
+        let paced = self
+            .last_recolor
+            .is_none_or(|t| now >= t + RECOLOR_INTERVAL);
+        let mut paced_recolored = false;
         for (&id, b) in &mut self.borders {
             let color = b.fade.at(&self.style.fade, now);
             let q = color.quantized();
-            if q != b.sent {
+            let done = q == b.fade.goal().quantized();
+            if q != b.sent && (done || paced) {
                 b.sent = q;
                 self.ops.push(Op::Recolor { id, color });
+                if paced {
+                    paced_recolored = true;
+                }
             }
+        }
+        if paced_recolored {
+            self.last_recolor = Some(now);
+        }
+        if !self.fading() {
+            self.last_recolor = None;
         }
         self.last_tick = now;
         self.flush();
@@ -633,10 +710,35 @@ impl Companions for Borders {
         let Some(b) = self.borders.get_mut(&id) else {
             return false;
         };
+        // Cut before it is placed: the placer takes the bridge's clip off once this
+        // is settled.
+        let cut = needed_cut(b.viewport, frame, self.style.width);
+        if cut != b.cut {
+            b.cut = cut;
+            self.ops.push(Op::Cut { id, to: cut });
+        }
         let op = b.place(id, frame, &self.style.fade, now, true);
         self.ops.push(op);
         true
     }
+}
+
+/// What of a border around `frame`, `width` wide, shows within `viewport`: None when
+/// all of it does (or nothing cuts it).
+fn needed_cut(viewport: Option<Rect>, frame: Rect, width: f64) -> Option<Rect> {
+    let v = viewport?;
+    let reach = meguri_core::border::outset(frame, width);
+    if contains(v, reach) {
+        return None;
+    }
+    Some(v.intersection(&reach))
+}
+
+fn contains(outer: Rect, inner: Rect) -> bool {
+    inner.origin.x >= outer.origin.x - EPSILON
+        && inner.origin.y >= outer.origin.y - EPSILON
+        && inner.max_x() <= outer.max_x() + EPSILON
+        && inner.max_y() <= outer.max_y() + EPSILON
 }
 
 pub(crate) fn scale_at(world: &World, frame: Rect) -> f64 {
@@ -669,6 +771,9 @@ mod tests {
         sublevel: i32,
         layered: bool,
         rule: Option<BorderColor>,
+        viewport: Option<Rect>,
+        companion_clipped: bool,
+        peeks: bool,
     }
 
     impl Placement for View {
@@ -690,6 +795,15 @@ mod tests {
         fn rule(&self, _: WindowId, _: Option<WindowId>) -> Option<BorderColor> {
             self.rule
         }
+        fn viewport_clip(&self, _: WindowId) -> Option<Rect> {
+            self.viewport
+        }
+        fn companion_clipped(&self, _: WindowId) -> bool {
+            self.companion_clipped
+        }
+        fn peeks(&self, _: WindowId) -> bool {
+            self.peeks
+        }
     }
 
     const SHOWN: View = View {
@@ -701,6 +815,9 @@ mod tests {
             active: None,
             inactive: None,
         }),
+        viewport: None,
+        companion_clipped: false,
+        peeks: false,
     };
     const AWAY: View = View {
         away: true,
@@ -863,6 +980,42 @@ mod tests {
         assert_eq!(rig.pass(SHOWN), []);
         assert_eq!(rig.pass(PARKED), [Op::Hide { id: ID }]);
         assert_eq!(raises(&rig.pass(SHOWN)), [(0, true, true)], "again");
+    }
+
+    #[test]
+    fn a_parked_window_peeking_in_has_its_border_made_ordered_out_for_the_placer() {
+        let mut rig = Rig::new();
+        at(&mut rig.world, Rect::new(999.0, 629.0, 600.0, 400.0));
+        // Parked on a hidden workspace: none made.
+        assert_eq!(rig.pass(PARKED), []);
+        assert_eq!(
+            rig.pass(View {
+                away: true,
+                ..PARKED
+            }),
+            [],
+            "shown elsewhere, not cut to a display"
+        );
+        // Shown peeking in from its corner, cut to its display: made, not shown.
+        let peeking = View {
+            away: true,
+            viewport: Some(Rect::new(0.0, 0.0, 1000.0, 630.0)),
+            ..PARKED
+        };
+        let made = rig.pass(peeking);
+        assert!(matches!(made[..], [Op::Make { .. }]), "{made:?}");
+        assert!(raises(&made).is_empty(), "ordered out");
+        assert!(rig.b.any_companion(ID).is_none(), "not made yet");
+        rig.made(0, 100);
+        assert_eq!(rig.b.any_companion(ID).map(|c| c.window), Some(100));
+        assert!(rig.b.companion(ID).is_none(), "not shown");
+        assert_eq!(rig.pass(peeking), []);
+        // Once the placer shows it with its window, it is no longer parked for it.
+        let shown = rig.pass(View {
+            parked: false,
+            ..peeking
+        });
+        assert_eq!(raises(&shown), [(0, true, true)], "{shown:?}");
     }
 
     #[test]
@@ -1235,6 +1388,47 @@ mod tests {
     }
 
     #[test]
+    fn a_fade_recolors_at_most_every_16_ms_but_ends_at_once() {
+        let mut rig = Rig::new();
+        rig.b.set_style(Style {
+            fade: Animation {
+                duration: Duration::from_millis(800),
+                curve: meguri_core::Bezier::new(0.0, 0.0, 1.0, 1.0),
+                spring: None,
+            },
+            ..Style::default()
+        });
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        rig.b.update(&rig.world, &SHOWN, &[], t0);
+        rig.sent();
+        let mut recolors = Vec::new();
+        let mut at = t0;
+        while rig.b.fading() {
+            at += ms(8);
+            rig.b.tick(at);
+            for op in rig.sent() {
+                if let Op::Recolor { color, .. } = op {
+                    recolors.push((at - t0, color.border.first().quantized()[3]));
+                }
+            }
+            assert!(at - t0 < ms(1000), "the fade ends");
+        }
+        let (&(end, last), mid) = recolors.split_last().unwrap();
+        assert_eq!(last, 255, "{recolors:?}");
+        assert!(mid.len() >= 40, "{recolors:?}");
+        for pair in mid.windows(2) {
+            assert!(pair[1].0 - pair[0].0 >= RECOLOR_INTERVAL, "{recolors:?}");
+            assert!(pair[1].1 < 255);
+        }
+        // A linear fade changes its colour every tick: the end comes 8 ms after the
+        // last recolour, sent with no wait.
+        assert_eq!(end, ms(800));
+        assert_eq!(end - mid.last().unwrap().0, ms(8), "{recolors:?}");
+        assert_eq!(rig.b.last_recolor, None);
+    }
+
+    #[test]
     fn ca_borders_keep_outset_frame_and_emit_fit_only_when_resized() {
         let (b, rx) = Borders::detached_with_ca(true);
         let mut rig = Rig {
@@ -1277,5 +1471,116 @@ mod tests {
         // Returning to non-away even at the original frame resets fitted state via Op::Place.
         let back = rig.pass(SHOWN);
         assert_eq!(places(&back), [(OLD, false)]);
+    }
+
+    fn cuts(ops: &[Op]) -> Vec<Option<Rect>> {
+        ops.iter()
+            .filter_map(|op| match op {
+                Op::Cut { to, .. } => Some(*to),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The display's bounds, cutting [`OLD`] (and its border) at x = 400.
+    const VIEWPORT: Rect = Rect::new(-1000.0, 0.0, 1400.0, 630.0);
+
+    #[test]
+    fn a_still_border_is_cut_where_a_viewport_cuts_its_window() {
+        let mut rig = Rig::new();
+        rig.pass(SHOWN);
+        rig.made(0, 100);
+        let cut = View {
+            viewport: Some(VIEWPORT),
+            ..SHOWN
+        };
+        let width = rig.b.style.width;
+        let reach = meguri_core::border::outset(OLD, width);
+        assert_eq!(cuts(&rig.pass(cut)), [Some(VIEWPORT.intersection(&reach))]);
+        assert_eq!(rig.pass(cut), [], "once");
+        // Within the viewport all of it shows.
+        at(&mut rig.world, Rect::new(10.0, 30.0, 300.0, 400.0));
+        let ops = rig.pass(cut);
+        assert_eq!(cuts(&ops), [None], "{ops:?}");
+        at(&mut rig.world, OLD);
+        assert_eq!(cuts(&rig.pass(cut)).len(), 1);
+        assert_eq!(cuts(&rig.pass(SHOWN)), [None], "no viewport");
+    }
+
+    #[test]
+    fn a_settling_border_is_cut_before_it_is_placed() {
+        let mut rig = Rig::new();
+        rig.pass(SHOWN);
+        rig.made(0, 100);
+        let away = View {
+            viewport: Some(VIEWPORT),
+            ..AWAY
+        };
+        assert_eq!(cuts(&rig.pass(away)), [], "shown elsewhere, its cut stays");
+        assert!(rig.b.settle(ID, OLD));
+        rig.b.flush();
+        let ops = rig.sent();
+        let width = rig.b.style.width;
+        let reach = meguri_core::border::outset(OLD, width);
+        assert!(
+            matches!(
+                ops[..],
+                [
+                    Op::Cut { id: ID, to: Some(c) },
+                    Op::Place {
+                        id: ID,
+                        settle: true,
+                        ..
+                    }
+                ] if c == VIEWPORT.intersection(&reach)
+            ),
+            "{ops:?}"
+        );
+        let still = View {
+            viewport: Some(VIEWPORT),
+            ..SHOWN
+        };
+        assert_eq!(cuts(&rig.pass(still)), [], "already cut");
+    }
+
+    #[test]
+    fn a_border_the_placer_clips_with_its_window_drops_its_own_cut() {
+        let mut rig = Rig::new();
+        rig.pass(SHOWN);
+        rig.made(0, 100);
+        let still = View {
+            viewport: Some(VIEWPORT),
+            ..SHOWN
+        };
+        assert_eq!(cuts(&rig.pass(still)).len(), 1);
+        let away = View {
+            viewport: Some(VIEWPORT),
+            ..AWAY
+        };
+        assert_eq!(cuts(&rig.pass(away)), [], "kept while not clipped along");
+        let clipped = View {
+            companion_clipped: true,
+            ..away
+        };
+        assert_eq!(cuts(&rig.pass(clipped)), [None]);
+        assert_eq!(rig.pass(clipped), []);
+    }
+
+    #[test]
+    fn a_peeking_parked_window_makes_its_border_even_without_a_viewport_clip() {
+        let mut rig = Rig::new();
+        let peeking = View {
+            parked: true,
+            away: true,
+            peeks: true,
+            viewport: None,
+            ..SHOWN
+        };
+        let ops = rig.pass(peeking);
+        assert!(
+            matches!(ops[..], [Op::Make { id: ID, .. }]),
+            "made ordered out without needing a viewport clip: {ops:?}"
+        );
+        assert!(cuts(&ops).is_empty());
     }
 }

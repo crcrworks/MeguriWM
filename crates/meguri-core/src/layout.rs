@@ -3,6 +3,8 @@
 
 use crate::event::WindowId;
 use crate::geometry::{Point, Rect};
+use crate::monitor::MonitorRef;
+use crate::tiling::{Toggle, WorkspaceParse, WorkspaceRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -132,9 +134,9 @@ impl DwindleConfig {
 /// Finite `f64` stored in canonical IEEE 754 bits (`-0.0` normalized to `+0.0`)
 /// so `LayoutCommand` and `Command` remain `Copy + Eq`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SplitRatioArg(u64);
+pub struct FiniteF64(u64);
 
-impl SplitRatioArg {
+impl FiniteF64 {
     pub fn new(value: f64) -> Option<Self> {
         if !value.is_finite() {
             return None;
@@ -148,9 +150,45 @@ impl SplitRatioArg {
     }
 }
 
-/// Hyprland's dwindle `layoutmsg`.
+/// The argument of dwindle's `splitratio`.
+pub type SplitRatioArg = FiniteF64;
+
+/// How a workspace lays out its tiles: Hyprland's `general.layout` and the `layout`
+/// of a workspace rule.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayoutKind {
+    #[default]
+    Dwindle,
+    Scrolling,
+}
+
+impl LayoutKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "dwindle" => Some(Self::Dwindle),
+            "scrolling" => Some(Self::Scrolling),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dwindle => "dwindle",
+            Self::Scrolling => "scrolling",
+        }
+    }
+}
+
+/// Hyprland's `layoutmsg`, for the layout it is meant for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayoutCommand {
+    Dwindle(DwindleCommand),
+    Scrolling(ScrollingCommand),
+}
+
+/// Hyprland's dwindle `layoutmsg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DwindleCommand {
     ToggleSplit,
     SwapSplit,
     /// Clockwise quarter-turns in `0..4`, from `(angle / 90).rem_euclid(4)`.
@@ -167,23 +205,143 @@ pub enum LayoutCommand {
     },
 }
 
+pub use crate::scrolling::{FitMode, MoveColTarget, ScrollFocusArg};
+
+/// `colresize` and `rowresize`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColResizeArg {
+    /// `0.5`: that share of the work area.
+    ExactRatio(FiniteF64),
+    /// `+0.1` / `-0.1`.
+    DeltaRatio(FiniteF64),
+    /// `800px`.
+    ExactPx(FiniteF64),
+    /// `+50px` / `-50px`.
+    DeltaPx(FiniteF64),
+    /// `+conf`: the next of `scrolling.explicit_column_widths`.
+    NextConf,
+    /// `-conf`.
+    PrevConf,
+}
+
+impl ColResizeArg {
+    pub fn get(self) -> crate::scrolling::ColResize {
+        use crate::scrolling::ColResize;
+        match self {
+            Self::ExactRatio(v) => ColResize::ExactRatio(v.get()),
+            Self::DeltaRatio(v) => ColResize::DeltaRatio(v.get()),
+            Self::ExactPx(v) => ColResize::ExactPx(v.get()),
+            Self::DeltaPx(v) => ColResize::DeltaPx(v.get()),
+            Self::NextConf => ColResize::NextConf,
+            Self::PrevConf => ColResize::PrevConf,
+        }
+    }
+
+    /// `+conf`, `-conf`, `<N>px`, `±<N>px`, `±<delta>` or `<ratio>`.
+    pub fn parse(arg: &str) -> Option<Self> {
+        match arg {
+            "+conf" => return Some(Self::NextConf),
+            "-conf" => return Some(Self::PrevConf),
+            _ => {}
+        }
+        let signed = arg.starts_with(['+', '-']);
+        if let Some(px) = arg.strip_suffix("px") {
+            let v = FiniteF64::new(number(px)?)?;
+            return Some(if signed {
+                Self::DeltaPx(v)
+            } else {
+                Self::ExactPx(v)
+            });
+        }
+        let v = FiniteF64::new(number(arg)?)?;
+        Some(if signed {
+            Self::DeltaRatio(v)
+        } else {
+            Self::ExactRatio(v)
+        })
+    }
+}
+
+/// `move` of the scrolling layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollMoveArg {
+    NextCol,
+    PrevCol,
+    /// `±N`, in points, by Hyprland's sign: `+N` moves the tape right.
+    DeltaPx(FiniteF64),
+    /// `±Nw`, as a share of the work area's width.
+    DeltaRatio(FiniteF64),
+}
+
+impl ScrollMoveArg {
+    pub fn get(self) -> crate::scrolling::ScrollMove {
+        use crate::scrolling::ScrollMove;
+        match self {
+            Self::NextCol => ScrollMove::NextCol,
+            Self::PrevCol => ScrollMove::PrevCol,
+            Self::DeltaPx(v) => ScrollMove::DeltaPx(v.get()),
+            Self::DeltaRatio(v) => ScrollMove::DeltaRatio(v.get()),
+        }
+    }
+}
+
+/// Hyprland's (and Niri's) scrolling `layoutmsg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollingCommand {
+    Focus(ScrollFocusArg),
+    Move(ScrollMoveArg),
+    ColResize {
+        arg: ColResizeArg,
+        all: bool,
+    },
+    ToggleMax,
+    Fit(FitMode),
+    /// Right when true.
+    SwapCol(bool),
+    MoveCol(MoveColTarget),
+    MoveColToWorkspace {
+        to: WorkspaceRef,
+        follow: bool,
+    },
+    MoveColToMonitor {
+        to: MonitorRef,
+        follow: bool,
+    },
+    Promote,
+    Expel {
+        right: bool,
+    },
+    Consume {
+        right: bool,
+    },
+    ConsumeOrExpel {
+        right: bool,
+    },
+    Center,
+    CenterVisible,
+    FitIntoView,
+    InhibitScroll(Toggle),
+    ResetHeight,
+    RowResize(ColResizeArg),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedLayoutMsg {
     /// Window selector in `movetoroot` (anything other than empty or `active*`).
     WindowSelector,
-    /// Known Hyprland layoutmsg for another layout (master / scrolling / monocle).
+    /// Known Hyprland layoutmsg for another layout (master / monocle).
     OtherLayout,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayoutMsgError {
-    /// Invalid dwindle message or argument.
+    /// Invalid message or argument.
     Invalid(String),
     /// Valid Hyprland syntax not supported by MeguriWM; callers format their own wording.
     Unsupported(UnsupportedLayoutMsg),
 }
 
-/// Layout messages of Hyprland's master, monocle and scrolling layouts.
+/// Layout messages of Hyprland's master and monocle layouts.
 const OTHER_LAYOUTS: &[&str] = &[
     "swapwithmaster",
     "focusmaster",
@@ -204,29 +362,32 @@ const OTHER_LAYOUTS: &[&str] = &[
     "mfact",
     "rollnext",
     "rollprev",
-    "move",
-    "colresize",
-    "fit",
-    "focus",
-    "promote",
-    "expel",
-    "consume",
-    "consume_or_expel",
-    "swapcol",
-    "center",
-    "inhibit_scroll",
-    "fit_into_view",
 ];
 
+/// A number as Rust reads one, a leading `+` allowed.
+fn number(s: &str) -> Option<f64> {
+    s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// `l` / `left`, `r` / `right`: right when true.
+fn side(arg: &str) -> Option<bool> {
+    match arg.chars().next()? {
+        'l' => Some(false),
+        'r' => Some(true),
+        _ => None,
+    }
+}
+
 impl LayoutCommand {
-    /// Hyprland's `CDwindleAlgorithm::layoutMessage`, with runs of spaces taken as one
-    /// and numbers parsed strictly.
+    /// Hyprland's `CDwindleAlgorithm::layoutMessage` and `CScrollingAlgorithm`'s, with
+    /// runs of spaces taken as one and numbers parsed strictly.
     pub fn parse(msg: &str) -> Result<Self, LayoutMsgError> {
         let args: Vec<&str> = msg.split(' ').filter(|s| !s.is_empty()).collect();
         let invalid = |s: &str| Err(LayoutMsgError::Invalid(s.to_owned()));
+        let dwindle = |c| Ok(Self::Dwindle(c));
         match args.first().copied() {
-            Some("togglesplit") => Ok(Self::ToggleSplit),
-            Some("swapsplit") => Ok(Self::SwapSplit),
+            Some("togglesplit") => dwindle(DwindleCommand::ToggleSplit),
+            Some("swapsplit") => dwindle(DwindleCommand::SwapSplit),
             Some("rotatesplit") => {
                 let angle = match args.get(1) {
                     None => 90,
@@ -235,13 +396,13 @@ impl LayoutCommand {
                         Err(_) => return invalid("Invalid angle argument"),
                     },
                 };
-                Ok(Self::RotateSplit((angle / 90).rem_euclid(4) as u8))
+                dwindle(DwindleCommand::RotateSplit((angle / 90).rem_euclid(4) as u8))
             }
             Some("preselect") => {
                 let Some(dir) = args.get(1) else {
                     return invalid("No direction for preselect");
                 };
-                Ok(Self::Preselect(match dir.chars().next() {
+                dwindle(DwindleCommand::Preselect(match dir.chars().next() {
                     Some('u' | 't') => Some(Direction::Up),
                     Some('d' | 'b') => Some(Direction::Down),
                     Some('r') => Some(Direction::Right),
@@ -259,11 +420,11 @@ impl LayoutCommand {
                     )));
                 };
                 let exact = args.get(2).is_some_and(|s| s.starts_with("exact"));
-                Ok(Self::SplitRatio { value, exact })
+                dwindle(DwindleCommand::SplitRatio { value, exact })
             }
             Some("movetoroot") => match args.get(1) {
-                None => Ok(Self::MoveToRoot { unstable: false }),
-                Some(s) if s.starts_with("active") => Ok(Self::MoveToRoot {
+                None => dwindle(DwindleCommand::MoveToRoot { unstable: false }),
+                Some(s) if s.starts_with("active") => dwindle(DwindleCommand::MoveToRoot {
                     unstable: args.get(2) == Some(&"unstable"),
                 }),
                 Some(_) => Err(LayoutMsgError::Unsupported(
@@ -273,9 +434,182 @@ impl LayoutCommand {
             Some(other) if OTHER_LAYOUTS.contains(&other) => Err(LayoutMsgError::Unsupported(
                 UnsupportedLayoutMsg::OtherLayout,
             )),
-            _ => Err(LayoutMsgError::Invalid(format!(
-                "Unknown dwindle layoutmsg: {msg}"
-            ))),
+            Some(word) => match ScrollingCommand::parse(word, &args[1..]) {
+                Some(result) => result.map(Self::Scrolling),
+                None => Err(LayoutMsgError::Invalid(format!("Unknown layoutmsg: {msg}"))),
+            },
+            None => Err(LayoutMsgError::Invalid(format!("Unknown layoutmsg: {msg}"))),
+        }
+    }
+}
+
+impl ScrollingCommand {
+    /// None for a word that is not a scrolling message.
+    fn parse(word: &str, args: &[&str]) -> Option<Result<Self, LayoutMsgError>> {
+        let invalid = |s: String| Some(Err(LayoutMsgError::Invalid(s)));
+        let ok = |c| Some(Ok(c));
+        let arg = args.first().copied();
+        match word {
+            "focus" => {
+                let Some(a) = arg else {
+                    return invalid("focus requires a direction".into());
+                };
+                // Whole words first: `last` is not `l`.
+                let to = match a {
+                    "first" | "begin" | "beginning" => ScrollFocusArg::First,
+                    "last" | "end" => ScrollFocusArg::Last,
+                    "col" => match args.get(1).and_then(|n| n.parse::<u16>().ok()) {
+                        Some(n) if n >= 1 => ScrollFocusArg::Col(n),
+                        _ => return invalid(format!("Invalid column for focus: {args:?}")),
+                    },
+                    _ => match a.chars().next() {
+                        Some('l') => ScrollFocusArg::Dir(Direction::Left),
+                        Some('r') => ScrollFocusArg::Dir(Direction::Right),
+                        Some('u' | 't') => ScrollFocusArg::Dir(Direction::Up),
+                        Some('d' | 'b') => ScrollFocusArg::Dir(Direction::Down),
+                        _ => return invalid(format!("Invalid direction for focus: {a}")),
+                    },
+                };
+                ok(Self::Focus(to))
+            }
+            "move" => {
+                let Some(a) = arg else {
+                    return invalid("move requires an arg".into());
+                };
+                let to = match a {
+                    "+col" => ScrollMoveArg::NextCol,
+                    "-col" => ScrollMoveArg::PrevCol,
+                    _ => match a.strip_suffix('w') {
+                        Some(r) => match number(r).and_then(FiniteF64::new) {
+                            Some(v) => ScrollMoveArg::DeltaRatio(v),
+                            None => return invalid(format!("Invalid move argument: {a}")),
+                        },
+                        None => match number(a).and_then(FiniteF64::new) {
+                            Some(v) => ScrollMoveArg::DeltaPx(v),
+                            None => return invalid(format!("Invalid move argument: {a}")),
+                        },
+                    },
+                };
+                ok(Self::Move(to))
+            }
+            "colresize" => {
+                let (all, value) = match arg {
+                    Some("all") => (true, args.get(1).copied()),
+                    a => (false, a),
+                };
+                let Some(value) = value else {
+                    return invalid("colresize requires an arg".into());
+                };
+                match ColResizeArg::parse(value) {
+                    Some(arg) => ok(Self::ColResize { arg, all }),
+                    None => invalid(format!("Invalid colresize argument: {value}")),
+                }
+            }
+            "rowresize" => {
+                let Some(value) = arg else {
+                    return invalid("rowresize requires an arg".into());
+                };
+                match ColResizeArg::parse(value) {
+                    Some(arg) => ok(Self::RowResize(arg)),
+                    None => invalid(format!("Invalid rowresize argument: {value}")),
+                }
+            }
+            "togglemax" => ok(Self::ToggleMax),
+            "fit" => {
+                let mode = match arg {
+                    Some("active") => FitMode::Active,
+                    Some("all") => FitMode::All,
+                    Some("toend") => FitMode::ToEnd,
+                    Some("tobeg") => FitMode::ToBeg,
+                    Some("visible") => FitMode::Visible,
+                    Some("expand") => FitMode::Expand,
+                    other => return invalid(format!("Invalid fit mode: {other:?}")),
+                };
+                ok(Self::Fit(mode))
+            }
+            "swapcol" => match arg.and_then(side) {
+                Some(right) => ok(Self::SwapCol(right)),
+                None => invalid("swapcol requires l or r".into()),
+            },
+            "movecol" => {
+                let to = match arg {
+                    Some("first") | Some("begin") => MoveColTarget::First,
+                    Some("last") | Some("end") => MoveColTarget::Last,
+                    Some(a) if a.bytes().all(|b| b.is_ascii_digit()) => match a.parse::<u16>() {
+                        Ok(n) if n >= 1 => MoveColTarget::Index(n),
+                        _ => return invalid(format!("Invalid column for movecol: {a}")),
+                    },
+                    Some(a) => match side(a) {
+                        Some(true) => MoveColTarget::Right,
+                        Some(false) => MoveColTarget::Left,
+                        None => return invalid(format!("Invalid movecol argument: {a}")),
+                    },
+                    None => return invalid("movecol requires an arg".into()),
+                };
+                ok(Self::MoveCol(to))
+            }
+            "movecoltoworkspace" => {
+                let Some(a) = arg else {
+                    return invalid("movecoltoworkspace requires a workspace".into());
+                };
+                let follow = args.get(1) != Some(&"silent");
+                match WorkspaceRef::parse(a) {
+                    WorkspaceParse::Ok(to) => ok(Self::MoveColToWorkspace { to, follow }),
+                    WorkspaceParse::Unsupported => invalid(format!("Unsupported workspace {a}")),
+                    WorkspaceParse::Invalid(e) => invalid(e),
+                }
+            }
+            "movecoltomonitor" => {
+                let Some(a) = arg else {
+                    return invalid("movecoltomonitor requires a monitor".into());
+                };
+                let follow = args.get(1) != Some(&"silent");
+                match MonitorRef::parse(a) {
+                    Some(to) => ok(Self::MoveColToMonitor { to, follow }),
+                    None => invalid(format!("Invalid monitor {a}")),
+                }
+            }
+            "promote" => ok(Self::Promote),
+            "expel" | "consume" => {
+                let right = match arg {
+                    None => true,
+                    Some(a) => match side(a) {
+                        Some(r) => r,
+                        None => return invalid(format!("Invalid {word} argument: {a}")),
+                    },
+                };
+                ok(if word == "expel" {
+                    Self::Expel { right }
+                } else {
+                    Self::Consume { right }
+                })
+            }
+            "consume_or_expel" => {
+                let right = match arg {
+                    Some("prev") => false,
+                    Some("next") => true,
+                    Some(a) => match side(a) {
+                        Some(r) => r,
+                        None => return invalid(format!("Invalid consume_or_expel argument: {a}")),
+                    },
+                    None => return invalid("consume_or_expel requires a direction".into()),
+                };
+                ok(Self::ConsumeOrExpel { right })
+            }
+            "center" => ok(Self::Center),
+            "centervisible" => ok(Self::CenterVisible),
+            "fit_into_view" => ok(Self::FitIntoView),
+            "resetheight" => ok(Self::ResetHeight),
+            "inhibit_scroll" => {
+                let toggle = match arg {
+                    None | Some("toggle") => Toggle::Toggle,
+                    Some("0" | "false" | "off") => Toggle::Off,
+                    Some("1" | "true" | "on") => Toggle::On,
+                    Some(a) => return invalid(format!("Invalid inhibit_scroll argument: {a}")),
+                };
+                ok(Self::InhibitScroll(toggle))
+            }
+            _ => None,
         }
     }
 }
@@ -1701,28 +2035,29 @@ mod tests {
 
     #[test]
     fn layout_messages_parse_as_hyprland_reads_them() {
-        assert_eq!(parse("togglesplit"), Ok(LayoutCommand::ToggleSplit));
+        assert_eq!(
+            parse("togglesplit"),
+            Ok(LayoutCommand::Dwindle(DwindleCommand::ToggleSplit))
+        );
         assert_eq!(
             parse("  togglesplit   extra "),
-            Ok(LayoutCommand::ToggleSplit)
+            Ok(LayoutCommand::Dwindle(DwindleCommand::ToggleSplit))
         );
-        assert_eq!(parse("swapsplit 1 2"), Ok(LayoutCommand::SwapSplit));
-        assert_eq!(parse(""), invalid("Unknown dwindle layoutmsg: "));
+        assert_eq!(
+            parse("swapsplit 1 2"),
+            Ok(LayoutCommand::Dwindle(DwindleCommand::SwapSplit))
+        );
+        assert_eq!(parse(""), invalid("Unknown layoutmsg: "));
         assert_eq!(
             parse("Togglesplit"),
-            invalid("Unknown dwindle layoutmsg: Togglesplit")
+            invalid("Unknown layoutmsg: Togglesplit")
         );
-        assert_eq!(
-            parse("what ever"),
-            invalid("Unknown dwindle layoutmsg: what ever")
-        );
+        assert_eq!(parse("what ever"), invalid("Unknown layoutmsg: what ever"));
         for msg in [
             "swapwithmaster",
             "mfact 0.5",
-            "move +col",
             "cyclenext",
-            "focus l",
-            "fit active",
+            "orientationleft",
         ] {
             assert_eq!(
                 parse(msg),
@@ -1747,7 +2082,11 @@ mod tests {
             ("rotatesplit 45", 0),
             ("rotatesplit 450", 1),
         ] {
-            assert_eq!(parse(msg), Ok(LayoutCommand::RotateSplit(turns)), "{msg}");
+            assert_eq!(
+                parse(msg),
+                Ok(LayoutCommand::Dwindle(DwindleCommand::RotateSplit(turns))),
+                "{msg}"
+            );
         }
         for msg in ["rotatesplit abc", "rotatesplit 90abc", "rotatesplit 1.5"] {
             assert_eq!(parse(msg), invalid("Invalid angle argument"), "{msg}");
@@ -1756,7 +2095,7 @@ mod tests {
 
     #[test]
     fn a_preselect_reads_the_first_letter_of_its_direction() {
-        let pre = |d| Ok(LayoutCommand::Preselect(d));
+        let pre = |d| Ok(LayoutCommand::Dwindle(DwindleCommand::Preselect(d)));
         for (arg, dir) in [
             ("u", Some(Direction::Up)),
             ("t", Some(Direction::Up)),
@@ -1777,10 +2116,10 @@ mod tests {
     #[test]
     fn a_split_ratio_takes_a_value_then_exact() {
         let ratio = |v: f64, exact| {
-            Ok(LayoutCommand::SplitRatio {
+            Ok(LayoutCommand::Dwindle(DwindleCommand::SplitRatio {
                 value: SplitRatioArg::new(v).unwrap(),
                 exact,
-            })
+            }))
         };
         assert_eq!(parse("splitratio +0.2"), ratio(0.2, false));
         assert_eq!(parse("splitratio -0.2"), ratio(-0.2, false));
@@ -1803,7 +2142,11 @@ mod tests {
 
     #[test]
     fn move_to_root_takes_the_focused_window_only() {
-        let root = |unstable| Ok(LayoutCommand::MoveToRoot { unstable });
+        let root = |unstable| {
+            Ok(LayoutCommand::Dwindle(DwindleCommand::MoveToRoot {
+                unstable,
+            }))
+        };
         assert_eq!(parse("movetoroot"), root(false));
         assert_eq!(parse("movetoroot active"), root(false));
         assert_eq!(parse("movetoroot activewindow"), root(false));
@@ -1822,6 +2165,241 @@ mod tests {
                 "{msg}"
             );
         }
+    }
+
+    fn scroll(c: ScrollingCommand) -> Result<LayoutCommand, LayoutMsgError> {
+        Ok(LayoutCommand::Scrolling(c))
+    }
+
+    fn f(v: f64) -> FiniteF64 {
+        FiniteF64::new(v).unwrap()
+    }
+
+    #[test]
+    fn focus_reads_whole_words_before_first_letters() {
+        let focus = |a| scroll(ScrollingCommand::Focus(a));
+        for (msg, arg) in [
+            ("focus l", ScrollFocusArg::Dir(Direction::Left)),
+            ("focus left", ScrollFocusArg::Dir(Direction::Left)),
+            ("focus r", ScrollFocusArg::Dir(Direction::Right)),
+            ("focus u", ScrollFocusArg::Dir(Direction::Up)),
+            ("focus d", ScrollFocusArg::Dir(Direction::Down)),
+            ("focus first", ScrollFocusArg::First),
+            ("focus begin", ScrollFocusArg::First),
+            ("focus last", ScrollFocusArg::Last),
+            ("focus end", ScrollFocusArg::Last),
+            ("focus col 3", ScrollFocusArg::Col(3)),
+        ] {
+            assert_eq!(parse(msg), focus(arg), "{msg}");
+        }
+        for msg in [
+            "focus",
+            "focus x",
+            "focus col",
+            "focus col 0",
+            "focus col x",
+        ] {
+            assert!(
+                matches!(parse(msg), Err(LayoutMsgError::Invalid(_))),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn move_takes_columns_points_or_shares_of_the_width() {
+        let mv = |a| scroll(ScrollingCommand::Move(a));
+        assert_eq!(parse("move +col"), mv(ScrollMoveArg::NextCol));
+        assert_eq!(parse("move -col"), mv(ScrollMoveArg::PrevCol));
+        assert_eq!(parse("move 1"), mv(ScrollMoveArg::DeltaPx(f(1.0))));
+        assert_eq!(parse("move +200"), mv(ScrollMoveArg::DeltaPx(f(200.0))));
+        assert_eq!(parse("move -50.5"), mv(ScrollMoveArg::DeltaPx(f(-50.5))));
+        assert_eq!(parse("move 0.5w"), mv(ScrollMoveArg::DeltaRatio(f(0.5))));
+        assert_eq!(parse("move -1w"), mv(ScrollMoveArg::DeltaRatio(f(-1.0))));
+        for msg in [
+            "move",
+            "move col",
+            "move nanw",
+            "move inf",
+            "move w",
+            "move 1x",
+        ] {
+            assert!(
+                matches!(parse(msg), Err(LayoutMsgError::Invalid(_))),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn colresize_takes_ratios_points_and_presets() {
+        let col = |arg, all| scroll(ScrollingCommand::ColResize { arg, all });
+        assert_eq!(
+            parse("colresize 0.5"),
+            col(ColResizeArg::ExactRatio(f(0.5)), false)
+        );
+        assert_eq!(
+            parse("colresize +0.1"),
+            col(ColResizeArg::DeltaRatio(f(0.1)), false)
+        );
+        assert_eq!(
+            parse("colresize -0.1"),
+            col(ColResizeArg::DeltaRatio(f(-0.1)), false)
+        );
+        assert_eq!(
+            parse("colresize 800px"),
+            col(ColResizeArg::ExactPx(f(800.0)), false)
+        );
+        assert_eq!(
+            parse("colresize -40px"),
+            col(ColResizeArg::DeltaPx(f(-40.0)), false)
+        );
+        assert_eq!(parse("colresize +conf"), col(ColResizeArg::NextConf, false));
+        assert_eq!(parse("colresize -conf"), col(ColResizeArg::PrevConf, false));
+        assert_eq!(
+            parse("colresize all 0.333"),
+            col(ColResizeArg::ExactRatio(f(0.333)), true)
+        );
+        assert_eq!(
+            parse("rowresize +0.1"),
+            scroll(ScrollingCommand::RowResize(ColResizeArg::DeltaRatio(f(
+                0.1
+            ))))
+        );
+        for msg in [
+            "colresize",
+            "colresize all",
+            "colresize x",
+            "colresize NaN",
+            "rowresize",
+        ] {
+            assert!(
+                matches!(parse(msg), Err(LayoutMsgError::Invalid(_))),
+                "{msg}"
+            );
+        }
+        assert_eq!(
+            ColResizeArg::DeltaPx(f(5.0)).get(),
+            crate::scrolling::ColResize::DeltaPx(5.0)
+        );
+    }
+
+    #[test]
+    fn inhibit_scroll_turns_on_off_or_toggles() {
+        let inhibit = |t| scroll(ScrollingCommand::InhibitScroll(t));
+        for (msg, t) in [
+            ("inhibit_scroll", Toggle::Toggle),
+            ("inhibit_scroll toggle", Toggle::Toggle),
+            ("inhibit_scroll 0", Toggle::Off),
+            ("inhibit_scroll false", Toggle::Off),
+            ("inhibit_scroll off", Toggle::Off),
+            ("inhibit_scroll 1", Toggle::On),
+            ("inhibit_scroll true", Toggle::On),
+            ("inhibit_scroll on", Toggle::On),
+        ] {
+            assert_eq!(parse(msg), inhibit(t), "{msg}");
+        }
+        assert!(matches!(
+            parse("inhibit_scroll maybe"),
+            Err(LayoutMsgError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn the_other_scrolling_messages_parse() {
+        use ScrollingCommand as S;
+        for (msg, cmd) in [
+            ("togglemax", S::ToggleMax),
+            ("promote", S::Promote),
+            ("center", S::Center),
+            ("centervisible", S::CenterVisible),
+            ("fit_into_view", S::FitIntoView),
+            ("resetheight", S::ResetHeight),
+            ("fit active", S::Fit(FitMode::Active)),
+            ("fit all", S::Fit(FitMode::All)),
+            ("fit toend", S::Fit(FitMode::ToEnd)),
+            ("fit tobeg", S::Fit(FitMode::ToBeg)),
+            ("fit visible", S::Fit(FitMode::Visible)),
+            ("fit expand", S::Fit(FitMode::Expand)),
+            ("swapcol l", S::SwapCol(false)),
+            ("swapcol r", S::SwapCol(true)),
+            ("movecol l", S::MoveCol(MoveColTarget::Left)),
+            ("movecol r", S::MoveCol(MoveColTarget::Right)),
+            ("movecol first", S::MoveCol(MoveColTarget::First)),
+            ("movecol last", S::MoveCol(MoveColTarget::Last)),
+            ("movecol 4", S::MoveCol(MoveColTarget::Index(4))),
+            ("expel", S::Expel { right: true }),
+            ("expel l", S::Expel { right: false }),
+            ("consume", S::Consume { right: true }),
+            ("consume l", S::Consume { right: false }),
+            ("consume_or_expel l", S::ConsumeOrExpel { right: false }),
+            ("consume_or_expel prev", S::ConsumeOrExpel { right: false }),
+            ("consume_or_expel r", S::ConsumeOrExpel { right: true }),
+            ("consume_or_expel next", S::ConsumeOrExpel { right: true }),
+            (
+                "movecoltoworkspace 3",
+                S::MoveColToWorkspace {
+                    to: WorkspaceRef::Number(3),
+                    follow: true,
+                },
+            ),
+            (
+                "movecoltoworkspace +1 silent",
+                S::MoveColToWorkspace {
+                    to: WorkspaceRef::Relative(1),
+                    follow: false,
+                },
+            ),
+            (
+                "movecoltomonitor l",
+                S::MoveColToMonitor {
+                    to: MonitorRef::Direction(Direction::Left),
+                    follow: true,
+                },
+            ),
+            (
+                "movecoltomonitor 1 silent",
+                S::MoveColToMonitor {
+                    to: MonitorRef::Index(1),
+                    follow: false,
+                },
+            ),
+        ] {
+            assert_eq!(parse(msg), scroll(cmd), "{msg}");
+        }
+        for msg in [
+            "fit",
+            "fit some",
+            "swapcol",
+            "swapcol x",
+            "movecol",
+            "movecol 0",
+            "movecol x",
+            "expel x",
+            "consume_or_expel",
+            "movecoltoworkspace",
+            "movecoltoworkspace 0",
+            "movecoltoworkspace name:x",
+            "movecoltomonitor",
+        ] {
+            assert!(
+                matches!(parse(msg), Err(LayoutMsgError::Invalid(_))),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn preselect_is_a_dwindle_message_and_layouts_read_by_name() {
+        assert!(matches!(
+            parse("preselect l"),
+            Ok(LayoutCommand::Dwindle(DwindleCommand::Preselect(_)))
+        ));
+        assert_eq!(LayoutKind::parse("scrolling"), Some(LayoutKind::Scrolling));
+        assert_eq!(LayoutKind::parse(" dwindle "), Some(LayoutKind::Dwindle));
+        assert_eq!(LayoutKind::parse("master"), None);
+        assert_eq!(LayoutKind::Scrolling.as_str(), "scrolling");
+        assert_eq!(LayoutKind::default(), LayoutKind::Dwindle);
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod monitors;
 mod pinned;
 mod reserve;
 mod rules;
+mod scrolling;
 mod session;
 mod special;
 mod workspaces;

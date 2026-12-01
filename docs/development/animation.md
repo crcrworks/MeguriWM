@@ -39,10 +39,11 @@ Hyprland の組み込みの既定値を使う。`windowsMove` は `windows` を�
 
 | 場所 | 内容 |
 |---|---|
-| `meguri-core/src/animation.rs` | `Bezier`、`Animation`（長さと曲線。既定は上の値）、`Motion`（位置とサイズの 2 つの値）。macOS を呼ばない |
+| `meguri-core/src/animation.rs` | `Bezier`、`Animation`（長さと曲線。既定は上の値）、`Motion`（位置とサイズの 2 つの値）、Scrolling のカメラのばね（`CameraSpring`、`DEFAULT_CAMERA_SPRING`）。macOS を呼ばない |
 | `meguri-core/src/switch.rs` | ワークスペースの切り替えのスライド（[workspace.md](workspace.md#切り替えのアニメーション)） |
 | `meguri-dock/native/payload.m` | `UPDATE`。移動と transform を 1 つの transaction にする。代役やボーダーをウィンドウのすぐ上に出すこと（ABOVE）、背景板をすぐ下に出すこと（BELOW）、画面から外すこと（OUT）、持ち上げたウィンドウを前面に出すこと（RAISE）、クリップと平行移動だけの transform（CLIP、TRANSLATE、FILL）も同じ transaction に入れる。接続が閉じたら、その接続が別の場所に見せたウィンドウを元に戻す（[dock-injection.md](dock-injection.md#ipc)） |
 | `meguriwm/src/place/` | `Placer`（`mod.rs`）: ウィンドウごとの `Motion`、開始の `UPDATE`、フレームごとの `UPDATE`（`frame.rs`）、終わったときの `RESET`。ウィンドウに付いて動くウィンドウ（ボーダー）も、同じ `UPDATE` で見せる。リサイズのドラッグ中は、`Motion` の代わりに、目標の矩形に留めて見せる（`Held`、`motion.rs`）。移動のドラッグで運んでいるウィンドウも、ポインタの位置に留めて見せる。サイズの変わるウィンドウのエピソード（`clip.rs`）と、代役・背景板の状態（`stand_in.rs`） |
+| `meguriwm/src/place/camera.rs`、`meguriwm/src/place/viewport.rs` | Scrolling のワークスペースごとのカメラ（`Cam`）と、スワイプの追従。見切れたウィンドウをディスプレイで切るクリップ（`viewport`。Placer だけが送る） |
 | `meguriwm/src/cover.rs` | 代役のスレッド。ウィンドウのスクリーンショットを撮り、自分のウィンドウに描く。背景板を作り、その色を絵から取る。描き終わりを比べる。片付けた 100ms 後に破棄する |
 | `meguriwm/src/clock.rs` | フレームの時計。`CADisplayLink` をコアスレッドの run loop で動かし、各フレームを垂直同期から半フレーム後に作る |
 | `meguri-sys/src/timer.rs` | `StrictTimer`: 半フレームを待つ、遅れない一回だけのタイマー（`DISPATCH_TIMER_STRICT` の dispatch タイマー） |
@@ -351,6 +352,56 @@ WindowServer は、アプリが描き終えたことを知らせない（`SLSGet
 - 凍らせる（`SLSWindowFreezeWithOptions`）。ほかのアプリのウィンドウには、自分の接続からも Dock の接続からも 0 を返すが、画面は止まらない。Dock の transform の変更も、アプリのリサイズも、そのまま見えた。
 - 画面の更新の保留（`SLSDisableUpdate`）。その接続の変更だけを保留し、アプリの変更は止まらない。ほかのプロセスの接続の番号を渡すと、`CGSConnectionByID` の assertion で落ちる。
 - transform の代わりに warp（`SLSSetWindowWarp`、2×2 の網、座標は float）。Dock から掛けると transform と同じに見えるが、アプリのリサイズの後も残り、拡縮される。300pt のウィンドウを 400pt に見せてから、アプリが 350pt にすると、transform では 464pt、warp では 432pt に見えた。
+
+## Scrolling のカメラ
+
+Scrolling のワークスペース（[tiling.md](tiling.md#scrolling-レイアウト)）では、カメラが動くと、テープのすべての列が一緒に動く。ウィンドウごとの `Motion` で動かすと、ウィンドウごとに距離が違うので、目標を続けて変えたときに列の間がずれる。そこで Niri と同じく、ワークスペースごとに 1 本のばね（`CameraSpring`）でカメラの位置 `camera_x` だけを動かし、各フレームで、テープのすべてのウィンドウを同じ `camera_x(t)` から置く。テープは 1 枚の板として、列の間を保ったまま動く。
+
+### カメラのばね
+
+| 項目 | 内容 |
+|---|---|
+| 単位 | 位置は点、速さは点/秒（物理の値のまま持つ） |
+| ばね | `windowsMove` の曲線が spring（`hl.curve(…, { type = "spring" })`）ならそれを使う。ベジェなら `DEFAULT_CAMERA_SPRING`（stiffness 800、damping 2√800 ≈ 56.57、mass 1。臨界減衰で、Niri の既定と同じ） |
+| 動き | [spring](#spring) と同じ閉形式の `Spring::at` で、0 から 1 への進みを距離に掛ける。初速は `速さ / 距離` の割合として渡し、丸めない。どんな距離でも、物理の速さがそのまま保たれる |
+| 目標の変更 | その時点の位置と速さ（`sample`）から、新しい目標へ始め直す（`retarget`）。キーを続けて押しても、位置にも速さにも段差がない |
+| 目標のすぐ近く | 距離が 0.5pt 未満で、速さが 1pt/秒を超えるとき（テープの端を越えたスワイプを、着地点のすぐそばで離したときなど）は、速さで押されたばねの応答として、行き過ぎてから戻る。速さもなければ、すぐに着く |
+| 終わり | ばねのエネルギーが、目標から 0.1pt 離れて止まっているときのもの以下になった最初のミリ秒（二分法で求める）。減衰するばねのエネルギーは増えないので、その後は離れない |
+
+- 列が開く、閉じる、幅が変わるなど、テープの上でウィンドウそのものの位置や大きさが変わる動きは、カメラとは別に、そのウィンドウの `Motion` で動かし、カメラの平行移動に足す。カメラが止まっているときに、列が画面の端を越えて隅に置かれる（または戻る）ときも、跳ばずに端から滑って出入りする。
+
+### 動いている間と止まったとき
+
+- 配置がテープのカメラの新しい位置を出すと、Placer は、今見せている位置と速さからばねを始める（動いていれば `retarget`）。
+- カメラが動いている間（ばねかスワイプ）は、毎フレーム、ディスプレイと、その左右の `work` の幅の半分の範囲にあるテープのウィンドウを、`camera_x(t)` の位置に transform で見せる。隅に置いた画面の外の列も、ここで画面の端から引き出す。frame はパスで先に送るが、見せない。ボーダーも同じ `UPDATE` で一緒に動く。
+- 止まったら、ウィンドウを frame に RESET する。止まっているウィンドウは、frame と見た目がいつも同じである（[tiling.md](tiling.md#3-つの見え方)）。
+- カメラが止まってから 100ms（`CAMERA_COOLDOWN`）までは、まだ動いているとみなす（ポインタに従うフォーカスを止めるため）。
+
+### ディスプレイでのクリップ
+
+- 動いている間に見せるウィンドウと、止まっている見切れたウィンドウ（Peeking）は、Dock がクリップできれば（`MG_CAP_CLIP`）、そのディスプレイの `bounds` で切る（`SLSTransactionSetWindowGlobalClipShape`）。隣のディスプレイに、はみ出した部分が映らない。
+- このクリップは Placer だけが持ち、送る（`place/viewport.rs`）。そのバッチのほかの更新の後に送るので、同じバッチで RESET したウィンドウも、同じ transaction でまた切られる。Dock につなぎ直したときは、すべて送り直す。
+- サイズの変わるウィンドウのエピソード（[リサイズの見せ方](#リサイズの見せ方)）のクリップは角を丸める。ディスプレイの端と重なったときは、2 つを交わらせ、ディスプレイが切った辺の 2 つの角だけを直角にする。そのため、`UPDATE` の CLIP は、アンカーの語の 4 つのビット（`MG_CLIP_SQUARE_TL` / `TR` / `BL` / `BR`）で、直角にする角を選べる。0 なら 4 つとも丸める（前と同じ）。半径が 0 のときも、すべての角が直角のときも、矩形を整数のピクセルに広げてから切るので、Retina で縁がにじまない（`meguri-dock/native/clip.h`）。代役と背景板のクリップも、同じようにディスプレイで切る。
+- ボーダーは MeguriWM 自身のウィンドウなので、SkyLight のクリップではなく、ボーダーのスレッドがリングをディスプレイの中だけに描く（`border::Op::Cut`）。止まっていても動いていても、`gaps_out` がボーダーの幅より狭くても、ボーダーは隣のディスプレイにはみ出さない。
+
+### できることの組み合わせ
+
+Placer は、transform で見せられるか（`can_transform`）、クリップできるか（`can_clip`）を `PlacerCaps` として分けて持ち、動かすか（アニメーションの長さが 0 でないか）とは別にする。`animations.enabled = false` でも、クリップは使う。
+
+| `can_transform` | `can_clip` | 動かす | カメラ |
+|---|---|---|---|
+| true | true | true | ばねで動かし、動いている間と見切れた列をディスプレイで切る |
+| true | true | false（`animations.enabled = false` など） | カメラはすぐに着く。スワイプは transform で指に付いてきて、離すとすぐに着地する（配置がそこへ着くまで、見せた位置に留める）。見切れた列は切る |
+| true | false（`--no-clip`、ブリッジがクリップできない） | どちらでも | 切らない。動いている間に見せるのは、隣にディスプレイのない側だけである（止まっているときは、もともと隣に接する辺へ見切れない） |
+| false（`--no-animations`、ブリッジが transform を使えない、画面がない） | どちらでも | false | transform を使わない。スワイプの間は何も動かさず（144Hz で移動を送り続けない）、離したときに 1 回だけ配置する |
+
+- `can_transform` は、Placer を作るときにアニメーションがある（`--no-animations` でなく、ブリッジが `UPDATE` を使え、フレームを取る画面がある）ときに true になる。`can_clip` は、ブリッジがクリップでき（capability の bit 7）、`--no-clip` でないときである。
+
+### スワイプの追従
+
+- スワイプ（[tiling.md](tiling.md#トラックパッドとホイール)）の間、コアはタップから届くスクロールのたびに、カメラの位置を Placer に渡す（`set_scroll_camera`）。Placer はばねを使わず、その位置を、表示フレームごと（最大 144Hz）にテープの見せ方に使う（`Follow::Scroll`）。指の動きに 1:1 で付いてくる。その間、配置のパスはそのテープのウィンドウを送らない（指を離したときに送る）。
+- 指を離すと、最後の 60ms（`VELOCITY_WINDOW`）の `Changed` のサンプルを最小二乗の直線で結び、その傾きを速さとする（2 つ未満なら 0）。macOS が最後に送る量 0 の `Ended` は使わない（速さが 0 に見えるため）。慣性のスクロール（momentum）のイベントは、タップが飲み込み、カメラには使わない。速さの先で着地する列を選び、その速さのままカメラのばねで着地させる（`finish_scroll_camera`）。macOS がジェスチャーを取り消したとき（`Cancelled`）は、速さ 0 で着地する。
+- 着地する列とフォーカスはコアが決め、1 回だけ配置し直して保存する。
 
 ## 不透明度のフェード
 

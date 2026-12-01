@@ -5,6 +5,7 @@ mod dim;
 mod dress;
 mod events;
 mod pointer;
+mod swipe;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +21,7 @@ use crate::{
     config,
     decor::{self, Decorations},
     observe::app::AppHandle,
-    place::{Companions, Follow, Placer, Placing},
+    place::{Companions, Follow, Placed, Placer, Placing},
     query::History,
     session::Saver,
 };
@@ -29,18 +30,20 @@ use meguri_core::{
     WindowId, World,
 };
 use meguri_sys::{
-    display, input,
+    display,
+    input::{self, Modifiers, ScrollTapHandle, ScrollTapTarget},
     skylight::{self, ConnectionId},
 };
-use objc2_core_foundation::CGPoint;
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
+use swipe::{ScrollGesture, Wheels};
 
 /// The least time between two layouts that follow a drag: a frame at 144 Hz. Hyprland
 /// paces drags by its fastest display; a mouse reports up to 1000 times a second.
@@ -101,6 +104,24 @@ pub struct Tiler {
     /// The scene last shown, and the window focused then.
     decorated: Option<decor::Scene>,
     decorated_focus: Option<WindowId>,
+    /// `meguriwm.super`: what a swipe or a wheel notch of the scroll tap begins with.
+    sup: Modifiers,
+    wheels: Wheels,
+    /// What the scroll tap was last given.
+    tap_target: ScrollTapTarget,
+    /// A swipe of a tape under way.
+    gesture: Option<ScrollGesture>,
+    /// When a drag was let go of, while the focus it gave still does not scroll
+    /// its tape ([`swipe::DRAG_FOCUS_GRACE`]).
+    drag_released_at: Option<Instant>,
+    /// The window a swipe landed on, for the pointer to go to once laid out.
+    swipe_warp: Option<WindowId>,
+    /// The narrowest the apps let their windows go (border not included), until the
+    /// window is on a tape to be told.
+    min_widths: HashMap<WindowId, f64>,
+    /// The width the borders started with, which they keep until a restart; unset
+    /// until first configured.
+    border_width: Option<f64>,
 }
 
 /// The flags the tiler shares with the input threads, which read them without
@@ -117,6 +138,11 @@ pub struct Handles {
     /// Whether moving the pointer can focus a window, as the config says: the input
     /// thread reports the pointer's moves only then.
     pub follows: Arc<AtomicBool>,
+    /// The displays showing a tape, and what the scroll tap may take there.
+    pub scroll: ScrollTapHandle,
+    /// `meguriwm.super` ([`Modifiers`]): a left press with it held is a drag's, not
+    /// a click.
+    pub click_super: Arc<AtomicU8>,
 }
 
 /// What the core lends the tiler for a layout.
@@ -186,6 +212,14 @@ impl Tiler {
             dim: decor::Dim::default(),
             decorated: None,
             decorated_focus: None,
+            sup: Modifiers::default(),
+            wheels: Wheels::default(),
+            tap_target: ScrollTapTarget::default(),
+            gesture: None,
+            drag_released_at: None,
+            swipe_warp: None,
+            min_widths: HashMap::new(),
+            border_width: None,
         };
         (tiler, handles)
     }
@@ -209,7 +243,37 @@ impl Tiler {
             window_rules: settings.window_rules,
             shadow_rules,
             dwindle: settings.dwindle,
+            layout: settings.layout,
+            scrolling: settings.scrolling,
+            layout_rules: settings.layout_rules,
+            can_clip: self.placer.caps().can_clip,
+            can_transform: self.placer.caps().can_transform,
         });
+        self.sup = settings.sup;
+        self.handles
+            .click_super
+            .store(settings.sup.0, Ordering::Relaxed);
+        self.wheels = Wheels {
+            trackpad: settings.trackpad_scroll,
+            speed: if settings.trackpad_scroll_speed.is_finite() {
+                settings.trackpad_scroll_speed
+            } else {
+                1.0
+            },
+            invert: settings.trackpad_invert,
+            wheel: settings.wheel_scroll,
+        };
+        if !self.wheels.trackpad
+            && let Some(gesture) = self.gesture.take()
+        {
+            self.placer.cancel_scroll_camera(gesture.ws, Instant::now());
+        }
+        // The border keeps the width it started with, none included: one turned
+        // on later is not drawn until a restart.
+        self.border_width
+            .get_or_insert(settings.border.map_or(0.0, |b| b.width));
+        let bounds = self.tap_target.bounds.clone();
+        self.update_scroll_tap(bounds);
         self.hover.set_settings(settings.follow);
         self.switching = settings.workspaces;
         self.opacity = settings.opacity;
@@ -228,6 +292,53 @@ impl Tiler {
 
     pub(super) fn lay_out_again(&mut self) {
         self.reconfigured = true;
+    }
+
+    /// What the scroll tap may take: on the displays showing a tape (`bounds`), with
+    /// `meguriwm.super`, what the settings turn on.
+    fn update_scroll_tap(&mut self, bounds: Vec<CGRect>) {
+        let target = ScrollTapTarget {
+            bounds,
+            super_mod: self.sup,
+            trackpad_enabled: self.wheels.trackpad,
+            wheel_enabled: self.wheels.wheel,
+        };
+        if target != self.tap_target {
+            self.handles.scroll.update(target.clone());
+            self.tap_target = target;
+        }
+    }
+
+    /// After a layout: the displays showing a tape may have changed.
+    fn sync_scroll_tap(&mut self, world: &World) {
+        let bounds = self
+            .tiling
+            .scrolling_display_bounds(world)
+            .into_iter()
+            .map(|r| {
+                CGRect::new(
+                    CGPoint::new(r.origin.x, r.origin.y),
+                    CGSize::new(r.size.width, r.size.height),
+                )
+            })
+            .collect();
+        self.update_scroll_tap(bounds);
+    }
+
+    /// What the placer reported; the narrowest an app let its window go
+    /// ([`Placed::MinWidth`]) widens its column.
+    pub(super) fn take_placed(
+        &mut self,
+        world: &World,
+        placed: impl IntoIterator<Item = Placed>,
+        actions: &mut Vec<Action>,
+    ) {
+        for p in placed {
+            if let Placed::MinWidth { id, width } = p {
+                self.on_min_width(world, id, width);
+            }
+            actions.push(Action::Placed(p));
+        }
     }
 
     fn report_moves(&self) {
@@ -437,10 +548,26 @@ impl Tiler {
             self.focus(world, id, actions);
         }
         self.switch(world, scene.borders, actions);
+        // A window that just joined a tape is told the narrowest its app goes; its
+        // column widens before it is first placed.
+        self.report_min_widths(world);
+        if std::mem::take(&mut self.reconfigured) {
+            self.tiling.update(world);
+        }
         if let Some(at) = self.tiling.take_warp(world)
             && (!self.warps || display::warp_pointer(CGPoint::new(at.x, at.y)))
         {
             actions.push(Action::Warped(at));
+        }
+        // Where a swipe landed, once its column is laid out there.
+        if let Some(id) = self.swipe_warp.take()
+            && let Some(hint) = self.tiling.scroll_hints().get(&id)
+            && !self.tiling.is_viewport_offscreen(id)
+        {
+            let at = hint.logical.center();
+            if !self.warps || display::warp_pointer(CGPoint::new(at.x, at.y)) {
+                actions.push(Action::Warped(at));
+            }
         }
         self.place(scene, &pids, pass.released, actions);
         Some(begin.elapsed())
@@ -476,6 +603,10 @@ impl Tiler {
                     None
                 }
                 Effect::Switched(Some(id)) => {
+                    pass.moved();
+                    Some(id)
+                }
+                Effect::FocusAndRelayout(id) => {
                     pass.moved();
                     Some(id)
                 }
@@ -570,6 +701,11 @@ impl Tiler {
         actions: &mut Vec<Action>,
     ) {
         let (follow, dropped) = follow(self.tiling.dragging(), self.tiling.carrying(), released);
+        // A swipe follows the fingers unless a drag is shown.
+        let follow = match (follow, self.swiping()) {
+            (Follow::No, Some(ws)) => Follow::Scroll(ws),
+            (follow, _) => follow,
+        };
         let mut placed = Vec::new();
         self.placer.apply(
             Placing {
@@ -582,10 +718,12 @@ impl Tiler {
                 follow,
                 dropped,
                 press: self.press(),
+                scroll_hints: self.tiling.scroll_hints(),
+                cameras: self.tiling.scrolling_cameras(),
             },
             &mut placed,
         );
-        actions.extend(placed.into_iter().map(Action::Placed));
+        self.take_placed(scene.world, placed, actions);
         // Show a drag's step now rather than at the next display frame.
         self.show_drag = matches!(follow, Follow::Drag | Follow::Move(_));
     }
@@ -665,16 +803,28 @@ impl Tiler {
         Some(self.dragged_at.map_or(now, |at| at + DRAG_PACE))
     }
 
+    /// A layout asked for outside a batch (a swipe ending, a click on a column
+    /// partly in view) is due at once.
     pub(super) fn wake(&self, now: Instant) -> Option<Instant> {
         self.placer
             .next_wake(now)
             .into_iter()
             .chain(self.drag_wake(now))
+            .chain(self.reconfigured.then_some(now))
+            .chain(self.expiry())
             .min()
     }
 
     pub(super) fn due(&self, now: Instant) -> bool {
-        self.placer.due(now) || self.drag_wake(now).is_some_and(|at| at <= now)
+        self.reconfigured
+            || self.placer.due(now)
+            || self.drag_wake(now).is_some_and(|at| at <= now)
+            || self.expiry().is_some_and(|at| at <= now)
+    }
+
+    /// The borders could not be shown: none is drawn around the windows.
+    pub(super) fn no_borders(&mut self) {
+        self.border_width = Some(0.0);
     }
 
     fn follow_drag(
@@ -731,7 +881,8 @@ impl Tiler {
     }
 
     /// Calls `on_start` after the first layout, and saves the layout after each one
-    /// (but the one of a batch that quits, which [`Tiler::stop`] saves).
+    /// (but the one of a batch that quits, which [`Tiler::stop`] saves, and those
+    /// during a swipe: the one as it ends saves it once).
     pub(super) fn laid_out(&mut self, world: &World, quitting: bool) {
         if let Some(start) = self.on_start.take() {
             start();
@@ -739,9 +890,18 @@ impl Tiler {
         if !std::mem::replace(&mut self.ready, true) {
             self.ready_owed = true;
         }
-        if !quitting && let Some(saver) = self.saver.as_mut() {
+        self.sync_scroll_tap(world);
+        if self.saves_layout(quitting)
+            && let Some(saver) = self.saver.as_mut()
+        {
             saver.update(&self.tiling, world);
         }
+    }
+
+    /// Whether a layout just done is saved: not as the batch quits, nor during a
+    /// swipe, whose end (or abandon) lays out and saves once more.
+    pub(super) fn saves_layout(&self, quitting: bool) -> bool {
+        !quitting && self.gesture.is_none()
     }
 
     /// Nothing is placed from now on. Returns how many windows go back from where

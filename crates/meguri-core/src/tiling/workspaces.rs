@@ -83,7 +83,7 @@ impl Tiling {
                     .any(|w| w.workspace == *ws && world.app(w.pid).is_some())
                 || shown.values().any(|&n| Workspace::numbered(n) == *ws)
                 || special.values().any(|&s| Workspace::special(s) == *ws)
-                || saved.shapes.contains_key(ws)
+                || saved.layouts.contains_key(ws)
         });
         returns.retain(|ws, _| homes.contains_key(ws));
         // What a display gone showed, as Hyprland forgets it once that workspace is
@@ -440,11 +440,7 @@ impl Tiling {
             .get(&ws)
             .copied()
             .filter(|&id| self.workspace_of(id) == Some(ws) && world.window(id).is_some())
-            .or_else(|| {
-                self.trees
-                    .get(&ws)
-                    .and_then(|t| t.dwindle.windows().first().copied())
-            })
+            .or_else(|| self.trees.get(&ws).and_then(|t| t.first()))
             .or_else(|| {
                 self.floating
                     .iter()
@@ -491,9 +487,31 @@ impl Tiling {
         if from == to || (to.as_special().is_some() && self.pinned.contains(&subject)) {
             return Effect::None;
         }
+        let home = self.move_home(world, to, monitor, follow);
+        if self.placed.contains_key(&subject) {
+            self.remove_tile(world, from, subject);
+            self.insert(world, to, subject, None, None);
+        } else {
+            self.floating.insert(subject, to);
+            if home != monitor && self.is_shown(to) {
+                self.shift_window(world, subject, monitor, home);
+            }
+        }
+        self.recent.insert(to, subject);
+        self.after_move(world, subject, from, to, monitor, home, follow)
+    }
+
+    /// The display a window moved from `monitor` to `to` ends up on.
+    pub(super) fn move_home(
+        &mut self,
+        world: &World,
+        to: Workspace,
+        monitor: Monitor,
+        follow: bool,
+    ) -> Monitor {
         // A special workspace goes where it opens, as Hyprland opens it on the
         // display the window was on.
-        let home = match to {
+        match to {
             Workspace::Special(_) if follow => {
                 // Open on another display, it closes there and its floating windows
                 // come along, as in [`Tiling::open`].
@@ -509,19 +527,22 @@ impl Tiling {
                 monitor
             }
             _ => self.home_for(world, to, monitor),
-        };
-        if self.placed.contains_key(&subject) {
-            if let Some(tree) = self.trees.get_mut(&from) {
-                tree.dwindle.remove(subject);
-            }
-            self.insert(world, to, subject, None, None);
-        } else {
-            self.floating.insert(subject, to);
-            if home != monitor && self.is_shown(to) {
-                self.shift_window(world, subject, monitor, home);
-            }
         }
-        self.recent.insert(to, subject);
+    }
+
+    /// What follows `subject` moving from `from` (on `monitor`) to `to` (on `home`):
+    /// without `follow`, the focus left behind; with, `to` shown and focused.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn after_move(
+        &mut self,
+        world: &World,
+        subject: WindowId,
+        from: Workspace,
+        to: Workspace,
+        monitor: Monitor,
+        home: Monitor,
+        follow: bool,
+    ) -> Effect {
         if !follow {
             // Out of the last window of the special workspace open, the focus goes
             // to the numbered one under it, which shows once it closes.
@@ -590,6 +611,8 @@ impl Tiling {
         let across = self.focused != Some(m);
         self.focused = Some(m);
         self.recent.insert(ws, id);
+        // Its tape shows it before its workspace slides in.
+        let camera = self.focus_scrolling_window(id, crate::scrolling::FocusTrigger::Hard, world);
         let pinned = self.pinned.contains(&id);
         let mut switched = false;
         if !pinned && !self.is_shown(ws) {
@@ -611,6 +634,8 @@ impl Tiling {
         }
         if switched {
             Effect::Switched(Some(id))
+        } else if camera {
+            Effect::FocusAndRelayout(id)
         } else {
             Effect::Focus(id)
         }

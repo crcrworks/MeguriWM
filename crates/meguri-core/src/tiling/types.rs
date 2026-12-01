@@ -1,11 +1,12 @@
 //! The public vocabulary of [`super::Tiling`]: what it is configured with, the
 //! commands it takes, and what it hands back.
 
-use crate::event::{ActivationPolicy, AppInfo, Monitor, Pid, WindowId};
+use crate::event::{ActivationPolicy, AppInfo, DisplayId, Monitor, Pid, WindowId};
 use crate::geometry::{Point, Rect};
-use crate::layout::{Direction, DwindleConfig, Gaps, LayoutCommand};
+use crate::layout::{Direction, DwindleConfig, FiniteF64, Gaps, LayoutCommand, LayoutKind};
 pub use crate::monitor::MonitorRef;
-use crate::rule::{GapRule, ShadowRule};
+use crate::rule::{GapRule, LayoutRule, ShadowRule};
+use crate::scrolling::ScrollingConfig;
 use crate::window_rule::WindowRule;
 pub use crate::workspace::Workspace;
 use crate::workspace::{COUNT, Special};
@@ -63,7 +64,7 @@ pub struct Settings {
 
 /// What the configuration sets, all at once: [`super::Tiling::configure`] takes it
 /// whole as the configuration loads and reloads.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TilingConfig {
     pub gaps: Gaps,
     pub gap_rules: Vec<GapRule>,
@@ -75,6 +76,40 @@ pub struct TilingConfig {
     pub window_rules: Vec<WindowRule>,
     pub shadow_rules: Vec<ShadowRule>,
     pub dwindle: DwindleConfig,
+    /// `general.layout`: of every workspace no layout rule names.
+    pub layout: LayoutKind,
+    pub scrolling: ScrollingConfig,
+    /// `workspace_rule({ layout = ... })`, later ones winning. A workspace whose
+    /// layout changes takes it at the next update, keeping its windows.
+    pub layout_rules: Vec<LayoutRule>,
+    /// Whether windows can be clipped to a display (the Dock does `MG_CAP_CLIP`):
+    /// without, a column of a tape at rest never shows past an edge another
+    /// display adjoins.
+    pub can_clip: bool,
+    /// Whether a window can be shown somewhere other than its frame (the Dock's
+    /// transform): with `can_clip`, a column of a tape at rest peeking where its
+    /// frame cannot be put is parked and shown at its place, cut to the display.
+    pub can_transform: bool,
+}
+
+impl Default for TilingConfig {
+    fn default() -> Self {
+        Self {
+            gaps: Gaps::default(),
+            gap_rules: Vec::new(),
+            special: SpecialSettings::default(),
+            monitors: MonitorSettings::default(),
+            bindings: Vec::new(),
+            window_rules: Vec::new(),
+            shadow_rules: Vec::new(),
+            dwindle: DwindleConfig::default(),
+            layout: LayoutKind::default(),
+            scrolling: ScrollingConfig::default(),
+            layout_rules: Vec::new(),
+            can_clip: true,
+            can_transform: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,8 +193,13 @@ pub enum Command {
     /// Hyprland's `focuswindow`: shows the workspace of the window if it is hidden.
     /// Nothing for a window away (minimized, hidden, on another Space) or not managed.
     FocusWindow(WindowId),
-    /// Hyprland's `layoutmsg` for dwindle.
+    /// Hyprland's `layoutmsg`, of dwindle or of the scrolling layout. A scrolling
+    /// one acts on the tape of the focused display (its special workspace open
+    /// first), whether or not a tile of it is focused.
     Layout(LayoutCommand),
+    /// `hl.set_scrolling_offset`: the camera of that tape, in points from the left of
+    /// its first column.
+    SetScrollingOffset(FiniteF64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +302,8 @@ impl WorkspaceRef {
 pub enum Effect {
     None,
     Focus(WindowId),
+    /// Focus it, and lay out again: the camera of its tape moved to show it.
+    FocusAndRelayout(WindowId),
     /// The trees changed; call [`super::Tiling::update`] and apply the new targets.
     Relayout,
     /// A window is given only when the focused window was in the workspace that is
@@ -296,4 +338,48 @@ pub type PointerSource = Box<dyn FnMut() -> Option<Point> + Send>;
 pub enum Grab {
     Move,
     Resize,
+}
+
+/// A tile of a tape shown on a display, as laid out at the last update: for the
+/// placer, the border, the queries and directional focus, which want where it is on
+/// the tape rather than the corner a column out of view is parked in. With the
+/// camera at `x` instead of `camera_x`, it is at `logical` moved by `camera_x - x`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollHint {
+    /// Where it is shown with the camera at rest, border taken off.
+    pub logical: Rect,
+    /// The display's bounds, when it is cut at an edge of it.
+    pub viewport_clip: Option<Rect>,
+    /// Parked, but to be shown at `logical` cut to `viewport_clip`.
+    pub peek_transform: bool,
+    /// Of the workspace in front on its display (the special one open, if any).
+    pub on_active_tape: bool,
+    pub workspace: Workspace,
+    pub camera_x: f64,
+    pub col_idx: usize,
+    pub tile_idx: usize,
+}
+
+/// A tape shown on a display at the last update, for driving its camera between
+/// updates: a tile of it at camera `x` is its [`ScrollHint::logical`] moved by
+/// `camera_x - x`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollingCamera {
+    pub workspace: Workspace,
+    pub monitor: Monitor,
+    pub display: DisplayId,
+    pub bounds: Rect,
+    pub area: Rect,
+    /// `area` less the outer gaps and struts: where columns are aligned.
+    pub work: Rect,
+    pub camera_x: f64,
+    /// The camera with the first column at the left of `work`, and with the last at
+    /// its right.
+    pub camera_range: (f64, f64),
+    pub active_col: usize,
+    pub active_window: Option<WindowId>,
+    pub columns: usize,
+    pub on_active_tape: bool,
+    pub adjacent_left: bool,
+    pub adjacent_right: bool,
 }

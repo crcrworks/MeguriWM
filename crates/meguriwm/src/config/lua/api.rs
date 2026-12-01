@@ -5,6 +5,7 @@ use super::require::install_require;
 use super::rules::{hl_window_rule, hl_workspace_rule};
 use super::userdata::{Inert, KeybindUd, SubUd, TimerUd};
 use super::*;
+use meguri_core::{FiniteF64, LayoutKind, Workspace};
 
 fn hl_config(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
     let Some(Value::Table(t)) = args.front() else {
@@ -634,17 +635,70 @@ fn hl_exec_cmd(lua: &Lua, args: MultiValue) -> mlua::Result<()> {
     Ok(())
 }
 
+/// The workspace in front on the focused display (the special one open first), when it
+/// is a tape (with no columns on it too).
+fn front_tape(v: &Snapshot) -> Option<&crate::query::WorkspaceInfo> {
+    let m = v.monitor(v.focused_monitor?)?;
+    let ws = match (m.special, m.shown) {
+        (Some(s), _) => Workspace::special(s),
+        (None, Some(n)) => Workspace::numbered(n),
+        (None, None) => return None,
+    };
+    v.workspace(ws)
+        .filter(|w| w.tiled_layout == LayoutKind::Scrolling && w.scrolling_offset.is_some())
+}
+
+/// `hl.get_scrolling_offset()`: where the camera of that tape is, or nil.
+fn hl_get_scrolling_offset(lua: &Lua, _: MultiValue) -> mlua::Result<Value> {
+    let v = objects::view(lua);
+    Ok(front_tape(&v)
+        .and_then(|w| w.scrolling_offset)
+        .map_or(Value::Nil, Value::Number))
+}
+
+/// `hl.set_scrolling_offset(n)`: moves that camera, even while scrolling is
+/// inhibited, to a negative offset too. False for no tape, a tape with no columns
+/// (as the layout does nothing then) or no number; a number not finite is an error
+/// too.
+fn hl_set_scrolling_offset(lua: &Lua, args: MultiValue) -> mlua::Result<bool> {
+    let n = match args.front() {
+        Some(Value::Integer(i)) => *i as f64,
+        Some(Value::Number(n)) => *n,
+        _ => return Ok(false),
+    };
+    let Some(offset) = FiniteF64::new(n) else {
+        error(
+            lua,
+            format!("hl.set_scrolling_offset: expected a finite number, got {n}"),
+        );
+        return Ok(false);
+    };
+    let v = objects::view(lua);
+    let Some(tape) = front_tape(&v) else {
+        return Ok(false);
+    };
+    let has_columns = v.windows.iter().any(|w| {
+        w.workspace == Some(tape.workspace) && w.mapped && !w.floating && w.layout.is_some()
+    });
+    if !has_columns {
+        return Ok(false);
+    }
+    let host = st(lua).host.clone();
+    host.command(Command::SetScrollingOffset(offset));
+    // The next query sees where it went.
+    objects::forget(lua);
+    Ok(true)
+}
+
 /// Functions MeguriWM has nothing behind: `(path, returns a handle)`; the others
 /// return nothing (the queries, as if there were nothing to find).
-const NOTHING_BEHIND: [(&str, bool); 13] = [
+const NOTHING_BEHIND: [(&str, bool); 11] = [
     ("gesture", true),
     ("layer_rule", true),
     ("monitor", true),
     ("device", true),
     ("permission", true),
     ("is_key_down", false),
-    ("get_scrolling_offset", false),
-    ("set_scrolling_offset", false),
     ("exec_scheduled_prop_refresh_immediately", false),
     ("clear_crashed_lockscreen", false),
     ("layout.register", false),
@@ -673,6 +727,14 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         hl.set(name, lua.create_function(f)?)?;
     }
     hl.set("dispatch", lua.create_function(hl_dispatch)?)?;
+    hl.set(
+        "get_scrolling_offset",
+        lua.create_function(hl_get_scrolling_offset)?,
+    )?;
+    hl.set(
+        "set_scrolling_offset",
+        lua.create_function(hl_set_scrolling_offset)?,
+    )?;
     hl.set("on", lua.create_function(hl_on)?)?;
     hl.set("timer", lua.create_function(hl_timer)?)?;
     hl.set("env", lua.create_function(hl_env)?)?;

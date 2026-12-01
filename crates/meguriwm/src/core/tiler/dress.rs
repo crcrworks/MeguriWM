@@ -122,7 +122,7 @@ impl Tiler {
             tiling.workspace_of(id)?;
             if !w.on_screen
                 || w.minimized()
-                || tiling.is_parked(id)
+                || tiling.is_physically_parked(id)
                 || hidden(w.frame, world.displays())
             {
                 return None;
@@ -266,7 +266,7 @@ impl border::Placement for BorderView<'_> {
     /// its workspace has it, if it slides.
     fn parked(&self, id: WindowId) -> bool {
         let world = self.world;
-        let parked = self.tiler.tiling.is_parked(id)
+        let parked = self.tiler.tiling.is_physically_parked(id)
             || world
                 .window(id)
                 .is_some_and(|w| hidden(w.frame, world.displays()));
@@ -292,6 +292,20 @@ impl border::Placement for BorderView<'_> {
         focused: Option<WindowId>,
     ) -> Option<meguri_core::window_rule::BorderColor> {
         self.tiler.tiling.border(self.world, id, focused)
+    }
+
+    /// A column of a tape cut at an edge adjoining another display: None on a single
+    /// display, where nothing leaks off screen and no cut is needed.
+    fn viewport_clip(&self, id: WindowId) -> Option<Rect> {
+        self.tiler.placer.viewport_wanted(id)
+    }
+
+    fn companion_clipped(&self, id: WindowId) -> bool {
+        self.tiler.placer.companion_clipped(id)
+    }
+
+    fn peeks(&self, id: WindowId) -> bool {
+        self.tiler.placer.peeks(id)
     }
 }
 

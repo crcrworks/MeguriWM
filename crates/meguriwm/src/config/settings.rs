@@ -4,13 +4,18 @@ use super::lua::{Config, Notices};
 pub use crate::decor::Dim;
 use meguri_core::{
     Animation, Binding, BorderAngle, Color, DwindleConfig, Filter, FollowMouse, FollowSettings,
-    ForceSplit, GapRule, Gaps, Glow, Gradient, MonitorRef, MonitorSettings, ShadowRule, Sides,
-    SpecialSettings, SplitBias, Style, StyleRule, WindowRule, Workspace, switch, workspace,
+    ForceSplit, GapRule, Gaps, Glow, Gradient, LayoutKind, LayoutRule, MonitorRef, MonitorSettings,
+    ShadowRule, Sides, SpecialSettings, SplitBias, Style, StyleRule, WindowRule, Workspace,
+    scrolling::{
+        ColumnWidth, FocusFitMethod, FollowFocusMode, MIN_COL_RATIO, ScrollDirection,
+        ScrollingConfig,
+    },
+    switch, workspace,
 };
 use meguri_sys::input::Modifiers;
 use std::time::Duration;
 
-pub(super) const USED: [&str; 46] = [
+pub(super) const USED: [&str; 67] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -57,6 +62,27 @@ pub(super) const USED: [&str; 46] = [
     "dwindle.split_bias",
     "dwindle.use_active_for_splits",
     "dwindle.permanent_direction_override",
+    "scrolling.column_width",
+    "scrolling.direction",
+    "scrolling.explicit_column_widths",
+    "scrolling.focus_fit_method",
+    "scrolling.follow_focus",
+    "scrolling.follow_min_visible",
+    "scrolling.fullscreen_on_one_column",
+    "scrolling.wrap_focus",
+    "scrolling.wrap_swapcol",
+    "gestures.scrolling.move_snap_cursor",
+    "gestures.scrolling.move_snap_to_grid",
+    "meguriwm.scrolling.focus_fit",
+    "meguriwm.scrolling.center_single_column",
+    "meguriwm.scrolling.restore_prev_on_close",
+    "meguriwm.scrolling.respect_min_width",
+    "meguriwm.scrolling.trackpad_scroll",
+    "meguriwm.scrolling.trackpad_scroll_speed",
+    "meguriwm.scrolling.trackpad_invert",
+    "meguriwm.scrolling.wheel_scroll",
+    "meguriwm.scrolling.struts_left",
+    "meguriwm.scrolling.struts_right",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +106,17 @@ pub struct Settings {
     pub shadows: Shadows,
     pub dim: Dim,
     pub dwindle: DwindleConfig,
+    /// `general.layout`: what workspaces without a layout rule are laid out with.
+    pub layout: LayoutKind,
+    pub scrolling: ScrollingConfig,
+    /// `layout` of `hl.workspace_rule`, of static filters only.
+    pub layout_rules: Vec<LayoutRule>,
+    /// `meguriwm.scrolling.trackpad_scroll`: SUPER and two fingers across scroll a tape.
+    pub trackpad_scroll: bool,
+    pub trackpad_scroll_speed: f64,
+    pub trackpad_invert: bool,
+    /// `meguriwm.scrolling.wheel_scroll`: SUPER and the wheel go a column on.
+    pub wheel_scroll: bool,
 }
 
 /// Which windows have their shadow: all, unless `decoration.shadow.enabled` is false,
@@ -232,6 +269,13 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             .or_default()
             .insert(what);
     }
+    let layout_rules: Vec<LayoutRule> = config.workspace_rules(|rules| {
+        rules
+            .iter()
+            .filter(|r| r.enabled)
+            .filter_map(|r| LayoutRule::new(r.filter.clone().ok()?, r.layout?).ok())
+            .collect()
+    });
     let window_rules: Vec<WindowRule> = config.window_rules(|rules| {
         rules
             .iter()
@@ -276,12 +320,17 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             active: Color::argb(glow_active),
             inactive: Color::argb(glow_inactive),
         };
-        let layout = store.str("general.layout");
-        if layout != "dwindle" {
-            note(format!(
-                "general.layout = \"{layout}\" (MeguriWM lays out as dwindle)"
-            ));
-        }
+        let layout = {
+            let name = store.str("general.layout");
+            LayoutKind::parse(name).unwrap_or_else(|| {
+                note(format!(
+                    "general.layout = \"{name}\" (MeguriWM lays out as dwindle or scrolling; \
+                     dwindle is used)"
+                ));
+                LayoutKind::Dwindle
+            })
+        };
+        let scrolling = scrolling(store, &mut note);
         let animate = store.bool("animations.enabled") && !overrides.no_animations;
         let leaf = |name: &str| anims.animation(name);
         let moves = leaf("windowsMove");
@@ -449,8 +498,95 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             },
             dim,
             dwindle,
+            layout,
+            scrolling,
+            layout_rules,
+            trackpad_scroll: store.bool("meguriwm.scrolling.trackpad_scroll"),
+            trackpad_scroll_speed: {
+                let v = store.float("meguriwm.scrolling.trackpad_scroll_speed");
+                if v.is_finite() {
+                    v.clamp(0.1, 5.0)
+                } else {
+                    1.0
+                }
+            },
+            trackpad_invert: store.bool("meguriwm.scrolling.trackpad_invert"),
+            wheel_scroll: store.bool("meguriwm.scrolling.wheel_scroll"),
         }
     })
+}
+
+/// Hyprland's `scrolling.*` and `gestures.scrolling.*`, with MeguriWM's
+/// `meguriwm.scrolling.*`.
+fn scrolling(store: &super::value::Store, note: &mut impl FnMut(String)) -> ScrollingConfig {
+    let defaults = ScrollingConfig::default();
+    let direction = store.str("scrolling.direction");
+    if direction != "right" {
+        note(format!(
+            "scrolling.direction = \"{direction}\" (MeguriWM scrolls right only)"
+        ));
+    }
+    // MeguriWM's own key, else Hyprland's when the config sets it, else Niri's way.
+    let focus_fit = if store.is_set("meguriwm.scrolling.focus_fit") {
+        FocusFitMethod::parse(store.str("meguriwm.scrolling.focus_fit")).unwrap_or_default()
+    } else if store.is_set("scrolling.focus_fit_method") {
+        FocusFitMethod::from_number(store.int("scrolling.focus_fit_method"))
+    } else {
+        FocusFitMethod::OnOverflow
+    };
+    let explicit = store.str("scrolling.explicit_column_widths");
+    let explicit_widths = match explicit_widths(explicit) {
+        Ok(widths) if !widths.is_empty() => widths,
+        Ok(_) => defaults.explicit_widths.clone(),
+        Err(bad) => {
+            note(format!(
+                "scrolling.explicit_column_widths = \"{explicit}\" (\"{bad}\" is no share \
+                 or <N>px; the default widths are used)"
+            ));
+            defaults.explicit_widths.clone()
+        }
+    };
+    let min_visible = store.float("scrolling.follow_min_visible");
+    let strut = |key: &str| store.int(key).clamp(0, 500) as f64;
+    ScrollingConfig {
+        column_width: ColumnWidth::Proportion(store.float("scrolling.column_width")).clamped(),
+        explicit_widths,
+        focus_fit,
+        fullscreen_on_one_column: store.bool("scrolling.fullscreen_on_one_column"),
+        center_single_column: store.bool("meguriwm.scrolling.center_single_column"),
+        follow_focus: FollowFocusMode::from_number(store.int("scrolling.follow_focus")),
+        follow_min_visible: if min_visible.is_finite() {
+            min_visible.clamp(0.0, 1.0)
+        } else {
+            defaults.follow_min_visible
+        },
+        wrap_focus: store.bool("scrolling.wrap_focus"),
+        wrap_swapcol: store.bool("scrolling.wrap_swapcol"),
+        restore_prev_on_close: store.bool("meguriwm.scrolling.restore_prev_on_close"),
+        respect_min_width: store.bool("meguriwm.scrolling.respect_min_width"),
+        move_snap_to_grid: store.bool("gestures.scrolling.move_snap_to_grid"),
+        move_snap_cursor: store.bool("gestures.scrolling.move_snap_cursor"),
+        struts_left: strut("meguriwm.scrolling.struts_left"),
+        struts_right: strut("meguriwm.scrolling.struts_right"),
+        direction: ScrollDirection::Right,
+    }
+}
+
+/// `scrolling.explicit_column_widths`: shares or `<N>px`, split by commas. The entry
+/// that is neither on an error.
+fn explicit_widths(text: &str) -> Result<Vec<ColumnWidth>, String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let number = |n: &str| n.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+            match w.strip_suffix("px") {
+                Some(px) => number(px).map(|px| ColumnWidth::Fixed(px).clamped()),
+                None => number(w).map(|p| ColumnWidth::Proportion(p.clamp(MIN_COL_RATIO, 1.0))),
+            }
+            .ok_or_else(|| w.to_owned())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -524,6 +660,13 @@ mod tests {
                     ..Dim::default()
                 },
                 dwindle: DwindleConfig::default(),
+                layout: LayoutKind::Dwindle,
+                scrolling: ScrollingConfig::default(),
+                layout_rules: Vec::new(),
+                trackpad_scroll: true,
+                trackpad_scroll_speed: 1.0,
+                trackpad_invert: false,
+                wheel_scroll: true,
             }
         );
 
@@ -694,6 +837,200 @@ mod tests {
             notices[NO_EFFECT].contains("dwindle.smart_resizing"),
             "{notices:?}"
         );
+    }
+
+    #[test]
+    fn scrolling_takes_hyprland_s_keys_and_meguriwm_s() {
+        let (s, notices) = settings_of(
+            r#"hl.config({
+                general = { layout = "scrolling" },
+                scrolling = {
+                    column_width = 0.7,
+                    direction = "right",
+                    explicit_column_widths = "0.25, 0.5 ,800px, 2",
+                    focus_fit_method = 2,
+                    follow_focus = 2,
+                    follow_min_visible = 0.6,
+                    fullscreen_on_one_column = false,
+                    wrap_focus = false,
+                    wrap_swapcol = false,
+                },
+                gestures = { scrolling = { move_snap_cursor = false, move_snap_to_grid = false } },
+                meguriwm = { scrolling = {
+                    focus_fit = "center",
+                    center_single_column = false,
+                    restore_prev_on_close = false,
+                    respect_min_width = false,
+                    trackpad_scroll = false,
+                    trackpad_scroll_speed = 2.5,
+                    trackpad_invert = true,
+                    wheel_scroll = false,
+                    struts_left = 40,
+                    struts_right = 60,
+                } },
+            })"#,
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(s.layout, LayoutKind::Scrolling);
+        assert_eq!(
+            s.scrolling,
+            ScrollingConfig {
+                column_width: ColumnWidth::Proportion(0.7),
+                explicit_widths: vec![
+                    ColumnWidth::Proportion(0.25),
+                    ColumnWidth::Proportion(0.5),
+                    ColumnWidth::Fixed(800.0),
+                    ColumnWidth::Proportion(1.0),
+                ],
+                focus_fit: FocusFitMethod::Center,
+                fullscreen_on_one_column: false,
+                center_single_column: false,
+                follow_focus: FollowFocusMode::Always,
+                follow_min_visible: 0.6,
+                wrap_focus: false,
+                wrap_swapcol: false,
+                restore_prev_on_close: false,
+                respect_min_width: false,
+                move_snap_to_grid: false,
+                move_snap_cursor: false,
+                struts_left: 40.0,
+                struts_right: 60.0,
+                direction: ScrollDirection::Right,
+            }
+        );
+        assert!(!s.trackpad_scroll && s.trackpad_invert && !s.wheel_scroll);
+        assert_eq!(s.trackpad_scroll_speed, 2.5);
+
+        let (s, notices) = settings_of("");
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(s.layout, LayoutKind::Dwindle);
+        assert_eq!(s.scrolling, ScrollingConfig::default(), "Niri's defaults");
+        assert!(s.trackpad_scroll && !s.trackpad_invert && s.wheel_scroll);
+        assert_eq!(s.trackpad_scroll_speed, 1.0);
+    }
+
+    #[test]
+    fn focus_fit_is_meguriwm_s_then_hyprland_s_then_on_overflow() {
+        let fit = |text: &str| settings_of(text).0.scrolling.focus_fit;
+        assert_eq!(
+            fit(""),
+            FocusFitMethod::OnOverflow,
+            "not Hyprland's default 1"
+        );
+        for (n, want) in [
+            (0, FocusFitMethod::Center),
+            (1, FocusFitMethod::Fit),
+            (2, FocusFitMethod::ClampedCenter),
+        ] {
+            assert_eq!(
+                fit(&format!(
+                    "hl.config({{ scrolling = {{ focus_fit_method = {n} }} }})"
+                )),
+                want,
+                "{n}"
+            );
+        }
+        assert_eq!(
+            fit(r#"hl.config({ scrolling = { focus_fit_method = "fit" } })"#),
+            FocusFitMethod::Fit
+        );
+        assert_eq!(
+            fit(r#"hl.config({ scrolling = { focus_fit_method = 0 },
+                meguriwm = { scrolling = { focus_fit = "on_overflow" } } })"#),
+            FocusFitMethod::OnOverflow,
+            "MeguriWM's key wins, its default too"
+        );
+        assert_eq!(
+            fit(r#"hl.config({ meguriwm = { scrolling = { focus_fit = "clamped_center" } } })"#),
+            FocusFitMethod::ClampedCenter
+        );
+    }
+
+    #[test]
+    fn follow_focus_takes_any_integer_and_odd_values_are_told() {
+        let follow = |n: i64| {
+            settings_of(&format!(
+                "hl.config({{ scrolling = {{ follow_focus = {n} }} }})"
+            ))
+            .0
+            .scrolling
+            .follow_focus
+        };
+        assert_eq!(follow(-1), FollowFocusMode::Off);
+        assert_eq!(follow(0), FollowFocusMode::Off);
+        assert_eq!(follow(1), FollowFocusMode::Conditional);
+        assert_eq!(follow(5), FollowFocusMode::Always);
+
+        let (s, notices) = settings_of(
+            r#"hl.config({ scrolling = { direction = "down", explicit_column_widths = "0.5, wide" },
+                general = { layout = "monocle" } })"#,
+        );
+        assert_eq!(s.scrolling.direction, ScrollDirection::Right);
+        assert_eq!(s.layout, LayoutKind::Dwindle);
+        assert_eq!(
+            s.scrolling.explicit_widths,
+            ScrollingConfig::default().explicit_widths
+        );
+        let told = &notices[NO_EFFECT];
+        for needle in [
+            "scrolling.direction = \"down\"",
+            "\"wide\" is no share",
+            "general.layout = \"monocle\"",
+        ] {
+            assert!(
+                told.iter().any(|n| n.contains(needle)),
+                "{needle}: {told:?}"
+            );
+        }
+        let (s, _) =
+            settings_of(r#"hl.config({ scrolling = { explicit_column_widths = "0.01, 50px" } })"#);
+        assert_eq!(
+            s.scrolling.explicit_widths,
+            [
+                ColumnWidth::Proportion(MIN_COL_RATIO),
+                ColumnWidth::Fixed(meguri_core::scrolling::MIN_COL_PX),
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_rules_choose_layouts_and_window_rules_column_widths() {
+        let (s, notices) = settings_of(
+            r#"
+            hl.workspace_rule({ workspace = "r[1-3]", layout = "scrolling" })
+            hl.workspace_rule({ workspace = "2", layout = "dwindle" })
+            hl.workspace_rule({ workspace = "special:magic", layout = "scrolling" })
+            hl.workspace_rule({ workspace = "4", layout = "scrolling" }):set_enabled(false)
+            hl.window_rule({ match = { class = "wide" }, scrolling_width = 1.5 })
+            "#,
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        let rule = |f, layout| LayoutRule::new(Filter::parse(f).unwrap(), layout).unwrap();
+        assert_eq!(
+            s.layout_rules,
+            [
+                rule("r[1-3]", LayoutKind::Scrolling),
+                rule("2", LayoutKind::Dwindle),
+                rule("special:magic", LayoutKind::Scrolling),
+            ]
+        );
+        assert_eq!(
+            s.window_rules[0].statics,
+            [meguri_core::window_rule::Static::ScrollingWidth(Some(
+                ColumnWidth::Proportion(1.0)
+            ))]
+        );
+
+        // A dynamic selector is an error, and chooses nothing.
+        let source = Source {
+            path: None,
+            dir: std::env::temp_dir(),
+            text: r#"hl.workspace_rule({ workspace = "w[tv1]", layout = "scrolling" })"#.into(),
+        };
+        let config = Config::load(&source, Rc::new(Dry)).unwrap();
+        assert_eq!(config.errors().len(), 1, "{:?}", config.errors());
+        let (s, _) = resolve(&config, Overrides::default());
+        assert!(s.layout_rules.is_empty());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! `dwindle.*` and Hyprland's dwindle layout messages, through [`Tiling`].
 
 use super::*;
-use crate::layout::LayoutCommand;
+use crate::layout::{DwindleCommand, LayoutCommand};
 
 const TOP: Rect = Rect::new(0.0, 30.0, 1000.0, 295.0);
 const BOTTOM: Rect = Rect::new(0.0, 335.0, 1000.0, 295.0);
@@ -13,7 +13,7 @@ fn msg(cmd: LayoutCommand) -> Command {
 }
 
 fn preselect(dir: Option<Direction>) -> Command {
-    msg(LayoutCommand::Preselect(dir))
+    msg(LayoutCommand::Dwindle(DwindleCommand::Preselect(dir)))
 }
 
 fn preserving() -> Tiling {
@@ -23,7 +23,7 @@ fn preserving() -> Tiling {
 }
 
 fn order(t: &Tiling, ws: Workspace) -> Vec<u32> {
-    t.trees[&ws].dwindle.windows().iter().map(|w| w.0).collect()
+    t.trees[&ws].windows().iter().map(|w| w.0).collect()
 }
 
 fn one() -> Workspace {
@@ -39,19 +39,19 @@ fn every_layout_message_acts_on_the_split_above_the_window() {
     let mut world = world();
     let mut t = preserving();
     tiles(&mut t, &mut world, &[1, 2]);
-    let toggle = msg(LayoutCommand::ToggleSplit);
+    let toggle = msg(LayoutCommand::Dwindle(DwindleCommand::ToggleSplit));
     assert_eq!(t.command(&world, toggle, W2), Effect::Relayout);
     assert_eq!(sorted(frames(&mut t, &world)), [(1, TOP), (2, BOTTOM)]);
-    let swap = msg(LayoutCommand::SwapSplit);
+    let swap = msg(LayoutCommand::Dwindle(DwindleCommand::SwapSplit));
     assert_eq!(t.command(&world, swap, W2), Effect::Relayout);
     assert_eq!(sorted(frames(&mut t, &world)), [(1, BOTTOM), (2, TOP)]);
-    let rotate = msg(LayoutCommand::RotateSplit(1));
+    let rotate = msg(LayoutCommand::Dwindle(DwindleCommand::RotateSplit(1)));
     assert_eq!(t.command(&world, rotate, W1), Effect::Relayout);
     assert_eq!(sorted(frames(&mut t, &world)), [(1, LEFT), (2, RIGHT)]);
-    let ratio = msg(LayoutCommand::SplitRatio {
+    let ratio = msg(LayoutCommand::Dwindle(DwindleCommand::SplitRatio {
         value: crate::layout::SplitRatioArg::new(1.5).unwrap(),
         exact: true,
-    });
+    }));
     assert_eq!(t.command(&world, ratio, W1), Effect::Relayout);
     assert_eq!(t.command(&world, ratio, W1), Effect::None, "already");
     assert_eq!(
@@ -64,7 +64,9 @@ fn every_layout_message_acts_on_the_split_above_the_window() {
     // 1 | (2 over 3); 3 to the root takes the place of 1, on its side.
     tiles(&mut t, &mut world, &[3]);
     assert_eq!(order(&t, one()), [1, 2, 3]);
-    let to_root = msg(LayoutCommand::MoveToRoot { unstable: false });
+    let to_root = msg(LayoutCommand::Dwindle(DwindleCommand::MoveToRoot {
+        unstable: false,
+    }));
     assert_eq!(t.command(&world, to_root, W3), Effect::Relayout);
     assert_eq!(order(&t, one()), [2, 1, 3]);
     assert_eq!(
@@ -93,7 +95,7 @@ fn a_toggled_split_turns_back_unless_splits_are_preserved() {
     let mut world = world();
     let mut t = tiling();
     tiles(&mut t, &mut world, &[1, 2]);
-    let toggle = msg(LayoutCommand::ToggleSplit);
+    let toggle = msg(LayoutCommand::Dwindle(DwindleCommand::ToggleSplit));
     assert_eq!(t.command(&world, toggle, W1), Effect::None);
     assert_eq!(sorted(frames(&mut t, &world)), [(1, LEFT), (2, RIGHT)]);
     // As the configuration reloads, the split is kept from then on.
@@ -119,11 +121,11 @@ fn a_split_toggled_while_a_session_is_taken_up_stays() {
     open(&mut later, 2, 10, STANDARD);
     open(&mut later, 3, 10, STANDARD | WindowTags::MINIATURIZED);
     again.update(&later);
-    assert!(!again.saved.shapes.is_empty(), "3 is not back yet");
+    assert!(!again.saved.layouts.is_empty(), "3 is not back yet");
     assert_eq!(sorted(frames(&mut again, &later)), [(1, LEFT), (2, RIGHT)]);
-    let toggle = msg(LayoutCommand::ToggleSplit);
+    let toggle = msg(LayoutCommand::Dwindle(DwindleCommand::ToggleSplit));
     assert_eq!(again.command(&later, toggle, W1), Effect::Relayout);
-    assert!(again.saved.shapes.is_empty());
+    assert!(again.saved.layouts.is_empty());
     again.update(&later);
     assert_eq!(sorted(frames(&mut again, &later)), [(1, TOP), (2, BOTTOM)]);
 }
@@ -239,7 +241,11 @@ fn stacked_windows_moved_up_and_down_stay_stacked_when_splits_are_preserved() {
     let mut world = world();
     let mut t = preserving();
     tiles(&mut t, &mut world, &[1, 2]);
-    t.command(&world, msg(LayoutCommand::ToggleSplit), W1);
+    t.command(
+        &world,
+        msg(LayoutCommand::Dwindle(DwindleCommand::ToggleSplit)),
+        W1,
+    );
     settle(&mut t, &mut world);
     t.command(&world, preselect(Some(Direction::Right)), W1);
     assert_eq!(
@@ -265,7 +271,11 @@ fn a_session_saved_mid_drag_keeps_the_orientation_of_each_split() {
     let mut world = world();
     let mut t = preserving();
     tiles(&mut t, &mut world, &[1, 2]);
-    t.command(&world, msg(LayoutCommand::ToggleSplit), W1);
+    t.command(
+        &world,
+        msg(LayoutCommand::Dwindle(DwindleCommand::ToggleSplit)),
+        W1,
+    );
     tiles(&mut t, &mut world, &[3]);
     // 1 over (2 | 3).
     let before = sorted(frames(&mut t, &world));
@@ -312,7 +322,7 @@ fn a_session_of_version_2_takes_the_orientations_of_the_first_layout() {
     let text = t
         .session(&world)
         .write()
-        .replace("meguriwm-session 3", "meguriwm-session 2")
+        .replace("meguriwm-session 4", "meguriwm-session 2")
         .replace(" sh", " s")
         .replace(" sv", " s");
     assert!(text.contains("tree 1 s0.5 w1 s0.5 w2 w3\n"), "{text}");

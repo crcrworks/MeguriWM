@@ -55,6 +55,7 @@ fn ring(alpha: f64) -> Ring {
         radius: CGSize::new(9.0, 9.0),
         width: 1.0,
         color: [1.0, 1.0, 1.0, alpha],
+        cut: None,
     }
 }
 

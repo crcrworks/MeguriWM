@@ -39,7 +39,10 @@ pub enum Request {
         statuses: Vec<MoveStatus>,
     },
     /// Closing the connection afterwards resets every window it showed elsewhere.
-    Quit { moves: Vec<Move>, code: i32 },
+    Quit {
+        moves: Vec<Move>,
+        code: i32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

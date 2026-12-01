@@ -43,14 +43,71 @@ pub struct Opt {
     pub deprecated: bool,
 }
 
-pub static MEGURIWM: &[Opt] = &[Opt {
-    key: "meguriwm.super",
-    kind: Kind::Str {
-        choices: &["option", "command"],
-    },
-    default: "option",
-    deprecated: false,
-}];
+const fn opt(key: &'static str, kind: Kind, default: &'static str) -> Opt {
+    Opt {
+        key,
+        kind,
+        default,
+        deprecated: false,
+    }
+}
+
+pub static MEGURIWM: &[Opt] = &[
+    opt(
+        "meguriwm.super",
+        Kind::Str {
+            choices: &["option", "command"],
+        },
+        "option",
+    ),
+    opt(
+        "meguriwm.scrolling.focus_fit",
+        Kind::Str {
+            choices: &["on_overflow", "fit", "center", "clamped_center"],
+        },
+        "on_overflow",
+    ),
+    opt(
+        "meguriwm.scrolling.center_single_column",
+        Kind::Bool,
+        "true",
+    ),
+    opt(
+        "meguriwm.scrolling.restore_prev_on_close",
+        Kind::Bool,
+        "true",
+    ),
+    opt("meguriwm.scrolling.respect_min_width", Kind::Bool, "true"),
+    opt("meguriwm.scrolling.trackpad_scroll", Kind::Bool, "true"),
+    opt(
+        "meguriwm.scrolling.trackpad_scroll_speed",
+        Kind::Float {
+            min: Some(0.1),
+            max: Some(5.0),
+        },
+        "1.0",
+    ),
+    opt("meguriwm.scrolling.trackpad_invert", Kind::Bool, "false"),
+    opt("meguriwm.scrolling.wheel_scroll", Kind::Bool, "true"),
+    opt(
+        "meguriwm.scrolling.struts_left",
+        Kind::Int {
+            min: Some(0),
+            max: Some(500),
+            names: &[],
+        },
+        "0",
+    ),
+    opt(
+        "meguriwm.scrolling.struts_right",
+        Kind::Int {
+            min: Some(0),
+            max: Some(500),
+            names: &[],
+        },
+        "0",
+    ),
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {

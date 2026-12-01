@@ -24,7 +24,7 @@ use crate::{
 use api::install;
 use meguri_core::Point;
 use meguri_core::{
-    Bezier, Command, Direction, Filter, Grab, MonitorRef, Special, Toggle, WindowRule,
+    Bezier, Command, Direction, Filter, Grab, LayoutKind, MonitorRef, Special, Toggle, WindowRule,
     WorkspaceRef,
     window_rule::{Dynamic, Pattern, Prop, Static, Vec2},
     workspace::COUNT,
@@ -181,6 +181,8 @@ pub struct WorkspaceRuleEntry {
     pub monitor: Option<String>,
     pub default: Option<bool>,
     pub no_shadow: Option<bool>,
+    /// Only with a static filter (`Filter::is_static`).
+    pub layout: Option<LayoutKind>,
 }
 
 #[derive(Debug)]

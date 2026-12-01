@@ -7,6 +7,7 @@ use crate::event::{AppInfo, WindowId};
 use crate::geometry::Rect;
 use crate::layout::Gaps;
 use crate::rule;
+use crate::scrolling::ColumnWidth;
 use crate::window_rule::{self, Scene, Statics, Subject};
 use crate::world::{Manage, World};
 use std::collections::BTreeMap;
@@ -324,6 +325,26 @@ impl Tiling {
                 },
             );
         }
+    }
+
+    /// The `scrolling_width` a window rule gives `id` as it enters a tape of `ws`:
+    /// the one it arrived with, else as the rules say of it now.
+    pub(super) fn scrolling_width_of(
+        &self,
+        world: &World,
+        id: WindowId,
+        ws: Workspace,
+    ) -> Option<ColumnWidth> {
+        if let Some(a) = self.rules.arrivals.get(&id) {
+            return a.scrolling_width;
+        }
+        if self.config.window_rules.is_empty() {
+            return None;
+        }
+        self.said(world, id, Some(ws), None, |rules, s| {
+            window_rule::statics(rules, s).scrolling_width
+        })
+        .flatten()
     }
 
     /// Rules are matched every time, as Hyprland does, so a rule on the number of

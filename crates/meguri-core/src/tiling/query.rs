@@ -51,8 +51,10 @@ impl Tiling {
         self.floating.keys().copied()
     }
 
+    /// In a corner off the displays: of a workspace not shown, or a tile of a tape
+    /// out of view ([`Tiling::is_physically_parked`]).
     pub fn is_parked(&self, id: WindowId) -> bool {
-        self.parked.contains(&id)
+        self.is_physically_parked(id)
     }
 
     pub fn workspace_of(&self, id: WindowId) -> Option<Workspace> {
@@ -111,11 +113,7 @@ impl Tiling {
     /// Tiles in layout order, then floating windows, then the pinned windows of its
     /// display: the order to raise them in, so the pinned ones end up on top.
     pub fn special_windows(&self, ws: Workspace) -> Vec<WindowId> {
-        let mut out: Vec<WindowId> = self
-            .trees
-            .get(&ws)
-            .map(|t| t.dwindle.windows())
-            .unwrap_or_default();
+        let mut out: Vec<WindowId> = self.trees.get(&ws).map(|t| t.windows()).unwrap_or_default();
         out.extend(
             self.floating
                 .iter()

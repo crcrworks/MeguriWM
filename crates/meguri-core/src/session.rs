@@ -4,14 +4,55 @@
 
 use crate::event::{Monitor, Pid, WindowId};
 use crate::geometry::{Rect, Size};
-use crate::layout::Shape;
+use crate::layout::{LayoutKind, Shape};
+use crate::scrolling::{ColumnWidth, SavedColumn, SavedTape};
 use crate::workspace::Workspace;
 use crate::workspace::{COUNT, Special};
 use std::fmt::Write as _;
 
-const HEADER: &str = "meguriwm-session 3";
+const HEADER: &str = "meguriwm-session 4";
+/// Still read: it has no tapes.
+const HEADER_V3: &str = "meguriwm-session 3";
 /// Still read: its splits have no orientation, which the first layout decides.
 const HEADER_V2: &str = "meguriwm-session 2";
+
+/// How a workspace's tiles were laid out: a dwindle tree or a scrolling tape.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SavedLayout {
+    Dwindle(Shape),
+    Scrolling(SavedTape),
+}
+
+impl SavedLayout {
+    pub fn kind(&self) -> LayoutKind {
+        match self {
+            Self::Dwindle(_) => LayoutKind::Dwindle,
+            Self::Scrolling(_) => LayoutKind::Scrolling,
+        }
+    }
+
+    /// In layout order.
+    pub fn windows(&self) -> Vec<WindowId> {
+        match self {
+            Self::Dwindle(shape) => shape.windows(),
+            Self::Scrolling(tape) => tape
+                .columns
+                .iter()
+                .flat_map(|c| c.tiles.iter().map(|t| t.0))
+                .collect(),
+        }
+    }
+
+    pub fn contains(&self, id: WindowId) -> bool {
+        match self {
+            Self::Dwindle(shape) => shape.contains(id),
+            Self::Scrolling(tape) => tape
+                .columns
+                .iter()
+                .any(|c| c.tiles.iter().any(|t| t.0 == id)),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
@@ -27,7 +68,8 @@ pub struct Session {
     pub windows: Vec<SavedWindow>,
     /// Per workspace, its window focused or moved there last.
     pub recent: Vec<(Workspace, WindowId)>,
-    pub trees: Vec<(Workspace, Shape)>,
+    /// Per workspace with tiles, its tree (`tree` lines) or tape (`tape` lines).
+    pub layouts: Vec<(Workspace, SavedLayout)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,9 +150,17 @@ impl Session {
         for (ws, id) in &self.recent {
             let _ = writeln!(out, "recent {} {}", written(*ws), id.0);
         }
-        for (ws, shape) in &self.trees {
-            let _ = write!(out, "tree {}", written(*ws));
-            write_shape(shape, &mut out);
+        for (ws, layout) in &self.layouts {
+            match layout {
+                SavedLayout::Dwindle(shape) => {
+                    let _ = write!(out, "tree {}", written(*ws));
+                    write_shape(shape, &mut out);
+                }
+                SavedLayout::Scrolling(tape) => {
+                    let _ = write!(out, "tape {}", written(*ws));
+                    write_tape(tape, &mut out);
+                }
+            }
             out.push('\n');
         }
         out
@@ -121,7 +171,8 @@ impl Session {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut lines = text.lines().enumerate();
         let version = match lines.next() {
-            Some((_, HEADER)) => 3,
+            Some((_, HEADER)) => 4,
+            Some((_, HEADER_V3)) => 3,
             Some((_, HEADER_V2)) => 2,
             Some((_, other)) => return Err(format!("unknown header {other:?}")),
             None => return Err("empty".into()),
@@ -213,7 +264,19 @@ impl Session {
                     if ids.windows(2).any(|p| p[0] == p[1]) {
                         return Err(bad());
                     }
-                    session.trees.push((ws, shape));
+                    session.layouts.push((ws, SavedLayout::Dwindle(shape)));
+                }
+                "tape" if version >= 4 => {
+                    let ws = workspace(&mut words).ok_or_else(bad)?;
+                    let tape = read_tape(&mut words).ok_or_else(bad)?;
+                    let mut ids = SavedLayout::Scrolling(tape.clone()).windows();
+                    ids.sort_unstable();
+                    if ids.windows(2).any(|p| p[0] == p[1]) {
+                        return Err(bad());
+                    }
+                    session.layouts.push((ws, SavedLayout::Scrolling(tape)));
+                    // `read_tape` takes the whole line.
+                    continue;
                 }
                 _ => return Err(bad()),
             }
@@ -291,6 +354,82 @@ fn decoded(word: &str) -> Option<String> {
         }
     }
     String::from_utf8(bytes).ok()
+}
+
+/// `<active_col> <view_offset> <inhibit:0|1>`, then each column as `col <width>
+/// <width before maximized|-> <active_tile> <window>:<height weight>...`.
+fn write_tape(tape: &SavedTape, out: &mut String) {
+    let _ = write!(
+        out,
+        " {} {} {}",
+        tape.active_col,
+        tape.view_offset,
+        u8::from(tape.inhibit_scroll)
+    );
+    for c in &tape.columns {
+        let max = c
+            .maximized_restore
+            .map_or_else(|| "-".to_owned(), ColumnWidth::to_spec);
+        let _ = write!(out, " col {} {max} {}", c.width.to_spec(), c.active_tile);
+        for (id, weight) in &c.tiles {
+            let _ = write!(out, " {}:{weight}", id.0);
+        }
+    }
+}
+
+/// The rest of a `tape` line. A column of no windows, a number not finite or an
+/// active column or window past the last is an error.
+fn read_tape<'a>(words: &mut impl Iterator<Item = &'a str>) -> Option<SavedTape> {
+    let active_col: usize = parse(words.next())?;
+    let view_offset: f64 = parse::<f64>(words.next()).filter(|v| v.is_finite())?;
+    let inhibit_scroll = match words.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    let mut columns: Vec<SavedColumn> = Vec::new();
+    let mut words = words.peekable();
+    while let Some(word) = words.next() {
+        if word != "col" {
+            return None;
+        }
+        let width = ColumnWidth::parse_spec(words.next()?)?;
+        let maximized_restore = match words.next()? {
+            "-" => None,
+            spec => Some(ColumnWidth::parse_spec(spec)?),
+        };
+        let active_tile: usize = parse(words.next())?;
+        let mut tiles = Vec::new();
+        while let Some(tile) = words.next_if(|w| *w != "col") {
+            let (id, weight) = tile.split_once(':')?;
+            let weight: f64 = id_weight(weight)?;
+            tiles.push((WindowId(id.parse().ok()?), weight));
+        }
+        if tiles.is_empty() || active_tile >= tiles.len() {
+            return None;
+        }
+        columns.push(SavedColumn {
+            width,
+            maximized_restore,
+            active_tile,
+            tiles,
+        });
+    }
+    if columns.is_empty() || active_col >= columns.len() {
+        return None;
+    }
+    Some(SavedTape {
+        active_col,
+        view_offset,
+        inhibit_scroll,
+        columns,
+    })
+}
+
+fn id_weight(word: &str) -> Option<f64> {
+    word.parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 fn write_shape(shape: &Shape, out: &mut String) {
@@ -423,11 +562,36 @@ mod tests {
                 },
             ],
             recent: vec![(ws(2), WindowId(13)), (special("magic"), WindowId(15))],
-            trees: vec![
-                (special("magic"), Shape::Window(WindowId(15))),
+            layouts: vec![
+                (
+                    special("magic"),
+                    SavedLayout::Dwindle(Shape::Window(WindowId(15))),
+                ),
+                (
+                    ws(3),
+                    SavedLayout::Scrolling(SavedTape {
+                        active_col: 1,
+                        view_offset: -147.5,
+                        inhibit_scroll: true,
+                        columns: vec![
+                            SavedColumn {
+                                width: ColumnWidth::Proportion(0.5),
+                                maximized_restore: None,
+                                active_tile: 1,
+                                tiles: vec![(WindowId(21), 1.0), (WindowId(22), 0.25)],
+                            },
+                            SavedColumn {
+                                width: ColumnWidth::Fixed(800.0),
+                                maximized_restore: Some(ColumnWidth::Proportion(0.333)),
+                                active_tile: 0,
+                                tiles: vec![(WindowId(23), 1.0)],
+                            },
+                        ],
+                    }),
+                ),
                 (
                     ws(2),
-                    Shape::Split {
+                    SavedLayout::Dwindle(Shape::Split {
                         ratio: 0.3333333333333333,
                         split_top: Some(false),
                         parts: Box::new([
@@ -441,7 +605,7 @@ mod tests {
                                 ]),
                             },
                         ]),
-                    },
+                    }),
                 ),
             ],
         }
@@ -451,8 +615,11 @@ mod tests {
     fn a_session_reads_back_as_written() {
         let session = sample();
         let text = session.write();
-        assert!(text.starts_with("meguriwm-session 3\n"));
+        assert!(text.starts_with("meguriwm-session 4\n"));
         assert!(text.contains("tree 2 sh0.3333333333333333 w11 sv0.5 w13 w14\n"));
+        assert!(
+            text.contains("tape 3 1 -147.5 1 col p0.5 - 1 21:1 22:0.25 col f800 p0.333 0 23:1\n")
+        );
         assert!(text.contains(
             "window 12 10 1 floated pinned restore -3.5 40 300 200.25 float 640 480.5\n"
         ));
@@ -473,7 +640,8 @@ mod tests {
         for bad in [
             String::new(),
             "meguriwm-session 1\n".into(),
-            "meguriwm-session 4\n".into(),
+            "meguriwm-session 5\n".into(),
+            "meguriwm-session\n".into(),
             format!("{good}shown A 11\n"),
             format!("{good}shown A 0\n"),
             format!("{good}shown A 1 extra\n"),
@@ -502,6 +670,25 @@ mod tests {
             format!("{good}what 1\n"),
             format!("{good}tree 1 sv0.5 w1 w1\n"),
             format!("{good}boot x\n"),
+            format!("{good}tape 1\n"),
+            format!("{good}tape 1 0 0 0\n"),
+            format!("{good}tape 1 0 0 2 col p0.5 - 0 1:1\n"),
+            format!("{good}tape 1 0 nan 0 col p0.5 - 0 1:1\n"),
+            format!("{good}tape 1 0 inf 0 col p0.5 - 0 1:1\n"),
+            format!("{good}tape 1 1 0 0 col p0.5 - 0 1:1\n"),
+            format!("{good}tape 1 0 0 0 col p0.5 - 1 1:1\n"),
+            format!("{good}tape 1 0 0 0 col p0.5 - 0\n"),
+            format!("{good}tape 1 0 0 0 col p0.5 - 0 1:1 col\n"),
+            format!("{good}tape 1 0 0 0 col pnan - 0 1:1\n"),
+            format!("{good}tape 1 0 0 0 col x0.5 - 0 1:1\n"),
+            format!("{good}tape 1 0 0 0 col p0.5 q 0 1:1\n"),
+            format!("{good}tape 1 0 0 0 col p0.5 - 0 1:nan\n"),
+            format!("{good}tape 1 0 0 0 col p0.5 - 0 1:0\n"),
+            format!("{good}tape 1 0 0 0 col p0.5 - 0 1\n"),
+            format!("{good}tape 1 0 0 0 col p0.5 - 0 x:1\n"),
+            format!("{good}tape 1 0 0 0 col p0.5 - 0 1:1 2:1 col f500 - 0 1:1\n"),
+            format!("{good}tape 1 0 0 0 row p0.5 - 0 1:1\n"),
+            format!("{HEADER_V3}\ntape 1 0 0 0 col p0.5 - 0 1:1\n"),
             format!("{HEADER}\ntree 1 {}w1\n", "sh0.5 ".repeat(600)),
             format!("{HEADER}\ntree 1 {}w1\n", "sv0.5 ".repeat(600)),
             format!("{HEADER_V2}\ntree 1 sh0.5 w1 w2\n"),
@@ -524,10 +711,10 @@ mod tests {
         assert_eq!(session.shown, [(Monitor::named("A"), 2)]);
         assert_eq!(session.homes, [(ws(2), Monitor::named("A"))]);
         assert_eq!(
-            session.trees,
+            session.layouts,
             [(
                 ws(2),
-                Shape::Split {
+                SavedLayout::Dwindle(Shape::Split {
                     ratio: 0.25,
                     split_top: None,
                     parts: Box::new([
@@ -541,12 +728,12 @@ mod tests {
                             ]),
                         },
                     ]),
-                },
+                }),
             )]
         );
         // Written again, as version 3: an orientation not known yet is side by side.
         let again = session.write();
-        assert!(again.starts_with("meguriwm-session 3\n"));
+        assert!(again.starts_with("meguriwm-session 4\n"));
         assert!(again.contains("tree 2 sh0.25 w1 sh0.5 w2 w3\n"));
     }
 
@@ -554,9 +741,9 @@ mod tests {
     fn splits_of_both_orientations_read_back() {
         let text = format!("{HEADER}\ntree 1 sv0.4 sh0.6 w1 w2 sv0.5 w3 w4\n");
         let session = Session::parse(&text).unwrap();
-        let Shape::Split {
+        let SavedLayout::Dwindle(Shape::Split {
             split_top, parts, ..
-        } = &session.trees[0].1
+        }) = &session.layouts[0].1
         else {
             panic!("a split");
         };
@@ -568,6 +755,45 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(session.write(), text);
+    }
+
+    #[test]
+    fn a_session_of_version_3_reads_its_trees() {
+        let text = "meguriwm-session 3\nhome 2 A\ntree 2 sv0.5 w1 w2\n";
+        let session = Session::parse(text).expect("version 3 still reads");
+        assert_eq!(session.layouts.len(), 1);
+        assert_eq!(session.layouts[0].1.kind(), LayoutKind::Dwindle);
+        assert_eq!(session.layouts[0].1.windows(), [WindowId(1), WindowId(2)]);
+        assert!(session.write().starts_with("meguriwm-session 4\n"));
+    }
+
+    #[test]
+    fn trees_and_tapes_read_back_side_by_side() {
+        let text = format!(
+            "{HEADER}\ntree 1 sh0.5 w1 w2\ntape 2 0 0 0 col p1 - 0 3:1\ntape special:s 1 -10 0 col f300 - 0 4:2 5:1 col p0.25 - 0 6:1\n"
+        );
+        let session = Session::parse(&text).unwrap();
+        let kinds: Vec<LayoutKind> = session.layouts.iter().map(|(_, l)| l.kind()).collect();
+        assert_eq!(
+            kinds,
+            [
+                LayoutKind::Dwindle,
+                LayoutKind::Scrolling,
+                LayoutKind::Scrolling
+            ]
+        );
+        let SavedLayout::Scrolling(tape) = &session.layouts[2].1 else {
+            panic!("a tape");
+        };
+        assert_eq!(tape.active_col, 1);
+        assert_eq!(tape.view_offset, -10.0);
+        assert_eq!(
+            tape.columns[0].tiles,
+            [(WindowId(4), 2.0), (WindowId(5), 1.0)]
+        );
+        assert!(session.layouts[2].1.contains(WindowId(6)));
+        assert!(!session.layouts[2].1.contains(WindowId(1)));
         assert_eq!(session.write(), text);
     }
 }

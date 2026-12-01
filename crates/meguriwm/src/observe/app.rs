@@ -248,6 +248,14 @@ impl AppThread {
                 }
             }
         }
+        // Read once per window as it is first seen, so a column of a tape is never laid
+        // out narrower than the app goes. Most apps do not say; that is no error.
+        if let Some(min) = element.minimum_size()
+            && min.width > 0.0
+        {
+            self.sink
+                .min_width(self.pid, self.generation, id, min.width);
+        }
         self.elements.insert(id, element.clone());
         self.windows.insert(element, id);
     }
@@ -366,10 +374,19 @@ impl AppThread {
             attr::position(),
             element.set_position(CGPoint::new(frame.origin.x, frame.origin.y)),
         )?;
-        check(
-            attr::size(),
-            element.set_size(CGSize::new(frame.size.width, frame.size.height)),
-        )
+        let size = CGSize::new(frame.size.width, frame.size.height);
+        check(attr::size(), element.set_size(size))?;
+        // A window reaching to or past the bottom of the screen (grown while the menu
+        // bar was hidden, then put back below it) keeps its size when told to shrink
+        // a little: AppKit and Electron apps alike, until it shrinks far enough. Told
+        // to shrink further first, then to grow back, it takes the size.
+        if let Some(kept) = element.size()
+            && let Some(step) = shrink_step(size, kept)
+        {
+            check(attr::size(), element.set_size(step))?;
+            check(attr::size(), element.set_size(size))?;
+        }
+        Ok(())
     }
 
     fn raise(&mut self, id: WindowId) -> ax::Result<()> {
@@ -455,4 +472,50 @@ unsafe extern "C-unwind" fn perform(info: *mut c_void) {
     let state = unsafe { &mut *info.cast::<AppThread>() };
     let pid = state.pid;
     guard(pid, || state.on_commands());
+}
+
+/// A size to shrink to before `asked` when the app `kept` its window larger than
+/// that: half of it on every edge kept too long, far enough for any app tried. `None`
+/// when it took the size (to a point, as apps round).
+fn shrink_step(asked: CGSize, kept: CGSize) -> Option<CGSize> {
+    const SLACK: f64 = 1.0;
+    let step = |asked: f64, kept: f64| {
+        if kept > asked + SLACK {
+            (asked / 2.0).floor()
+        } else {
+            asked
+        }
+    };
+    let s = CGSize::new(
+        step(asked.width, kept.width),
+        step(asked.height, kept.height),
+    );
+    (s.width != asked.width || s.height != asked.height).then_some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_size_taken_needs_no_step() {
+        let asked = CGSize::new(1407.0, 1387.0);
+        assert_eq!(shrink_step(asked, asked), None);
+        assert_eq!(shrink_step(asked, CGSize::new(1407.0, 1386.0)), None);
+        assert_eq!(shrink_step(asked, CGSize::new(1407.5, 1388.0)), None);
+    }
+
+    #[test]
+    fn a_window_kept_taller_shrinks_by_half_first() {
+        let asked = CGSize::new(1407.0, 1387.0);
+        let kept = CGSize::new(1407.0, 1417.0);
+        assert_eq!(shrink_step(asked, kept), Some(CGSize::new(1407.0, 693.0)));
+    }
+
+    #[test]
+    fn each_edge_kept_too_long_steps() {
+        let asked = CGSize::new(1000.0, 800.0);
+        let kept = CGSize::new(1100.0, 900.0);
+        assert_eq!(shrink_step(asked, kept), Some(CGSize::new(500.0, 400.0)));
+    }
 }

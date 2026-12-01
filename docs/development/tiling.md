@@ -1,6 +1,6 @@
 # タイル配置（M2）
 
-`meguriwm run` は、現在の Space にあるウィンドウを dwindle でタイル配置する。キー操作で、フォーカスの移動、入れ替え、浮動化の切り替え、リサイズができる。キーとマウスのバインド、隙間、ボーダー、アニメーションは、Hyprland と同じ書き方の Lua の設定で決める（[config.md](config.md)）。以下のキーは、組み込みの設定のものである。Option + 左ボタンのドラッグでウィンドウを動かし、Option + 右ボタンのドラッグでリサイズできる。Space ごとに 10 個の仮想ワークスペースがあり、隠れたワークスペースのウィンドウは画面の隅に置いておく（[workspace.md](workspace.md)）。ウィンドウは見た目だけを transform で動かすアニメーションで目標へ向かう（M3、[animation.md](animation.md)）。この文書は配置そのもの（M2）を扱う。
+`meguriwm run` は、現在の Space にあるウィンドウを dwindle でタイル配置する。ワークスペースごとに、列を横に並べてスクロールする Scrolling レイアウトも選べる（[Scrolling レイアウト](#scrolling-レイアウト)）。キー操作で、フォーカスの移動、入れ替え、浮動化の切り替え、リサイズができる。キーとマウスのバインド、隙間、ボーダー、アニメーションは、Hyprland と同じ書き方の Lua の設定で決める（[config.md](config.md)）。以下のキーは、組み込みの設定のものである。Option + 左ボタンのドラッグでウィンドウを動かし、Option + 右ボタンのドラッグでリサイズできる。Space ごとに 10 個の仮想ワークスペースがあり、隠れたワークスペースのウィンドウは画面の隅に置いておく（[workspace.md](workspace.md)）。ウィンドウは見た目だけを transform で動かすアニメーションで目標へ向かう（M3、[animation.md](animation.md)）。この文書は配置そのもの（M2）を扱う。
 
 既定では、通常のアプリ（activation policy が Regular）すべてのウィンドウを動かす。`--exclude` で除くアプリを、`--manage` で対象を絞ったアプリを指定できる。
 
@@ -9,6 +9,9 @@
 | 場所 | 内容 |
 |---|---|
 | `meguri-core/src/layout.rs` | `Dwindle`（分割の木と、リサイズでの境界の移動、ドラッグで動かすウィンドウの辺の読み書き）、`Gaps`、方向による隣の探索 `neighbor` |
+| `meguri-core/src/scrolling.rs` | Scrolling のテープ（`Scrolling`。列 `Column`、タイル `ScrollTile`、列の幅 `ColumnWidth`）、カメラ（`view_offset`、`FocusFitMethod`）、配置と 3 つの見え方（`layout`、`TileVisibility`）、停止するときの戻し先（`rest_frames`）、`layoutmsg` の各操作、スワイプの着地（`snap_camera_after_swipe`）、セッションの形（`SavedTape`）。macOS を呼ばない |
+| `meguri-core/src/tiling/layouts.rs`、`meguri-core/src/tiling/scroll.rs` | ワークスペースのレイアウト（`WorkspaceLayout::Dwindle` / `Scrolling`）と、その間の組み替え。テープの配置（`lay_out_tape`）、隅に置いた 2 種類のウィンドウ（`workspace_hidden` / `viewport_offscreen`）、`scroll_hints`、Scrolling の `layoutmsg` とディスパッチャ、`hl.get/set_scrolling_offset` |
+| `meguriwm/src/core/tiler/swipe.rs` | トラックパッドのスワイプ、ホイール、クリックがカメラとフォーカスに何をするか |
 | `meguri-core/src/tiling.rs` | ワークスペースごとの木、管理範囲 `Scope`、コマンド（`Focus` / `Swap` / `Float` / `Workspace` / `MoveToWorkspace` / `ToggleSpecial` / `Resize`）、マウスでの移動とリサイズ（`begin_drag` / `drag_to` / `end_drag`。`Grab::Move` / `Grab::Resize`）、各ウィンドウの目標 frame の計算 |
 | `meguri-dock/native/payload.m` | `MANAGE`、`MOVE`、`UPDATE`。Dock 内で WindowServer にウィンドウを動かさせる |
 | `meguriwm/src/place.rs` | `Placer`: 移動をブリッジのスレッドに渡し、応答を受けてサイズ変更を送る。いつ送るかは、I/O を持たない `Schedule` が決める（収まるのを待つ時間、再送、ドラッグ中の保留） |
@@ -118,7 +121,7 @@ Hyprland の `layoutmsg`（Lua では `hl.dsp.layout(msg)`）の dwindle のメ�
 | `splitratio <値> [exact]` | 分割の比率を、Hyprland の `splitRatio` の目盛り（0.1〜1.9、1.0 で半々）で変える。`+0.2`/`-0.2` のように足す。3 語目が `exact` で始まれば、その値にする。範囲の外は端で止まる。`splitratio exact <値>`（master の書き方）はエラー |
 | `movetoroot [active] [unstable]` | タイルを根の分割の直下へ移す。根の反対側の部分木を、タイルのあった位置に入れ、タイルは元と同じ側に置く。`unstable` なら反対側に置く。もう根の直下にあれば何もしない。`active` 以外のウィンドウのセレクタは使えない（外す） |
 
-- master、scrolling などほかのレイアウトのメッセージ（`swapwithmaster`、`orientationleft`、`colresize` など）は、効果なしとして外す。dwindle のメッセージとして書式が壊れているもの（`preselect` の向きがない、`rotatesplit` の角度が整数でない、知らないメッセージなど）は、設定の読み込みでエラーにする（[config.md](config.md#dispatcher)）。
+- Scrolling のメッセージ（`colresize`、`focus`、`move` など）も同じ入口で受け付ける（[Scrolling のレイアウトメッセージ](#scrolling-のレイアウトメッセージ)）。dwindle のメッセージは dwindle のタイルにだけ、Scrolling のメッセージは Scrolling のワークスペースにだけ効き、ほかでは何もしない（`-> none`）。master と monocle のメッセージ（`swapwithmaster`、`orientationleft`、`mfact` など）は、効果なしとして外す。dwindle のメッセージとして書式が壊れているもの（`preselect` の向きがない、`rotatesplit` の角度が整数でない、知らないメッセージなど）は、設定の読み込みでエラーにする（[config.md](config.md#dispatcher)）。
 
 ### リサイズ
 
@@ -236,6 +239,154 @@ Hyprland では、浮動のウィンドウは常にタイルより前にあり�
 - 前に戻すのは、Dock の `UPDATE` の RAISE で、層ごとに後ろのものから順に 1 つの transaction で行う。同じ層のウィンドウどうしの前後は変わらない。ボーダーも同じ transaction で、それぞれのすぐ上に付ける（[マウスでの移動](#マウスでの移動)の `Placer::raise` と同じ）。前に戻した浮動のウィンドウの `Reordered` はタイルのものではないので、もう一度は調べない。ただし、ピン留めしたウィンドウと重なる浮動のウィンドウを戻したときは、もう一度だけ読む（そのときは順が正しいので、何も戻さない）。
 - フォーカスは変えない。タイルにフォーカスがあるまま、浮動のウィンドウがその前に見える（Hyprland と同じ）。
 - スペシャルワークスペースが開いているときは、層を 5 つにする。下から、番号のワークスペースのタイル、その浮動のウィンドウ、スペシャルワークスペースのタイル、その浮動のウィンドウ、ピン留めしたウィンドウである（Hyprland の描く順と同じ。[workspace.md](workspace.md#スペシャルワークスペース)）。開いている間は、その Space のどのワークスペースのウィンドウの重ね順の変化と frame の変化でも調べる（下のウィンドウのどれもが、スペシャルワークスペースの前に出うるため）。開いたときは、調べるのを待たずに、そのウィンドウとピン留めしたウィンドウを、この順で前に出す。
+
+## Scrolling レイアウト
+
+`general.layout = "scrolling"` か、ワークスペースルールの `layout = "scrolling"`（[config.md](config.md#ワークスペースルール)）のワークスペースは、タイルを横に無限に続く列のテープに並べ、その一部をカメラで見せる。設定、Lua の API、`layoutmsg` の語は Hyprland（`f3e07684` の `CScrollingAlgorithm`）に合わせ、カメラの持ち方、隙間、列の操作は Niri（`689c1e91`）に合わせた。設計と、Hyprland と違うところの一覧は [scrolling-layout.md](../design/scrolling-layout.md) にある。スクロールの方向は右（`scrolling.direction = "right"`）だけである。
+
+### 隙間と列の幅
+
+隙間は Niri と同じく、4 辺すべてを外側の隙間にする。Hyprland は左右の端に内側の隙間を使うが、dwindle と見た目をそろえるためである。
+
+```text
+work = area − general.gaps_out（4 辺）− meguriwm.scrolling.struts_left / struts_right（左右）
+列の間 = gaps_in.left + gaps_in.right（既定 10pt）
+列の中のタイルの間 = gaps_in.top + gaps_in.bottom（既定 10pt）
+```
+
+- `area` はタイルを並べるディスプレイの可視領域（メニューバー、Dock、IPC の予約を除いたもの）、`work` はテープを並べる領域である。`struts` を正にすると、その幅だけ左右に、隣の列が覗く帯ができる。
+- 割合 `p` の列の幅は `(work.w + 列の間) × p − 列の間` である。0.5 の列 2 つで、間を含めてちょうど `work` を埋める。割合は 0.05〜1 に丸める。`800px` のような点の幅も持てる（`colresize 800px`、`scrolling.explicit_column_widths`）。どちらも 100pt より狭くはしない。点の幅は `work` より広くてもよい。
+- 新しい列の幅は、ウィンドウルールの `scrolling_width`（[config.md](config.md#ウィンドウルール)）、なければ `scrolling.column_width`（既定 0.5）。
+- 列が 1 つだけのとき、`scrolling.fullscreen_on_one_column = true`（既定）なら `work` の幅いっぱいにする（覚えている幅は変えず、2 列目が開くと戻る）。false なら覚えている幅で、`meguriwm.scrolling.center_single_column = true`（既定）なら中央に、false なら左に置く。
+- 列の中のタイルは、`work` の高さから間を引いた残りを、タイルごとの重み（既定 1、0.05 より小さくしない）の比で分ける。1 枚に戻ると重みを 1 に戻す。
+- ウィンドウの frame は、dwindle と同じく、割り当てからボーダーの幅を各辺で引いたものである。
+
+#### アプリの最小の幅
+
+macOS のアプリは、狭すぎるサイズを受け付けず、自分の最小の幅に留める。そのままでは隣の列と重なるので、`meguriwm.scrolling.respect_min_width = true`（既定）なら、列の幅を、その列のタイルについて分かった最小の幅（ボーダーを含む）の最大値より狭くしない。
+
+- ウィンドウを初めて見たときに、AX の `AXMinimumSize` を 1 回読む（言うアプリだけ。言わなくてもエラーにしない）。
+- 縮めるサイズ変更を送り、AX スレッドが終えた後も、アプリが目標より 2pt を超えて広いままなら、その幅を最小の幅とする（目標ごとに 1 回。ドラッグ中とアプリ自身が選んだサイズは除く）。`gave-up` の 3 回を待たない。
+- 分かった幅で列が広がれば、すぐに配置し直す（アクティブな列なら、`Fit` で画面に収める）。
+- `colresize`、`fit` などで今より狭い幅を指示したときは、その列の記録を消して、もう一度試す（また拒まれれば、また記録する）。記録はセッションに保存しない（[workspace.md](workspace.md#保存と復元)）。
+
+### カメラ
+
+カメラは、アクティブな列からの相対の位置 `view_offset` で持つ（Niri と同じ）。
+
+```text
+col_x(0) = 0、col_x(i+1) = col_x(i) + 列 i の幅 + 列の間
+camera_x = col_x(アクティブな列) + view_offset   （work の左端に見せるテープの位置）
+列 i の画面の x = work.x + col_x(i) − camera_x
+```
+
+- `view_offset = 0` でアクティブな列が左に揃い、`−(work.w − 幅) / 2` で中央、`幅 − work.w` で右に揃う。
+- アクティブな列より左で列が開いても、閉じても、幅が変わっても、`view_offset` は変えずにアクティブな列の番号だけを合わせる。アクティブな列と、その右の列は、画面の上で動かない。
+- アクティブな列が変わると、まずカメラの位置を保ったまま基準を付け替え、それから次の規則でカメラを動かす。
+
+| `FocusFitMethod` | 設定 | カメラ |
+|---|---|---|
+| `OnOverflow`（既定） | `meguriwm.scrolling.focus_fit = "on_overflow"` | 列がすべて見えていれば動かない。見えていなければ、フォーカスが来た側の隣の列と並べて `work` に収まるなら `Fit`、収まらなければ `Center`。来た側がない（閉じた列の後など）ときは `Fit`（Niri と同じ） |
+| `Fit` | `focus_fit = "fit"`、または `scrolling.focus_fit_method = 1` | すべて見えていれば動かない。左にはみ出せば左に、右にはみ出せば右に揃える（最も少なく動く） |
+| `Center` | `focus_fit = "center"`、または `focus_fit_method = 0` | いつも中央。最初と最後の列も中央にする（テープの外が見えてよい） |
+| `ClampedCenter` | `focus_fit = "clamped_center"`、または `focus_fit_method = 2` | 中央にするが、テープの端を越えない（Hyprland の `center` の動き） |
+
+- `work` より広い列は、どの規則でも左に揃える。
+- 使う規則は、`meguriwm.scrolling.focus_fit` を書けばそれ、なければ Hyprland の `scrolling.focus_fit_method` を書けばそれ、どちらもなければ `on_overflow` である（Hyprland の既定は `fit`）。
+- `inhibit_scroll` の間は、フォーカス、ウィンドウの出入りによる自動のカメラの動き（`clamped_center` の端の制限も）を止め、基準の付け替えだけをする。`center`、`fit_into_view`、`move`、スワイプ、`hl.set_scrolling_offset` は、その間も動かす。
+- ディスプレイの `area` の幅が変わったら（解像度、予約、別のディスプレイへ移った、抜き差し）、`view_offset` を `work` の幅の比で伸縮し、アクティブな列を `Fit` で収める。ディスプレイが落ち着くまで（[workspace.md](workspace.md#抜き差し)）は待ち、落ち着いてから 1 回だけ合わせる。ワークスペースルールの `w[…]` などで隙間だけが変わったときは、合わせない。
+
+### フォーカスとカメラ
+
+フォーカスが移った理由で、カメラが付いていくかを決める。
+
+| 理由 | カメラ |
+|---|---|
+| キー、`layoutmsg`、IPC、新しいウィンドウ、Cmd-Tab、Dock、`window.focus_id` | `FocusFitMethod` で付いていく（`inhibit_scroll` の間を除く）。Hyprland と違い、`scrolling.follow_focus = 0` でも付いていく。画面の外の列にフォーカスが移ったまま、届かなくならないようにするためである |
+| ポインタに従うフォーカス | `scrolling.follow_focus` で決める。0 以下は付いていかない。1（既定）は、列の見えている割合（列自身の幅に対する、`work` の中にある幅）が `scrolling.follow_min_visible`（既定 0.4）以上のときだけ `Fit` で付いていく。2 以上は、少しでも見えていれば付いていく（どちらも `Fit`） |
+| クリック | 一部だけ見えている列のウィンドウを、ドラッグせずにクリックして離したら、`FocusFitMethod` で画面に入れる（`follow_focus = 0` でも。`inhibit_scroll` の間を除く）。ボタンを押している間は、クリックで移ったフォーカスでスクロールしない（押した瞬間に画面が動いて、ドラッグや選択がずれないように）。ドラッグで離した後 150ms も同じである |
+
+- カメラが動いている間と、止まってから 100ms は、ポインタに従うフォーカスを止める。スクロールした指がトラックパッドの上でわずかに動いても、通り過ぎる列にフォーカスが移らないようにするためである。
+
+### 入れる、閉じる
+
+- 新しいタイルは、アクティブな列のすぐ右に、1 枚の新しい列として入れ、アクティブにする（空のテープなら最初の列）。`window.move({ workspace })` で移したタイル、浮動から戻したタイルも同じである。
+- `meguriwm.scrolling.restore_prev_on_close = true`（既定）なら、右に開いた列を、ほかのことをせずに閉じると、元の列とカメラの位置に戻る（Niri と同じ）。次のどれかをすると、戻り先を忘れる。別の列へフォーカスを移した、アクティブな列より左で列が増えたか減った、カメラを手で動かした（`move`、スワイプ、`hl.set_scrolling_offset`、`center` など）、列を組み替えた（`swapcol`、`movecol`、`consume`、`expel`、`promote`、ドラッグ）。ただし、1 枚の列を `consume_or_expel l` で元の列へ戻したときは、そのカメラの位置に戻してから忘れる。
+- タイルが閉じたとき、列にほかのタイルがあれば、列の中で詰める。列が空になれば列ごと除く。アクティブな列より左の列なら、カメラは画面の上で動かない。アクティブな列が閉じて戻り先がなければ、右の列がその場所に詰め、なければ新しい最後の列にする（どちらも `Fit`）。
+- 最小化、アプリの非表示（Cmd-H）、別の Space への移動で離れたタイルは、列の中の位置と、その列の幅と高さの重みを覚えておく。戻ったら、同じ列のウィンドウがまだテープにあればその列のその位置に、なければ前の列の番号に、前の幅で列を作って戻す。閉じたら忘れる。
+- 設定のリロードでワークスペースのレイアウトが変わったら、次の配置で組み替える。木の葉は、その順に 1 枚ずつの列（`scrolling.column_width`）になり、最後にフォーカスしたウィンドウをアクティブにする。テープのウィンドウは、列の順に木に入れる。
+
+### 3 つの見え方
+
+テープのタイルは、ディスプレイの `bounds`（ディスプレイ全体）に対して、止まっている間、次のどれかになる。
+
+| 見え方 | 止まっているとき | frame | ボーダー |
+|---|---|---|---|
+| Visible | すべてディスプレイの中にある | テープの位置 | 表示 |
+| Peeking | 端からはみ出す（見切れる）が、次をすべて満たす。見えている幅と高さが 3pt（`HIDDEN_WITHIN`）＋ボーダーの幅より大きい、はみ出す辺に別のディスプレイが接していない、中心がディスプレイの中にある、面積の半分より多くがディスプレイの中にある | テープの位置（端からはみ出したまま）。Dock がクリップできれば（`MG_CAP_CLIP`）、ディスプレイの `bounds` で切る | Dock がクリップできれば、ディスプレイの中だけを見せる（[animation.md](animation.md#scrolling-のカメラ)） |
+| Offscreen | それ以外 | 隠れたワークスペースと同じく、隅に置く（[workspace.md](workspace.md#置き場所)） | 外す |
+
+止まっているタイルには、次の 2 つが必ず成り立つ。
+
+1. **中心と面積の半分より多くが、自分のディスプレイにある。** 配置は、frame の中心のあるディスプレイで、別のディスプレイへ動かすウィンドウかを決め、そうなら AX でサイズと位置も送る（[サイズ変更の順序](#サイズ変更の順序)）。見切れた列がそう判定されると、アプリが Space を付け替え、約 50ms 後に元のディスプレイへ押し戻すことがある。この条件で、テープの配置が別のディスプレイへの移動になることはない。隣のディスプレイに接する辺へ見切れる列は、止まっている間は置かない（Offscreen にする）。
+2. **frame と見た目が一致する。** 見た目だけを transform で動かして見せるのは、カメラが動いている間とスワイプの間だけである。止まっているウィンドウの右クリックのメニュー、ポップオーバー、IME の候補、ポインタの当たり判定は、見た目の位置に出る。
+
+- 例外として、`work` より広いアクティブな列は、少しでも見えている間は隅に置かない。ディスプレイの中へ動かして切った矩形に置き、テープの上の幅はそのまま覚えている。
+- 隅に置いたウィンドウは、ワークスペースが隠れているもの（`workspace_hidden`）と、表示中のテープで画面の外の列のもの（`viewport_offscreen`）を分けて持つ（[workspace.md](workspace.md#隅に置いた-2-種類のウィンドウ)）。後者もワークスペースに属し、`layoutmsg` とフォーカスの対象である。ドラッグ、ポインタに従うフォーカス、ボーダーは、どちらも対象にしない。方向のフォーカスの候補を探すときは、隅の位置ではなくテープの上の位置（`scroll_hints`）を使う。
+
+### Scrolling のレイアウトメッセージ
+
+`layoutmsg`（Lua の `hl.dsp.layout(msg)`、IPC の `layout`、標準入力の `layoutmsg [wid] <msg>`）の Scrolling のメッセージは、次のとおりである。対象は、フォーカスのある（または指定した）タイルのテープ、それがテープのタイルでなければ（浮動のウィンドウやウィンドウがないときも）、そのディスプレイ（なければフォーカス中のディスプレイ）の前面のワークスペース（スペシャルワークスペースが開いていればそちら）が Scrolling ならそのテープである。フォーカスのあるタイルを、まずテープのアクティブなウィンドウにする。
+
+| メッセージ | 働き |
+|---|---|
+| `focus <向き>` | `l`/`r` は隣の列（その列で最後にアクティブだったウィンドウ）、`u`/`t`/`d`/`b` は列の中の上下、`first`/`begin`/`beginning` と `last`/`end` は最初と最後の列、`col <N>` は N 番目（1 から）の列へ。語は完全な語を先に照合するので、`last` は `l` にならない。テープの端では、隣のディスプレイへ移り（`binds.window_direction_monitor_fallback`）、なければ `scrolling.wrap_focus`（既定 true）で反対の端へ回る |
+| `move <量>` | `+col`/`-col` は `focus r`/`focus l` と同じ。`+N`/`-N` は N 点だけテープを動かす（Hyprland と同じく、`+N` はテープを右へ、カメラを左へ）。`+Nw`/`-Nw` は `work` の幅の N 倍だけ動かす（MeguriWM の拡張。`move 1` の 1pt と区別する）。末尾の先の空のビューは作らない |
+| `colresize <幅>` | アクティブな列の幅を変える。`0.5`（割合）、`+0.1`/`-0.1`（割合を足す）、`800px`、`+50px`/`-50px`、`+conf`/`-conf`（`scrolling.explicit_column_widths` の、今より広い次・狭い前の幅。端から反対の端へ回る）。`colresize all <幅>` はすべての列。変えた後、アクティブな列を `Fit` で収める |
+| `rowresize <高さ>` | 2 枚以上の列で、アクティブなウィンドウの高さの割合を変える（0.05〜0.95）。書き方は `colresize` と同じで、`px` は列のタイルに使える高さから測る。`+conf`/`-conf` は `explicit_column_widths` を高さの割合として使う |
+| `resetheight` | アクティブな列のタイルの高さをそろえる |
+| `togglemax` | アクティブな列を `work` の幅にし、もう一度で元の幅に戻す |
+| `fit <範囲>` | `active`（アクティブな列）、`all`（すべて）、`toend`（アクティブな列から最後まで）、`tobeg`（最初からアクティブな列まで）、`visible`（少しでも見えている列）の列を、同じ割合で `work` に並べ、カメラをその最初の列に合わせる。`expand` は、すべて見えているほかの列を押し縮めずに、残りの幅だけアクティブな列を広げる（Niri と同じ） |
+| `swapcol l`/`r` | アクティブな列を隣の列と入れ替える。端では `scrolling.wrap_swapcol`（既定 true）で反対の端と入れ替える |
+| `movecol <先>` | アクティブな列を `l`/`r`（隣へ。端で止まる）、`first`/`begin`、`last`/`end`、`<N>`（N 番目、1 から）へ移す |
+| `movecoltoworkspace <ワークスペース> [silent]` | アクティブな列を、幅と高さの重みを保ったまま、そのワークスペースへ移す（テープならアクティブな列の右に、木なら 1 枚ずつ入れる）。`silent` で表示を変えない |
+| `movecoltomonitor <ディスプレイ> [silent]` | アクティブな列を、そのディスプレイが表示している番号のワークスペースへ移す |
+| `promote` | 2 枚以上の列のアクティブなウィンドウを、右に新しい列（`scrolling.column_width`）として出す。1 枚の列では何もしない（Hyprland は幅を戻す） |
+| `expel [l\|r]` | 2 枚以上の列のアクティブなウィンドウを、その側（既定 `r`）に、元の列と同じ幅の新しい列として出す。1 枚の列では何もしない（Hyprland は列の最後のウィンドウを右へ出す） |
+| `consume [l\|r]` | その側（既定 `r`）の隣の列の最初のウィンドウを、アクティブな列の下に入れる。フォーカスは変えない |
+| `consume_or_expel <向き>` | 2 枚以上の列なら `expel`、1 枚の列なら、その側の隣の列の下に入る。`l`/`prev` は左、`r`/`next` は右 |
+| `center` | アクティブな列を `work` の中央に置く |
+| `centervisible` | すべて見えている列のまとまりを `work` の中央に置く（なければ `center`） |
+| `fit_into_view` | アクティブな列を `Fit` で画面に収める |
+| `inhibit_scroll [toggle\|on\|off\|1\|0\|true\|false]` | 自動でカメラを動かすのを止める（[カメラ](#カメラ)）。省くか `toggle` で切り替える。Hyprland は `0`/`false` 以外をすべて有効とする |
+
+- 書式の誤り（`focus` の向きがない、`colresize nope`、`inhibit_scroll maybe` など）は、dwindle のメッセージと同じくエラーにする。
+
+### ディスパッチャ
+
+| ディスパッチャ | Scrolling のワークスペースでの動き |
+|---|---|
+| `window.focus({ direction })` | `focus l`/`r`/`u`/`d` と同じ。カメラが動いたときは、フォーカスと一緒に配置し直す（IPC の `wait` は `focus_and_relayout`） |
+| `window.move({ direction })` | Niri と同じ。左右は、1 枚の列なら列ごと隣と入れ替え、2 枚以上の列なら `expel` と同じくその側へ新しい列として出す。上下は列の中で入れ替える（高さの重みは場所に残る）。端では、その向きのディスプレイが表示している番号のワークスペースへ移す（`binds.window_direction_monitor_fallback`） |
+| `window.swap({ direction })` | 左右は、隣の列のアクティブなウィンドウと入れ替える（どちらも 1 枚の列なら `swapcol`）。上下は列の中で入れ替える |
+| `window.resize({ x, y })` | `x` 点だけアクティブな列を広げ（`work` を越えてもよい）、`Fit` で収める。`y` 点だけ、2 枚以上の列でアクティブなウィンドウを高くする |
+| `window.float`、`window.pin` | 浮動にするとテープから外し、戻すとアクティブな列の右に入れる |
+
+### マウスでの移動とリサイズ
+
+- 移動（Option + 左ボタン）で持ち上げたタイルは、テープから外して運ぶ（[マウスでの移動](#マウスでの移動)）。離した点が列の中なら、左の 30% でその左に、右の 30% でその右に新しい列を作り、中央の 40% ならその列の、離した高さの位置に入る。列の外なら、その端に新しい列を作る。1 枚の列を自分の場所に落とせば、元に戻る。
+- リサイズ（Option + 右ボタン）は、押した点がウィンドウの中心より右なら右の辺、左なら左の辺を動かす（上下も同じ）。右の辺は左の辺を、左の辺は右の辺を画面の上で止めたまま、列の幅を変える。上下の辺は、その辺の向こうのタイルと高さを分け合う（端の辺では何もしない）。
+
+### トラックパッドとホイール
+
+- `SUPER`（`meguriwm.super`）を押しながら 2 本指でトラックパッドを横にスワイプすると、ポインタのあるディスプレイのテープが指に 1:1 で付いてくる（`meguriwm.scrolling.trackpad_scroll`、既定 true）。macOS の 3 本指のジェスチャーとはぶつからない。
+- 量は macOS の点の移動量（`kCGScrollWheelEventPointDeltaAxis2`）で、システムの「ナチュラルなスクロール」がもう入っている。テープが指と同じ向きに動くよう、そのまま使う（逆にするなら `meguriwm.scrolling.trackpad_invert = true`）。`meguriwm.scrolling.trackpad_scroll_speed`（0.1〜5.0、既定 1.0）を掛ける。
+- イベントタップは、Scrolling のワークスペースを表示しているディスプレイの上で、`SUPER` を押して始めたジェスチャーだけを取る。始めの 10pt（または 3 イベント）で縦か横かを決め、縦ならそこまでのイベントごとアプリへ返す。横なら、途中で `SUPER` を離しても、指を離して慣性のスクロールが終わるまで（終わりが来なければ 150ms 何もないまで）飲み込む。Dwindle のディスプレイの上と、`SUPER` のないスクロールは通す。
+- テープの端を越えた分は、0.35 倍だけ付いてくる（ラバーバンド）。
+- 指を離すと、最後の 60ms の位置を最小二乗で結んだ傾きを速さとし、0.14 秒進んだ先を予想する。`gestures.scrolling.move_snap_to_grid = true`（既定）なら、そこに最も近い、列を左、右、中央に揃える位置に着地する（`center` の規則では中央だけ）。400pt/s より速いフリックは、少なくとも 1 列進む。false なら、予想した位置をテープの範囲に収めた所に着地する。そこで最も見えている列をアクティブにし、フォーカスする。着地はカメラのばねで動かし、離したときの速さを引き継ぐ（[animation.md](animation.md#scrolling-のカメラ)）。
+- `gestures.scrolling.move_snap_cursor = true`（既定）で、`cursor.no_warps = false` なら、ポインタがアクティブな列の外にあれば、その列へ動かす。
+- スワイプの間は、カメラだけを動かし、配置もセッションの保存もしない。指を離したときに 1 回だけ配置し、保存する。1 秒何も届かないスワイプは諦め、カメラを元に戻す。
+- `SUPER` を押しながらホイールを 1 ノッチ回すと（トラックパッドでない、連続でないスクロール）、`focus l`/`r` と同じく隣の列へ移る（`meguriwm.scrolling.wheel_scroll`、既定 true）。量が正なら左の列、負なら右の列である（「ナチュラルなスクロール」を切っていれば、上へ回すか左へ傾けると左）。macOS の量にはシステムの「ナチュラルなスクロール」がもう入っているので、それを入れていると向きが逆になる。`trackpad_invert` はホイールには効かない。
 
 ## 使い方
 

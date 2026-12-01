@@ -6,6 +6,7 @@ use crate::{
 use meguri_core::{
     Change, Command, Effect, Event, Grab, Pid, Point, Rect, ReservedMap, Switch, WindowId, World,
 };
+use meguri_sys::input::{Click, ScrollEvent};
 use std::{
     sync::{Arc, mpsc},
     time::{Duration, Instant},
@@ -36,6 +37,16 @@ pub(super) enum Input {
         id: WindowId,
         frame: Rect,
     },
+    /// The narrowest the app says the window goes (`AXMinimumSize`), border not
+    /// included.
+    MinWidth {
+        id: WindowId,
+        width: f64,
+    },
+    /// A scroll the scroll tap took: a trackpad swipe of a tape, or a wheel notch.
+    Scroll(ScrollEvent),
+    /// The left button, for telling a click from a drag.
+    Click(Click),
     Bridge(bridge::Reply),
     Border(border::Reply),
     Cover(cover::Reply),
@@ -118,6 +129,21 @@ impl Inbox {
             Source::App { pid, generation },
             Input::Resized { id, frame },
         );
+    }
+
+    pub fn min_width(&self, pid: Pid, generation: u64, id: WindowId, width: f64) {
+        self.send(
+            Source::App { pid, generation },
+            Input::MinWidth { id, width },
+        );
+    }
+
+    pub fn scroll(&self, event: ScrollEvent) {
+        self.platform(Input::Scroll(event));
+    }
+
+    pub fn click(&self, click: Click) {
+        self.platform(Input::Click(click));
     }
 
     pub fn bridge(&self, reply: bridge::Reply) {

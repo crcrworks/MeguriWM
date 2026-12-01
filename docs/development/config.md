@@ -68,12 +68,13 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `hl.env` | 受け付ける。以後 `exec_cmd` で起動するプロセスの環境変数に足す。`dbus` は効果なし |
 | `hl.exec_cmd`、`hl.dsp.exec_cmd` | `/bin/sh -c` で起動する。標準入出力は閉じ、自分のプロセスグループにする。待たない。ウィンドウのルールの引数は効果なし |
 | `hl.version()` | `"0.57.0"`（対応する Hyprland の版） |
-| `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation`、`monitor`、`default`、`no_shadow` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
-| `hl.window_rule` | 受け付ける。効くのはウィンドウを置く静的な効果（`float`、`tile`、`workspace`、`pin`、`size`、`move`、`center`）と、動的な効果の `no_shadow`、`dim_around` だけ（[ウィンドウルール](#ウィンドウルール)）。返す WindowRule の `set_enabled`、`is_enabled` も同じ |
+| `hl.workspace_rule` | 受け付ける。効くのは `gaps_in`、`gaps_out`、`animation`、`monitor`、`default`、`no_shadow`、`layout` だけ（[ワークスペースルール](#ワークスペースルール)）。返す WorkspaceRule の `set_enabled`、`is_enabled` も同じ |
+| `hl.window_rule` | 受け付ける。効くのはウィンドウを置く静的な効果（`float`、`tile`、`workspace`、`pin`、`size`、`move`、`center`、`scrolling_width`）と、動的な効果の `no_shadow`、`dim_around` だけ（[ウィンドウルール](#ウィンドウルール)）。返す WindowRule の `set_enabled`、`is_enabled` も同じ |
 | `hl.notification.create`、`hl.notification.get` | 受け付ける（[通知](#通知)） |
 | `hl.layer_rule`、`hl.monitor`、`hl.device`、`hl.gesture`、`hl.permission` | 効果なし。何もしないハンドルを返す（`set_enabled` などを呼んでもよい） |
 | `hl.get_*`（ウィンドウ、ワークスペース、モニタ、カーソルの問い合わせ） | 受け付ける（[問い合わせ](#問い合わせ)）。`hl.get_layers` と `hl.get_devices` は、効果なしと通知して空のテーブルを返す |
-| `hl.get_scrolling_offset`、`hl.set_scrolling_offset`、`hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
+| `hl.get_scrolling_offset()`、`hl.set_scrolling_offset(n)` | 受け付ける（[Scrolling](#scrolling)） |
+| `hl.layout.register`、`hl.plugin.*`、`hl.is_key_down` など | 効果なし。`nil` を返す |
 
 ## 設定値
 
@@ -92,7 +93,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `decoration.shadow.enabled` | false で、すべてのウィンドウの影を消す。対象は、範囲内のアプリのタイルと浮動のウィンドウ（`decoration.active_opacity` と同じ）。true でも、ウィンドウルールとワークスペースルールの `no_shadow` で、ウィンドウごとに消せる（[ウィンドウルール](#ウィンドウルール)、[ワークスペースルール](#ワークスペースルール)）。Dock のブリッジが、ウィンドウの tags の bit 3 を立てて消す（[dock-injection.md](dock-injection.md)。PoC 1 の 1-6 で、影と縁の白い線が消えることを目で確かめた）。macOS は影の形や色を、ほかのアプリのウィンドウに対しては変えさせないので、`decoration.shadow` のほかのキー（`range`、`color` など）は効果なし。影が変わるウィンドウだけを送る。範囲外に出たウィンドウ、タイルでも浮動でもなくなったウィンドウと、MeguriWM が止まったときは影を戻す。最小化したウィンドウ、隠したアプリのウィンドウ、別の Space のウィンドウは、そのままにする。アプリがもともと影なしで描いているウィンドウ（bit 3 が立っているもの）には触らない。ブリッジが影を変えられない（capabilities bit 6 がない）ときは効果なし |
 | `decoration.dim_special` | スペシャルワークスペースを開いている間、そのディスプレイの下の番号のワークスペース（範囲外のアプリのウィンドウも含む）を、この濃さの黒で暗くする（0〜1、既定 0.2。0 で暗くしない）。Hyprland の `Renderer.cpp` と同じく、番号のワークスペースとスペシャルワークスペースの間に描く。ピン留めしたウィンドウは暗くしない。`decoration.blur.special = true`（と `decoration.blur.enabled`）なら、下を `decoration.blur.size` の半径でぼかす（Hyprland と同じく既定はぼかさない）。出るときと消えるときは、`specialWorkspaceIn` / `specialWorkspaceOut` の長さでフェードする（曲線は Core Animation の既定）。下の [暗くする窓](#暗くする窓) を参照 |
 | `decoration.dim_around` | ウィンドウルールの `dim_around` のウィンドウの後ろを、この濃さの黒で暗くする（0〜1、既定 0.4）。ぼかさない |
-| `general.layout` | `dwindle` 以外は効果なし（通知が出る） |
+| `general.layout` | `"dwindle"`（既定）か `"scrolling"`。ワークスペースルールの `layout` がなければ、すべてのワークスペースがこれで並ぶ（[Scrolling](#scrolling)）。ほかの値（`master` など）は dwindle で並べ、通知する |
 | `dwindle.preserve_split`、`dwindle.smart_split`、`dwindle.precise_mouse_move` | 分割の向きを保つ（既定 false）、新しいウィンドウをカーソルの向きで入れる（既定 false）、マウスでの移動で離したタイルをカーソルの向きで入れる（既定 false）。どれかが true なら、配置し直しても分割の向きを変えない（[tiling.md](tiling.md#分割の向きと設定)） |
 | `dwindle.split_width_multiplier`、`dwindle.force_split`、`dwindle.default_split_ratio`、`dwindle.split_bias` | 向きを決めるときに box の高さに掛ける数（0.1〜3.0、既定 1.0）、新しいウィンドウを入れる側（0 はカーソル、1 は前側、2 は後ろ側。既定 0）、新しい分割の比率（Hyprland の目盛りで 0.1〜1.9、既定 1.0 で半々）、前側に入れたときに比率を逆にする（1、既定 0）。数でない値（`0/0`）は 1 を使い、通知する |
 | `dwindle.use_active_for_splits`、`dwindle.permanent_direction_override` | アクティブなウィンドウを分割する（既定 true。false ならカーソルに最も近いウィンドウ）、`preselect` の向きを使った後も残す（既定 false） |
@@ -103,10 +104,58 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `misc.close_special_on_empty`、`binds.hide_special_on_workspace_change`、`input.special_fallthrough` | スペシャルワークスペース（[workspace.md](workspace.md#スペシャルワークスペース)）。最後のウィンドウがなくなったら閉じる（既定 true）、番号のワークスペースを切り替えたら閉じる（既定 false）、下のウィンドウにフォーカスしても閉じない（既定 false） |
 | `misc.mouse_move_focuses_monitor`、`binds.window_direction_monitor_fallback`、`general.no_focus_fallback` | 複数のディスプレイ（[workspace.md](workspace.md#複数のディスプレイ)）。ポインタが入ったディスプレイにフォーカスする（既定 true）、方向のフォーカスと移動が隣のディスプレイへ続く（既定 true）、方向のフォーカスが回り込まない（既定 false） |
 | `binds.workspace_center_on`、`cursor.no_warps`、`cursor.warp_on_change_workspace`、`cursor.warp_on_monitor_change` | ポインタを動かすこと（[workspace.md](workspace.md#ポインタ)）。別のディスプレイへ切り替えたとき、ウィンドウ（1、既定）かディスプレイの中央（0）へ動かす、動かさない（既定 false）、切り替えで動かす（0〜2、既定 0）、別のディスプレイへの切り替えで動かす（-1〜2、既定 -1 で前者に従う） |
-| `meguriwm.super` | MeguriWM だけのキー。`"option"`（既定）か `"command"`。`SUPER` の意味を決める（[キー文字列](#キー文字列)） |
+| `meguriwm.super` | MeguriWM だけのキー。`"option"`（既定）か `"command"`。`SUPER` の意味を決める（[キー文字列](#キー文字列)）。Scrolling のトラックパッドとホイールで押すキーもこれである |
+| `scrolling.*`、`gestures.scrolling.*`、`meguriwm.scrolling.*` | Scrolling レイアウト（[Scrolling](#scrolling)） |
 
 - `meguriwm.super` は `hl.config({ meguriwm = { super = "command" } })` と書く。Hyprland はこのキーを知らないので、同じファイルを Hyprland で読むと、このキーだけがエラーとして記録される（ほかの設定は効く）。両方で使うなら、MeguriWM 用のファイルに書き、共通の部分を `require` する。
 - コマンドラインの `--no-animations` と `--no-borders` は、設定より優先する。
+
+### Scrolling
+
+`general.layout = "scrolling"` で、ワークスペースのタイルを横に並べた列のテープにする（[tiling.md](tiling.md#scrolling-レイアウト)）。ワークスペースごとには、ワークスペースルールの `layout` で選ぶ（[ワークスペースルール](#ワークスペースルール)）。
+
+```lua
+hl.config({
+    general = { layout = "scrolling" },
+    scrolling = { column_width = 0.5, explicit_column_widths = "0.333, 0.5, 0.667, 1.0" },
+    meguriwm = { scrolling = { focus_fit = "on_overflow", trackpad_scroll_speed = 1.2 } },
+})
+```
+
+Hyprland のキー（`scrolling.*` の 9 個と `gestures.scrolling.*` の 2 個）は、Hyprland と同じ型、範囲、既定値で読む。
+
+| キー | 既定 | 内容 |
+|---|---|---|
+| `scrolling.column_width` | `0.5` | 新しい列の幅（`work` に対する割合、0.1〜1.0） |
+| `scrolling.direction` | `"right"` | `"right"` だけ。ほかの値は通知して `"right"` にする |
+| `scrolling.explicit_column_widths` | `"0.333, 0.5, 0.667, 1.0"` | `colresize +conf`/`-conf` で巡る幅。カンマで区切った割合（0.05〜1 に丸める）か `<N>px`。読めない項目があれば、通知して既定の幅を使う |
+| `scrolling.focus_fit_method` | `1` | `0`（`center`）、`1`（`fit`）、`2`（`clamped_center`）。名前でも書ける。書いたときだけ効く（下の `focus_fit` の順） |
+| `scrolling.follow_focus` | `1` | ポインタに従うフォーカスにカメラが付いていくか。0 以下は付いていかない、1 は `follow_min_visible` 以上見えている列だけ、2 以上はいつも |
+| `scrolling.follow_min_visible` | `0.4` | `follow_focus = 1` で付いていく、列の見えている割合（0〜1）。Hyprland はモニタの幅で割るが、列自身の幅で割る |
+| `scrolling.fullscreen_on_one_column` | `true` | 列が 1 つだけのとき、`work` の幅いっぱいにする |
+| `scrolling.wrap_focus` | `true` | `focus l`/`r` が端で反対の端へ回る（隣のディスプレイがなければ） |
+| `scrolling.wrap_swapcol` | `true` | `swapcol` が端で反対の端と入れ替える |
+| `gestures.scrolling.move_snap_to_grid` | `true` | スワイプを離したとき、列を揃える位置に着地する。false なら、予想した位置に着地する |
+| `gestures.scrolling.move_snap_cursor` | `true` | 着地した後、ポインタがアクティブな列の外なら、その列へ動かす（`cursor.no_warps` なら動かさない） |
+
+MeguriWM だけのキー（`meguriwm.scrolling.*`）は、`hl.config({ meguriwm = { scrolling = { … } } })` と書く。`meguriwm.super` と同じく、Hyprland ではエラーになる。
+
+| キー | 既定 | 内容 |
+|---|---|---|
+| `meguriwm.scrolling.focus_fit` | `"on_overflow"` | アクティブな列が変わったときのカメラ。`"on_overflow"`、`"fit"`、`"center"`、`"clamped_center"`（[tiling.md](tiling.md#カメラ)） |
+| `meguriwm.scrolling.center_single_column` | `true` | `fullscreen_on_one_column = false` で列が 1 つだけのとき、中央に置く |
+| `meguriwm.scrolling.restore_prev_on_close` | `true` | 右に開いた列をすぐ閉じたら、元の列とカメラに戻る |
+| `meguriwm.scrolling.respect_min_width` | `true` | 列を、アプリの最小の幅（`AXMinimumSize` と、縮めるのを拒んだ幅）より狭くしない |
+| `meguriwm.scrolling.trackpad_scroll` | `true` | `SUPER` + 2 本指の横スワイプでテープを動かす |
+| `meguriwm.scrolling.trackpad_scroll_speed` | `1.0` | スワイプの量に掛ける数（0.1〜5.0） |
+| `meguriwm.scrolling.trackpad_invert` | `false` | スワイプの向きを逆にする。macOS の量にはシステムの「ナチュラルなスクロール」がもう入っているので、既定のままでテープが指に付いてくる |
+| `meguriwm.scrolling.wheel_scroll` | `true` | `SUPER` + ホイールの 1 ノッチで隣の列へ移る |
+| `meguriwm.scrolling.struts_left`、`meguriwm.scrolling.struts_right` | `0` | `work` の左右から、さらに空ける幅（0〜500pt）。隣の列がその帯に覗く |
+
+- カメラの規則は、`meguriwm.scrolling.focus_fit` を書けばそれ、なければ `scrolling.focus_fit_method` を書けばそれ、どちらも書かなければ `on_overflow` である。Hyprland の設定をそのまま読んでも、`focus_fit_method` を書いていなければ Niri の動きになる。
+- ホイールの向き: ノッチの量が正なら左の列へ、負なら右の列へ移る。macOS の量にはシステムの「ナチュラルなスクロール」がもう入っているので、それを入れていると、回す向きと移る向きが逆になる。`trackpad_invert` はホイールには効かない。
+- `hl.get_scrolling_offset()` は、フォーカス中のディスプレイの前面のワークスペース（スペシャルワークスペースが開いていればそちら）が Scrolling なら、そのカメラの位置（`work` の左端に見せるテープの点、`camera_x`。空のテープでは `0`）を返す。Scrolling 以外なら `nil`。
+- `hl.set_scrolling_offset(n)` は、同じテープのカメラを `n` へ動かし、`true` を返す。`inhibit_scroll` の間も、負の値も動かす（Hyprland は負の値を `false` にし、`inhibit_scroll` の間は動かさない）。列が 1 つだけなら、その規則の範囲に収める。非有限値（`0/0` や `1/0`）はエラーを報告して `false`、テープがない・空のテープ・数でない値なら `false`。
 
 ## ワークスペースルール
 
@@ -125,7 +174,7 @@ hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bo
 - 同じ条件の文字列で、有効なルールがあれば、そのルールに重ねて、同じハンドルを返す（Hyprland と同じ）。
 - 空白は、Hyprland と同じく ASCII の空白（`\v` を含む）だけを読み飛ばす。全角の空白は空白とみなさない。
 - 条件が読めないとき、Hyprland は照合のたびにログを出し、当たらないものとして扱う。MeguriWM では、登録したときに設定のエラーにする。ルールは残るが、どこにも当たらない。
-- `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。`animation` は、そのワークスペースへ切り替えるときのアニメーションの style になる（入ってくる方にも出ていく方にも効く。Hyprland と同じく、検証しない）。`monitor` はワークスペースをそのディスプレイに結び付け、`default = true` はそのディスプレイが最初に表示するワークスペースにする（[workspace.md](workspace.md#ワークスペースのルールの-monitor-と-default)）。`monitor` の書き方は Hyprland のモニタのセレクタと同じである。`no_shadow = true` は、そのワークスペースのウィンドウの影を消す（`decoration.shadow.enabled` を参照）。ウィンドウルールの `no_shadow` があれば、Hyprland と同じくそちらが勝つ。`no_shadow = false` は何もしない（Hyprland でも、true のときだけ当てる）。結び付けられるのは、番号（1〜10）か `special:<名前>` の条件のルールだけで、ほかの条件の `monitor` と、`monitor` のない `default` は効果なしと通知する。ほかのフィールド（`border_size`、`layout`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
+- `gaps_in`、`gaps_out` の値は `hl.config` の隙間と同じ規則で読む。`animation` は、そのワークスペースへ切り替えるときのアニメーションの style になる（入ってくる方にも出ていく方にも効く。Hyprland と同じく、検証しない）。`monitor` はワークスペースをそのディスプレイに結び付け、`default = true` はそのディスプレイが最初に表示するワークスペースにする（[workspace.md](workspace.md#ワークスペースのルールの-monitor-と-default)）。`monitor` の書き方は Hyprland のモニタのセレクタと同じである。`no_shadow = true` は、そのワークスペースのウィンドウの影を消す（`decoration.shadow.enabled` を参照）。ウィンドウルールの `no_shadow` があれば、Hyprland と同じくそちらが勝つ。`no_shadow = false` は何もしない（Hyprland でも、true のときだけ当てる）。結び付けられるのは、番号（1〜10）か `special:<名前>` の条件のルールだけで、ほかの条件の `monitor` と、`monitor` のない `default` は効果なしと通知する。`layout = "scrolling"` / `"dwindle"` は、そのワークスペースのレイアウトを `general.layout` の代わりに決める（[Scrolling](#scrolling)）。ほかの名前は効果なしと通知する。ウィンドウの出入りでレイアウトが切り替わらないよう、`layout` を書けるのは、ワークスペースが何を持つかやどこにあるかによらない条件（番号、名前、`special`/`special:<名前>`、`r[…]`、`n[…]`）のルールだけで、`w[…]`、`f[…]`、`s[…]`、`m[…]` を含む条件では設定のエラーにする（ルールのほかのフィールドは効く）。レイアウトを決めるのは、ワークスペースに最初のタイルが入るときと、リロードの後の次の配置である。違っていれば、そこで並べ替える（[tiling.md](tiling.md#入れる閉じる)）。ほかのフィールド（`border_size`、`layout_opts` など）は、型を確かめた上で効果なしと通知する。`on_created_empty` は、Hyprland と同じく非推奨とも通知する。知らないフィールドはエラー。
 - ハンドルの `set_enabled` は、Hyprland と同じく真偽値でなければ Lua のエラーにする。読み込みの後（バインドやタイマーの中）で `set_enabled` を呼ぶか、ルールを作り直すと、すぐに隙間が変わる。
 
 ## ウィンドウルール
@@ -165,6 +214,7 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 | `no_shadow` | true でウィンドウの影を消し、false で（ワークスペースルールの `no_shadow` があっても）残す（`decoration.shadow.enabled` を参照。それが false なら、どのウィンドウにも影はない）。Hyprland と同じく動的な効果で、下のとおり照合し直す |
 | `dim_around` | true で、ウィンドウが見えている間、そのディスプレイのウィンドウの後ろ全体を `decoration.dim_around` で暗くする。動的な効果。Hyprland はこのウィンドウごとに 1 枚ずつ描くが、MeguriWM はディスプレイごとに 1 枚を、いちばん奥のこのウィンドウのすぐ後ろに置く（間のウィンドウは二重には暗くならない） |
 | `border_color` | ボーダーの色。動的な効果。1 色か `{ colors = {…}, angle = 度 }` のテーブルは、アクティブ側だけを決める。ほかの文字列は Hyprland の古い書き方で読む（2 色なら「アクティブ 非アクティブ」、それ以外は最初の `Ndeg` までがアクティブのグラデーション、残りが非アクティブのグラデーション）。`match` に `focus = true` があれば、非アクティブ側だけを書いてもアクティブ側に入れる（`focus = false` なら逆）。Hyprland と同じく、側ごとに後のルールが勝ち、書かなかった側は `general.col.*` のまま。色が変わるときは `border` のアニメーションでフェードする（`borderangle` は回らない。回るのはフォーカスを得たときだけ）。`whole_monitor`（文字列の中でも、テーブルの `whole_monitor = true` でも）は効果なしと通知する。1 つのグラデーションに 11 色以上あれば、Hyprland と同じくエラー |
+| `scrolling_width` | Scrolling のワークスペースに入るときの列の幅（`work` に対する割合）。0.05〜1 に丸める（Hyprland は丸めない）。空の文字列で、前のルールの指定を取り消す。ほかの静的な効果と違い、ウィンドウをテープに新しい列として入れるたびに照合する（ほかのワークスペースから移したとき、浮動から戻したときも。`workspace` の条件は入る先のワークスペースに当てる）。ドラッグで落としたときは使わない |
 | `border_size` | 0 以下でボーダーを消す。動的な効果。0 より大きい値はボーダーを出すが、幅は `general.border_size` のまま（幅は効果なしと通知する）。`general.border_size` が 0 なら、どのウィンドウにもボーダーはない。Hyprland と違い、ボーダーを消したタイルも `general.border_size` の分だけ縮めたままで、周りにその幅の隙間が残る（Hyprland はボーダーのないウィンドウで割り当てを埋める）。ワークスペースに入る前のウィンドウ（レイアウトを待つ新しいウィンドウ、ディスプレイが落ち着くまでのウィンドウ）も照合し、そのときの `workspace` の条件は当たらない |
 | ほか（`opacity`、`rounding`、`no_focus` など） | 値を Hyprland の型で確かめた上で、効果なしと通知する。知らないキーはエラー |
 
@@ -223,7 +273,7 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 | `focus({ direction })` | その方向のウィンドウにフォーカスを移す。方向は `left`/`right`/`up`/`down`（`l`/`r`/`u`/`d` も） |
 | `focus({ workspace })` | ワークスペースを表示する。1〜10 の番号か、`"+N"`/`"-N"`（今の番号のワークスペースからの相対。1〜10 で止まる）、`"r+N"`/`"r-N"`/`"r~N"`（今のディスプレイが表示できる番号で数える。[workspace.md](workspace.md#ディスプレイで数える番号)）、`"special"`/`"special:<名前>"`（スペシャルワークスペースを開く。開いていれば何もしない）。11 以上と、ほかの書き方（`e+1`、`m~1`、`name:` など）は外す。`special:` の後ろが空なら、Hyprland と同じく `Invalid workspace` のエラー。別のディスプレイにあれば、そこへフォーカスが移る。`on_current_monitor = true` なら、今のディスプレイに持ってくる（旧 `focusworkspaceoncurrentmonitor`） |
 | `focus({ monitor })` | そのディスプレイにフォーカスする（旧 `focusmonitor`）。`monitor` は Hyprland のモニタのセレクタ（`current`、`l`/`r`/`u`/`d`、`+1`/`-1`、番号、名前、`desc:…`。数値でもよい） |
-| `window.move({ direction })` | その方向へ動かす（旧 `movewindow <dir>`）。端を越えると、隣のディスプレイのワークスペースへ入る。`group_aware` は効果なし |
+| `window.move({ direction })` | その方向へ動かす（旧 `movewindow <dir>`）。端を越えると、隣のディスプレイのワークスペースへ入る。Scrolling のワークスペースでは Niri と同じく、1 枚の列は列ごと動き、2 枚以上の列からは新しい列として出る（[tiling.md](tiling.md#ディスパッチャ)）。`group_aware` は効果なし |
 | `window.move({ monitor, follow })` | そのディスプレイで表示しているワークスペースへ移す（旧 `movewindow mon:`）。`follow = false` ならフォーカスを残す |
 | `workspace.move({ workspace, monitor })` | ワークスペース（省くと今のもの）をそのディスプレイへ移す（旧 `moveworkspacetomonitor`）。`monitor` がなければエラー |
 | `workspace.swap_monitors({ monitor1, monitor2 })` | 2 つのディスプレイが表示しているワークスペースを入れ替える（旧 `swapactiveworkspaces`） |
@@ -233,7 +283,7 @@ hl.window_rule({ match = { class = [[^com\.mitchellh\.ghostty$]], title = "scrat
 | `window.float({ action })` | 浮動化を切り替える。`action` は `toggle`（既定）、`enable`/`on`、`disable`/`off` |
 | `window.pin({ action })` | ピン留めを切り替える（[workspace.md](workspace.md#ピン留め)）。`action` は `float` と同じ。浮動のウィンドウだけが対象で、タイルでは何もしない（Hyprland は `Window does not qualify to be pinned` の警告を出すが、ここでは出さない） |
 | `window.resize({ x, y, relative = true })` | フォーカスのあるウィンドウをリサイズする。向きは Hyprland と同じで、正の値はタイルの境界を右（下）へ動かす。右や下にあるタイルは正の値で縮む。浮動のウィンドウは中心を保って `x` だけ広く、`y` だけ高くなる（[tiling.md](tiling.md#リサイズ)）。`relative = true` のない絶対の指定は外す |
-| `layout(msg)` | Hyprland の `layoutmsg`。dwindle の `togglesplit`、`swapsplit`、`rotatesplit [角度]`、`preselect <向き>`、`splitratio <値> [exact]`、`movetoroot [active] [unstable]` を受け付ける（[tiling.md](tiling.md#レイアウトメッセージ)）。ほかのレイアウトのメッセージと、`movetoroot` の `active` 以外のウィンドウのセレクタは外す。dwindle のメッセージとして書式が壊れているもの（知らないメッセージ、`preselect` の向きがない、`rotatesplit` の角度が整数でない、`splitratio` の値が数でないなど）はエラー（Hyprland は実行したときにエラーにする）。`hl.dispatch` でその場で呼ぶと、ほかのコマンドと同じく、タイルが 1 枚で何も変わらなくても `{ ok = true }` を返す |
+| `layout(msg)` | Hyprland の `layoutmsg`。dwindle の `togglesplit`、`swapsplit`、`rotatesplit [角度]`、`preselect <向き>`、`splitratio <値> [exact]`、`movetoroot [active] [unstable]` を受け付ける（[tiling.md](tiling.md#レイアウトメッセージ)）。Scrolling の `focus`、`move`、`colresize`、`rowresize`、`resetheight`、`togglemax`、`fit`、`swapcol`、`movecol`、`movecoltoworkspace`、`movecoltomonitor`、`promote`、`expel`、`consume`、`consume_or_expel`、`center`、`centervisible`、`fit_into_view`、`inhibit_scroll` も受け付ける（[tiling.md](tiling.md#scrolling-のレイアウトメッセージ)）。dwindle のメッセージは dwindle のタイルに、Scrolling のメッセージは Scrolling のワークスペースにだけ効く。master と monocle のメッセージと、`movetoroot` の `active` 以外のウィンドウのセレクタは外す。書式が壊れているもの（知らないメッセージ、`preselect` の向きがない、`rotatesplit` の角度が整数でない、`splitratio` の値が数でない、`focus` の向きがない、`colresize` の幅が読めないなど）はエラー（Hyprland は実行したときにエラーにする）。`hl.dispatch` でその場で呼ぶと、ほかのコマンドと同じく、タイルが 1 枚で何も変わらなくても `{ ok = true }` を返す |
 | `window.drag()`、`window.resize()`（引数なし） | マウスのボタンに付けたとき、ポインタの下のウィンドウを動かす / サイズを変える（[tiling.md](tiling.md#マウスでの移動)） |
 | `exec_cmd(cmd)` | コマンドを起動する |
 | `submap(name)` | submap に入る（`"reset"` で既定に戻る） |
@@ -327,15 +377,15 @@ end)
 |---|---|
 | ウィンドウ | 配置の対象のアプリの、ワークスペースのあるウィンドウ（タイル、浮動、ワークスペースから離れているもの）。順は開いた順（ウィンドウの番号の順）で、Hyprland の重ね順ではない |
 | `mapped`、`visible`、`hidden` | 最小化した、アプリを隠した、別の Space にある、で離れているウィンドウは `mapped = false`、`hidden = true`。`hl.get_windows()` は既定で `mapped` のものだけを返し、`{ mapped = false }` で離れているものを返す。`get_window` などのセレクタも `mapped` のものだけを見る |
-| `at`、`size` | タイルは配置の目標、隠れたワークスペースのウィンドウは戻ったときの位置、ほかは今の位置（整数に切り捨て） |
+| `at`、`size` | タイルは配置の目標、隠れたワークスペースのウィンドウは戻ったときの位置、ほかは今の位置（整数に切り捨て）。表示中の Scrolling のタイルは、画面の外の列で隅に置いたものも、テープの上の位置（スクロールしたら見える所）。`mapped` と `visible` は、画面の外の列でも `true` のまま |
 | `class`、`initial_class` | アプリのバンドル ID。なければアプリの名前（ウィンドウルールと同じ）。`initial_*` は今の値と同じ |
 | `address`、`stable_id` | `0x` と 16 進のウィンドウ番号、`0x` のない 16 進。セレクタの `address:`、`stableid:` もこれで探す |
 | `fullscreen` | macOS の全画面なら 2、ほかは 0 |
-| `layout` | タイルは `{ name = "dwindle" }`、浮動と離れているものは `nil` |
+| `layout` | dwindle のタイルは `{ name = "dwindle" }`。Scrolling のタイルは Hyprland と同じく `{ name = "scrolling", column = { index, width, windows }, index_in_column }`。`index` と `index_in_column` は 0 から、`width` は `work` に対する列の幅の割合（1 つだけの列が `fullscreen_on_one_column` で広がっているときと `togglemax` の間は 1、アプリの最小の幅で広がっていれば実際の割合）、`windows` は列の `HL.Window` を上から順に。浮動と離れているものは `nil` |
 | `hl.get_active_window`、`active` | フォーカスのあるウィンドウ。ウィンドウのないディスプレイへフォーカスを移した後（ポインタや `focus({ monitor })`）は、macOS のフォーカスが別のディスプレイのウィンドウに残っていても `nil`（Hyprland と、MeguriWM のコマンドの扱いと同じ）。セレクタの `active`、`floating`、`tiled` も同じ |
 | `focus_history_id`、`hl.get_last_window` | コアがバッチごとに記録するフォーカスの順。一度もフォーカスしていないウィンドウは、開いた順でその後ろに続く（Hyprland の履歴と同じ） |
 | `group`、`swallowing`、`tags`、`xdg_*`、`xwayland`、`inhibiting_idle`、`tearing_hint` など | ないもの。`nil`、空のテーブル、`false` |
-| ワークスペース | Hyprland と同じく、表示中か、開いているか、ウィンドウがあるもの。番号の順、続いてスペシャルワークスペース。`name` と `addressable_name` は番号か `special:<名前>`、`tiled_layout` は `"dwindle"` |
+| ワークスペース | Hyprland と同じく、表示中か、開いているか、ウィンドウがあるもの。番号の順、続いてスペシャルワークスペース。`name` と `addressable_name` は番号か `special:<名前>`、`tiled_layout` は、そのワークスペースのレイアウト（`"dwindle"` か `"scrolling"`。ウィンドウがなければ、最初のタイルが入ったときのもの） |
 | `hl.get_last_workspace`、セレクタの `previous`・`prev`・`previous_per_monitor` | Hyprland と同じく、フォーカスのあるディスプレイに表示した番号のワークスペースの履歴（スペシャルワークスペースは入らない）で、今表示している番号より前のもの。モニタを渡すと（`previous_per_monitor` はフォーカスのあるディスプレイ）、そのディスプレイが表示している番号から数え、そのディスプレイで表示したものだけを見る |
 | モニタ | 配置するディスプレイ。順はディスプレイの順（メインが先）で、`id` はその位置（セレクタの番号と同じ）。`name` と `description` は macOS の名前（`NSScreen.localizedName`）。セレクタは名前のほか UUID でも探す |
 | `x`、`y`、`mode` | 左上の原点からのポイント。`mode` の幅と高さはポイント |

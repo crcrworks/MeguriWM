@@ -109,7 +109,7 @@ fn a_tree_stops_being_rebuilt_once_the_user_changes_it_or_a_new_window_joins() {
     t.update(&world);
     t.command(&world, Command::Resize { x: 120, y: 0 }, Some(WindowId(1)));
     let session = saved(&t, &world);
-    let shape = |t: &Tiling| t.session(&world).trees[0].1.clone();
+    let shape = |t: &Tiling| t.session(&world).layouts[0].1.clone();
 
     let mut later = self::world();
     let mut again = tiling();
@@ -122,7 +122,7 @@ fn a_tree_stops_being_rebuilt_once_the_user_changes_it_or_a_new_window_joins() {
     again.update(&later);
     open(&mut later, 1, 10, STANDARD);
     again.update(&later);
-    let ids = |t: &Tiling, w: &World| t.session(w).trees[0].1.windows();
+    let ids = |t: &Tiling, w: &World| t.session(w).layouts[0].1.windows();
     assert_eq!(ids(&again, &later), [WindowId(3), WindowId(2), WindowId(1)]);
 
     let mut later = self::world();

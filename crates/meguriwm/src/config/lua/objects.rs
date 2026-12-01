@@ -199,11 +199,25 @@ fn window_field(lua: &Lua, v: &Snapshot, w: &WindowInfo, key: &str) -> mlua::Res
         ),
         "content_type" => "none".into_lua(lua)?,
         "stable_id" => format!("{:x}", w.id.0).into_lua(lua)?,
-        "layout" if w.mapped && !w.floating => {
-            let t = lua.create_table()?;
-            t.raw_set("name", "dwindle")?;
-            Value::Table(t)
-        }
+        "layout" if w.mapped && !w.floating => match &w.layout {
+            Some(layout) => {
+                let t = lua.create_table()?;
+                t.raw_set("name", layout.name.as_str())?;
+                if let (Some(col), Some(index)) = (&layout.column, layout.index_in_column) {
+                    let c = lua.create_table()?;
+                    c.raw_set("index", col.index as i64)?;
+                    c.raw_set("width", col.width)?;
+                    c.raw_set(
+                        "windows",
+                        windows(lua, col.windows.iter().map(|&id| WindowId(id)))?,
+                    )?;
+                    t.raw_set("column", c)?;
+                    t.raw_set("index_in_column", index as i64)?;
+                }
+                Value::Table(t)
+            }
+            None => Value::Nil,
+        },
         "active" => Value::Boolean(v.focused_window == Some(w.id)),
         // `group`, `swallowing`, `xdg_tag`, `xdg_description`, a floating window's
         // `layout`, and keys Hyprland does not have.
@@ -267,7 +281,7 @@ fn workspace_field(lua: &Lua, v: &Snapshot, ws: Workspace, key: &str) -> mlua::R
             None => Value::Nil,
         },
         "is_empty" => Value::Boolean(count == 0),
-        "tiled_layout" => "dwindle".into_lua(lua)?,
+        "tiled_layout" => info.tiled_layout.as_str().into_lua(lua)?,
         "last_window" => match info.last_window {
             Some(id) => window(lua, id)?,
             None => Value::Nil,

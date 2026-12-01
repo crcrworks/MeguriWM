@@ -29,8 +29,8 @@ use objc2_core_foundation::{CFRetained, CGAffineTransform, CGPoint, CGRect, CGSi
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
 use objc2_foundation::{NSArray, NSString, NSValue};
 use objc2_quartz_core::{
-    CAAnimation, CAAnimationGroup, CAFrameRateRange, CAGradientLayer, CAKeyframeAnimation,
-    CALayer, CAMediaTiming, CAShapeLayer, kCAAnimationLinear, kCAFillRuleEvenOdd,
+    CAAnimation, CAAnimationGroup, CAFrameRateRange, CAGradientLayer, CAKeyframeAnimation, CALayer,
+    CAMediaTiming, CAShapeLayer, kCAAnimationLinear, kCAFillRuleEvenOdd,
 };
 use std::{
     ffi::{CStr, c_void},
@@ -149,10 +149,23 @@ struct GradientCorner {
 }
 
 struct Layers {
-    /// Flipped, so that its sublayers lay out in top-left points as the ring does.
+    /// The cut as last set ([`CaBorder::set_cut`]), overlay-local top-left points on
+    /// whole pixels; None shows the whole overlay. Each piece is clipped to it in place
+    /// (`stroke_cut`, and the frames of the gradient and glow pieces) rather than by a
+    /// window-sized `masksToBounds` ancestor: one of those above the masked corners
+    /// made Core Animation render the whole overlay offscreen on every frame of a turn
+    /// or a fade.
+    cut_local: Option<CGRect>,
+    scale: f64,
+    /// Flipped, so that its sublayers lay out in top-left points as the ring does. A
+    /// direct sublayer of the root, never clipped.
     flip: Retained<CALayer>,
     glow_box: Retained<CALayer>,
     glow_strips: [GlowStrip; 4],
+    /// Holds only `stroke`: the cut itself while there is one (`masksToBounds`, frame
+    /// and bounds at it), else the whole overlay, unclipped. A solid ring never turns,
+    /// so this clip costs nothing per frame.
+    stroke_cut: Retained<CALayer>,
     stroke: Retained<CAShapeLayer>,
     gradient_box: Retained<CALayer>,
     gradient_bars: [GradientBar; 4],
@@ -231,6 +244,8 @@ impl CaBorder {
                 GlowStrip { clip, mask, glow }
             });
 
+            let stroke_cut = CALayer::layer();
+            stroke_cut.setContentsScale(scale);
             let stroke = CAShapeLayer::layer();
             stroke.setContentsScale(scale);
             stroke.setStrokeColor(None);
@@ -274,15 +289,19 @@ impl CaBorder {
             });
 
             flip.addSublayer(&glow_box);
-            flip.addSublayer(&stroke);
+            stroke_cut.addSublayer(&stroke);
+            flip.addSublayer(&stroke_cut);
             flip.addSublayer(&gradient_box);
             glow_box.setHidden(true);
             gradient_box.setHidden(true);
             overlay.root_layer().addSublayer(&flip);
             let layers = Layers {
+                cut_local: None,
+                scale,
                 flip,
                 glow_box,
                 glow_strips,
+                stroke_cut,
                 stroke,
                 gradient_box,
                 gradient_bars,
@@ -394,10 +413,40 @@ impl CaBorder {
         ca_transaction(|| l.start(running, now));
     }
 
-    /// Back to nothing shown, for the pool: no animation, no glow, no look kept.
+    /// Shows only `local` of the overlay (top-left points in it, snapped to whole
+    /// pixels), as a viewport cuts the window it rings; None shows all of it. The
+    /// window keeps its shape, and a reshape keeps the cut.
+    pub fn set_cut(&mut self, local: Option<CGRect>) {
+        let local = local.map(|r| snap(r, self.layers.scale));
+        if self.layers.cut_local == local {
+            return;
+        }
+        self.layers.cut_local = local;
+        let bounds = CGRect::new(CGPoint::ZERO, self.overlay.frame().size);
+        let l = &self.layers;
+        ca_transaction(|| {
+            l.lay_out_stroke_cut(bounds);
+            // Only the frames and masks of the pieces change: their colours and any turn
+            // under way stay as they are.
+            if let Some(shown) = &l.shown {
+                let geo = Geometry::from_shown(shown);
+                if shown.colors.len() >= 2 {
+                    l.lay_out_gradient(&geo);
+                }
+                if shown.glow.is_some() {
+                    l.set_glow(shown.glow, Some(&geo));
+                }
+            }
+        });
+    }
+
+    /// Back to nothing shown, for the pool: no animation, no glow, no look kept, no cut.
     pub fn reset(&mut self) {
         let l = &mut self.layers;
+        l.cut_local = None;
+        let bounds = CGRect::new(CGPoint::ZERO, self.overlay.frame().size);
         ca_transaction(|| {
+            l.lay_out_stroke_cut(bounds);
             for g in l.gradients() {
                 g.removeAllAnimations();
             }
@@ -410,6 +459,45 @@ impl CaBorder {
         l.running = None;
         l.shown = None;
     }
+}
+
+/// Each edge of `r` to the nearest of `scale`'s pixels.
+fn snap(r: CGRect, scale: f64) -> CGRect {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let on = |v: f64| (v * s).round() / s;
+    let (x0, y0) = (on(r.origin.x), on(r.origin.y));
+    let (x1, y1) = (
+        on(r.origin.x + r.size.width),
+        on(r.origin.y + r.size.height),
+    );
+    CGRect::new(
+        CGPoint::new(x0, y0),
+        CGSize::new((x1 - x0).max(0.0), (y1 - y0).max(0.0)),
+    )
+}
+
+/// `r` within `cut` (both in the same top-left points); `r` itself for None. Empty
+/// (zero width or height) where they do not meet.
+fn cut_to(r: CGRect, cut: Option<CGRect>) -> CGRect {
+    let Some(c) = cut else {
+        return r;
+    };
+    let x0 = r.origin.x.max(c.origin.x);
+    let y0 = r.origin.y.max(c.origin.y);
+    let x1 = (r.origin.x + r.size.width).min(c.origin.x + c.size.width);
+    let y1 = (r.origin.y + r.size.height).min(c.origin.y + c.size.height);
+    CGRect::new(
+        CGPoint::new(x0, y0),
+        CGSize::new((x1 - x0).max(0.0), (y1 - y0).max(0.0)),
+    )
+}
+
+fn is_empty(r: CGRect) -> bool {
+    r.size.width <= 0.0 || r.size.height <= 0.0
 }
 
 impl Shown {
@@ -447,17 +535,32 @@ struct Geometry {
 
 impl Geometry {
     fn of(look: &BorderLook) -> Self {
-        let bw = look.bounds.width.max(0.0);
-        let bh = look.bounds.height.max(0.0);
-        let sw = look.shown.width.max(0.0);
-        let sh = look.shown.height.max(0.0);
-        let w = look.width.max(0.0);
+        Self::new(look.bounds, look.shown, look.radius, look.width)
+    }
+
+    /// As [`Geometry::of`] the look `shown` was made of.
+    fn from_shown(shown: &Shown) -> Self {
+        let [bw, bh, sw, sh, rw, rh, w] = shown.geometry;
+        Self::new(
+            CGSize::new(bw, bh),
+            CGSize::new(sw, sh),
+            CGSize::new(rw, rh),
+            w,
+        )
+    }
+
+    fn new(bounds: CGSize, shown: CGSize, radius: CGSize, width: f64) -> Self {
+        let bw = bounds.width.max(0.0);
+        let bh = bounds.height.max(0.0);
+        let sw = shown.width.max(0.0);
+        let sh = shown.height.max(0.0);
+        let w = width.max(0.0);
         let vw = sw + 2.0 * w;
         let vh = sh + 2.0 * w;
         let sx = if bw > 0.0 && vw > 0.0 { vw / bw } else { 1.0 };
         let sy = if bh > 0.0 && vh > 0.0 { vh / bh } else { 1.0 };
-        let rx_in = look.radius.width.clamp(0.0, sw / 2.0);
-        let ry_in = look.radius.height.clamp(0.0, sh / 2.0);
+        let rx_in = radius.width.clamp(0.0, sw / 2.0);
+        let ry_in = radius.height.clamp(0.0, sh / 2.0);
         let rx_out = (rx_in + w).clamp(0.0, vw / 2.0);
         let ry_out = (ry_in + w).clamp(0.0, vh / 2.0);
         let outer = CGRect::new(CGPoint::ZERO, CGSize::new(bw, bh));
@@ -492,9 +595,25 @@ impl Layers {
     }
 
     fn lay_out(&self, bounds: CGRect) {
-        for l in [&*self.flip, &self.glow_box, &self.stroke, &self.gradient_box] {
+        for l in [
+            &*self.flip,
+            &self.glow_box,
+            &self.stroke,
+            &self.gradient_box,
+        ] {
             l.setFrame(bounds);
         }
+        self.lay_out_stroke_cut(bounds);
+    }
+
+    /// `stroke_cut` at the cut, in `flip`'s top-left points, with bounds of the same
+    /// origin so that `stroke`, at the full `bounds`, stays where it is on screen; at
+    /// all of `bounds` and unclipped without one.
+    fn lay_out_stroke_cut(&self, bounds: CGRect) {
+        let r = self.cut_local.unwrap_or(bounds);
+        self.stroke_cut.setMasksToBounds(self.cut_local.is_some());
+        self.stroke_cut.setFrame(r);
+        self.stroke_cut.setBounds(r);
     }
 
     fn set_look(&mut self, look: &BorderLook) {
@@ -536,7 +655,7 @@ impl Layers {
         }
         self.stroke.setHidden(!solid);
         self.gradient_box.setHidden(solid);
-        self.set_glow(look, geo.as_ref());
+        self.set_glow(look.glow, geo.as_ref());
         self.shown = Some(shown);
         self.sync_spin(Instant::now());
     }
@@ -571,7 +690,8 @@ impl Layers {
             CGRect::new(CGPoint::new(bw - wx, cy), CGSize::new(wx, bar_h)),
         ];
         for (bar, rect) in self.gradient_bars.iter().zip(bars) {
-            let empty = rect.size.width <= 0.0 || rect.size.height <= 0.0;
+            let rect = cut_to(rect, self.cut_local);
+            let empty = is_empty(rect);
             bar.clip.setHidden(empty);
             if !empty {
                 bar.clip.setFrame(rect);
@@ -587,20 +707,26 @@ impl Layers {
             CGRect::new(CGPoint::new(0.0, bh - cy), CGSize::new(cx, cy)),
             CGRect::new(CGPoint::new(bw - cx, bh - cy), CGSize::new(cx, cy)),
         ];
-        let corner_bounds = CGRect::new(CGPoint::ZERO, CGSize::new(cx, cy));
-        for (i, (corner, rect)) in self.gradient_corners.iter().zip(corners).enumerate() {
-            let empty = rect.size.width <= 0.0 || rect.size.height <= 0.0;
+        for (i, (corner, orig)) in self.gradient_corners.iter().zip(corners).enumerate() {
+            let rect = cut_to(orig, self.cut_local);
+            let empty = is_empty(rect);
             corner.clip.setHidden(empty);
             if !empty {
                 corner.clip.setFrame(rect);
-                corner.mask.setFrame(corner_bounds);
-                let ox = if (i & 1) != 0 { -cx } else { 0.0 };
-                let oy = if (i & 2) != 0 { -cy } else { 0.0 };
+                corner.mask.setFrame(CGRect::new(CGPoint::ZERO, rect.size));
+                // The ring's corner where it was before the cut moved the box's origin.
+                let dx = orig.origin.x - rect.origin.x;
+                let dy = orig.origin.y - rect.origin.y;
+                let ox = dx + if (i & 1) != 0 { -cx } else { 0.0 };
+                let oy = dy + if (i & 2) != 0 { -cy } else { 0.0 };
                 let local_outer =
                     CGRect::new(CGPoint::new(ox, oy), CGSize::new(2.0 * cx, 2.0 * cy));
                 let local_inner = CGRect::new(
                     CGPoint::new(ox + wx, oy + wy),
-                    CGSize::new((2.0 * cx - 2.0 * wx).max(0.0), (2.0 * cy - 2.0 * wy).max(0.0)),
+                    CGSize::new(
+                        (2.0 * cx - 2.0 * wx).max(0.0),
+                        (2.0 * cy - 2.0 * wy).max(0.0),
+                    ),
                 );
                 let path = ring_path(local_outer, g.outer_r, local_inner, g.inner_r);
                 corner.mask.setPath(Some(&path));
@@ -612,8 +738,10 @@ impl Layers {
         }
     }
 
-    fn set_glow(&self, look: &BorderLook, geo: Option<&Geometry>) {
-        let Some(glow) = look.glow.filter(|g| g.color[3] > 0.0 && g.radius > 0.0) else {
+    /// The glow strips for `glow` laid out to `geo` (and the cut), or only shown again
+    /// as they were for None.
+    fn set_glow(&self, glow: Option<GlowLook>, geo: Option<&Geometry>) {
+        let Some(glow) = glow.filter(|g| g.color[3] > 0.0 && g.radius > 0.0) else {
             self.glow_box.setHidden(true);
             return;
         };
@@ -657,8 +785,9 @@ impl Layers {
                 g.outer.origin.x + g.outer.size.width / 2.0,
                 g.outer.origin.y + g.outer.size.height / 2.0,
             );
-            for (i, (strip, rect)) in self.glow_strips.iter().zip(strips).enumerate() {
-                let empty = rect.size.width <= 0.0 || rect.size.height <= 0.0;
+            for (i, (strip, orig)) in self.glow_strips.iter().zip(strips).enumerate() {
+                let rect = cut_to(orig, self.cut_local);
+                let empty = is_empty(rect);
                 strip.clip.setHidden(empty);
                 if empty {
                     continue;
@@ -667,8 +796,13 @@ impl Layers {
                 if let Some(mask) = &strip.mask {
                     mask.setFrame(CGRect::new(CGPoint::ZERO, rect.size));
                     let oy = if i == 0 { 0.0 } else { -edge_y };
-                    let mask_rect =
-                        CGRect::new(CGPoint::new(0.0, oy), CGSize::new(iw, 2.0 * edge_y));
+                    let mask_rect = CGRect::new(
+                        CGPoint::new(
+                            orig.origin.x - rect.origin.x,
+                            oy + orig.origin.y - rect.origin.y,
+                        ),
+                        CGSize::new(iw, 2.0 * edge_y),
+                    );
                     mask.setPath(Some(&rounded(mask_rect, g.inner_r)));
                 }
                 strip.glow.setBounds(window);
@@ -1153,6 +1287,7 @@ mod tests {
             eprintln!("CAContext or the surface calls are missing: skipped");
             return;
         }
+        let _guard = crate::overlay::lock_overlays();
         let overlays = Overlays::new().expect("a connection");
         let frame = CGRect::new(CGPoint::new(-2000.0, -2000.0), CGSize::new(120.0, 90.0));
         let mut b = overlays.create_ca_border(frame, 2.0).expect("a CA border");
@@ -1219,6 +1354,223 @@ mod tests {
         b.reset();
         assert!(b.layers.glow_box.isHidden() && b.layers.shown.is_none());
         assert!(!b.layers.has_turn() && b.layers.running.is_none());
+        let _ = detach_ordering_group(overlays.connection(), b.id());
+    }
+
+    fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+        CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    #[test]
+    fn a_cut_snaps_to_pixels_and_meets_each_piece() {
+        assert_eq!(
+            snap(rect(0.3, 1.2, 10.4, 5.0), 2.0),
+            rect(0.5, 1.0, 10.0, 5.0)
+        );
+        assert_eq!(
+            snap(rect(0.4, 0.0, 10.0, 5.0), 1.0),
+            rect(0.0, 0.0, 10.0, 5.0)
+        );
+        let piece = rect(10.0, 0.0, 40.0, 4.0);
+        assert_eq!(cut_to(piece, None), piece);
+        assert_eq!(
+            cut_to(piece, Some(rect(0.0, 0.0, 30.0, 90.0))),
+            rect(10.0, 0.0, 20.0, 4.0)
+        );
+        assert_eq!(
+            cut_to(piece, Some(rect(5.0, 2.0, 100.0, 100.0))),
+            rect(10.0, 2.0, 40.0, 2.0)
+        );
+        assert!(is_empty(cut_to(piece, Some(rect(60.0, 0.0, 10.0, 10.0)))));
+        assert!(is_empty(cut_to(piece, Some(rect(0.0, 4.0, 100.0, 10.0)))));
+    }
+
+    /// No layer above the gradient's masked corners or the glow clips: each piece is cut
+    /// on its own, so a turn or a fade never renders the whole overlay offscreen.
+    fn assert_nothing_clips_the_whole(b: &CaBorder) {
+        let l = &b.layers;
+        let root = b.overlay.root_layer();
+        // SAFETY: read on the thread that made them, nothing changing them meanwhile.
+        let subs = unsafe { root.sublayers() }.expect("the root's sublayers");
+        assert!(subs.iter().any(|s| std::ptr::eq(&*s, &*l.flip)));
+        assert!(
+            l.flip
+                .superlayer()
+                .is_some_and(|s| std::ptr::eq(&*s, &*root))
+        );
+        assert!(!root.masksToBounds());
+        assert!(!l.flip.masksToBounds());
+        assert!(!l.gradient_box.masksToBounds());
+        assert!(!l.glow_box.masksToBounds());
+    }
+
+    #[test]
+    fn a_ca_border_keeps_its_cut_through_a_reshape_and_drops_it_on_reset() {
+        if !ca_supported() {
+            eprintln!("CAContext or the surface calls are missing: skipped");
+            return;
+        }
+        let _guard = crate::overlay::lock_overlays();
+        let overlays = Overlays::new().expect("a connection");
+        let frame = CGRect::new(CGPoint::new(-2000.0, -2000.0), CGSize::new(120.0, 90.0));
+        let mut b = overlays.create_ca_border(frame, 2.0).expect("a CA border");
+        let full = CGRect::new(CGPoint::ZERO, frame.size);
+        assert_nothing_clips_the_whole(&b);
+        assert!(!b.layers.stroke_cut.masksToBounds());
+        assert_eq!(b.layers.stroke_cut.frame(), full);
+        let local = rect(10.2, 20.0, 50.0, 30.1);
+        b.set_cut(Some(local));
+        let want = snap(local, 2.0);
+        assert_eq!(b.layers.cut_local, Some(want));
+        assert!(b.layers.stroke_cut.masksToBounds());
+        assert_eq!(b.layers.stroke_cut.frame(), want);
+        assert_eq!(b.layers.stroke_cut.bounds(), want);
+        // stroke still covers the whole overlay in the cut's own coordinates.
+        assert_eq!(b.layers.stroke.frame(), full);
+        assert_eq!(b.layers.flip.frame(), full);
+        assert_nothing_clips_the_whole(&b);
+        let to = CGRect::new(CGPoint::new(-1900.0, -1950.0), CGSize::new(120.0, 60.0));
+        assert!(b.reshape_unseen(to));
+        assert_eq!(b.layers.cut_local, Some(want));
+        assert_eq!(b.layers.stroke_cut.frame(), want);
+        assert!(b.layers.stroke_cut.masksToBounds());
+        let look = BorderLook {
+            bounds: to.size,
+            shown: CGSize::new(116.0, 56.0),
+            radius: CGSize::new(8.0, 8.0),
+            width: 2.0,
+            colors: &[[1.0, 0.0, 0.0, 1.0]],
+            angle: 0.0,
+            glow: None,
+        };
+        assert!(b.reshape(to, &look));
+        assert_eq!(b.layers.cut_local, Some(want));
+        assert_eq!(b.layers.stroke_cut.frame(), want);
+        b.reset();
+        assert_eq!(b.layers.cut_local, None);
+        assert!(!b.layers.stroke_cut.masksToBounds());
+        assert_eq!(
+            b.layers.stroke_cut.frame(),
+            CGRect::new(CGPoint::ZERO, to.size)
+        );
+        assert_nothing_clips_the_whole(&b);
+        let _ = detach_ordering_group(overlays.connection(), b.id());
+    }
+
+    #[test]
+    fn a_cut_clips_each_gradient_and_glow_piece_in_place() {
+        if !ca_supported() {
+            eprintln!("CAContext or the surface calls are missing: skipped");
+            return;
+        }
+        let _guard = crate::overlay::lock_overlays();
+        let overlays = Overlays::new().expect("a connection");
+        let frame = CGRect::new(CGPoint::new(-2000.0, -2000.0), CGSize::new(120.0, 90.0));
+        let mut b = overlays.create_ca_border(frame, 2.0).expect("a CA border");
+        let two = [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
+        let look = BorderLook {
+            bounds: frame.size,
+            shown: CGSize::new(112.0, 82.0),
+            radius: CGSize::new(10.0, 10.0),
+            width: 4.0,
+            colors: &two,
+            angle: 30.0,
+            glow: Some(GlowLook {
+                color: [0.2, 0.8, 1.0, 0.9],
+                radius: 3.0,
+            }),
+        };
+        b.set_look(&look);
+        b.set_spin(Spin::Loop(Duration::from_secs(2)));
+        assert!(b.layers.has_turn());
+        let frames = |b: &CaBorder| {
+            let l = &b.layers;
+            let bars: Vec<_> = l
+                .gradient_bars
+                .iter()
+                .map(|p| (p.clip.isHidden(), p.clip.frame()))
+                .collect();
+            let corners: Vec<_> = l
+                .gradient_corners
+                .iter()
+                .map(|p| (p.clip.isHidden(), p.clip.frame(), p.mask.frame()))
+                .collect();
+            let glows: Vec<_> = l
+                .glow_strips
+                .iter()
+                .map(|p| (p.clip.isHidden(), p.clip.frame(), p.glow.position()))
+                .collect();
+            (bars, corners, glows)
+        };
+        let uncut = frames(&b);
+        assert!(uncut.0.iter().all(|(h, _)| !h));
+        assert!(uncut.1.iter().all(|(h, _, _)| !h));
+        assert!(uncut.2.iter().all(|(h, _, _)| !h));
+        let corner_w = uncut.1[0].1.size.width;
+
+        // The left half, cutting into the top-left corner box from below.
+        let left = rect(0.0, 6.0, 60.0, 84.0);
+        b.set_cut(Some(left));
+        assert_nothing_clips_the_whole(&b);
+        let l = &b.layers;
+        // The right bar and right corners lie wholly outside.
+        assert!(l.gradient_bars[3].clip.isHidden());
+        assert!(l.gradient_corners[1].clip.isHidden());
+        assert!(l.gradient_corners[3].clip.isHidden());
+        // The top bar lies above the cut, the bottom one is cut to its left half.
+        assert!(l.gradient_bars[0].clip.isHidden());
+        let bottom = &l.gradient_bars[1];
+        assert!(!bottom.clip.isHidden());
+        let c = bottom.clip.frame();
+        assert_eq!(c.origin.x, uncut.0[1].1.origin.x);
+        assert_eq!(c.origin.x + c.size.width, 60.0);
+        assert_eq!(
+            bottom.gradient.frame(),
+            CGRect::new(CGPoint::new(-c.origin.x, -c.origin.y), frame.size)
+        );
+        // The left bar is whole; the bottom-left corner too.
+        assert!(!l.gradient_bars[2].clip.isHidden());
+        assert_eq!(l.gradient_bars[2].clip.frame(), uncut.0[2].1);
+        assert_eq!(l.gradient_corners[2].clip.frame(), uncut.1[2].1);
+        // The top-left corner box shrinks to the cut, its mask with it, and its ring
+        // stays where it was on screen.
+        let tl = &l.gradient_corners[0];
+        assert!(!tl.clip.isHidden());
+        let cf = tl.clip.frame();
+        assert_eq!(cf, rect(0.0, 6.0, corner_w, uncut.1[0].1.size.height - 6.0));
+        assert_eq!(tl.mask.frame(), CGRect::new(CGPoint::ZERO, cf.size));
+        let path = tl.mask.path().expect("a corner path");
+        let bbox = CGPath::bounding_box(Some(&path));
+        assert!(
+            (bbox.origin.y + 6.0).abs() < 1e-9 && bbox.origin.x.abs() < 1e-9,
+            "the ring's corner moved up by the cut: {bbox:?}"
+        );
+        assert_eq!(
+            tl.gradient.frame(),
+            CGRect::new(CGPoint::new(0.0, -6.0), frame.size)
+        );
+        // Glow: the right strip is outside; the top and bottom ones are cut, their
+        // shadows kept in place on screen.
+        assert!(l.glow_strips[3].clip.isHidden());
+        assert!(!l.glow_strips[2].clip.isHidden());
+        for i in [0, 1] {
+            let s = &l.glow_strips[i];
+            assert!(!s.clip.isHidden());
+            let r = s.clip.frame();
+            assert!(r.origin.x + r.size.width <= 60.0);
+            let (_, was, was_pos) = uncut.2[i];
+            let p = s.glow.position();
+            assert_eq!(p.x + r.origin.x, was_pos.x + was.origin.x);
+            assert_eq!(p.y + r.origin.y, was_pos.y + was.origin.y);
+            let m = s.mask.as_ref().expect("a mask");
+            assert_eq!(m.frame(), CGRect::new(CGPoint::ZERO, r.size));
+        }
+        assert!(l.has_turn(), "a cut keeps the turn under way");
+
+        b.set_cut(None);
+        assert_eq!(frames(&b), uncut);
+        assert!(!b.layers.stroke_cut.masksToBounds());
+        assert!(b.layers.has_turn());
         let _ = detach_ordering_group(overlays.connection(), b.id());
     }
 

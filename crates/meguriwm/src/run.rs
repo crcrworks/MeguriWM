@@ -19,14 +19,21 @@ use crate::{
 use meguri_core::{Command, Pid, Point, Rect, ReservedMap, Scope, Settings, Tiling, WindowId};
 use meguri_dock::{BUILD_ID, DockBridge, DockClient, Error, Preflight, Result, SudoMode};
 use meguri_ipc::ErrorCode;
-use meguri_sys::{ax, signal::Termination, skylight};
+use meguri_sys::{
+    ax,
+    input::{self as sys_input, Modifiers, ScrollTapHandle},
+    signal::Termination,
+    skylight,
+    thread::{Qos, set_current_qos},
+};
 use objc2::MainThreadMarker;
+use objc2_core_foundation::CFRunLoop;
 use std::{
     io::Write as _,
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc,
     },
     thread,
@@ -182,6 +189,8 @@ pub fn run(options: Options) -> Result<()> {
         keys_active,
         left_ours,
         follows,
+        scroll,
+        click_super,
     } = handles;
     tiler.warps = options.pointer.is_none();
     // Drawn on this thread once `workspace::run` runs its run loop.
@@ -276,11 +285,61 @@ pub fn run(options: Options) -> Result<()> {
         )
         .map_err(Error::Precondition)?;
     }
+    // Without them only swipes and wheel notches over tapes are lost, and a click on
+    // a column partly in view leaves it there.
+    if let Err(e) = spawn_scroll_taps(inbox.clone(), scroll, click_super, options.keys) {
+        warn(format_args!("{e}"));
+    }
     if options.commands_stdin {
         input::spawn_stdin(inbox.clone())
             .map_err(|e| Error::Precondition(format!("command input: {e}")))?;
     }
     workspace::run(mtm, cid, inbox)
+}
+
+/// The scroll tap (with `keys`: like the key tap, it swallows input) and the click
+/// watcher, on a thread of their own so neither waits on the key tap's handling.
+fn spawn_scroll_taps(
+    inbox: Arc<core::Inbox>,
+    scroll: ScrollTapHandle,
+    click_super: Arc<AtomicU8>,
+    keys: bool,
+) -> std::result::Result<(), String> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("meguri-scroll".into())
+        .spawn(move || {
+            set_current_qos(Qos::UserInteractive);
+            let mut installed = 0;
+            if keys {
+                let scrolls = inbox.clone();
+                match sys_input::install_scroll_tap(scroll, Box::new(move |e| scrolls.scroll(e))) {
+                    Ok(()) => installed += 1,
+                    Err(e) => warn(format_args!(
+                        "no tap for scrolling ({e}); tapes are not swiped"
+                    )),
+                }
+            }
+            // A press with `meguriwm.super` held is the drag tap's.
+            let skips = Box::new(move |held: Modifiers| {
+                let sup = Modifiers(click_super.load(Ordering::Relaxed));
+                !sup.is_empty() && held.contains(sup)
+            });
+            match sys_input::install_click_tap(skips, Box::new(move |c| inbox.click(c))) {
+                Ok(()) => installed += 1,
+                Err(e) => warn(format_args!(
+                    "no tap for clicks ({e}); a click does not bring a column into view"
+                )),
+            }
+            let _ = ready_tx.send(());
+            if installed > 0 {
+                CFRunLoop::run();
+            }
+        })
+        .map_err(|e| format!("spawn scroll thread: {e}"))?;
+    ready_rx
+        .recv()
+        .map_err(|_| "scroll thread exited during setup".to_owned())
 }
 
 /// What the IPC server reaches: the core once it is attached, the config thread

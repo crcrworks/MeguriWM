@@ -59,6 +59,7 @@ pub(crate) fn sample_workspace() -> WorkspaceDto {
         focused: true,
         window_count: 3,
         last_window: Some(421),
+        tiled_layout: "dwindle".into(),
     }
 }
 
@@ -79,8 +80,10 @@ pub(crate) fn sample_window() -> WindowDto {
         floating: false,
         pinned: false,
         mapped: true,
+        offscreen: false,
         fullscreen: false,
         focused: true,
+        layout: None,
     }
 }
 
@@ -110,6 +113,7 @@ pub(crate) fn sample_state() -> StateDto {
                 focused: false,
                 window_count: 0,
                 last_window: None,
+                tiled_layout: "dwindle".into(),
             },
         ],
         windows: vec![sample_window()],
@@ -459,6 +463,7 @@ fn dtos_round_trip() {
 
     let workspace = round_trip(&sample_workspace(), None);
     assert_eq!(workspace["kind"], "number");
+    assert_eq!(workspace["tiled_layout"], "dwindle");
     let special = round_trip(&sample_state().workspaces[1], None);
     assert_eq!(special["kind"], "special");
     assert_eq!(special["number"], Value::Null);
@@ -470,7 +475,7 @@ fn dtos_round_trip() {
             "title": "nvim docs/design/ipc.md",
             "frame": {"x": 8.0, "y": 78.0, "w": 744.0, "h": 896.0},
             "workspace": "1", "monitor": UUID, "floating": false, "pinned": false,
-            "mapped": true, "fullscreen": false, "focused": true
+            "mapped": true, "offscreen": false, "fullscreen": false, "focused": true
         })),
     );
     round_trip(
@@ -562,6 +567,68 @@ fn dtos_round_trip() {
 }
 
 #[test]
+fn scrolling_window_layout_round_trips() {
+    let mut window = sample_window();
+    window.offscreen = true;
+    window.layout = Some(WindowLayoutDto {
+        name: "scrolling".into(),
+        column: Some(WindowLayoutColumnDto {
+            index: 2,
+            width: 0.5,
+            windows: vec![421, 422],
+        }),
+        index_in_column: Some(0),
+    });
+    let json = round_trip(&window, None);
+    assert_eq!(json["mapped"], true);
+    assert_eq!(json["offscreen"], true);
+    assert_eq!(
+        json["layout"],
+        json!({
+            "name": "scrolling",
+            "column": {"index": 2, "width": 0.5, "windows": [421, 422]},
+            "index_in_column": 0
+        })
+    );
+
+    let bare = WindowLayoutDto {
+        name: "dwindle".into(),
+        column: None,
+        index_in_column: None,
+    };
+    round_trip(&bare, Some(json!({"name": "dwindle"})));
+
+    let mut workspace = sample_workspace();
+    workspace.tiled_layout = "scrolling".into();
+    let json = round_trip(&workspace, None);
+    assert_eq!(json["tiled_layout"], "scrolling");
+}
+
+#[test]
+fn older_window_and_workspace_json_still_decodes() {
+    let mut window = serde_json::to_value(sample_window()).unwrap();
+    let fields = window.as_object_mut().unwrap();
+    assert!(fields.remove("offscreen").is_some());
+    assert!(!fields.contains_key("layout"));
+    let window: WindowDto = serde_json::from_value(window).unwrap();
+    assert!(!window.offscreen);
+    assert_eq!(window.layout, None);
+    assert_eq!(window, sample_window());
+
+    let mut workspace = serde_json::to_value(sample_workspace()).unwrap();
+    assert!(
+        workspace
+            .as_object_mut()
+            .unwrap()
+            .remove("tiled_layout")
+            .is_some()
+    );
+    let workspace: WorkspaceDto = serde_json::from_value(workspace).unwrap();
+    assert_eq!(workspace.tiled_layout, "dwindle");
+    assert_eq!(workspace, sample_workspace());
+}
+
+#[test]
 fn reserve_anchor_spelling_and_default() {
     round_trip(&ReserveAnchor::Visible, Some(json!("visible")));
     round_trip(&ReserveAnchor::Bounds, Some(json!("bounds")));
@@ -580,6 +647,7 @@ fn dispatch_results_are_told_apart() {
         (DispatchEffect::Focus, "focus"),
         (DispatchEffect::Relayout, "relayout"),
         (DispatchEffect::Switched, "switched"),
+        (DispatchEffect::FocusAndRelayout, "focus_and_relayout"),
     ] {
         round_trip(
             &DispatchResult::Completed { effect, seq: 1044 },

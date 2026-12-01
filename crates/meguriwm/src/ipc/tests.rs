@@ -340,8 +340,10 @@ fn window(id: u32) -> WindowDto {
         floating: false,
         pinned: false,
         mapped: true,
+        offscreen: false,
         fullscreen: false,
         focused: id == 1,
+        layout: None,
     }
 }
 
@@ -360,6 +362,7 @@ fn state(seq: u64, monitors: &[&str]) -> StateDto {
             focused: true,
             window_count: 2,
             last_window: Some(1),
+            tiled_layout: "dwindle".into(),
         }],
         windows: vec![window(1), window(2)],
         focused_window: Some(1),
@@ -943,6 +946,43 @@ fn dispatch_routes_and_reports_errors() {
     assert_eq!(
         server_error(c.dispatch("nope", json!({}), false)),
         ErrorCode::InvalidArgs
+    );
+    c.dispatch("layout", json!({"msg": "move +col"}), false)
+        .unwrap();
+    assert!(matches!(
+        h.wait_call(|c| matches!(
+            c,
+            Call::Core {
+                command: Command::Layout(_),
+                ..
+            }
+        )),
+        Call::Core {
+            command: Command::Layout(meguri_core::LayoutCommand::Scrolling(
+                meguri_core::ScrollingCommand::Move(meguri_core::ScrollMoveArg::NextCol)
+            )),
+            subject: None,
+            ..
+        }
+    ));
+    c.dispatch("set_scrolling_offset", json!({"offset": -40}), false)
+        .unwrap();
+    assert!(matches!(
+        h.wait_call(|c| matches!(
+            c,
+            Call::Core {
+                command: Command::SetScrollingOffset(_),
+                ..
+            }
+        )),
+        Call::Core {
+            command: Command::SetScrollingOffset(o),
+            ..
+        } if o.get() == -40.0
+    ));
+    assert_eq!(
+        server_error(c.dispatch("layout", json!({"msg": "swapwithmaster"}), false)),
+        ErrorCode::Unavailable
     );
 
     c.dispatch("submap", json!({"name": "reset"}), false)

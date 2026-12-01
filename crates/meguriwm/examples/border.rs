@@ -327,6 +327,7 @@ fn main() {
         radius: CGSize::new(radius + BORDER / 2.0, radius + BORDER / 2.0),
         width: BORDER,
         color,
+        cut: None,
     };
     let begin = Instant::now();
     ov.draw(ring(frame.size, [1.0, 1.0, 1.0, 1.0]));
@@ -390,6 +391,7 @@ fn main() {
         radius: CGSize::ZERO,
         width: 20.0,
         color: [1.0, 0.0, 0.0, 1.0],
+        cut: None,
     });
     let tx = overlays.transaction().expect("transaction");
     tx.set_level(patch.id(), level(cid, wid));

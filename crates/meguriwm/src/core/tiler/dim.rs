@@ -84,7 +84,7 @@ impl Tiler {
                         .filter(|w| {
                             w.on_screen
                                 && !w.minimized()
-                                && !tiling.is_parked(w.id)
+                                && !tiling.is_physically_parked(w.id)
                                 && !hidden(w.frame, world.displays())
                                 && tiling
                                     .workspace_of(w.id)

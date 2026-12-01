@@ -107,7 +107,7 @@ pub fn display_at(displays: &[Display], frame: Rect) -> Option<&Display> {
 pub const REVEAL: f64 = 1.0;
 /// A window showing at most this many points across or down on every display is
 /// hidden (rift's `VISIBLE_THRESHOLD_PX`).
-const HIDDEN_WITHIN: f64 = 3.0;
+pub const HIDDEN_WITHIN: f64 = 3.0;
 
 /// In the bottom-right corner of the display's bounds, not its visible frame (a Dock at the
 /// side would leave a strip on screen). Where that reaches onto `others`, the place reaching

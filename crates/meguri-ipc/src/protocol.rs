@@ -966,6 +966,35 @@ pub struct WorkspaceDto {
     pub focused: bool,
     pub window_count: u32,
     pub last_window: Option<u32>,
+    /// `"dwindle"` or `"scrolling"`. Older servers omit it.
+    #[serde(default = "default_tiled_layout")]
+    pub tiled_layout: String,
+}
+
+fn default_tiled_layout() -> String {
+    "dwindle".to_string()
+}
+
+/// One column of a scrolling workspace, as `win.layout.column` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowLayoutColumnDto {
+    /// 0-based column index.
+    pub index: usize,
+    /// Width as a fraction of the viewport.
+    pub width: f64,
+    /// Window ids in the column, top to bottom.
+    pub windows: Vec<u32>,
+}
+
+/// Where a window sits in its workspace's layout, after Hyprland's `win.layout`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowLayoutDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<WindowLayoutColumnDto>,
+    /// 0-based position inside `column`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_in_column: Option<usize>,
 }
 
 /// One managed window (§5.1).
@@ -982,8 +1011,14 @@ pub struct WindowDto {
     pub floating: bool,
     pub pinned: bool,
     pub mapped: bool,
+    /// Scrolled out of view on a shown scrolling workspace. Such a window
+    /// stays `mapped`.
+    #[serde(default)]
+    pub offscreen: bool,
     pub fullscreen: bool,
     pub focused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<WindowLayoutDto>,
 }
 
 /// The frontmost regular app, managed or not (§5.1).
@@ -1095,6 +1130,8 @@ pub enum DispatchEffect {
     Focus,
     Relayout,
     Switched,
+    /// Focus moved and the camera of a scrolling workspace moved with it.
+    FocusAndRelayout,
 }
 
 /// `dispatch` data: `{"queued": true}` without `wait`, or

@@ -1,21 +1,29 @@
 use super::Tiling;
 use super::floating::Restore;
+use super::layouts::WorkspaceLayout;
 use super::types::Workspace;
 use crate::event::WindowId;
-use crate::layout::{Dwindle, Shape};
-use crate::session::{Choice, SavedWindow, Session};
+use crate::layout::Dwindle;
+use crate::scrolling::{CameraState, Scrolling};
+use crate::session::{Choice, SavedLayout, SavedWindow, Session};
 use crate::workspace::hidden;
 use crate::world::World;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What is left of the session taken up.
 #[derive(Debug, Default)]
 pub(super) struct Saved {
     /// Windows not seen yet.
     pub(super) windows: BTreeMap<WindowId, SavedWindow>,
-    /// Trees still being rebuilt, until all their windows have come, a window their
-    /// shape does not have joins, or the user changes them.
-    pub(super) shapes: BTreeMap<Workspace, Shape>,
+    /// Trees and tapes still being rebuilt, until all their windows have come, a
+    /// window their layout does not have joins, or the user changes them.
+    pub(super) layouts: BTreeMap<Workspace, SavedLayout>,
+    /// The windows of each of `layouts` there when it was last taken up: it is
+    /// taken up again only as more of them come.
+    pub(super) restored: BTreeMap<Workspace, BTreeSet<WindowId>>,
+    /// The camera of each tape of `restored` as last taken up: one that differs
+    /// before more windows come was changed since, and is kept as it is then.
+    pub(super) shaped: BTreeMap<Workspace, CameraState>,
 }
 
 impl Tiling {
@@ -30,7 +38,7 @@ impl Tiling {
             returns: self.returns.iter().map(|(&ws, &m)| (ws, m)).collect(),
             ..Session::default()
         };
-        // A tile carried by a move is saved in its tree as it was before.
+        // A tile carried by a move is saved in its tree or tape as it was before.
         let lifted = self
             .drag
             .lifted
@@ -80,29 +88,24 @@ impl Tiling {
             .filter(|(_, id)| world.window(**id).is_some() || pending(id))
             .map(|(&ws, &id)| (ws, id))
             .collect();
-        let lifted = lifted.map(|(_, ws, shape)| (*ws, shape));
+        let lifted = lifted.map(|(_, ws, layout)| (*ws, layout));
         for (ws, tree) in &self.trees {
-            let shape = match lifted {
-                Some((home, shape)) if home == *ws => Some(shape.clone()),
-                _ => self
-                    .saved
-                    .shapes
-                    .get(ws)
-                    .cloned()
-                    .or_else(|| tree.dwindle.shape()),
+            let layout = match lifted {
+                Some((home, layout)) if home == *ws => Some(layout.clone()),
+                _ => self.saved.layouts.get(ws).cloned().or_else(|| tree.save()),
             };
-            if let Some(shape) = shape {
-                session.trees.push((*ws, shape));
+            if let Some(layout) = layout {
+                session.layouts.push((*ws, layout));
             }
         }
-        for (ws, shape) in self
+        for (ws, layout) in self
             .saved
-            .shapes
+            .layouts
             .iter()
             .chain(lifted.as_ref().map(|(w, s)| (w, *s)))
         {
-            if !self.trees.contains_key(ws) {
-                session.trees.push((*ws, shape.clone()));
+            if !self.trees.contains_key(ws) && !session.layouts.iter().any(|(w, _)| w == ws) {
+                session.layouts.push((*ws, layout.clone()));
             }
         }
         session
@@ -126,7 +129,7 @@ impl Tiling {
         self.returns.extend(session.returns);
         self.recent.extend(session.recent);
         self.saved.windows = session.windows.into_iter().map(|w| (w.id, w)).collect();
-        self.saved.shapes = session.trees.into_iter().collect();
+        self.saved.layouts = session.layouts.into_iter().collect();
     }
 
     pub(super) fn take_up_saved(&mut self, world: &World) {
@@ -178,24 +181,82 @@ impl Tiling {
         }
     }
 
-    pub(super) fn reshape(&mut self) {
-        let (trees, placed) = (&mut self.trees, &self.placed);
-        self.saved.shapes.retain(|ws, shape| {
+    /// The tapes being rebuilt as they are before windows arrive at an update.
+    pub(super) fn tapes_before(&self) -> BTreeMap<Workspace, Scrolling> {
+        self.saved
+            .restored
+            .keys()
+            .filter_map(|ws| {
+                let s = self.trees.get(ws)?.scrolling()?;
+                Some((*ws, s.clone()))
+            })
+            .collect()
+    }
+
+    /// A saved tape is taken up as saved, then its active column brought into view
+    /// at the next layout, the display it is on being maybe of another width now.
+    /// Taken up again as more of its windows come: the camera, the active window and
+    /// what the user changed since (`before`, the tape before they came) stay.
+    pub(super) fn reshape(&mut self, before: &BTreeMap<Workspace, Scrolling>) {
+        let (trees, placed, refit) = (&mut self.trees, &self.placed, &mut self.refit);
+        let restored = &mut self.saved.restored;
+        let shaped = &mut self.saved.shaped;
+        let layouts = &mut self.saved.layouts;
+        restored.retain(|ws, _| layouts.contains_key(ws));
+        shaped.retain(|ws, _| restored.contains_key(ws));
+        layouts.retain(|ws, layout| {
             let Some(tree) = trees.get_mut(ws) else {
                 return true;
             };
-            if tree.dwindle.windows().iter().any(|&w| !shape.contains(w)) {
+            if tree.windows().iter().any(|&w| !layout.contains(w)) {
+                restored.remove(ws);
                 return false;
             }
             let here = |w: WindowId| placed.get(&w) == Some(ws);
-            tree.dwindle = Dwindle::from_shape(shape, here);
-            !shape.windows().into_iter().all(here)
+            let present: BTreeSet<WindowId> =
+                layout.windows().into_iter().filter(|&w| here(w)).collect();
+            let pending = present.len() < layout.windows().len();
+            let last = restored.get(ws);
+            if last.is_some_and(|l| present.is_subset(l)) {
+                return pending;
+            }
+            let again = last.is_some();
+            *tree = match (layout, &*tree) {
+                (SavedLayout::Dwindle(shape), _) => {
+                    WorkspaceLayout::Dwindle(Dwindle::from_shape(shape, here))
+                }
+                (SavedLayout::Scrolling(tape), live) => {
+                    let mut s = Scrolling::restore(tape, here);
+                    if let Some(live) = live.scrolling() {
+                        let camera = before
+                            .get(ws)
+                            .filter(|b| again && shaped.get(ws) != Some(&b.camera_state()));
+                        s.adopt(live, camera);
+                    }
+                    if !again {
+                        refit.insert(*ws);
+                    }
+                    WorkspaceLayout::Scrolling(s)
+                }
+            };
+            if pending {
+                restored.insert(*ws, present);
+                if let Some(s) = tree.scrolling() {
+                    shaped.insert(*ws, s.camera_state());
+                }
+            } else {
+                restored.remove(ws);
+                shaped.remove(ws);
+            }
+            pending
         });
     }
 
     pub(super) fn settle(&mut self, ws: Option<Workspace>) {
         if let Some(ws) = ws {
-            self.saved.shapes.remove(&ws);
+            self.saved.layouts.remove(&ws);
+            self.saved.restored.remove(&ws);
+            self.saved.shaped.remove(&ws);
         }
     }
 }

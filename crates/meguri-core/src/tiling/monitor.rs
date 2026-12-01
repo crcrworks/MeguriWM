@@ -385,13 +385,14 @@ impl Tiling {
     }
 
     /// A window's is the centre of its target from the last update (else of its frame).
+    ///
+    /// A tile of a tape is where it is on its tape; out of view (scrolling
+    /// inhibited), the middle of its display's work area, never the corner it is
+    /// parked in.
     pub fn take_warp(&mut self, world: &World) -> Option<Point> {
         match self.warp.take()? {
             Warp::At(at) => Some(at),
-            Warp::Window(id) => {
-                let frame = self.frame_of(world, id);
-                (frame.size.width > 0.0).then(|| frame.center())
-            }
+            Warp::Window(id) => self.warp_point(world, id),
         }
     }
 

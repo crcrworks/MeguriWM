@@ -200,7 +200,7 @@ fn submap(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
     dispatcher(lua, Dsp::Submap(name), "submap")
 }
 
-/// `hl.dsp.layout(msg)`: a dwindle `layoutmsg`.
+/// `hl.dsp.layout(msg)`: a dwindle or scrolling `layoutmsg`.
 fn layout(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
     if !at_most(lua, "hl.layout", &args, 1) {
         return Ok(Value::Nil);
@@ -216,7 +216,7 @@ fn layout(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         }
         Err(LayoutMsgError::Unsupported(UnsupportedLayoutMsg::OtherLayout)) => unsupported(
             lua,
-            "layout messages for layouts other than dwindle",
+            "layout messages for layouts other than dwindle and scrolling",
             "layout",
         ),
         Err(LayoutMsgError::Invalid(reason)) => {

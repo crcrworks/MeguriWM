@@ -339,6 +339,10 @@ pub struct Ring {
     pub width: f64,
     /// Red, green, blue and alpha, each 0..=1 (sRGB).
     pub color: [f64; 4],
+    /// Only this part of the overlay is stroked (overlay-local top-left points), as a
+    /// viewport cuts the window it rings; None strokes all of it. The window keeps its
+    /// shape.
+    pub cut: Option<CGRect>,
 }
 
 impl Overlay {
@@ -395,10 +399,19 @@ impl Overlay {
         let c = Some(&**self.context);
         CGContext::save_g_state(c);
         CGContext::clear_rect(c, CGRect::new(CGPoint::ZERO, self.frame.size));
-        stroke(c, ring);
+        stroke(c, ring, self.frame.size.height);
         CGContext::flush(c);
         CGContext::restore_g_state(c);
         self.flush(None);
+    }
+
+    /// [`Overlay::draw`] with the window frozen until its flush thaws it, so an
+    /// overlay on screen (a cut coming or going) shows the old ring or the new, never
+    /// the cleared one.
+    pub fn draw_frozen(&self, ring: Ring) {
+        // SAFETY: our own window; `draw`'s flush thaws it.
+        unsafe { SLSWindowFreezeWithOptions(self.cid, self.wid, std::ptr::null()) };
+        self.draw(ring);
     }
 
     /// Fills the whole overlay with a solid sRGB `color` (`[r, g, b, a]`).
@@ -436,7 +449,7 @@ impl Overlay {
                 CGContext::save_g_state(c);
                 CGContext::clip_to_rect(c, r);
                 CGContext::clear_rect(c, r);
-                stroke(c, ring);
+                stroke(c, ring, self.frame.size.height);
                 CGContext::restore_g_state(c);
                 continue;
             };
@@ -444,7 +457,7 @@ impl Overlay {
             // The strip is on whole pixels, so the layer's pixels are the overlay's.
             CGContext::clear_rect(lc, CGRect::new(CGPoint::ZERO, r.size));
             CGContext::translate_ctm(lc, -r.origin.x, -r.origin.y);
-            stroke(lc, ring);
+            stroke(lc, ring, self.frame.size.height);
             CGContext::save_g_state(c);
             CGContext::set_blend_mode(c, CGBlendMode::Copy);
             CGContext::set_interpolation_quality(c, CGInterpolationQuality::None);
@@ -467,7 +480,12 @@ impl Overlay {
     }
 }
 
-fn stroke(c: Option<&CGContext>, ring: Ring) {
+/// `height`: the overlay's, to put `ring.cut` (top-left) in the context's bottom-left
+/// points.
+fn stroke(c: Option<&CGContext>, ring: Ring, height: f64) {
+    if let Some(cut) = ring.cut {
+        CGContext::clip_to_rect(c, cut_in_context(cut, height));
+    }
     let [r, g, b, a] = ring.color;
     CGContext::set_rgb_stroke_color(c, r, g, b, a);
     CGContext::set_line_width(c, ring.width);
@@ -478,6 +496,13 @@ fn stroke(c: Option<&CGContext>, ring: Ring) {
     let path = unsafe { CGPath::with_rounded_rect(ring.rect, rx, ry, std::ptr::null()) };
     CGContext::add_path(c, Some(&path));
     CGContext::stroke_path(c);
+}
+
+fn cut_in_context(cut: CGRect, height: f64) -> CGRect {
+    CGRect::new(
+        CGPoint::new(cut.origin.x, height - (cut.origin.y + cut.size.height)),
+        cut.size,
+    )
 }
 
 fn on_pixels(c: Option<&CGContext>, r: CGRect) -> CGRect {
@@ -621,6 +646,7 @@ mod tests {
             radius: CGSize::new(9.0, 9.0),
             width: 1.0,
             color: [1.0, 1.0, 1.0, 1.0],
+            cut: None,
         };
         let mut released = Vec::new();
         for _ in 0..20 {
@@ -650,5 +676,37 @@ mod tests {
             "still in WindowServer: {left:?} of {}",
             released.len()
         );
+    }
+
+    #[test]
+    fn a_cut_is_clipped_in_bottom_left_points() {
+        let r = |x, y, w, h| CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+        assert_eq!(
+            cut_in_context(r(5.0, 10.0, 50.0, 30.0), 80.0),
+            r(5.0, 40.0, 50.0, 30.0)
+        );
+    }
+
+    #[test]
+    fn a_cut_ring_draws_frozen_and_redraws() {
+        let overlays = Overlays::new().expect("a connection");
+        let frame = CGRect::new(CGPoint::new(-2000.0, -2000.0), CGSize::new(100.0, 80.0));
+        let o = overlays.create(frame, 1.0).expect("an overlay");
+        let ring = Ring {
+            rect: CGRect::new(CGPoint::new(1.0, 1.0), CGSize::new(98.0, 78.0)),
+            radius: CGSize::new(9.0, 9.0),
+            width: 1.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            cut: Some(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(40.0, 80.0))),
+        };
+        o.draw_frozen(ring);
+        o.redraw(
+            Ring {
+                color: [1.0, 0.0, 0.0, 1.0],
+                ..ring
+            },
+            ring,
+        );
+        o.draw_frozen(Ring { cut: None, ..ring });
     }
 }

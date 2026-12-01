@@ -71,8 +71,10 @@ impl Observer {
             floating: info.floating,
             pinned: info.pinned,
             mapped: info.mapped,
+            offscreen: info.offscreen,
             fullscreen: info.fullscreen,
             focused: self.focused == Some(info.id),
+            layout: info.layout.clone(),
         }
     }
 
@@ -134,6 +136,7 @@ impl Observer {
             focused: shown && !covered && self.monitor == Some(seen.monitor),
             window_count: seen.windows,
             last_window: seen.last_window.map(|id| id.0),
+            tiled_layout: seen.tiled_layout.as_str().to_owned(),
         }
     }
 
