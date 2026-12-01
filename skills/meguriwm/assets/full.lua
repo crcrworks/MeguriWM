@@ -1,10 +1,11 @@
--- Comprehensive single-file MeguriWM configuration showcasing all active features:
---   * All 29 effective hl.config options
---   * Bezier & spring curves and the full active animation tree
---   * Workspace rules (smart gaps, monitor bindings, switch styles, shadows)
---   * Window rules (static float/tile/workspace/pin/size/move/center + dynamic no_shadow)
---   * All active dispatchers, keybind options, mouse bindings, and submaps
---   * Queries, live runtime reconfiguration, events, a repeating hl.timer, env, and exec_cmd
+-- Comprehensive single-file MeguriWM configuration showcasing active features:
+--   * Core hl.config options (gaps, gradient borders, glow, dim/blur, dwindle, scrolling, input, cursor)
+--   * Bezier & spring curves and the full active animation tree (including `borderangle`)
+--   * Workspace rules (smart gaps, per-workspace layout, monitor bindings, switch styles, shadows)
+--   * Window rules (static float/tile/workspace/pin/size/move/center/scrolling_width + dynamic
+--     no_shadow/dim_around/border_color/border_size)
+--   * Active dispatchers including `hl.dsp.layout` (dwindle & scrolling), keybind options, mouse, submaps
+--   * Queries, live runtime reconfiguration, HUD notifications, events, repeating hl.timer, env, exec_cmd
 --
 -- Verify with: meguriwm config check --config full.lua
 
@@ -17,6 +18,11 @@ hl.env("EDITOR", "nvim")
 hl.config({
     meguriwm = {
         super = "option", -- "option" (default) or "command"
+        scrolling = {
+            focus_fit = "on_overflow",
+            trackpad_scroll = true,
+            wheel_scroll = true,
+        },
     },
     general = {
         gaps_in = 5,
@@ -24,15 +30,40 @@ hl.config({
         gaps_workspaces = 24,
         border_size = 2, -- restart required if changed later
         col = {
-            active_border = "rgba(89b4faff)",
+            active_border = { colors = { "#89b4fa", "#cba6f7" }, angle = 45 },
             inactive_border = "rgba(45475acc)",
         },
-        layout = "dwindle",
+        layout = "dwindle", -- "dwindle" or "scrolling"
         no_focus_fallback = false,
+    },
+    dwindle = {
+        preserve_split = true,
+        smart_split = false,
+        default_split_ratio = 1.0,
+        use_active_for_splits = true,
+    },
+    scrolling = {
+        column_width = 0.5,
+        explicit_column_widths = "0.333, 0.5, 0.667, 1.0",
+        fullscreen_on_one_column = true,
     },
     decoration = {
         active_opacity = 1.0,
         inactive_opacity = 0.94,
+        dim_special = 0.25,
+        dim_around = 0.4,
+        blur = {
+            special = true,
+            enabled = true,
+            size = 8,
+        },
+        glow = {
+            enabled = true,
+            range = 10,
+            render_power = 3,
+            color = "rgba(137, 180, 250, 0.45)",
+            color_inactive = "rgba(69, 71, 90, 0.2)",
+        },
         shadow = {
             enabled = true,
         },
@@ -77,6 +108,7 @@ hl.animation({ leaf = "global", enabled = true, speed = 5, bezier = "easeOutQuin
 -- Spring ignores speed at runtime (runs until settled), but speed > 0 is required for validation.
 hl.animation({ leaf = "windowsMove", enabled = true, speed = 4, spring = "snappySpring" })
 hl.animation({ leaf = "border", enabled = true, speed = 2.5, bezier = "easeOutQuint" })
+hl.animation({ leaf = "borderangle", enabled = true, speed = 30, bezier = "linear", style = "once" })
 hl.animation({ leaf = "fadeSwitch", enabled = true, speed = 2, bezier = "linear" })
 hl.animation({ leaf = "workspacesIn", enabled = true, speed = 4, bezier = "easeOutQuint", style = "slidefade 15%" })
 hl.animation({ leaf = "workspacesOut", enabled = true, speed = 4, bezier = "easeOutQuint", style = "slidefade 15%" })
@@ -95,6 +127,12 @@ local single_tile_rule = hl.workspace_rule({
 hl.workspace_rule({
     workspace = "w[tv2] s[false]",
     gaps_out = { top = 16, right = 60, bottom = 16, left = 60 },
+})
+
+-- Workspace 3 uses Niri-style scrolling layout (static filter required for `layout`)
+hl.workspace_rule({
+    workspace = "3",
+    layout = "scrolling",
 })
 
 -- Compact workspace 10 (e.g. dashboards / monitoring) with fade transition & no shadows
@@ -148,6 +186,14 @@ hl.window_rule({
     pin = true,
     size = { "min(monitor_w * 0.28, 520)", "min(monitor_h * 0.28, 300)" },
     move = { "monitor_w - window_w - 24", "monitor_h - window_h - 24" },
+    border_size = 0, -- hide the border entirely (dynamic: live PiP windows are re-matched)
+})
+
+-- Force a normally-floating app to tile instead (`tile = true` is `float = false`)
+hl.window_rule({
+    name = "force-tile-pdf",
+    match = { class = [[^com\.apple\.Preview$]], title = [[.*\.pdf$]] },
+    tile = true,
 })
 
 -- Route apps to dedicated workspaces
@@ -170,6 +216,27 @@ hl.window_rule({
     float = true,
     size = { "monitor_w * 0.65", "monitor_h * 0.65" },
     center = true,
+})
+
+-- On scrolling workspaces (like workspace 3 above), open browsers in a 2/3-width column
+hl.window_rule({
+    name = "scrolling-browser-width",
+    match = { class = [[^com\.(google\.Chrome|brave\.Browser)$]] },
+    scrolling_width = 0.667,
+})
+
+-- Dim everything behind password manager prompts while they show
+hl.window_rule({
+    name = "dim-around-auth",
+    match = { class = [[^com\.(1password\.1password|bitwarden\.desktop)$]] },
+    dim_around = true,
+})
+
+-- Warm gradient border on pinned windows (dynamic: re-evaluated as pin toggles)
+hl.window_rule({
+    name = "pinned-border",
+    match = { pin = true },
+    border_color = { colors = { "#f9e2af", "#fab387" }, angle = 45 },
 })
 
 -- Dynamic effect: drop shadows on unfocused tiled windows. Focused and floating windows
@@ -201,9 +268,12 @@ for _, d in ipairs(directions) do
     hl.bind(mod .. " + CTRL + " .. vim_key, hl.dsp.window.move({ direction = dir }))
 end
 
--- Float, pin, relative resize
+-- Float, pin, dwindle/scrolling layoutmsg, relative resize
 hl.bind(mod .. " + SHIFT + Space", hl.dsp.window.float({ action = "toggle" }), { description = "Toggle floating" })
 hl.bind(mod .. " + P", hl.dsp.window.pin({ action = "toggle" }), { description = "Toggle pin on floating window" })
+hl.bind(mod .. " + V", hl.dsp.layout("togglesplit"), { description = "Toggle dwindle split orientation" })
+hl.bind(mod .. " + SHIFT + V", hl.dsp.layout("swapsplit"), { description = "Swap dwindle split children" })
+hl.bind(mod .. " + F", hl.dsp.layout("colresize +conf"), { description = "Cycle scrolling column width" })
 hl.bind(mod .. " + Equal", hl.dsp.window.resize({ x = 120, y = 120, relative = true }), { repeating = true })
 hl.bind(mod .. " + Minus", hl.dsp.window.resize({ x = -120, y = -120, relative = true }), { repeating = true })
 
@@ -300,10 +370,11 @@ hl.bind(mod .. " + CTRL + T", function()
 end, { description = "Toggle periodic workspace report" })
 
 hl.on("keybinds.submap", function(name)
-    -- Visual indicator: tint active border amber while in resize submap
+    -- Visual indicator: tint active border amber while in resize submap & show HUD notice
     if name == "resize" then
         hl.config({ general = { col = { active_border = "#f9e2af" } } })
+        hl.notification.create({ text = "Resize mode (Esc/Return to exit)", duration = 2000, icon = "info" })
     else
-        hl.config({ general = { col = { active_border = "rgba(89b4faff)" } } })
+        hl.config({ general = { col = { active_border = { colors = { "#89b4fa", "#cba6f7" }, angle = 45 } } } })
     end
 end)

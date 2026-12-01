@@ -4,7 +4,7 @@ Exact reference for `hl.config`, value formats, curves, the animation tree, live
 
 ## Table of Contents
 
-1. [All 29 Active `hl.config` Keys](#1-all-29-active-hlconfig-keys)
+1. [All 67 Active `hl.config` Keys (+ 2 Conditional)](#1-all-67-active-hlconfig-keys--2-conditional)
 2. [Color & Gap Value Formats](#2-color--gap-value-formats)
 3. [Curves (`hl.curve`) & Animation Tree (`hl.animation`)](#3-curves-hlcurve--animation-tree-hlanimation)
 4. [Live Reconfiguration vs Restart-Only & Reload Semantics](#4-live-reconfiguration-vs-restart-only--reload-semantics)
@@ -12,7 +12,7 @@ Exact reference for `hl.config`, value formats, curves, the animation tree, live
 
 ---
 
-## 1. All 29 Active `hl.config` Keys
+## 1. All 67 Active `hl.config` Keys (+ 2 Conditional)
 
 ### Syntax
 
@@ -23,8 +23,8 @@ hl.config({ general = { gaps_in = 5, col = { active_border = "0xffffffff" } } })
 hl.config({ ["general.gaps_in"] = 5, general = { ["col.active_border"] = "#33ccff" } })
 ```
 
-- Calls merge; later calls win. A key not in Hyprland's option table is an error (`unknown config key '...'`); a bad value is an error (`error setting '...': ...`) and the previous value stays. The other keys in the same call still apply.
-- All 408 Hyprland 0.57.0 keys (plus `meguriwm.super`) are accepted and validated. Setting a key outside the 29 below to a **non-default** value emits a `no effect in MeguriWM` notice.
+- Calls merge; later calls win. A key not in Hyprland's option table (or MeguriWM's `meguriwm.*` table) is an error (`unknown config key '...'`); a bad value is an error (`error setting '...': ...`) and the previous value stays. The other keys in the same call still apply.
+- All 408 Hyprland 0.57.0 keys plus 11 MeguriWM-specific keys (`meguriwm.super` and 10 `meguriwm.scrolling.*` keys) are accepted and validated. Setting a key outside the active keys below to a **non-default** value emits a `no effect in MeguriWM` notice.
 - Type coercion (as Hyprland): **Bool** takes `true`/`false` or `0`/`1` (number or numeric string). **Int** takes integers, `true`/`false` (`1`/`0`), or a listed string name; floats like `5.0` and numeric strings like `"5"` are errors. **Float** takes numbers, numeric strings, or booleans.
 
 ### `hl.get_config(key)`
@@ -37,29 +37,90 @@ hl.config({ ["general.gaps_in"] = 5, general = { ["col.active_border"] = "#33ccf
 
 | Key | Type | Default | Range / Values | Behavior |
 |---|---|---|---|---|
-| `general.gaps_in` | Gap | `5` | int or `{ top, right, bottom, left }` | Inner gap on each tile edge (adjacent tiles are `gaps_in` × 2 apart) |
-| `general.gaps_out` | Gap | `20` | int or `{ top, right, bottom, left }` | Gap between tiles and the display's visible frame (below menu bar, outside Dock) |
+| `general.gaps_in` | Gap | `5` | int or `{ top, right, bottom, left }` | Inner gap on each tile edge (adjacent tiles are `gaps_in` × 2 apart; on scrolling workspaces, column gap = `left + right`, row gap = `top + bottom`) |
+| `general.gaps_out` | Gap | `20` | int or `{ top, right, bottom, left }` | Gap between tiles and the display's visible frame (below menu bar, outside Dock and IPC bar reserves) |
 | `general.gaps_workspaces` | Int | `0` | `0..100` | Extra distance added to `slide`/`slidevert` workspace switches (not `slidefade*`) |
 | `general.border_size` | Int | `1` | `0..20` | Border width in pt; `0` disables borders. **Restart required** to change |
-| `general.col.active_border` | Gradient | `"0xffffffff"` | color, or `{ colors = {...}, angle = n }` | Focused window border. Only the first color is used; more colors or `angle ≠ 0` emit a notice |
+| `general.col.active_border` | Gradient | `"0xffffffff"` | color, or `{ colors = {...}, angle = n }` | Focused window border. Supports up to **10 colors** and `angle` (degrees: `0` = left→right, `90` = top→bottom), blended in OkLab via Core Animation (CPU fallback uses first color only) |
 | `general.col.inactive_border` | Gradient | `"0xff444444"` | same as above | Unfocused window border |
-| `general.layout` | String | `"dwindle"` | any string | Anything other than `"dwindle"` emits a notice (MeguriWM always lays out dwindle) |
+| `general.layout` | String | `"dwindle"` | `"dwindle"` or `"scrolling"` | Default layout for workspaces without a `layout` workspace rule. Any other string emits a notice and falls back to `"dwindle"` |
 | `general.no_focus_fallback` | Bool | `false` | | `true`: directional focus with no neighbor (and no display to cross to) does nothing instead of wrapping around from the display's opposite edge |
 
-### Decoration
+### Decoration (Opacity, Shadows, Dim, Blur & Inner Glow)
 
-| Key | Type | Default | Range | Behavior |
+| Key | Type | Default | Range / Values | Behavior |
 |---|---|---|---|---|
 | `decoration.active_opacity` | Float | `1.0` | `0.0..1.0` | Alpha of the focused managed window (NaN → `1` with a notice) |
 | `decoration.inactive_opacity` | Float | `1.0` | `0.0..1.0` | Alpha of unfocused managed windows; changes fade via the `fadeSwitch` leaf |
 | `decoration.shadow.enabled` | Bool | `true` | | `false` removes macOS shadows from all managed windows (overrides `no_shadow = false` rules) |
+| `decoration.dim_special` | Float | `0.2` | `0.0..1.0` | Dim overlay opacity behind open special workspaces (NaN → `0` with a notice); fades in/out using `specialWorkspaceIn`/`specialWorkspaceOut` durations |
+| `decoration.dim_around` | Float | `0.4` | `0.0..1.0` | Dim overlay opacity behind windows matched by a `dim_around = true` window rule (NaN → `0` with a notice; never blurred) |
+| `decoration.blur.special` | Bool | `false` | | `true` adds a backdrop blur under the `dim_special` overlay when `decoration.blur.enabled = true` |
+| `decoration.blur.enabled` *(conditional)* | Bool | `true` | | Active (no notice) when `decoration.blur.special = true`; gates the special-workspace backdrop blur |
+| `decoration.blur.size` *(conditional)* | Int | `8` | `0..100` | Active (no notice) when both `decoration.blur.special = true` and `decoration.blur.enabled = true`; blur radius under the special-workspace dim overlay |
+| `decoration.glow.enabled` | Bool | `false` | | Inner glow along window edges (Hyprland 0.57 `CHyprInnerGlowDecoration`, Core Animation path only; applies live and on reload). Requires `general.border_size > 0` without `--no-borders` — with no border nothing (glow included) is drawn |
+| `decoration.glow.range` | Int | `10` | `0..100` | Inward spread distance of the inner glow in pt |
+| `decoration.glow.render_power` | Int | `3` | `1..4` | Falloff power of the inner glow |
+| `decoration.glow.color` | Gradient | `"0xee33ccff"` | color (single color) | Active window inner glow color; multi-color gradients emit a notice and use the first color |
+| `decoration.glow.color_inactive` | Gradient | `"-1"` *(unset)* | color (single color) | Inactive window inner glow color. When unset, inherits `decoration.glow.color`; setting it explicitly (even to `"0xffffffff"`) overrides it. Multi-color gradients emit a notice and use the first color |
 
 ### Animations
 
 | Key | Type | Default | Behavior |
 |---|---|---|---|
-| `animations.enabled` | Bool | `true` | `false`: window moves, border fades, opacity fades, and workspace switches happen at once. Mouse drags still follow the pointer by transforms |
+| `animations.enabled` | Bool | `true` | `false`: window moves, border fades, `borderangle` rotation, opacity fades, and workspace switches happen at once. Mouse drags still follow the pointer by transforms |
 | `animations.workspace_wraparound` | Bool | `false` | Switching between the lowest and highest existing workspaces slides the reverse way |
+
+### Dwindle Layout (`dwindle.*`)
+
+| Key | Type | Default | Range / Values | Behavior |
+|---|---|---|---|---|
+| `dwindle.preserve_split` | Bool | `false` | | `true` preserves each split's orientation across relayouts instead of recalculating from box aspect ratio (`height * split_width_multiplier > width`) |
+| `dwindle.smart_split` | Bool | `false` | | `true` inserts new windows on the side of the split box's 4 diagonal triangles containing the cursor (also preserves splits) |
+| `dwindle.precise_mouse_move` | Bool | `false` | | `true` drops mouse-dragged tiles using cursor-quadrant placement like `smart_split` (also preserves splits) |
+| `dwindle.split_width_multiplier` | Float | `1.0` | `0.1..3.0` | Multiplies box height when picking vertical vs horizontal split (higher = more vertical splits; NaN → `1` with notice) |
+| `dwindle.force_split` | Int | `0` | `0..2` or `"follow_mouse"`(0), `"left"`(1), `"right"`(2) | New window side: `0` cursor side, `1` always first (left/top), `2` always second (right/bottom). Overridden by `preselect` and `smart_split` |
+| `dwindle.default_split_ratio` | Float | `1.0` | `0.1..1.9` | Initial split ratio on Hyprland's `0.1..1.9` scale (`1.0` = 50/50; NaN → `1` with notice) |
+| `dwindle.split_bias` | Int | `0` | `0..1` or `"directional"`(0), `"current"`(1) | `1` flips the ratio to `1 - ratio` when the new window enters the first side, so the original window keeps `default_split_ratio`'s share |
+| `dwindle.use_active_for_splits` | Bool | `true` | | `false` splits the tile closest to the cursor instead of the active tile |
+| `dwindle.permanent_direction_override` | Bool | `false` | | `true` keeps `preselect` direction active after inserting a window instead of clearing it |
+
+### Scrolling Layout (`scrolling.*`, `gestures.scrolling.*`, `meguriwm.scrolling.*`)
+
+Used on workspaces whose layout is `"scrolling"` (via `general.layout = "scrolling"` or `hl.workspace_rule({ workspace = ..., layout = "scrolling" })`).
+
+#### Hyprland Scrolling & Gesture Keys
+
+| Key | Type | Default | Range / Values | Behavior |
+|---|---|---|---|---|
+| `scrolling.column_width` | Float | `0.5` | `0.1..1.0` | Default width proportion of new columns (minimum 100 pt) |
+| `scrolling.direction` | String | `"right"` | `"right"` | Only `"right"` is supported; any other value emits a notice and scrolls right |
+| `scrolling.explicit_column_widths` | String | `"0.333, 0.5, 0.667, 1.0"` | comma-separated proportions or `<N>px` | Width presets cycled by `colresize +conf`/`-conf` (and `rowresize +conf`/`-conf`). Invalid entries emit a notice and fall back to defaults |
+| `scrolling.focus_fit_method` | Int | `1` | `0..2` or `"center"`(0), `"fit"`(1), `"clamped_center"`(2) | Camera follow rule used **only when explicitly set** and `meguriwm.scrolling.focus_fit` is unset (otherwise MeguriWM defaults to `"on_overflow"`) |
+| `scrolling.follow_focus` | Int | `1` | any int | Whether camera follows hover (`follow_mouse`) focus: `<= 0` never, `1` only when column shows at least `follow_min_visible` of its own width, `>= 2` always |
+| `scrolling.follow_min_visible` | Float | `0.4` | `0.0..1.0` | Minimum visible fraction of the column's **own width** for `follow_focus = 1` |
+| `scrolling.fullscreen_on_one_column` | Bool | `true` | | Expand a lone column to fill `work` width (remembers its configured width when a second column opens) |
+| `scrolling.wrap_focus` | Bool | `true` | | `focus l`/`r` wraps around tape ends when no adjacent display exists |
+| `scrolling.wrap_swapcol` | Bool | `true` | | `swapcol l`/`r` wraps around tape ends |
+| `gestures.scrolling.move_snap_to_grid` | Bool | `true` | | Trackpad swipe release snaps to nearest column edge/center alignment (`false` coasts to projected position within tape bounds) |
+| `gestures.scrolling.move_snap_cursor` | Bool | `true` | | After swipe lands, warp cursor into the active column if outside (respects `cursor.no_warps`) |
+
+#### MeguriWM-Specific Scrolling Keys (`meguriwm.scrolling.*`)
+
+These keys are MeguriWM extensions (errors in upstream Hyprland):
+
+| Key | Type | Default | Range / Values | Behavior |
+|---|---|---|---|---|
+| `meguriwm.scrolling.focus_fit` | String | `"on_overflow"` | `"on_overflow"`, `"fit"`, `"center"`, `"clamped_center"` | Camera follow rule on active column change. Precedence: `meguriwm.scrolling.focus_fit` (if set) → `scrolling.focus_fit_method` (if set) → `"on_overflow"` (Niri default) |
+| `meguriwm.scrolling.center_single_column` | Bool | `true` | | When `scrolling.fullscreen_on_one_column = false` and there is only one column, center it instead of left-aligning |
+| `meguriwm.scrolling.restore_prev_on_close` | Bool | `true` | | Closing a newly opened right-hand column restores the previous column and camera position |
+| `meguriwm.scrolling.respect_min_width` | Bool | `true` | | Prevent columns from shrinking below apps' minimum width (`AXMinimumSize` or observed refused resize) |
+| `meguriwm.scrolling.trackpad_scroll` | Bool | `true` | | `SUPER` + 2-finger horizontal trackpad swipe scrolls the tape 1:1 (vertical swipes pass through) |
+| `meguriwm.scrolling.trackpad_scroll_speed` | Float | `1.0` | `0.1..5.0` | Multiplier on trackpad swipe delta |
+| `meguriwm.scrolling.trackpad_invert` | Bool | `false` | | Invert trackpad swipe direction (macOS already applies Natural Scrolling; does **not** affect mouse wheel) |
+| `meguriwm.scrolling.wheel_scroll` | Bool | `true` | | `SUPER` + discrete mouse wheel notch steps one column left/right (`focus l`/`r`) |
+| `meguriwm.scrolling.struts_left` | Int | `0` | `0..500` | Extra left inset in pt inside `work`, letting the adjacent left column peek in |
+| `meguriwm.scrolling.struts_right` | Int | `0` | `0..500` | Extra right inset in pt inside `work`, letting the adjacent right column peek in |
 
 ### Input & Follow-Mouse
 
@@ -160,7 +221,8 @@ hl.animation({ leaf = "workspaces", enabled = true, speed = 4, bezier = "easeOut
 global                        (default: enabled, speed 8, bezier "default")
 ├── windows
 │   └── windowsMove           tile & floating moves/resizes
-├── border                    active ↔ inactive border color fade
+├── border                    active ↔ inactive border color/gradient fade
+├── borderangle               border gradient rotation (default: disabled, speed 1; style "once" | "loop")
 ├── fade
 │   └── fadeSwitch            active ↔ inactive opacity fade
 └── workspaces
@@ -171,7 +233,14 @@ global                        (default: enabled, speed 8, bezier "default")
         └── specialWorkspaceOut
 ```
 
-These **12 nodes** never emit notices: `global`, `windows`, `windowsMove`, `border`, `fade`, `fadeSwitch`, `workspaces`, `workspacesIn`, `workspacesOut`, `specialWorkspace`, `specialWorkspaceIn`, `specialWorkspaceOut`. Setting any other leaf (`windowsIn`, `windowsOut`, `layers*`, `fadeIn`, `fadeOut`, `fadeShadow`, `fadeDim`, `fadePopups*`, `borderangle`, `zoomFactor`, `monitorAdded`, …) to a non-default value emits `the <leaf> animation` as a `no effect` notice.
+These **13 nodes** never emit notices: `global`, `windows`, `windowsMove`, `border`, `borderangle`, `fade`, `fadeSwitch`, `workspaces`, `workspacesIn`, `workspacesOut`, `specialWorkspace`, `specialWorkspaceIn`, `specialWorkspaceOut`. Setting any other leaf (`windowsIn`, `windowsOut`, `layers*`, `fadeIn`, `fadeOut`, `fadeShadow`, `fadeGlow`, `fadeDim`, `fadePopups*`, `shadowangle`, `glowangle`, `zoomFactor`, `monitorAdded`, …) to a non-default value emits `the <leaf> animation` as a `no effect` notice.
+
+### `borderangle` Rotation
+
+- Requires `general.border_size > 0` without `--no-borders` — with no border nothing is drawn.
+- Disabled by default (`enabled = false, speed = 1, bezier = "default"`).
+- Rotates multi-color border gradients via Core Animation (`CAKeyframeAnimation` in WindowServer; Core Animation path only). One full 360° turn takes `speed × 100 ms`.
+- Valid `style` values: `"loop"` (rotates continuously) or `"once"` (default when omitted/empty: rotates once when a window maps or gains focus, without restarting if already turning). Any other non-empty `style` on `borderangle` is an error.
 
 ### Workspace Switch `style`
 
@@ -195,9 +264,10 @@ kind = slide | slidevert | fade | slidefade | slidefadevert
 - Regular switches slide toward the higher number (reverse with `animations.workspace_wraparound` between lowest/highest). Special workspaces come in from and go out to the right by default.
 - Any other style (e.g. `"popin"` on a workspace leaf) is an error.
 
-### Border Color Blending
+### Border Color & Gradient Blending
 
-The `border` leaf blends active ↔ inactive colors in **OkLab** (lightness and hue in OkLab, alpha linearly), as Hyprland does — so e.g. a blue → gray fade stays perceptually smooth without a muddy midpoint.
+- Multi-color border gradients (`{ colors = { ... }, angle = n }`, up to 10 stops) interpolate between stops in **OkLab** so transitions stay perceptually smooth without muddy midpoints.
+- The `border` leaf fades active ↔ inactive colors/gradients in **OkLab** (alpha linearly; angles take the shortest rotational path).
 
 ---
 

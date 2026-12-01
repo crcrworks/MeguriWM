@@ -1,10 +1,11 @@
--- Submaps, Lua Scripting, Queries, Dispatch, Events, Timers & Live Reconfiguration
+-- Submaps, Lua Scripting, Queries, Dispatch, Notifications, Events, Timers & Live Reconfiguration
 -- Demonstrates:
 --   * Modal submap with `catchall` and `submap_universal` escape
 --   * One-shot leader submap with automatic `"reset"` after any bound key
 --   * Keybind handles (`:set_enabled`, `:is_enabled`, `:remove`, metadata fields)
 --   * Querying windows, workspaces, monitors, and cursor (`hl.get_*`)
---   * Executing dispatchers from Lua (`hl.dispatch`) and snapshot cache invalidation
+--   * Executing dispatchers from Lua (`hl.dispatch`), including `hl.dsp.layout(...)`
+--   * HUD notifications (`hl.notification.create` / `hl.notification.get` + `:pause`/`:dismiss`)
 --   * Subscribing to all 16 firing `hl.on` events with exact argument signatures
 --   * Repeating & oneshot `hl.timer` handles (`:set_enabled`, `:set_timeout`)
 --   * Live runtime updates via `hl.config` without full reload
@@ -54,6 +55,7 @@ hl.define_submap("leader", "reset", function()
     hl.bind("b", hl.dsp.exec_cmd("open -a Safari"), { description = "Launch Safari" })
     hl.bind("f", hl.dsp.window.float({ action = "toggle" }), { description = "Toggle float" })
     hl.bind("p", hl.dsp.window.pin({ action = "toggle" }), { description = "Toggle pin" })
+    hl.bind("s", hl.dsp.layout("togglesplit"), { description = "Toggle dwindle split" })
     hl.bind("r", hl.dsp.reload_config(), { description = "Reload config" })
     hl.bind("Escape", hl.dsp.submap("reset"))
 end)
@@ -233,7 +235,8 @@ subs[#subs + 1] = hl.on("config.unload", function()
     print("event: config.unload")
 end)
 
--- Change active border color to indicate current submap
+-- Change active border color and show a persistent HUD toast while inside a submap
+local submap_toast = nil
 subs[#subs + 1] = hl.on("keybinds.submap", function(name)
     local colors = {
         [""] = "#89b4fa",
@@ -241,7 +244,31 @@ subs[#subs + 1] = hl.on("keybinds.submap", function(name)
         leader = "#a6e3a1",
     }
     hl.config({ general = { col = { active_border = colors[name] or "#f38ba8" } } })
+
+    if submap_toast and submap_toast:is_alive() then
+        submap_toast:dismiss()
+        submap_toast = nil
+    end
+    if name ~= "" then
+        submap_toast = hl.notification.create({
+            text = "Submap: " .. name,
+            duration = 60000,
+            icon = "info",
+            color = colors[name] or "#f38ba8",
+        })
+        if submap_toast then
+            -- Keep the banner pinned until the submap exits (released automatically on reload/GC)
+            submap_toast:pause()
+        end
+    end
 end)
+
+-- Dismiss all active HUD notifications on demand
+hl.bind(mod .. " + CTRL + Backslash", function()
+    for _, n in ipairs(hl.notification.get()) do
+        n:dismiss()
+    end
+end, { description = "Dismiss all HUD notifications" })
 
 subs[#subs + 1] = hl.on("monitor.focused", function(mon)
     print("event: monitor.focused", mon.id, mon.name)

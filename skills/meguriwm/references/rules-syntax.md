@@ -31,9 +31,14 @@ The `workspace` field is a string matching one of these forms:
 | Fullscreen | `f[-1\|0\|1\|2]` | MeguriWM does not manage native fullscreen windows, so `f[-1]` is always true and `f[0..2]` is always false. |
 
 ### Active vs No-Effect Fields in `hl.workspace_rule`
-- **Active**: `workspace` (required), `enabled` (bool, default `true`), `gaps_in` (Gap), `gaps_out` (Gap), `animation` (style string), `monitor` (string; works only when `workspace` is `"1"`..`"10"` or `"special:<name>"`), `default` (bool; requires `monitor`), `no_shadow` (bool; see below).
-- **No effect (validated + notice)**: `persistent`, `float_gaps`, `border_size`, `no_border`, `no_rounding`, `decorate`, `default_name`, `layout`, `layout_opts`, `on_created_empty` (also deprecated).
+- **Active**: `workspace` (required), `enabled` (bool, default `true`), `gaps_in` (Gap), `gaps_out` (Gap), `animation` (style string), `monitor` (string; works only when `workspace` is `"1"`..`"10"` or `"special:<name>"`), `default` (bool; requires `monitor`), `no_shadow` (bool; see below), `layout` (`"dwindle"` or `"scrolling"`; see below).
+- **No effect (validated + notice)**: `persistent`, `float_gaps`, `border_size`, `no_border`, `no_rounding`, `decorate`, `default_name`, `layout_opts`, `on_created_empty` (also deprecated).
 - **Unknown fields**: error.
+
+### `layout` on Workspace Rules
+- Sets a workspace's layout to `"dwindle"` or `"scrolling"` (overriding `general.layout`).
+- Any other layout name emits a `no effect` notice and is ignored.
+- Requires a **static** workspace filter so windows opening/closing cannot switch a workspace's layout mid-session: `""`, a number (`"1"`..`"10"`), `name:...`, `special` / `special:<name>`, or statements using only `r[...]` and `n[...]`. Pairing `layout` with a dynamic statement (`w[...]`, `m[...]`, `s[...]`, `f[...]`) is a **config error**.
 
 ### `no_shadow` on Workspace Rules
 - Among enabled workspace rules that set `no_shadow` and match the window's workspace, the **last one (creation order) decides**.
@@ -62,19 +67,21 @@ local rule = hl.window_rule({
     float = true,
     size = { "monitor_w*0.5", "monitor_h*0.6" },
     center = true,
-    -- Dynamic effect (re-evaluated live):
+    -- Dynamic effects (re-evaluated live):
     no_shadow = true,
+    dim_around = true,
+    border_color = "#f9e2af",
 })
 ```
 
 ### Match Properties
 - **Active**:
   - `class`, `initial_class`: Rust `regex` full-string match on bundle ID (or app name). Prefix `negative:` to invert. `(?i)` works for case-insensitive matching.
-  - `title`, `initial_title`: full-string regex on window title. For static rules, both see the title at first management. For the dynamic `no_shadow` effect, `match.title` matches the **live** title and `match.initial_title` matches the title the window had when **first managed**. (Not to be confused with `HL.Window` queries, where `w.initial_title` simply returns the current `w.title`.)
-  - `float`: bool (`true` for windows macOS marks non-resizable/panel/dialog on first manage; live for `no_shadow`).
-  - `pin`: bool (`false` on first manage; live for `no_shadow`).
-  - `focus`: bool (`false` on first manage; live for `no_shadow`).
-  - `workspace`: workspace filter string (same grammar as Section 1). Evaluated against the workspace the window would enter (before the rule's `workspace` effect) for static rules, or current workspace for `no_shadow`.
+  - `title`, `initial_title`: full-string regex on window title. For static rules, both see the title at first management. For dynamic effects (`no_shadow`, `dim_around`, `border_size`, `border_color`), `match.title` matches the **live** title and `match.initial_title` matches the title the window had when **first managed**. (Not to be confused with `HL.Window` queries, where `w.initial_title` simply returns the current `w.title`.)
+  - `float`: bool (`true` for windows macOS marks non-resizable/panel/dialog on first manage; live for dynamic effects).
+  - `pin`: bool (`false` on first manage; live for dynamic effects).
+  - `focus`: bool (`false` on first manage; live for dynamic effects).
+  - `workspace`: workspace filter string (same grammar as Section 1). Evaluated against the workspace the window would enter (before the rule's `workspace` effect) for static rules, or current workspace for dynamic effects.
 - **No-effect matchers (notice)**: `xwayland`, `content`, `xdg_tag`, `tag`, `group`, `modal`, `fullscreen`, `fullscreen_state_internal`, `fullscreen_state_client`, `namespace`.
 - Empty `match` table matches **nothing**.
 
@@ -88,9 +95,13 @@ local rule = hl.window_rule({
 | `size` | Static (ExprVec2) | `"W H"` or `{ W, H }` (numbers or muParser expressions). Applies first, keeping top-left. `""` cancels earlier `size` |
 | `move` | Static (ExprVec2) | `"X Y"` or `{ X, Y }`. Origin `(0, 0)` is top-left of the monitor's **visible frame** (below menu bar / outside Dock). Runs after `size`. `""` cancels earlier `move`/`center` |
 | `center` | Static (bool) | Centers window within monitor's visible frame (after `size`). `false` cancels earlier `move`/`center` |
+| `scrolling_width` | Static (float or `""`) | Initial column width proportion on a scrolling workspace (clamped to `0.05..=1.0`); `""` cancels an earlier rule's `scrolling_width` |
 | `no_shadow` | Dynamic (bool) | `true` removes shadow; `false` keeps shadow (overrides workspace rule `no_shadow = true`, unless `decoration.shadow.enabled = false`) |
+| `dim_around` | Dynamic (bool) | `true` dims everything behind the matching window using `decoration.dim_around` opacity (never blurred); `false` overrides an earlier `dim_around = true` |
+| `border_size` | Dynamic (int) | `0` (or `<= 0`) hides the window's border — the border overlay is hidden entirely, so `decoration.glow` inner glow is not drawn for that window either; any value `> 0` restores it (using `general.border_size` width — custom widths `> 0` emit a `no effect` notice) |
+| `border_color` | Dynamic (color / gradient / legacy string) | Overrides border color/gradient (up to 10 stops per side): a single color or `{ colors = {...}, angle = n }` sets the active side (or inactive when the rule has `match = { focus = false }`). Legacy space-separated strings also work: `"<active> <inactive>"` for two single colors, or `"<c1> <c2> <N>deg <c3> <c4> <M>deg"` (colors up to the first `Ndeg` form the active gradient, the rest form the inactive gradient). `whole_monitor` emits a `no effect` notice |
 
-All other Hyprland effects (`opacity`, `border_color`, `border_size`, `rounding`, `no_focus`, `no_anim`, `min_size`, `max_size`, `suppress_event`, etc.) are type-checked and emit a `no effect` notice.
+All other Hyprland effects (`opacity`, `rounding`, `no_focus`, `no_anim`, `min_size`, `max_size`, `suppress_event`, etc.) are type-checked and emit a `no effect` notice.
 
 ### Rule Precedence & Lifecycle Notes
 - Static rules run **only once** when a window is first managed (including windows already open at startup, except `workspace` does not switch the visible workspace during startup enumeration).

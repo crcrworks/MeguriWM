@@ -3,9 +3,10 @@
 --   * Matching macOS bundle IDs (`class`) and titles (`title`) with full-string regexes
 --   * Inverted regexes (`negative:...`) and case-insensitive flags (`(?i)`)
 --   * Static placement (applied once, on open): `float`, `tile`, `workspace` (+ `silent`),
---     `pin`, `size`, `move`, `center`
+--     `pin`, `size`, `move`, `center`, `scrolling_width`
 --   * muParser math expressions (`monitor_w`, `monitor_h`, `window_w`, `window_h`, `cursor_x`, `min`, `max`, ternary)
---   * Dynamic rule effect: `no_shadow` (re-evaluated live on focus/title/float/pin/workspace changes)
+--   * Dynamic rule effects (re-evaluated live): `no_shadow`, `dim_around`, `border_color`, `border_size = 0`
+--   * Per-workspace `layout` (`"dwindle"` / `"scrolling"` on static filters)
 --   * Named rule merging and runtime `:set_enabled(bool)`
 --   * Multiple named special workspaces (scratchpads) + special workspace settings
 
@@ -49,6 +50,12 @@ hl.workspace_rule({
     gaps_out = { top = 16, right = 80, bottom = 16, left = 80 },
 })
 
+-- Workspace 3 uses scrolling layout (requires a static filter such as a number or r[...])
+hl.workspace_rule({
+    workspace = "3",
+    layout = "scrolling",
+})
+
 -- Workspaces 8..10: zero inner gaps and no shadows (e.g. dense monitoring/media)
 hl.workspace_rule({
     workspace = "r[8-10]",
@@ -89,7 +96,7 @@ hl.window_rule({
     center = true,
 })
 
--- Float Password managers & auth prompts at a comfortable size
+-- Float Password managers & auth prompts at a comfortable size and dim behind them
 hl.window_rule({
     name = "password-managers",
     match = {
@@ -98,6 +105,7 @@ hl.window_rule({
     float = true,
     size = { "min(monitor_w * 0.55, 960)", "min(monitor_h * 0.65, 700)" },
     center = true,
+    dim_around = true,
 })
 
 -- Force a normally-floating/non-standard app to tile instead
@@ -211,7 +219,7 @@ hl.window_rule({
 })
 
 --------------------------------------------------------------------------------
--- 6. Dynamic Window Rules (`no_shadow`)
+-- 6. Dynamic Window Rules (`no_shadow`, `border_color`, `border_size`)
 --------------------------------------------------------------------------------
 
 -- Remove shadows from all tiled windows (keeps shadows on floating windows for depth)
@@ -227,6 +235,27 @@ hl.window_rule({
     name = "shadow-focused-float",
     match = { float = true, focus = true },
     no_shadow = false,
+})
+
+-- Highlight pinned windows with a warm active/inactive border pair (legacy two-color syntax)
+hl.window_rule({
+    name = "pinned-border-color",
+    match = { pin = true },
+    border_color = "#f9e2af #6c7086",
+})
+
+-- Hide the border completely on Picture-in-Picture windows (`border_size = 0`)
+hl.window_rule({
+    name = "pip-borderless",
+    match = { title = [[(?i)^picture[- ]in[- ]picture$]] },
+    border_size = 0,
+})
+
+-- On scrolling workspaces (like workspace 3), give browsers a 2/3-width initial column
+hl.window_rule({
+    name = "scrolling-browser-width",
+    match = { class = [[^com\.(apple\.Safari|google\.Chrome|brave\.Browser)$]] },
+    scrolling_width = 0.667,
 })
 
 --------------------------------------------------------------------------------

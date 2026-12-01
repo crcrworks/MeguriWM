@@ -1,15 +1,20 @@
--- Animations, Curves, Borders, Opacity & Shadows
+-- Animations, Curves, Gradient Borders, Inner Glow, Dim/Blur, Opacity & Shadows
 -- Demonstrates:
 --   * Custom cubic bezier curves and physics spring curves
 --   * Full active animation tree inheritance:
 --       global -> windows -> windowsMove
 --              -> border
+--              -> borderangle (rotating border gradients, `once` or `loop`)
 --              -> fade -> fadeSwitch
 --              -> workspaces -> workspacesIn / workspacesOut
 --                            -> specialWorkspace -> specialWorkspaceIn / specialWorkspaceOut
+--   * Multi-color border gradients (up to 10 stops + angle, OkLab blended)
+--   * Inner glow (`decoration.glow.*`)
+--   * Special workspace dimming + backdrop blur (`dim_special`, `blur.special`, `blur.size`)
+--   * Per-window `dim_around`, `border_color`, and `border_size = 0` dynamic rules
 --   * Workspace switch styles (`slide`, `slidevert`, `fade`, `slidefade N%`, `slidefadevert N%`, directions)
 --   * Color formats (`#rrggbb`, `#rrggbbaa`, `0xAARRGGBB`, `rgb(...)`, `rgba(...)`)
---   * Active/inactive opacity with `fadeSwitch`, borders, shadows, and runtime animation toggling
+--   * Active/inactive opacity with `fadeSwitch`, shadows, and runtime toggles
 
 local mod = "SUPER"
 
@@ -23,16 +28,33 @@ hl.config({
         -- Border width in points (0 disables borders; changing requires a restart)
         border_size = 2,
         col = {
-            -- Use a single color (multi-color gradients emit a notice and use only the first color).
-            -- Supported formats: "#rrggbb", "#rrggbbaa", "0xAARRGGBB", "rgb(r,g,b)", "rgba(r,g,b,a)"
-            active_border = "rgba(137, 180, 250, 1.0)",
+            -- Multi-color gradients (up to 10 stops) with angle in degrees (Core Animation path;
+            -- CPU fallback uses the first color). Blended in OkLab.
+            active_border = { colors = { "#89b4fa", "#cba6f7", "#94e2d5" }, angle = 45 },
             inactive_border = "#45475acc",
         },
     },
     decoration = {
         -- System alpha applied via Dock bridge; transitions between active/inactive use `fadeSwitch`
         active_opacity = 1.0,
-        inactive_opacity = 0.90,
+        inactive_opacity = 0.92,
+        -- Dim & backdrop blur behind open special workspaces
+        dim_special = 0.28,
+        -- Dim behind windows matched by a `dim_around = true` window rule (never blurred)
+        dim_around = 0.45,
+        blur = {
+            special = true,
+            enabled = true,
+            size = 10,
+        },
+        -- Inner glow along window edges (Core Animation path; single color per side)
+        glow = {
+            enabled = true,
+            range = 12,
+            render_power = 3,
+            color = "rgba(137, 180, 250, 0.55)",
+            color_inactive = "rgba(69, 71, 90, 0.25)",
+        },
         -- Set false to disable macOS shadows on all managed windows
         shadow = {
             enabled = true,
@@ -74,8 +96,11 @@ hl.animation({ leaf = "global", enabled = true, speed = 5, bezier = "easeOutQuin
 -- Window tiling moves & resizes
 hl.animation({ leaf = "windowsMove", enabled = true, speed = 4, spring = "smoothSpring" })
 
--- Active/inactive border color cross-fade (blended in OkLab)
+-- Active/inactive border color/gradient cross-fade (blended in OkLab)
 hl.animation({ leaf = "border", enabled = true, speed = 2.5, bezier = "easeOutExpo" })
+
+-- Slowly rotate the active border gradient continuously (`speed = 40` -> 4s per 360° turn)
+hl.animation({ leaf = "borderangle", enabled = true, speed = 40, bezier = "linear", style = "loop" })
 
 -- Active/inactive opacity fade
 hl.animation({ leaf = "fadeSwitch", enabled = true, speed = 2, bezier = "linear" })
@@ -92,6 +117,27 @@ hl.animation({ leaf = "specialWorkspaceOut", enabled = true, speed = 2.5, bezier
 hl.workspace_rule({
     workspace = "10",
     animation = "fade",
+})
+
+-- Highlight pinned windows with a warm gradient border; dim behind auth/password popups
+hl.window_rule({
+    name = "pinned-border",
+    match = { pin = true },
+    border_color = { colors = { "#f9e2af", "#fab387" }, angle = 45 },
+})
+hl.window_rule({
+    name = "dim-around-auth",
+    match = { class = [[^com\.(1password\.1password|bitwarden\.desktop)$]] },
+    float = true,
+    center = true,
+    dim_around = true,
+})
+
+-- Hide the border entirely on Picture-in-Picture windows (`border_size = 0`)
+hl.window_rule({
+    name = "pip-borderless",
+    match = { title = [[(?i)^picture[- ]in[- ]picture$]] },
+    border_size = 0,
 })
 
 --------------------------------------------------------------------------------

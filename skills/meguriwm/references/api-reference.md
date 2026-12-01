@@ -6,7 +6,7 @@ Complete reference of the `hl` global table, dispatchers, keybinding options, us
 
 1. [Top-Level `hl` Functions](#1-top-level-hl-functions)
 2. [Keybindings: `hl.bind` Options & Submaps](#2-keybindings-hlbind-options--submaps)
-3. [All 15 Active Dispatchers (20 Usage Forms)](#3-all-15-active-dispatchers-20-usage-forms)
+3. [All 16 Active Dispatchers (21 Usage Forms)](#3-all-16-active-dispatchers-21-usage-forms)
 4. [Userdata Handle Methods & Fields](#4-userdata-handle-methods--fields)
 5. [Query Functions (`hl.get_*`) & Selectors](#5-query-functions-hlget_--selectors)
 6. [Live Query Object Fields](#6-live-query-object-fields)
@@ -31,13 +31,17 @@ Complete reference of the `hl` global table, dispatchers, keybinding options, us
 | `hl.on(event, fn)` | Active | Subscribes to event. Returns `HL.EventSubscription`. |
 | `hl.timer(fn, opts)` | Active | `opts = { timeout = ms, type = "repeat" \| "oneshot" }` (both required). `timeout` is **truncated to integer ms** and must be `> 0` after truncation (effectively `>= 1`; `0.5` is an error). Returns `HL.Timer` (or `nil` on error). |
 | `hl.env(name, value, [dbus])` | Active | Sets env var for processes launched via `exec_cmd`. (`dbus = true` emits no-effect notice.) |
-| `hl.exec_cmd(cmd, [rules])` | Active | Launches `/bin/sh -c <cmd>` detached in its own process group. (`rules` emits no-effect notice; skipped in `config check`.) |
+| `hl.exec_cmd(cmd, [rules])` | Active | Launches `/bin/sh -c <cmd>` detached in its own process group. Passes `MEGURIWM_SOCKET` pointing to the running IPC socket (unless overridden by `hl.env`). (`rules` emits no-effect notice; skipped in `config check`.) |
 | `hl.workspace_rule(spec)` | Active | Registers/merges workspace rule. Returns `HL.WorkspaceRule`. |
 | `hl.window_rule(spec)` | Active | Registers/merges window rule. Returns `HL.WindowRule`. |
+| `hl.notification.create(opts)` | Active | Shows a HUD toast at top-right of the focused display (click-through, survives config reloads, max 64 kept; no-op visually in `config check`). `opts`: `text` (string; missing logs error and creates empty toast), `duration` / `timeout` / `time` (required ms `>= 0`, first numeric key; `0` acts as `1 ms`), `icon` (`0`..`6` or case-insensitive name: `0` `"warning"`/`"warn"`, `1` `"info"`, `2` `"hint"`, `3` `"error"`/`"err"`, `4` `"confused"`/`"question"`, `5` `"ok"`, `6` `"none"` default), `color` (`0xAARRGGBB` int or color string; `0`/omitted = icon's default color), `font_size` (number `> 0`, default `13`). Returns weak `HL.Notification` handle (or `nil` on error). |
+| `hl.notification.get()` | Active | Returns array of live `HL.Notification` handles currently showing, oldest first. |
+| `hl.get_scrolling_offset()` | Active | Returns the camera position (`camera_x`, `0` on an empty tape) of the frontmost workspace (open special workspace first) on the focused display if its layout is `"scrolling"`, else `nil`. |
+| `hl.set_scrolling_offset(n)` | Active | Moves that scrolling tape's camera to `n` (works even while `inhibit_scroll` is active, and allows negative values) and returns `true`; invalidates the query snapshot cache. Returns `false` if no scrolling tape, empty tape, non-numeric argument, or non-finite number (non-finite also logs an error). |
 | `hl.version()` | Active | Returns `"0.57.0"`. |
 | `hl.get_*` (20 functions) | Active* | See Section 5. (`get_layers` and `get_devices` emit no-effect notice and return `{}`.) |
-| `hl.gesture`, `hl.layer_rule`, `hl.monitor`, `hl.device`, `hl.permission`, `hl.notification.create` | No-op | Emit `no effect` notice; return inert handle whose methods are no-ops. |
-| `hl.is_key_down`, `hl.get_scrolling_offset`, `hl.set_scrolling_offset`, `hl.exec_scheduled_prop_refresh_immediately`, `hl.clear_crashed_lockscreen`, `hl.layout.register`, `hl.notification.get`, `hl.plugin.load`, `hl.plugin.unload` | No-op | Emit `no effect` notice; return `nil`. |
+| `hl.gesture`, `hl.layer_rule`, `hl.monitor`, `hl.device`, `hl.permission` | No-op | Emit `no effect` notice; return inert handle whose methods are no-ops. |
+| `hl.is_key_down`, `hl.exec_scheduled_prop_refresh_immediately`, `hl.clear_crashed_lockscreen`, `hl.layout.register`, `hl.plugin.load`, `hl.plugin.unload` | No-op | Emit `no effect` notice; return `nil`. |
 
 ---
 
@@ -91,34 +95,74 @@ end)
 
 ---
 
-## 3. All 15 Active Dispatchers (20 Usage Forms)
+## 3. All 16 Active Dispatchers (21 Usage Forms)
 
 Always **call** the factory (`hl.dsp.focus({...})`, not `hl.dsp.focus`). Actions target the focused window. Directions: `"left"`/`"l"`, `"right"`/`"r"`, `"up"`/`"u"`/`"t"`, `"down"`/`"d"`/`"b"`.
 
 | # | Dispatcher | Arguments & Behavior |
 |---|---|---|
-| 1 | `hl.dsp.focus({ direction = dir })` | Focus the neighbor window in `dir` (may cross displays; see `binds.window_direction_monitor_fallback`) |
+| 1 | `hl.dsp.focus({ direction = dir })` | Focus the neighbor window in `dir` (may cross displays; see `binds.window_direction_monitor_fallback`). On scrolling workspaces, behaves like `layout("focus l/r/u/d")` |
 | 2 | `hl.dsp.focus({ workspace = ws, on_current_monitor = bool })` | Switch workspace (`1`..`10`, `"+N"`, `"-N"`, `"r+N"`, `"r-N"`, `"r~N"`, `"special"`, `"special:<name>"`, or `HL.Workspace`). `on_current_monitor = true` brings it to the focused display |
 | 3 | `hl.dsp.focus({ monitor = mon })` | Focus a display (monitor selector or `HL.Monitor`) |
-| 4 | `hl.dsp.window.swap({ direction = dir })` | Swap the focused tile with its neighbor in `dir` |
-| 5 | `hl.dsp.window.move({ direction = dir })` | Move the focused window in `dir` (crosses to the adjacent display at the edge; `group_aware` has no effect) |
+| 4 | `hl.dsp.window.swap({ direction = dir })` | Swap the focused tile with its neighbor in `dir` (on scrolling workspaces: swaps with adjacent column's active window or vertically within the column) |
+| 5 | `hl.dsp.window.move({ direction = dir })` | Move the focused window in `dir` (crosses to the adjacent display at the edge; `group_aware` has no effect). On scrolling workspaces (Niri style): left/right moves a single-window column or expels from a multi-window column; up/down reorders within the column |
 | 6 | `hl.dsp.window.move({ workspace = ws, follow = bool })` | Move the focused window to `ws`; `follow` defaults to `true` (switch along), `false` moves silently |
 | 7 | `hl.dsp.window.move({ monitor = mon, follow = bool })` | Move the focused window to `mon`'s shown workspace (`follow` defaults to `true`) |
 | 8 | `hl.dsp.window.float({ action = act })` | `"toggle"` (default), `"enable"`/`"on"`, `"disable"`/`"off"` |
 | 9 | `hl.dsp.window.pin({ action = act })` | Pin/unpin the focused **floating** window across workspaces (same `action` values) |
-| 10 | `hl.dsp.window.resize({ x = dx, y = dy, relative = true })` | Resize the focused window by `dx`/`dy` pt (rounded; `relative = true` **required**). Tiles move their divider; floating windows grow about their center |
+| 10 | `hl.dsp.window.resize({ x = dx, y = dy, relative = true })` | Resize the focused window by `dx`/`dy` pt (rounded; `relative = true` **required**). Dwindle tiles move their divider; scrolling columns grow by `dx` and rows in multi-window columns by `dy`; floating windows grow about their center |
 | 11 | `hl.dsp.window.drag()` | Mouse drag-move; bind to **`mouse:0` or `mouse:1`** (conventionally `mouse:0`) |
 | 12 | `hl.dsp.window.resize()` | Mouse drag-resize (no `x`/`y`); bind to **`mouse:0` or `mouse:1`** (conventionally `mouse:1`) |
-| 13 | `hl.dsp.workspace.toggle_special(name)` | Toggle special workspace (`name` omitted/empty → `special:special`; `"magic"` → `special:magic`; `"special:foo"` → `special:special:foo`) |
-| 14 | `hl.dsp.workspace.move({ workspace = ws?, monitor = mon })` | Move workspace `ws` (omitted = the focused display's shown one) to `mon` (`monitor` required) |
-| 15 | `hl.dsp.workspace.swap_monitors({ monitor1 = m1, monitor2 = m2 })` | Swap the shown workspaces of two displays (both required) |
-| 16 | `hl.dsp.exec_cmd(cmd)` | Spawn `/bin/sh -c <cmd>` detached in its own process group, with `hl.env` variables (a 2nd rules argument has no effect) |
-| 17 | `hl.dsp.submap(name)` | Enter submap `name` (`"reset"` or `""` → default). Fails with `not_found` if the submap has no bindings |
-| 18 | `hl.dsp.reload_config()` | Reload the config from disk |
-| 19 | `hl.dsp.exit()` | Restore hidden windows and exit MeguriWM |
-| 20 | `hl.dsp.no_op()` | Do nothing (useful with `catchall`) |
+| 13 | `hl.dsp.layout(msg)` | Layout message (`layoutmsg`) for **dwindle** or **scrolling** workspaces (see sub-tables below). Master/monocle messages and non-`active` window selectors in `movetoroot` are left out; malformed or unknown messages are config errors |
+| 14 | `hl.dsp.workspace.toggle_special(name)` | Toggle special workspace (`name` omitted/empty → `special:special`; `"magic"` → `special:magic`; `"special:foo"` → `special:special:foo`) |
+| 15 | `hl.dsp.workspace.move({ workspace = ws?, monitor = mon })` | Move workspace `ws` (omitted = the focused display's shown one) to `mon` (`monitor` required) |
+| 16 | `hl.dsp.workspace.swap_monitors({ monitor1 = m1, monitor2 = m2 })` | Swap the shown workspaces of two displays (both required) |
+| 17 | `hl.dsp.exec_cmd(cmd)` | Spawn `/bin/sh -c <cmd>` detached in its own process group, with `MEGURIWM_SOCKET` and `hl.env` variables (a 2nd rules argument has no effect) |
+| 18 | `hl.dsp.submap(name)` | Enter submap `name` (`"reset"` or `""` → default). Fails with `not_found` if the submap has no bindings |
+| 19 | `hl.dsp.reload_config()` | Reload the config from disk |
+| 20 | `hl.dsp.exit()` | Restore hidden windows and exit MeguriWM |
+| 21 | `hl.dsp.no_op()` | Do nothing (useful with `catchall`) |
 
 `hl.dispatch(hl.dsp.window.drag())` / `hl.dispatch(hl.dsp.window.resize())` return `{ ok = false, code = "unavailable" }` (they only work bound to a mouse button). Dispatcher userdata cannot be called directly (`dsp()` is an error).
+
+### `hl.dsp.layout(msg)` — Dwindle Messages
+
+Act only on dwindle workspaces (no-op on scrolling workspaces or a single tile, except `preselect`):
+
+| Message | Effect |
+|---|---|
+| `"togglesplit"` | Flip parent split between horizontal and vertical (persists only when `dwindle.preserve_split`, `smart_split`, or `precise_mouse_move` is enabled) |
+| `"swapsplit"` | Swap the two children of the parent split (keeps orientation and ratio) |
+| `"rotatesplit [angle]"` | Rotate parent split clockwise (integer degrees, default `90`, truncated to 90° steps mod 360; `-90` → `270`) |
+| `"preselect <dir>"` | Set next split direction on the workspace by case-sensitive first char (`u`/`t`, `d`/`b`, `l`, `r`; any other char clears preselect). Cleared after one insertion unless `dwindle.permanent_direction_override = true` |
+| `"splitratio <val> [exact]"` | Adjust parent split ratio on Hyprland's `0.1..1.9` scale (`+0.2`/`-0.2`, or set directly if 3rd word starts with `exact`). Master-style `"splitratio exact 0.5"` is an error |
+| `"movetoroot [active [unstable]]"` | Promote focused tile to direct child of root split (`unstable` places it on the opposite side, but requires `active` first — `"movetoroot unstable"` is parsed as a non-`active` window selector and left out as unsupported) |
+
+### `hl.dsp.layout(msg)` — Scrolling Messages
+
+Act only on scrolling workspaces (targets the focused tile's tape, or the focused monitor's frontmost workspace — open special first — if scrolling):
+
+| Message | Effect |
+|---|---|
+| `"focus <target>"` | `l`/`r` adjacent column, `u`/`t`/`d`/`b` up/down in column, `first`/`begin`/`beginning`, `last`/`end`, or `col <N>` (1-based). Crosses monitors at tape edge (`binds.window_direction_monitor_fallback`), else wraps if `scrolling.wrap_focus = true` |
+| `"move <arg>"` | `+col`/`-col` (focus adjacent column within the tape — unlike `focus r`/`l` it never crosses to another display; wraps at tape edges if `scrolling.wrap_focus = true`, otherwise stops), `±N` (move tape by `N` pt; `+N` shifts tape right / camera left), or `±Nw` (MeguriWM extension: multiples of `work` width) |
+| `"colresize [all] <val>"` | Resize active column (or `all` columns): proportion (`0.5`), delta (`+0.1`/`-0.1`), points (`800px`, `+50px`/`-50px`), or `+conf`/`-conf` (cycle `scrolling.explicit_column_widths`). Fits active column after resize |
+| `"rowresize <val>"` | Resize active window's height proportion (`0.05..0.95`) in a multi-window column; same value syntax as `colresize` |
+| `"resetheight"` | Equalize heights of all windows in the active column |
+| `"togglemax"` | Toggle active column between `work` width and its remembered width |
+| `"fit <mode>"` | `active`, `all`, `toend`, `tobeg`, `visible` (fit those columns equally into `work`), or `expand` (expand active column into remaining free space without shrinking other visible columns) |
+| `"swapcol <l\|r>"` | Swap active column with neighbor (wraps if `scrolling.wrap_swapcol = true`) |
+| `"movecol <target>"` | Move active column to `l`/`r` (clamps at ends), `first`/`begin`, `last`/`end`, or `<N>` (1-based index) |
+| `"movecoltoworkspace <ws> [silent]"` | Move entire active column (preserving width & row weights) to workspace `<ws>` |
+| `"movecoltomonitor <mon> [silent]"` | Move entire active column to `<mon>`'s shown numbered workspace. Arguments are split on whitespace, so monitor names containing spaces cannot be passed — use an index, UUID, or relative spec (`l`/`r`/`+1` etc.) instead |
+| `"promote"` | Extract active window from a multi-window column into a new column to the right with `scrolling.column_width` |
+| `"expel [l\|r]"` | Extract active window from a multi-window column into a new column of the same width on side `l` or `r` (default `r`) |
+| `"consume [l\|r]"` | Pull the first window from the adjacent column (`l` or `r`, default `r`) into the bottom of the active column without moving focus |
+| `"consume_or_expel <l\|r\|prev\|next>"` | `expel` if active column has `>= 2` windows, else join the bottom of the adjacent column on that side |
+| `"center"` | Center the active column in `work` |
+| `"centervisible"` | Center the group of fully visible columns in `work` (falls back to `center`) |
+| `"fit_into_view"` | Scroll just enough (`Fit`) to bring the active column fully into view |
+| `"inhibit_scroll [mode]"` | Pause/resume automatic camera movement (`toggle` or omitted, `on`/`1`/`true`, `off`/`0`/`false`) |
 
 ---
 
@@ -136,6 +180,13 @@ Always **call** the factory (`hl.dsp.focus({...})`, not `hl.dsp.focus`). Actions
 
 ### `HL.Timer` (from `hl.timer`)
 - **Methods**: `:set_enabled(bool)`, `:is_enabled()`, `:set_timeout(ms)` *(integer `ms >= 1`; a non-integral number counts as `0` → error; restarts the timer from now)*
+
+### `HL.Notification` (from `hl.notification.create` / `hl.notification.get`)
+- Weak reference to a HUD notification; notifications survive config reloads.
+- **Control methods**: `:pause()`, `:resume()`, `:set_paused(bool)`, `:is_paused()`, `:dismiss()`, `:is_alive()`
+- **Mutators** *(no-op once expired)*: `:set_text(str)`, `:set_timeout(ms)` *(number `>= 0`)*, `:set_color(col)` *(`0` sets transparent black, not icon default)*, `:set_icon(icon)` *(`0`..`6` or name)*, `:set_font_size(n)` *(number `> 0`)*
+- **Getters** *(return `nil` once expired)*: `:get_text()`, `:get_timeout()` *(ms)*, `:get_color()` *(ARGB integer)*, `:get_icon()` *(`0`..`6`)*, `:get_font_size()`, `:get_elapsed()` *(ms, frozen while paused)*, `:get_elapsed_since_creation()` *(ms)*
+- **Lifetime**: Two expired handles compare equal (`==`). A `:pause()` hold held by a handle is automatically released when that handle is garbage-collected (including after reload).
 
 ---
 
@@ -194,7 +245,7 @@ All objects are read-only (`obj.x = 1` records a config error) and support `==` 
 | `monitor` | `HL.Monitor` \| `nil` | Owning monitor |
 | `focus_history_id` | integer | `0` = most recent, `-1` if untracked |
 | `fullscreen`, `fullscreen_client` | integer | `2` if macOS native fullscreen, else `0` |
-| `layout` | `{ name = "dwindle" }` \| `nil` | `{ name = "dwindle" }` for mapped tiles, `nil` for floating/unmapped |
+| `layout` | table \| `nil` | For mapped tiles: `{ name = "dwindle" }`, or on scrolling workspaces `{ name = "scrolling", column = { index = <0-based int>, width = <proportion of work>, windows = { HL.Window, ... } }, index_in_column = <0-based int> }`. `nil` for floating/unmapped windows |
 | `accepts_input` | bool | Always `true` |
 | `tags` | table | Always `{}` |
 | `content_type` | string | Always `"none"` |
@@ -211,7 +262,7 @@ All objects are read-only (`obj.x = 1` records a config error) and support `==` 
 | `is_empty` | bool | `windows == 0` |
 | `visible`, `active` | bool | `true` if currently shown on its monitor |
 | `special` | bool | `true` for special workspaces |
-| `tiled_layout` | string | Always `"dwindle"` |
+| `tiled_layout` | string | `"dwindle"` or `"scrolling"` (actual workspace layout, or the layout it will use when its first tile arrives) |
 | `last_window` | `HL.Window` \| `nil` | Most recently focused window on this workspace |
 | `has_fullscreen` | bool | Whether any mapped window has native fullscreen |
 | `fullscreen_mode` | integer | `2` if `has_fullscreen`, else `0` |
@@ -240,7 +291,7 @@ All objects are read-only (`obj.x = 1` records a config error) and support `==` 
 | `active_workspace` | `HL.Workspace` \| `nil` | Currently shown numbered workspace |
 | `active_special_workspace` | `HL.Workspace` \| `nil` | Currently open special workspace, or `nil` |
 | `focused` | bool | `true` if this is the focused monitor |
-| `reserved` | `{ top, right, bottom, left }` | Menu bar & Dock insets in points |
+| `reserved` | `{ top, right, bottom, left }` | Menu bar, Dock, and IPC bar reserve insets in points |
 | `dpms_status`, `enabled` | bool | Always `true` |
 | `vrr_active`, `is_mirror` | bool | Always `false` |
 | `mirrors` | table | Always `{}` |
@@ -279,11 +330,11 @@ All objects are read-only (`obj.x = 1` records a config error) and support `==` 
 
 ## 8. Unsupported `hl.dsp.*` Dispatchers (Left Out If Bound)
 
-All 53 Hyprland dispatchers exist on `hl.dsp`, but the following 38 are **not supported** in MeguriWM (binding them leaves the binding out with a notice; calling via `hl.dispatch` returns `{ ok = false, code = "unavailable" }`):
+All 53 Hyprland dispatchers exist on `hl.dsp`, but the following 37 are **not supported** in MeguriWM (binding them leaves the binding out with a notice; calling via `hl.dispatch` returns `{ ok = false, code = "unavailable" }`):
 
-- Global: `exec_raw`, `pass`, `send_shortcut`, `send_key_state`, `layout`, `dpms`, `event`, `global`, `force_renderer_reload`, `force_idle`, `release_input_capture`
+- Global: `exec_raw`, `pass`, `send_shortcut`, `send_key_state`, `dpms`, `event`, `global`, `force_renderer_reload`, `force_idle`, `release_input_capture`
 - Window: `window.close`, `window.kill`, `window.signal`, `window.fullscreen`, `window.fullscreen_state`, `window.pseudo`, `window.center`, `window.cycle_next`, `window.tag`, `window.clear_tags`, `window.toggle_swallow`, `window.bring_to_top`, `window.alter_zorder`, `window.set_prop`, `window.deny_from_group`
 - Workspace: `workspace.rename`, `workspace.change_id`, `workspace.show`
 - Group: `group.toggle`, `group.next`, `group.prev`, `group.active`, `group.move_window`, `group.lock`, `group.lock_active`
 - Cursor: `cursor.move`, `cursor.move_to_corner`
-- Unsupported arguments on active dispatchers: `window = ...` selectors, `focus({ window | last | urgent_or_last })`, `window.move({ x, y })`, `window.move({ into_group | ... })`, `window.swap({ target | with | other | next | prev })`, `window.resize({ x, y })` without `relative = true`, workspace selectors `> 10` or `e+1`/`m~1`/`name:*`.
+- Unsupported arguments on active dispatchers: `window = ...` selectors, `focus({ window | last | urgent_or_last })`, `window.move({ x, y })`, `window.move({ into_group | ... })`, `window.swap({ target | with | other | next | prev })`, `window.resize({ x, y })` without `relative = true`, `layout(...)` messages for master/monocle or `movetoroot` with a non-`active` window selector, workspace selectors `> 10` or `e+1`/`m~1`/`name:*`.
