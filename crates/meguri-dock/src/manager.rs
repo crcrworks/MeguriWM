@@ -11,6 +11,47 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The major macOS versions whose private SkyLight signatures this injector was
+/// checked against. `build.rs` compiles the payload with
+/// `-mmacosx-version-min=26.0` and every entry point is resolved at runtime, so a
+/// new major version has to be measured, not guessed: add it here once that is done.
+const SUPPORTED_MACOS: [u32; 2] = [26, 27];
+/// The `csrutil status` lines that must read `disabled` when SIP is in Custom
+/// Configuration for `task_for_pid` and `vm_protect` on Dock to be allowed.
+const SIP_REQUIRED_DISABLED: [&str; 3] = [
+    "Debugging Restrictions",
+    "NVRAM Protections",
+    "Boot-arg Restrictions",
+];
+fn major_version(version: &str) -> u32 {
+    version
+        .split('.')
+        .next()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+/// The value `csrutil status` prints for a line like `\tDebugging Restrictions: disabled.`
+fn sip_setting<'a>(status: &'a str, key: &str) -> Option<&'a str> {
+    status.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim() == key).then(|| value.trim().trim_end_matches('.'))
+    })
+}
+/// `disabled`, or Custom Configuration with the restrictions MeguriWM needs off.
+fn sip_allows_injection(status: &str) -> bool {
+    if status.contains("status: disabled") {
+        return true;
+    }
+    // Anything else that is not a Custom Configuration (enabled, or a status this
+    // build does not know) stays a refusal.
+    if !status.contains("Custom Configuration") {
+        return false;
+    }
+    SIP_REQUIRED_DISABLED
+        .iter()
+        .all(|key| sip_setting(status, key) == Some("disabled"))
+}
+
 #[derive(Debug)]
 pub struct Preflight {
     pub macos: String,
@@ -66,14 +107,21 @@ impl Preflight {
         })
     }
     pub fn validate(&self) -> Result<()> {
-        if self.macos.split('.').next() != Some("26") {
+        if !SUPPORTED_MACOS.contains(&major_version(&self.macos)) {
+            let supported = SUPPORTED_MACOS
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" or ");
             return Err(Error::Precondition(format!(
-                "this injector targets macOS 26; found {}",
+                "this injector targets macOS {supported}; found {}",
                 self.macos
             )));
         }
-        if !self.sip.contains("status: disabled") {
-            return Err(Error::Precondition("Dock injection requires SIP disabled; MeguriWM does not change system security settings".into()));
+        if !sip_allows_injection(&self.sip) {
+            return Err(Error::Precondition(
+                "Dock injection requires SIP disabled, or SIP in Custom Configuration with Debugging and NVRAM/Boot-arg Restrictions disabled; MeguriWM does not change system security settings".into(),
+            ));
         }
         if !self
             .boot_args
@@ -255,5 +303,111 @@ fn lock() -> Result<OwnedFd> {
             return Err(Error::Timeout("another injection operation"));
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The `csrutil status` output of the development machine (macOS 27.2.1).
+    const CUSTOM: &str = "System Integrity Protection status: unknown (Custom Configuration).
+
+Configuration:
+
+	Apple Internal: disabled
+	Kext Signing: enabled
+	Filesystem Protections: disabled
+	Debugging Restrictions: disabled
+	DTrace Restrictions: enabled
+	NVRAM Protections: disabled
+	BaseSystem Verification: enabled
+	Boot-arg Restrictions: disabled
+	Kernel Integrity Protections: enabled
+	Authenticated Root Requirement: enabled
+
+This is an unsupported configuration, likely to break in the future and leave your machine in an unknown state.";
+    fn preflight(macos: &str, sip: &str) -> Preflight {
+        Preflight {
+            macos: macos.into(),
+            sip: sip.into(),
+            boot_args: "-arm64e_preview_abi".into(),
+            dock: DockIdentity {
+                pid: 1,
+                uid: 501,
+                start_us: 0,
+            },
+            competing_processes: Vec::new(),
+        }
+    }
+    fn reason(p: &Preflight) -> String {
+        p.validate().err().expect("validate must fail").to_string()
+    }
+    #[test]
+    fn major_version_ignores_minor_and_patch() {
+        assert_eq!(major_version("27"), 27);
+        assert_eq!(major_version("27.2.1"), 27);
+        assert_eq!(major_version("26.2"), 26);
+        assert_eq!(major_version(""), 0);
+        assert_eq!(major_version("next"), 0);
+    }
+    #[test]
+    fn this_machines_custom_configuration_allows_injection() {
+        assert!(sip_allows_injection(
+            "System Integrity Protection status: disabled."
+        ));
+        assert!(sip_allows_injection(CUSTOM));
+        assert!(preflight("27.2.1", CUSTOM).validate().is_ok());
+        assert!(preflight("26.2", CUSTOM).validate().is_ok());
+    }
+    #[test]
+    fn custom_configuration_needs_the_restrictions_meguriwm_relies_on() {
+        // Boot-arg restrictions on: `-arm64e_preview_abi` cannot be trusted to stay set.
+        let boot_args_on = CUSTOM.replace(
+            "Boot-arg Restrictions: disabled",
+            "Boot-arg Restrictions: enabled",
+        );
+        assert!(!sip_allows_injection(&boot_args_on));
+        // Debugging restrictions on: `task_for_pid(Dock)` is refused.
+        let debugging_on = CUSTOM.replace(
+            "Debugging Restrictions: disabled",
+            "Debugging Restrictions: enabled",
+        );
+        assert!(!sip_allows_injection(&debugging_on));
+        // A restriction line missing entirely is not a pass either.
+        let missing = CUSTOM.replace("\tNVRAM Protections: disabled\n", "");
+        assert!(!sip_allows_injection(&missing));
+        assert!(reason(&preflight("27.2.1", &debugging_on)).contains("Custom Configuration"));
+    }
+    #[test]
+    fn sip_enabled_is_still_refused() {
+        assert!(!sip_allows_injection(
+            "System Integrity Protection status: enabled."
+        ));
+        assert!(!sip_allows_injection(""));
+        // A phrase that merely contains the words does not pass the Custom Configuration gate.
+        assert!(!sip_allows_injection("Debugging Restrictions: disabled"));
+    }
+    #[test]
+    fn unsupported_macos_is_refused_before_sip() {
+        assert_eq!(
+            reason(&preflight("28.0", CUSTOM)),
+            "this injector targets macOS 26 or 27; found 28.0"
+        );
+        assert_eq!(
+            reason(&preflight(
+                "25.3.1",
+                "System Integrity Protection status: enabled."
+            )),
+            "this injector targets macOS 26 or 27; found 25.3.1"
+        );
+    }
+    #[test]
+    fn boot_args_and_competing_windows_managers_are_still_gated() {
+        let mut p = preflight("27.2.1", CUSTOM);
+        p.boot_args = String::new();
+        assert!(reason(&p).contains("-arm64e_preview_abi"));
+        let mut p = preflight("27.2.1", CUSTOM);
+        p.competing_processes = vec!["yabai".into()];
+        assert!(reason(&p).contains("yabai"));
     }
 }
