@@ -15,7 +15,7 @@ use meguri_core::{
 use meguri_sys::input::Modifiers;
 use std::time::Duration;
 
-pub(super) const USED: [&str; 69] = [
+pub(super) const USED: [&str; 70] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -37,6 +37,7 @@ pub(super) const USED: [&str; 69] = [
     "meguriwm.super",
     "meguriwm.resize.scale",
     "meguriwm.resize.drag_outline",
+    "meguriwm.resize.live",
     "input.follow_mouse",
     "input.follow_mouse_threshold",
     "input.mouse_refocus",
@@ -119,6 +120,9 @@ pub struct Settings {
     /// `meguriwm.resize.drag_outline`: while a resize drag goes on, only the borders
     /// are shown where it has the windows (with clipped resizes).
     pub drag_outline: bool,
+    /// `meguriwm.resize.live`: every step of a resize drag resizes its windows through
+    /// AX, with no transform, clip, stand-in or outline standing in for them.
+    pub live_resize: bool,
     /// `meguriwm.scrolling.trackpad_scroll`: SUPER and two fingers across scroll a tape.
     pub trackpad_scroll: bool,
     pub trackpad_scroll_speed: f64,
@@ -515,6 +519,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             layout_rules,
             scale_resizes: overrides.no_clip || store.bool("meguriwm.resize.scale"),
             drag_outline: overrides.drag_outline || store.bool("meguriwm.resize.drag_outline"),
+            live_resize: store.bool("meguriwm.resize.live"),
             trackpad_scroll: store.bool("meguriwm.scrolling.trackpad_scroll"),
             trackpad_scroll_speed: {
                 let v = store.float("meguriwm.scrolling.trackpad_scroll_speed");
@@ -679,6 +684,7 @@ mod tests {
                 layout_rules: Vec::new(),
                 scale_resizes: false,
                 drag_outline: false,
+                live_resize: false,
                 trackpad_scroll: true,
                 trackpad_scroll_speed: 1.0,
                 trackpad_invert: false,
@@ -931,19 +937,20 @@ mod tests {
         assert!(notices.is_empty(), "{notices:?}");
         assert!(!s.scale_resizes, "clipped, at the windows' own sizes");
         assert!(!s.drag_outline);
+        assert!(!s.live_resize);
 
         let (s, notices) = settings_of(
-            r#"hl.config({ meguriwm = { resize = { scale = true, drag_outline = true } } })"#,
+            r#"hl.config({ meguriwm = { resize = { scale = true, drag_outline = true, live = true } } })"#,
         );
         assert!(notices.is_empty(), "{notices:?}");
-        assert!(s.scale_resizes && s.drag_outline);
+        assert!(s.scale_resizes && s.drag_outline && s.live_resize);
 
         // Hyprland knows neither key: one that reads the same file records them.
         let config = config_of(r#"hl.config({ meguriwm = { resize = { scale = true } } })"#);
         assert_eq!(config.errors(), Vec::<String>::new());
         let (s, notices) = resolve(&config, Overrides::default());
         assert!(notices.is_empty(), "{notices:?}");
-        assert!(s.scale_resizes && !s.drag_outline);
+        assert!(s.scale_resizes && !s.drag_outline && !s.live_resize);
     }
 
     #[test]

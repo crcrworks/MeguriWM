@@ -516,6 +516,7 @@ match episodes.get(&id) {
 | `--no-clip`（新しい開発用のフラグ） | 同じ。比べるための E2E で使う |
 | `meguriwm.resize.scale = true`（設定） | リサイズだけを今の方式（拡縮 + 代役）で見せる。代役のスレッドとビューポートのクリップはそのまま使う（`--no-clip` より狭い）。途中で切り替えると、クリップで見せているウィンドウはその場で RESET し、次のリサイズから今の方式になる |
 | `meguriwm.resize.drag_outline = true`（設定）と `--drag-outline`（開発用のフラグ） | クリップするときに、リサイズのドラッグをボーダーだけで見せる（§3.2）。フラグが設定より優先する |
+| `meguriwm.resize.live = true`（設定） | リサイズのドラッグの各ステップを、その場で AX のリサイズとして送る。`Held` に留めず、エピソードも S_old も P も作らず、止まったときの一時リサイズもしない。`scale` と `drag_outline` より優先する。途中で切り替えると、進行中のドラッグの代理表示を片付けて RESET し、次のパスから新しい見せ方になる（[animation.md](../development/animation.md#実ウィンドウのライブリサイズmeguriwmresizelive)） |
 | `MAX_CLIPPED` / `MAX_SHOWN` の余地がない | そのウィンドウはエピソードを作らず、今の方式で見せる |
 | 代役のスレッドがない（画面収録の許可がない） | エピソードは作る。S_old も P もなく、W は終わりまで FILL。描き終わりは確かめない |
 | `--no-animations`（時計も transform もない） | 今と同じ（AX だけ）。Dock の UPDATE を使わない |

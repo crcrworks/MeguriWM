@@ -308,6 +308,10 @@ pub struct Placer {
     /// scaled, as when the bridge cannot clip them. The clips of cameras and viewports
     /// are still wanted, so the bridge's capability is what `caps.can_clip` says.
     scale_resizes: bool,
+    /// `meguriwm.resize.live`: resize dragged windows through AX on every pointer update.
+    live_resize: bool,
+    /// The pass at hand shows a resize drag in live mode ([`Placer::live_resize`]).
+    live_dragging: bool,
     regroup: bool,
     /// A pass is due at once (the bridge came back).
     kick: bool,
@@ -433,6 +437,8 @@ impl Placer {
             },
             outline: false,
             scale_resizes: false,
+            live_resize: false,
+            live_dragging: false,
             regroup: false,
             kick: false,
             managed: None,
@@ -530,6 +536,57 @@ impl Placer {
     /// leave it where it was.
     pub fn set_drag_outline(&mut self, outline: bool) {
         self.outline = outline;
+    }
+
+    /// `meguriwm.resize.live`: resize the actual windows of a resize drag through AX
+    /// on every pointer update, without a transform, clip or outline standing in for
+    /// them. A drag going on when the setting changes has its proxies dropped by the
+    /// next live pass ([`Placer::clear_drag_proxies`]), which then sends it the new
+    /// way.
+    pub fn set_live_resize(&mut self, live: bool) {
+        self.live_resize = live;
+    }
+
+    /// Drops what a drag going on has standing in for its windows (`targets`: the
+    /// windows it holds): what is shown elsewhere for them, their clips, stand-ins,
+    /// plates and the resizes waiting for those. Each is reset to its own frame, and
+    /// the pass then sends it as it is. Whatever was waiting for those goes now, not
+    /// by their stand-ins. Windows elsewhere (a move drag's, a workspace's slide) are
+    /// left alone.
+    fn clear_drag_proxies(&mut self, targets: &[Target]) {
+        let ids: Vec<WindowId> = targets
+            .iter()
+            .map(|t| t.id)
+            .filter(|id| {
+                self.held.contains_key(id)
+                    || self.motions.contains_key(id)
+                    || self.episodes.contains_key(id)
+                    || self.early.contains(id)
+            })
+            .collect();
+        for id in ids {
+            let shown = self.held.remove(&id).is_some()
+                | self.motions.remove(&id).is_some()
+                | self.episodes.remove(&id).is_some();
+            self.early.remove(&id);
+            self.deferred.retain(|o| o.id != id);
+            self.stand_ins.uncover(id);
+            self.stand_ins.unplate(id);
+            self.stand_ins.unchecked(id);
+            // A resize waiting for a stand-in or a plate no longer goes: the drag's
+            // own target is sent instead.
+            self.stand_ins.forget_wait(id);
+            // A viewport's clip is owed again after the reset.
+            self.unclipped(id);
+            if shown && !self.resets.contains(&id) {
+                self.resets.push(id);
+            }
+        }
+        // A pass held back for the plate of a window whose episode just went has
+        // nothing left to wait for: it goes with the drag's own step.
+        if !self.deferred.is_empty() {
+            self.kick = true;
+        }
     }
 
     /// Every window shown clipped is reset by the next frame, so that its resize goes
@@ -655,6 +712,7 @@ impl Placer {
             cameras,
         } = pass;
         self.kick = false;
+        self.live_dragging = false;
         if !self.up {
             // The switches of this pass are over by the time it is back.
             self.slides.clear();
@@ -666,6 +724,14 @@ impl Placer {
             self.managed = Some(pids.to_vec());
             self.attrs.rescoped();
         }
+        // Live resize sends each step of a resize drag to the app at once. It has no
+        // proxy to hold, and no pass to defer for a plate: a stand-in would hide the
+        // window the app is resizing. The step the drag ends on is a live one too.
+        // A move drag keeps the way it is shown, whether carrying a window or
+        // closing up around it. Read before the drag is dropped below: without
+        // transforms it still goes through the app, its origin with the size.
+        let live_drag = self.live_resize && matches!(follow, Follow::Drag | Follow::Release);
+        self.live_dragging = live_drag;
         // Without transforms, a drag moves windows' frames at once. Windows that do
         // not move with motions still follow it by transforms: sending a frame (and
         // a resize) at every move of the pointer is what makes a drag heavy.
@@ -684,6 +750,9 @@ impl Placer {
         // of as another is picked up, in the same pass, is sent: the others go as
         // without a drag then.
         let shows_drag = follow == Follow::Drag || (carried.is_some() && dropped.is_none());
+        if live_drag {
+            self.clear_drag_proxies(targets);
+        }
         let frame = |id| world.window(id).map(|w| w.frame);
         // A swipe shows its tape by the camera alone: its windows are sent once it
         // lets go.
@@ -697,6 +766,7 @@ impl Placer {
             world.displays(),
             frame,
             press.is_some() || shows_drag,
+            live_drag,
             &swiping,
             carried,
             now,
@@ -713,16 +783,20 @@ impl Placer {
                     dropped,
                     shown: shows_drag,
                 };
-                self.hold(world, targets, companions, drag, now);
-                if shows_drag {
-                    self.resize_paused(world, companions, now);
+                if !live_drag {
+                    self.hold(world, targets, companions, drag, now);
+                    if shows_drag {
+                        self.resize_paused(world, companions, now);
+                    }
                 }
                 self.steer(world, targets, &sends, &animation, now, frame);
                 let still = follow == Follow::No
                     && dropped.is_none()
                     && press.is_none()
                     && self.slides.is_empty();
-                self.defer_growth(world, companions, &mut sends, still, now);
+                if !live_drag {
+                    self.defer_growth(world, companions, &mut sends, still, now);
+                }
                 let mut pass = motion::Pass {
                     world,
                     apps,
@@ -755,7 +829,11 @@ impl Placer {
         moves.clear();
         moved.clear();
         for s in sends {
-            if s.moved {
+            // A live drag's step goes to the app as a resize, its origin with it.
+            if self.live_dragging {
+                out.push(s.placed());
+                self.resize(s, apps, now);
+            } else if s.moved {
                 moves.push(Move {
                     window: s.id.0,
                     x: s.frame.origin.x,

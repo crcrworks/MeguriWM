@@ -119,6 +119,9 @@ impl Schedule {
         displays: &[Display],
         frame: impl Fn(WindowId) -> Option<Rect>,
         dragging: bool,
+        // `meguriwm.resize.live`: a drag resizes its windows as it moves, so its
+        // steps are not held back.
+        live: bool,
         swiping: &impl Fn(WindowId) -> bool,
         carried: Option<WindowId>,
         now: Instant,
@@ -136,7 +139,11 @@ impl Schedule {
             };
             // A swipe holds its tape's windows back as a drag does.
             let dragging = dragging || swiping(t.id);
-            let Some((attempt, stale_ax)) = self.attempt(t, current, dragging, now, out) else {
+            // Only a drag's steps go at once: a pass without one lands its windows
+            // as any other does.
+            let live = live && dragging;
+            let Some((attempt, stale_ax)) = self.attempt(t, current, dragging, live, now, out)
+            else {
                 continue;
             };
             let moved = !same_point(current, t.frame);
@@ -144,7 +151,9 @@ impl Schedule {
                 let on = |f| display_at(displays, f).map(|d| d.monitor);
                 on(current) != on(t.frame)
             };
-            let resized = !same_size(current, t.frame) || stale_ax || crosses;
+            // Live, every step goes to the app as a resize: the origin with it, not by
+            // a move of the WindowServer the app would not know of.
+            let resized = !same_size(current, t.frame) || stale_ax || crosses || live;
             let s = self.sent.entry(t.id).or_insert_with(|| Sent::new(t.frame));
             if !s.target.approx_eq(&t.frame, EPSILON) {
                 s.shrunk_from = None;
@@ -175,6 +184,7 @@ impl Schedule {
         t: &Target,
         current: Rect,
         dragging: bool,
+        live: bool,
         now: Instant,
         out: &mut Vec<Placed>,
     ) -> Option<(u32, bool)> {
@@ -224,7 +234,7 @@ impl Schedule {
                 });
                 return None;
             }
-            if dragging {
+            if dragging && !live {
                 s.deadline = None;
                 self.drag_check = Some(now + DRAG_POLL);
                 return None;
@@ -236,7 +246,7 @@ impl Schedule {
             .as_ref()
             .map_or((None, None), |s| (s.ax_pending, s.ax_since));
         let stale = pending.is_some_and(|p| !p.approx_eq(&t.frame, EPSILON));
-        if dragging && !(reached && !stale) {
+        if dragging && !live && !(reached && !stale) {
             // Not recorded as sent, so it goes out once the drag ends.
             if let Some(s) = s {
                 s.deadline = None;
@@ -402,6 +412,7 @@ mod tests {
                 &self.displays,
                 |id| frames.get(&id).copied(),
                 dragging,
+                false,
                 &|_| false,
                 None,
                 now,
@@ -669,6 +680,7 @@ mod tests {
             &t,
             &b.displays,
             |id| frames.get(&id).copied(),
+            false,
             false,
             &|id| id == A,
             None,

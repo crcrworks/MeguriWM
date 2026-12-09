@@ -36,8 +36,10 @@ hl.animation({ leaf = "global", enabled = true, speed = 8, bezier = "default" })
 -- How a resize is shown while the app resizes the window. By default the window is
 -- clipped, at its own size, as the drag has it. `scale = true` shows it scaled
 -- instead, as `--no-clip` does; `drag_outline = true` shows only the borders while a
--- resize drag goes on (docs/development/config.md, "設定値").
--- hl.config({ meguriwm = { resize = { scale = false, drag_outline = false } } })
+-- resize drag goes on. `live = true` instead resizes the actual window through AX
+-- on every pointer update without a transform, clip or outline proxy
+-- (docs/development/config.md, "設定値").
+-- hl.config({ meguriwm = { resize = { scale = false, drag_outline = false, live = false } } })
 
 local mod = "SUPER" -- Option unless meguriwm.super is "command"
 

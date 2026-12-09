@@ -63,6 +63,9 @@ pub static MEGURIWM: &[Opt] = &[
     // A drag's resize is shown by its border alone (`Placer::outline`): only with
     // clips, which hold the windows where they are until the drag ends.
     opt("meguriwm.resize.drag_outline", Kind::Bool, "false"),
+    // A resize drag resizes the actual window at every step (`Placer::live_resize`):
+    // no transform, clip, stand-in or outline shows it elsewhere meanwhile.
+    opt("meguriwm.resize.live", Kind::Bool, "false"),
     // A window whose size changes is shown scaled while its app resizes it
     // (`docs/design/non-stretch-resize.md`): the way without clips, as `--no-clip`.
     opt("meguriwm.resize.scale", Kind::Bool, "false"),

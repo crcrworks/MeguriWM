@@ -24,7 +24,7 @@ hl.config({ ["general.gaps_in"] = 5, general = { ["col.active_border"] = "#33ccf
 ```
 
 - Calls merge; later calls win. A key not in Hyprland's option table (or MeguriWM's `meguriwm.*` table) is an error (`unknown config key '...'`); a bad value is an error (`error setting '...': ...`) and the previous value stays. The other keys in the same call still apply.
-- All 408 Hyprland 0.57.0 keys plus 13 MeguriWM-specific keys (`meguriwm.super`, 2 `meguriwm.resize.*` keys and 10 `meguriwm.scrolling.*` keys) are accepted and validated. Setting a key outside the active keys below to a **non-default** value emits a `no effect in MeguriWM` notice.
+- All 408 Hyprland 0.57.0 keys plus 14 MeguriWM-specific keys (`meguriwm.super`, 3 `meguriwm.resize.*` keys and 10 `meguriwm.scrolling.*` keys) are accepted and validated. Setting a key outside the active keys below to a **non-default** value emits a `no effect in MeguriWM` notice.
 - Type coercion (as Hyprland): **Bool** takes `true`/`false` or `0`/`1` (number or numeric string). **Int** takes integers, `true`/`false` (`1`/`0`), or a listed string name; floats like `5.0` and numeric strings like `"5"` are errors. **Float** takes numbers, numeric strings, or booleans.
 
 ### `hl.get_config(key)`
@@ -154,6 +154,7 @@ These keys are MeguriWM extensions (errors in upstream Hyprland):
 | `meguriwm.super` | String | `"option"` | `"option"` or `"command"` (anything else is an error) | Which macOS modifier `SUPER` (and `WIN`/`LOGO`/`MOD4`/`META`) maps to; bindings are rebuilt live |
 | `meguriwm.resize.scale` | Bool | `false` | | `true` shows a window being resized scaled while its app resizes it, instead of clipped at its own size (the way `--no-clip` shows it, without giving up viewport clips); takes effect live, resets windows being shown clipped |
 | `meguriwm.resize.drag_outline` | Bool | `false` | | `true` shows only the borders where a resize drag has the windows, leaving the windows as they are until it ends (only with clipped resizes; same as `--drag-outline`) |
+| `meguriwm.resize.live` | Bool | `false` | | `true` resizes the actual window through AX at every step of a resize drag: no scale, clip, stand-in or outline proxy. Wins over `scale` and `drag_outline`; takes effect live, dropping the proxies of a drag going on |
 
 ---
 

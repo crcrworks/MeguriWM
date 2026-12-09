@@ -105,13 +105,14 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `misc.mouse_move_focuses_monitor`、`binds.window_direction_monitor_fallback`、`general.no_focus_fallback` | 複数のディスプレイ（[workspace.md](workspace.md#複数のディスプレイ)）。ポインタが入ったディスプレイにフォーカスする（既定 true）、方向のフォーカスと移動が隣のディスプレイへ続く（既定 true）、方向のフォーカスが回り込まない（既定 false） |
 | `binds.workspace_center_on`、`cursor.no_warps`、`cursor.warp_on_change_workspace`、`cursor.warp_on_monitor_change` | ポインタを動かすこと（[workspace.md](workspace.md#ポインタ)）。別のディスプレイへ切り替えたとき、ウィンドウ（1、既定）かディスプレイの中央（0）へ動かす、動かさない（既定 false）、切り替えで動かす（0〜2、既定 0）、別のディスプレイへの切り替えで動かす（-1〜2、既定 -1 で前者に従う） |
 | `meguriwm.super` | MeguriWM だけのキー。`"option"`（既定）か `"command"`。`SUPER` の意味を決める（[キー文字列](#キー文字列)）。Scrolling のトラックパッドとホイールで押すキーもこれである |
-| `meguriwm.resize.scale`、`meguriwm.resize.drag_outline` | リサイズの見せ方。`scale = true` で、大きさの変わるウィンドウを、アプリがリサイズする間、拡縮して見せる（既定 false。クリップして自分の大きさのまま見せる）。`drag_outline = true` で、リサイズのドラッグの間、ウィンドウはそのままにし、ボーダーだけをドラッグの位置に出す（既定 false。クリップするときだけ効く） |
+| `meguriwm.resize.scale`、`meguriwm.resize.drag_outline`、`meguriwm.resize.live` | リサイズの見せ方。`scale = true` で、大きさの変わるウィンドウを拡縮して見せる（既定 false。クリップする）。`drag_outline = true` で、リサイズのドラッグ中はウィンドウを据え置き、ボーダーだけをドラッグ位置に出す（既定 false。クリップするときだけ効く）。`live = true` ならリサイズのドラッグのステップごとに実ウィンドウを AX 経由でリサイズし、拡縮・クリップ・アウトラインの代理表示を使わない（既定 false。`scale` と `drag_outline` より優先する） |
 | `scrolling.*`、`gestures.scrolling.*`、`meguriwm.scrolling.*` | Scrolling レイアウト（[Scrolling](#scrolling)） |
 
 - `meguriwm.super` は `hl.config({ meguriwm = { super = "command" } })` と書く。Hyprland はこのキーを知らないので、同じファイルを Hyprland で読むと、このキーだけがエラーとして記録される（ほかの設定は効く）。両方で使うなら、MeguriWM 用のファイルに書き、共通の部分を `require` する。
-- `meguriwm.resize.scale` と `meguriwm.resize.drag_outline` は `hl.config({ meguriwm = { resize = { … } } })` と書く。これも Hyprland ではエラーになる。
+- `meguriwm.resize.scale`、`meguriwm.resize.drag_outline`、`meguriwm.resize.live` は `hl.config({ meguriwm = { resize = { … } } })` と書く。これも Hyprland ではエラーになる。
 - コマンドラインの `--no-animations` と `--no-borders` は、設定より優先する。
 - `--no-clip` は、`meguriwm.resize.scale = true` より広い。リサイズを拡縮して見せるのに加えて、ウィンドウをビューポートで切り取らない（[animation.md](animation.md#クリップを使えないとき)）。設定は、代役のスレッドとビューポートのクリップをそのまま使う。
+- `meguriwm.resize.live = true` は `scale` と `drag_outline` より優先する。途中で切り替えると、進行中のドラッグの代理表示（留めたウィンドウ、クリップ、代役、プレート）を片付けてから、新しい見せ方で続ける（[animation.md](animation.md#実ウィンドウのライブリサイズmeguriwmresizelive)）。
 - `--drag-outline` は `meguriwm.resize.drag_outline = true` と同じ見せ方（[animation.md](animation.md#ドラッグ中)）で、設定より優先する。どちらも、次に始まるドラッグから効く。どちらのフラグも `config::Overrides` として設定の読み込みに渡すので、設定を読み直しても（自動リロード、`hl.config`）、argv の指定が設定に負けることはない。
 
 ### Scrolling
