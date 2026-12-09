@@ -2283,3 +2283,77 @@ fn a_click_on_a_column_peeking_in_on_a_tape_that_scrolls_no_more_focuses_nothing
     );
     assert!(!rig.tiler.reconfigured);
 }
+
+/// A plain left press is the tap's own only once the pointer moves: a click (press
+/// and release within the drag slop) is handed back to the app, and the tile is
+/// never picked up.
+#[test]
+fn a_plain_press_that_never_moves_leaves_the_tile_alone() {
+    let mut rig = Rig::new();
+    let mut actions = Vec::new();
+    let mut pass = Pass::default();
+    let drags = [
+        Drag::PlainPress(Point { x: 500.0, y: 40.0 }),
+        Drag::Release(Point { x: 500.0, y: 40.0 }),
+    ];
+    let scene = Scene {
+        cid: 0,
+        world: &rig.world,
+        apps: &HashMap::new(),
+        borders: &None,
+        own_windows: false,
+    };
+    rig.tiler.run_drags(&scene, &drags, &mut pass, &mut actions);
+    assert_eq!(actions, [], "no drag began");
+    assert_eq!(rig.tiler.tiling.dragging(), None);
+    assert!(rig.tiler.tiling.is_tiled(WindowId(1)));
+}
+
+/// What the tap decides a plain press with: the tiles the core last laid out, and
+/// the mouse settings then.
+#[test]
+fn plain_targets_are_published_for_the_tap_and_carry_the_mouse_settings() {
+    let mut rig = Rig::new();
+    let mut actions = Vec::new();
+    {
+        let scene = Scene {
+            cid: 0,
+            world: &rig.world,
+            apps: &HashMap::new(),
+            borders: &None,
+            own_windows: false,
+        };
+        rig.tiler.place(&scene, &[], None, &mut actions);
+    }
+    let published = rig.tiler.handles.plain.clone();
+    // The window is laid out with the default 20-point outer gap, so its frame
+    // starts at (20, 50): 20 points down is its title bar (and clear of the edge),
+    // 300 its middle.
+    assert!(
+        published.takes(Point { x: 500.0, y: 70.0 }),
+        "the title bar"
+    );
+    assert!(
+        !published.takes(Point { x: 500.0, y: 300.0 }),
+        "the middle of a tile"
+    );
+    let settings = TilingConfig {
+        mouse: meguri_core::MouseSettings {
+            drag_title_bar: false,
+            ..meguri_core::MouseSettings::default()
+        },
+        ..TilingConfig::default()
+    };
+    rig.tiler.tiling.configure(settings);
+    {
+        let scene = Scene {
+            cid: 0,
+            world: &rig.world,
+            apps: &HashMap::new(),
+            borders: &None,
+            own_windows: false,
+        };
+        rig.tiler.place(&scene, &[], None, &mut actions);
+    }
+    assert!(!published.takes(Point { x: 500.0, y: 70.0 }));
+}

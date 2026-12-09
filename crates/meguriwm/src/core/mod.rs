@@ -8,7 +8,7 @@ mod tiler;
 
 pub use inbox::{Action, BatchStats, Call, Drag, Inbox, Outcome, Output};
 pub use ipc::{IpcFeed, IpcSink};
-pub use tiler::{CoreEvent, Handles, Tiler};
+pub use tiler::{CoreEvent, Handles, PlainHandle, Tiler};
 
 use crate::{
     border::{self, Borders},

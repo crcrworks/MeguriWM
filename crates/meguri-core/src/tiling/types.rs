@@ -62,6 +62,30 @@ pub struct Settings {
     pub area: Option<Rect>,
 }
 
+/// `meguriwm.mouse.*`: what a plain left press on the windows does, without Option.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MouseSettings {
+    /// `drag_title_bar`: a drag begun on a tile's title bar moves it.
+    pub drag_title_bar: bool,
+    /// `title_bar_height`: the strip at the top of a tile that is its title bar.
+    pub title_bar_height: f64,
+    /// `resize_on_border`: a drag begun on the gap beside a tile resizes it.
+    pub resize_on_border: bool,
+    /// `border_grab_area`: how far outside a tile's frame still takes its edge.
+    pub border_grab_area: f64,
+}
+
+impl Default for MouseSettings {
+    fn default() -> Self {
+        Self {
+            drag_title_bar: true,
+            title_bar_height: 28.0,
+            resize_on_border: true,
+            border_grab_area: 6.0,
+        }
+    }
+}
+
 /// What the configuration sets, all at once: [`super::Tiling::configure`] takes it
 /// whole as the configuration loads and reloads.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +94,8 @@ pub struct TilingConfig {
     pub gap_rules: Vec<GapRule>,
     pub special: SpecialSettings,
     pub monitors: MonitorSettings,
+    /// `meguriwm.mouse.*`: a plain left press on a window.
+    pub mouse: MouseSettings,
     pub bindings: Vec<Binding>,
     /// Like Hyprland's static effects, they apply to the windows MeguriWM comes to
     /// manage from now on; the dynamic ones to every window, as they are asked.
@@ -99,6 +125,7 @@ impl Default for TilingConfig {
             gap_rules: Vec::new(),
             special: SpecialSettings::default(),
             monitors: MonitorSettings::default(),
+            mouse: MouseSettings::default(),
             bindings: Vec::new(),
             window_rules: Vec::new(),
             shadow_rules: Vec::new(),
@@ -338,6 +365,87 @@ pub type PointerSource = Box<dyn FnMut() -> Option<Point> + Send>;
 pub enum Grab {
     Move,
     Resize,
+}
+
+/// What a plain left press under the pointer takes hold of
+/// ([`super::Tiling::plain_grabs`]): the title bar of a tile, or a side of one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlainGrab {
+    pub id: WindowId,
+    pub kind: PlainKind,
+    /// Where a press takes it, in global top-left points.
+    pub area: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlainKind {
+    /// Its title bar: a drag carries the tile.
+    Move,
+    /// These sides of it, left or right then up or down: a drag resizes along
+    /// them. `None` is an axis the drag leaves alone.
+    Resize([Option<Direction>; 2]),
+}
+
+/// Where a plain left press takes hold of the tiles laid out at the last update:
+/// what the input thread decides with, without asking the core (the core does not
+/// run while the tap holds the press). The core decides again
+/// ([`super::Tiling::plain_grabs`]), which also knows which tiles are shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlainTargets {
+    pub mouse: MouseSettings,
+    /// The frames of the tiles shown, border not taken off.
+    pub frames: Vec<Rect>,
+    /// The frames of the floating windows shown: a plain press inside one is the
+    /// app's, whatever tile it covers.
+    pub floating: Vec<Rect>,
+}
+
+impl PlainTargets {
+    /// Whether a plain left press at `at` may take hold of a tile, as
+    /// [`super::Tiling::plain_grabs`] would find: in a title bar, or within the grab
+    /// area of an edge. Conservative: a press it takes may still be nothing.
+    pub fn takes(&self, at: Point) -> bool {
+        if self.floating.iter().any(|frame| frame.contains(at)) {
+            return false;
+        }
+        self.frames.iter().any(|&frame| {
+            (self.mouse.drag_title_bar
+                && frame.contains(at)
+                && at.y < frame.origin.y + self.mouse.title_bar_height)
+                || (self.mouse.resize_on_border
+                    && plain_edge_of(frame, at, self.mouse.border_grab_area).is_some())
+        })
+    }
+}
+
+/// How far inside a tile's frame a plain press still takes its edge: far enough to
+/// reach an edge with no gap outside it, small enough to leave the app's own drags
+/// (a selection, a link) the rest. A click there still reaches the app.
+pub const PLAIN_INSIDE: f64 = 3.0;
+
+/// The sides of `frame` a press at `at` takes: the ones within `grab` outside it, or
+/// [`PLAIN_INSIDE`] inside it, and inside the frame's extent along the other axis:
+/// left or right, then up or down. A corner is both.
+pub fn plain_edge_of(frame: Rect, at: Point, grab: f64) -> Option<[Option<Direction>; 2]> {
+    let near = |v: f64, low: f64, high: f64| v >= low - grab && v <= high + PLAIN_INSIDE;
+    if !near(at.x, frame.origin.x, frame.max_x()) || !near(at.y, frame.origin.y, frame.max_y()) {
+        return None;
+    }
+    let x = if at.x - frame.origin.x <= PLAIN_INSIDE {
+        Some(Direction::Left)
+    } else if frame.max_x() - at.x <= PLAIN_INSIDE {
+        Some(Direction::Right)
+    } else {
+        None
+    };
+    let y = if at.y - frame.origin.y <= PLAIN_INSIDE {
+        Some(Direction::Up)
+    } else if frame.max_y() - at.y <= PLAIN_INSIDE {
+        Some(Direction::Down)
+    } else {
+        None
+    };
+    (x.is_some() || y.is_some()).then_some([x, y])
 }
 
 /// A tile of a tape shown on a display, as laid out at the last update: for the

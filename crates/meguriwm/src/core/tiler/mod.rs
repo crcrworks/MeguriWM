@@ -26,8 +26,8 @@ use crate::{
     session::Saver,
 };
 use meguri_core::{
-    Change, Command, Effect, Grab, Hover, Pid, Point, Style, Switch, Tiling, TilingConfig, Window,
-    WindowId, World,
+    Change, Command, Effect, Grab, Hover, Pid, PlainTargets, Point, Style, Switch, Tiling,
+    TilingConfig, Window, WindowId, World,
 };
 use meguri_sys::{
     display,
@@ -38,7 +38,7 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -114,6 +114,10 @@ pub struct Tiler {
     /// When a drag was let go of, while the focus it gave still does not scroll
     /// its tape ([`swipe::DRAG_FOCUS_GRACE`]).
     drag_released_at: Option<Instant>,
+    /// A plain left press the drag tap held back, at the point it was pressed: the
+    /// tile it takes hold of is decided once it moves far enough, or is let go of
+    /// (as a click, which is not ours at all).
+    plain_press: Option<Point>,
     /// The window a swipe landed on, for the pointer to go to once laid out.
     swipe_warp: Option<WindowId>,
     /// The narrowest the apps let their windows go (border not included), until the
@@ -143,6 +147,31 @@ pub struct Handles {
     /// `meguriwm.super` ([`Modifiers`]): a left press with it held is a drag's, not
     /// a click.
     pub click_super: Arc<AtomicU8>,
+    /// The tiles a plain left press may take hold of, and `meguriwm.mouse.*`: the
+    /// drag tap reads it to decide whether a plain press is its own.
+    pub plain: PlainHandle,
+}
+
+/// Shared with the drag tap, which reads it without asking the core (the core does
+/// not run while the tap holds the press).
+#[derive(Clone, Debug, Default)]
+pub struct PlainHandle(Arc<Mutex<PlainTargets>>);
+
+impl PlainHandle {
+    /// Whether a plain left press at `at` may be a drag's of a tile.
+    pub fn takes(&self, at: Point) -> bool {
+        match self.0.lock() {
+            Ok(t) => t.takes(at),
+            Err(poisoned) => poisoned.into_inner().takes(at),
+        }
+    }
+
+    fn set(&self, targets: PlainTargets) {
+        match self.0.lock() {
+            Ok(mut t) => *t = targets,
+            Err(poisoned) => *poisoned.into_inner() = targets,
+        }
+    }
 }
 
 /// What the core lends the tiler for a layout.
@@ -217,6 +246,7 @@ impl Tiler {
             tap_target: ScrollTapTarget::default(),
             gesture: None,
             drag_released_at: None,
+            plain_press: None,
             swipe_warp: None,
             min_widths: HashMap::new(),
             border_width: None,
@@ -236,6 +266,12 @@ impl Tiler {
         } = settings.shadows;
         self.tiling.configure(TilingConfig {
             gaps: settings.gaps,
+            mouse: meguri_core::MouseSettings {
+                drag_title_bar: settings.drag_title_bar,
+                title_bar_height: settings.title_bar_height,
+                resize_on_border: settings.resize_on_border,
+                border_grab_area: settings.border_grab_area,
+            },
             gap_rules: settings.rules,
             special: settings.special,
             monitors: settings.monitors,
@@ -632,6 +668,7 @@ impl Tiler {
             self.catch_up(world, pass);
             match drag {
                 Drag::Press(grab, at) => {
+                    self.plain_press = None;
                     if let Some(ended) = self.end_drag(world, actions) {
                         pass.released = Some(ended);
                         self.tiling.update(world);
@@ -642,8 +679,27 @@ impl Tiler {
                         .filter(|&id| self.tiling.begin_drag(world, grab, id, at));
                     actions.push(Action::DragBegan(grab, began));
                 }
-                Drag::Move(at) => self.drag_to = Some(at),
+                Drag::PlainPress(at) => {
+                    if let Some(ended) = self.end_drag(world, actions) {
+                        pass.released = Some(ended);
+                        self.tiling.update(world);
+                    }
+                    self.plain_press = Some(at);
+                }
+                Drag::Move(at) => {
+                    // A plain press the tap held back is a drag's of a tile only
+                    // once the pointer has moved: until then it is still a click that
+                    // may go to the app.
+                    if let Some(from) = self.plain_press.take()
+                        && from != at
+                    {
+                        self.plain_began(scene, from, at, actions);
+                    }
+                    self.drag_to = Some(at);
+                }
                 Drag::Release(at) => {
+                    // Let go without moving: never a tile's, so nothing began.
+                    self.plain_press = None;
                     if self.tiling.dragging().is_some() {
                         self.drag_to = Some(at);
                         if self.follow_drag(world, Instant::now(), true, scene.borders, actions) {
@@ -660,6 +716,42 @@ impl Tiler {
                 }
             }
         }
+    }
+
+    /// A plain press at `from` is the pointer's first move to `at`: the tile it takes
+    /// hold of is the one at `from`, and the drag began there (not where the pointer
+    /// has got to, which would shift a resize by the drag's slop).
+    fn plain_began(
+        &mut self,
+        scene: &Scene<'_>,
+        from: Point,
+        at: Point,
+        actions: &mut Vec<Action>,
+    ) {
+        let world = scene.world;
+        let own = std::process::id() as i32;
+        let under = skylight::window_at(scene.cid, CGPoint::new(from.x, from.y), own).map(WindowId);
+        let take = self
+            .tiling
+            .plain_grabs(world, from)
+            .into_iter()
+            .find(|g| under.is_none_or(|id| id == g.id));
+        let Some(grab) = take else {
+            return;
+        };
+        let grab_kind = match grab.kind {
+            meguri_core::PlainKind::Move => Grab::Move,
+            meguri_core::PlainKind::Resize(_) => Grab::Resize,
+        };
+        let began = self
+            .tiling
+            .begin_plain_drag(world, grab.id, grab.kind, from)
+            .then_some(grab.id);
+        if began.is_none() {
+            return;
+        }
+        self.drag_to = Some(at);
+        actions.push(Action::DragBegan(grab_kind, began));
     }
 
     fn catch_up(&mut self, world: &World, pass: &mut Pass) {
@@ -724,6 +816,11 @@ impl Tiler {
             &mut placed,
         );
         self.take_placed(scene.world, placed, actions);
+        // Where a plain left press takes hold of a tile, decided before the tap needs
+        // it: the core does not run while the tap holds a press back.
+        self.handles
+            .plain
+            .set(self.tiling.plain_targets(scene.world));
         // Show a drag's step now rather than at the next display frame.
         self.show_drag = matches!(follow, Follow::Drag | Follow::Move(_));
     }
