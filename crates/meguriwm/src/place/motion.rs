@@ -878,10 +878,10 @@ impl Placer {
         // picture it. A window of another space (parked, or coming back) goes by its
         // frames and its slide, as anywhere.
         let displays = world.displays();
-        if self.live_dragging && !hidden(s.frame, displays) {
-            // Every step of a live drag is a resize through AX, its origin with the
-            // size ([`Order`]), so the window is there at its own size, not shown
-            // there.
+        // A window a live drag resizes is never shown elsewhere.
+        if self.live_dragging && s.resized && !hidden(s.frame, displays) {
+            // Its step is a resize through AX, its origin with the size ([`Order`]),
+            // so the window is there at its own size, not shown there.
             pass.out.push(s.placed());
             self.resize(s, pass.apps, pass.now);
             return;

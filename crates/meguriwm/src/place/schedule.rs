@@ -151,9 +151,7 @@ impl Schedule {
                 let on = |f| display_at(displays, f).map(|d| d.monitor);
                 on(current) != on(t.frame)
             };
-            // Live, every step goes to the app as a resize: the origin with it, not by
-            // a move of the WindowServer the app would not know of.
-            let resized = !same_size(current, t.frame) || stale_ax || crosses || live;
+            let resized = !same_size(current, t.frame) || stale_ax || crosses;
             let s = self.sent.entry(t.id).or_insert_with(|| Sent::new(t.frame));
             if !s.target.approx_eq(&t.frame, EPSILON) {
                 s.shrunk_from = None;

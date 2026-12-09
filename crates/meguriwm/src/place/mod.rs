@@ -569,7 +569,6 @@ impl Placer {
                 | self.motions.remove(&id).is_some()
                 | self.episodes.remove(&id).is_some();
             self.early.remove(&id);
-            self.deferred.retain(|o| o.id != id);
             self.stand_ins.uncover(id);
             self.stand_ins.unplate(id);
             self.stand_ins.unchecked(id);
@@ -582,10 +581,41 @@ impl Placer {
                 self.resets.push(id);
             }
         }
-        // A pass held back for the plate of a window whose episode just went has
-        // nothing left to wait for: it goes with the drag's own step.
-        if !self.deferred.is_empty() {
-            self.kick = true;
+    }
+
+    /// The orders a pass held back for a plate keeps for `targets` go: their episodes,
+    /// stand-ins and plates with them, and they are not the windows' attempts. The
+    /// pass at hand sends those windows its own way instead. Orders for other windows
+    /// stay held back, their plates still owed.
+    fn clear_deferred(&mut self, targets: &[Target]) {
+        let held = |id: &WindowId| targets.iter().any(|t| t.id == *id);
+        let before = self.deferred.len();
+        let mut dropped = Vec::new();
+        self.deferred.retain(|o| {
+            let keep = !held(&o.id);
+            if !keep {
+                dropped.push(o.id);
+            }
+            keep
+        });
+        if self.deferred.len() != before {
+            // Noted as theirs no longer: the pass at hand plans them afresh.
+            for id in dropped {
+                self.schedule.forget(id);
+            }
+        }
+        for t in targets {
+            if self.early.remove(&t.id) {
+                self.stand_ins.unhold_seen(t.id);
+                self.stand_ins.uncover(t.id);
+                self.stand_ins.unplate(t.id);
+                self.episodes.remove(&t.id);
+            }
+        }
+        if self.deferred.is_empty() {
+            // Nothing waits any more: the next pass is due at once (`kick`), not at
+            // the plate's deadline.
+            self.deferred_since = None;
         }
     }
 
@@ -751,6 +781,9 @@ impl Placer {
         // without a drag then.
         let shows_drag = follow == Follow::Drag || (carried.is_some() && dropped.is_none());
         if live_drag {
+            // A pass held back for the plate of one of these windows is over: the app
+            // resizes it as the drag goes, so nothing waits for it.
+            self.clear_deferred(targets);
             self.clear_drag_proxies(targets);
         }
         let frame = |id| world.window(id).map(|w| w.frame);
@@ -829,8 +862,9 @@ impl Placer {
         moves.clear();
         moved.clear();
         for s in sends {
-            // A live drag's step goes to the app as a resize, its origin with it.
-            if self.live_dragging {
+            // A live drag's resize goes to the app, its origin with it. One that only
+            // moves (a neighbour shifting, not resizing) goes as any other move.
+            if self.live_dragging && s.resized {
                 out.push(s.placed());
                 self.resize(s, apps, now);
             } else if s.moved {
