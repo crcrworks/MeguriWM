@@ -873,6 +873,19 @@ impl Placer {
         sent: &mut Outgoing,
     ) {
         let world = pass.world;
+        // A live drag resizes a window through its app as it moves: no transform
+        // shows it elsewhere, no motion takes it there, and no stand-in waits to
+        // picture it. A window of another space (parked, or coming back) goes by its
+        // frames and its slide, as anywhere.
+        let displays = world.displays();
+        // A window a live drag resizes is never shown elsewhere.
+        if self.live_dragging && s.resized && !hidden(s.frame, displays) {
+            // Its step is a resize through AX, its origin with the size ([`Order`]),
+            // so the window is there at its own size, not shown there.
+            pass.out.push(s.placed());
+            self.resize(s, pass.apps, pass.now);
+            return;
+        }
         // A workspace's slide shows it rather than its camera.
         let slides = self.slides.contains_key(&s.id)
             || self.motions.get(&s.id).is_some_and(|m| m.slide.is_some());
@@ -883,7 +896,6 @@ impl Placer {
         let room = self.room();
         // Parking a window or bringing it back from its corner (a workspace
         // switch) is instant, as in rift: a motion would cross the screen.
-        let displays = world.displays();
         let jump = hidden(s.frame, displays)
             || world
                 .window(s.id)
@@ -1311,7 +1323,7 @@ impl Placer {
                 self.retarget_episode(world, s.id, Some(from), s.frame, now);
                 true
             }
-            Some(from) if s.resized => {
+            Some(from) if s.resized && !self.live_dragging => {
                 let companion = pass.companions.companion(s.id);
                 self.start_episode(world, s.id, from, s.frame, companion, Begin::OnWay, now)
             }

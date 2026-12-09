@@ -238,6 +238,7 @@ impl Tiler {
         // of resizes away, leaving the bridge's capability for viewports and cameras.
         self.placer.set_scale_resizes(settings.scale_resizes);
         self.placer.set_drag_outline(settings.drag_outline);
+        self.placer.set_live_resize(settings.live_resize);
         self.tiling.configure(TilingConfig {
             gaps: settings.gaps,
             gap_rules: settings.rules,
