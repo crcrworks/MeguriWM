@@ -735,7 +735,7 @@ impl Tiler {
             .tiling
             .plain_grabs(world, from)
             .into_iter()
-            .find(|g| under.is_none_or(|id| id == g.id));
+            .find(|g| self.press_is_a_tile(world, g.id, under));
         let Some(grab) = take else {
             return;
         };
@@ -752,6 +752,29 @@ impl Tiler {
         }
         self.drag_to = Some(at);
         actions.push(Action::DragBegan(grab_kind, began));
+    }
+
+    /// Whether a plain press over `id`'s grab belongs to that tile rather than to
+    /// another window.
+    ///
+    /// In the gap between two tiles there is no window of ours: WindowServer finds
+    /// the desktop (a level at or below 0), or nothing, so a press there is the
+    /// tile's. It is another window's when WindowServer finds one of ours that is
+    /// not `id` (a floating window over it, another tile whose edge is not the one
+    /// grabbed), or a window of ours that is no tile at all (a menu, the Dock).
+    fn press_is_a_tile(&self, world: &World, id: WindowId, under: Option<WindowId>) -> bool {
+        let Some(under) = under.filter(|&u| u != id) else {
+            return true;
+        };
+        match world.window(under) {
+            Some(w) => {
+                !self.tiling.in_scope(world, w.pid)
+                    || !(self.tiling.is_tiled(under) || self.tiling.workspace_of(under).is_some())
+            }
+            // Not a window we track (the desktop, a menu bar item): not a tile's
+            // press either, but no tile of ours is denied by it.
+            None => true,
+        }
     }
 
     fn catch_up(&mut self, world: &World, pass: &mut Pass) {

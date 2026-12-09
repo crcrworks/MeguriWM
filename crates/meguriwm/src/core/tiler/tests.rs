@@ -2309,6 +2309,30 @@ fn a_plain_press_that_never_moves_leaves_the_tile_alone() {
     assert!(rig.tiler.tiling.is_tiled(WindowId(1)));
 }
 
+/// A plain press in the gap between two tiles is the tile's, though WindowServer
+/// finds the desktop there, not a window of ours. Taken for another window's, the
+/// grab would never begin, and the app's own resize would be snapped back.
+#[test]
+fn a_press_in_a_gap_between_tiles_belongs_to_the_tile() {
+    let mut rig = Rig::new();
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    rig.tiler.tiling.update(&rig.world);
+    let (a, b) = (WindowId(1), WindowId(2));
+    let desktop = WindowId(99999);
+    // A press in the gap (x = 500) that WindowServer finds the desktop at, or
+    // nothing: it is the tile's.
+    assert!(rig.tiler.press_is_a_tile(&rig.world, b, Some(desktop)));
+    assert!(rig.tiler.press_is_a_tile(&rig.world, b, None));
+    // WindowServer finds the tile itself (an edge inside its frame): its own.
+    assert!(rig.tiler.press_is_a_tile(&rig.world, b, Some(b)));
+    // A floating window over the tile: the press is the app's, not the tile's.
+    rig.tiler
+        .tiling
+        .command(&rig.world, Command::Float(Toggle::On), Some(a));
+    rig.tiler.tiling.update(&rig.world);
+    assert!(!rig.tiler.press_is_a_tile(&rig.world, b, Some(a)));
+}
+
 /// What the tap decides a plain press with: the tiles the core last laid out, and
 /// the mouse settings then.
 #[test]

@@ -333,9 +333,18 @@ fn a_plain_press_takes_a_title_bar_to_move_and_a_gap_to_resize() {
             area: LEFT,
         }]
     );
-    // Inside its title bar the same corner is the title's: a title bar wins over an
-    // edge, so a press there moves the tile.
-    assert_eq!(at_point(&t, at(3.0, 33.0))[0].kind, PlainKind::Move);
+    // A press in the title bar just inside the top edge still takes the edge: that
+    // strip is macOS's own vertical resize zone, so it must resize, not move.
+    assert_eq!(
+        at_point(&t, at(3.0, 33.0))[0].kind,
+        PlainKind::Resize([Some(Direction::Left), Some(Direction::Up)])
+    );
+    // Below the edge band the title bar moves the tile.
+    assert_eq!(
+        at_point(&t, at(400.0, 50.0))[0].kind,
+        PlainKind::Move,
+        "down in the title bar, clear of the edges"
+    );
 }
 
 #[test]
@@ -443,14 +452,22 @@ fn plain_grabs_follow_the_mouse_settings() {
             "{what}"
         );
     }
-    // The grab area widens what the edges take, and its own height the title bars.
+    // The inside band reaches as far in as macOS resizes from, and turning the
+    // settings off leaves every press the app's.
     reconfigure(&mut t, |c| {
         c.mouse.drag_title_bar = true;
         c.mouse.resize_on_border = true;
-        c.mouse.border_grab_area = 0.0;
-        c.mouse.title_bar_height = 0.0;
     });
-    assert_eq!(t.plain_grabs(&world, at(503.0, 300.0)), []);
+    assert!(
+        matches!(
+            t.plain_grabs(&world, at(513.0, 300.0))[0].kind,
+            PlainKind::Resize(_)
+        ),
+        "8 points inside 2's left edge is still its edge"
+    );
+    reconfigure(&mut t, |c| c.mouse.resize_on_border = false);
+    assert_eq!(t.plain_grabs(&world, at(513.0, 300.0)), []);
+    reconfigure(&mut t, |c| c.mouse.drag_title_bar = false);
     assert_eq!(t.plain_grabs(&world, at(700.0, 40.0)), []);
 }
 

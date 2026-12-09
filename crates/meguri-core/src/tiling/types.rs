@@ -418,14 +418,17 @@ impl PlainTargets {
     }
 }
 
-/// How far inside a tile's frame a plain press still takes its edge: far enough to
-/// reach an edge with no gap outside it, small enough to leave the app's own drags
-/// (a selection, a link) the rest. A click there still reaches the app.
-pub const PLAIN_INSIDE: f64 = 3.0;
+/// How far inside a tile's frame a plain press still takes its edge. macOS resizes
+/// a window from about 8 points inside its border, and the grab has to reach that
+/// far in or the press goes to the app, which resizes natively and is then snapped
+/// back to the tile's share. It is also the band a click may be a resize from, so a
+/// click there is still handed back to the app.
+pub const PLAIN_INSIDE: f64 = 8.0;
 
 /// The sides of `frame` a press at `at` takes: the ones within `grab` outside it, or
-/// [`PLAIN_INSIDE`] inside it, and inside the frame's extent along the other axis:
-/// left or right, then up or down. A corner is both.
+/// [`PLAIN_INSIDE`] inside it, and inside the frame's extent along the other axis
+/// (by [`PLAIN_INSIDE`] too, for a corner): left or right, then up or down. A corner
+/// is both.
 pub fn plain_edge_of(frame: Rect, at: Point, grab: f64) -> Option<[Option<Direction>; 2]> {
     let near = |v: f64, low: f64, high: f64| v >= low - grab && v <= high + PLAIN_INSIDE;
     if !near(at.x, frame.origin.x, frame.max_x()) || !near(at.y, frame.origin.y, frame.max_y()) {

@@ -133,9 +133,11 @@ impl Tiling {
     /// outside). Floating windows are not offered: a plain drag over one stays the
     /// app's.
     ///
-    /// A title bar wins over an edge, and the edges of the tiles a press is nearer
-    /// win over those it is farther from, so that the gap between two tiles takes the
-    /// nearer side of it.
+    /// Edges win over a title bar in their band, because the top of every window is
+    /// both macOS's own vertical resize zone and the title bar: a press there must
+    /// resize, as the app would, not pick the tile up. Outside that band the title
+    /// bar moves. The edges of the tiles a press is nearer win over those it is
+    /// farther from, so that the gap between two tiles takes the nearer side of it.
     pub fn plain_grabs(&self, world: &World, at: Point) -> Vec<PlainGrab> {
         let mouse = &self.config.mouse;
         if !mouse.drag_title_bar && !mouse.resize_on_border {
@@ -153,6 +155,30 @@ impl Tiling {
             })
             .collect();
         let mut out = Vec::new();
+        // An edge first: its band reaches exactly where the app resizes, the title
+        // bar's top edge included.
+        if mouse.resize_on_border {
+            let grab = mouse.border_grab_area.max(0.0);
+            let nearest = shown
+                .iter()
+                .filter_map(|&(id, frame)| {
+                    let sides = plain_edge_of(frame, at, grab)?;
+                    // How far outside the frame the press is: a press inside it is
+                    // nearer than one in a gap.
+                    let dx = (frame.origin.x - at.x).max(at.x - frame.max_x()).max(0.0);
+                    let dy = (frame.origin.y - at.y).max(at.y - frame.max_y()).max(0.0);
+                    Some((dx.hypot(dy), id, frame, sides))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, id, frame, sides)) = nearest {
+                out.push(PlainGrab {
+                    id,
+                    kind: PlainKind::Resize(sides),
+                    area: frame,
+                });
+                return out;
+            }
+        }
         if mouse.drag_title_bar {
             let bar = mouse.title_bar_height.max(0.0);
             if let Some(&(id, frame)) = shown
@@ -164,30 +190,7 @@ impl Tiling {
                     kind: PlainKind::Move,
                     area: frame,
                 });
-                return out;
             }
-        }
-        if !mouse.resize_on_border {
-            return out;
-        }
-        let grab = mouse.border_grab_area.max(0.0);
-        let nearest = shown
-            .iter()
-            .filter_map(|&(id, frame)| {
-                let sides = plain_edge_of(frame, at, grab)?;
-                // How far outside the frame the press is: a press inside it is
-                // nearer than one in a gap.
-                let dx = (frame.origin.x - at.x).max(at.x - frame.max_x()).max(0.0);
-                let dy = (frame.origin.y - at.y).max(at.y - frame.max_y()).max(0.0);
-                Some((dx.hypot(dy), id, frame, sides))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((_, id, frame, sides)) = nearest {
-            out.push(PlainGrab {
-                id,
-                kind: PlainKind::Resize(sides),
-                area: frame,
-            });
         }
         out
     }
