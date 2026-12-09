@@ -163,6 +163,10 @@ impl Default for Opacity {
 pub struct Overrides {
     pub no_animations: bool,
     pub no_borders: bool,
+    /// `--no-clip`: resizes shown scaled, and no window cut to a viewport either.
+    pub no_clip: bool,
+    /// `--drag-outline`: a resize drag shown by its borders alone (when clipping).
+    pub drag_outline: bool,
 }
 
 fn sides([top, right, bottom, left]: [i64; 4]) -> Sides {
@@ -509,8 +513,8 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             layout,
             scrolling,
             layout_rules,
-            scale_resizes: store.bool("meguriwm.resize.scale"),
-            drag_outline: store.bool("meguriwm.resize.drag_outline"),
+            scale_resizes: overrides.no_clip || store.bool("meguriwm.resize.scale"),
+            drag_outline: overrides.drag_outline || store.bool("meguriwm.resize.drag_outline"),
             trackpad_scroll: store.bool("meguriwm.scrolling.trackpad_scroll"),
             trackpad_scroll_speed: {
                 let v = store.float("meguriwm.scrolling.trackpad_scroll_speed");
@@ -943,6 +947,42 @@ mod tests {
     }
 
     #[test]
+    fn the_command_line_flags_win_over_the_resize_keys() {
+        // `--no-clip` and `--drag-outline` say what the config cannot unsay: the
+        // settings carry them, so that configuring the placer from them (`Tiler::configure`)
+        // does not turn them off again.
+        let (s, notices) = load(
+            "",
+            Overrides {
+                no_clip: true,
+                drag_outline: true,
+                ..Overrides::default()
+            },
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(s.scale_resizes && s.drag_outline);
+
+        // The config saying otherwise changes nothing either way.
+        let (s, notices) = load(
+            r#"hl.config({ meguriwm = { resize = { scale = false, drag_outline = false } } })"#,
+            Overrides {
+                no_clip: true,
+                drag_outline: true,
+                ..Overrides::default()
+            },
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(s.scale_resizes && s.drag_outline);
+
+        // Without them, the config alone decides.
+        let (s, _) = load(
+            r#"hl.config({ meguriwm = { resize = { scale = true, drag_outline = false } } })"#,
+            Overrides::default(),
+        );
+        assert!(s.scale_resizes && !s.drag_outline);
+    }
+
+    #[test]
     fn focus_fit_is_meguriwm_s_then_hyprland_s_then_on_overflow() {
         let fit = |text: &str| settings_of(text).0.scrolling.focus_fit;
         assert_eq!(
@@ -1285,6 +1325,7 @@ mod tests {
             Overrides {
                 no_animations: true,
                 no_borders: false,
+                ..Overrides::default()
             },
         );
         assert_eq!(s.animation, None);

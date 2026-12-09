@@ -37,7 +37,7 @@ fn scaled_resizes_show_a_drag_waiting_for_its_picture_again() {
 
 #[test]
 fn turning_scaling_on_drops_the_clips_of_a_drag_going_on() {
-    let (mut p, _rx) = on_way();
+    let (mut p, rx) = on_way();
     p.enable_covers();
     let w = world(&[(A, LEFT)]);
     let t0 = Instant::now();
@@ -57,6 +57,18 @@ fn turning_scaling_on_drops_the_clips_of_a_drag_going_on() {
     );
     // The next frame resets it, so that it is shown as a scaled resize is.
     assert_eq!(p.resets, [A]);
+    // Dropped from its episode, it is shown again where the drag has it: a reset puts
+    // it back at its own frame, so `shown` is cleared with it, and the frame that
+    // sends the reset does not also show it (the reset would come after it).
+    let seen = frame_at(&mut p, &rx, t0 + ms(7), |_| Some(LEFT));
+    assert_eq!(shows(&seen), [(A.0, Show::Reset)]);
+    let seen = frame_at(&mut p, &rx, t0 + ms(14), |_| Some(LEFT));
+    assert_eq!(
+        shows(&seen),
+        [(A.0, show_at(FULL))],
+        "shown again where the drag has it"
+    );
+    assert_eq!(p.held[&A].shown.map(|(r, ..)| r), Some(FULL));
 }
 
 #[test]

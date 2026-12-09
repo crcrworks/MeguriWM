@@ -127,6 +127,8 @@ pub fn run(options: Options) -> Result<()> {
         config::Overrides {
             no_animations: options.no_animations,
             no_borders: options.no_borders,
+            no_clip: options.no_clip,
+            drag_outline: options.drag_outline,
         },
         hud.clone(),
         Some(socket_path.clone()),
@@ -186,7 +188,9 @@ pub fn run(options: Options) -> Result<()> {
     }
     // `--no-clip` shows every resize scaled, and leaves windows uncut to their
     // viewports; `meguriwm.resize.scale` takes the clip of resizes alone away, which
-    // the core applies as it configures (as on a reload).
+    // the core applies as it configures (as on a reload). Both flags go through
+    // `config::Overrides` too, so that a reload's `settings` still carries them and
+    // `Tiler::configure` does not put the config's values back over them.
     let placer = Placer::new(dock, animation, options.no_clip, options.drag_outline);
     let (mut tiler, handles) = Tiler::new(tiling, placer);
     let Handles {

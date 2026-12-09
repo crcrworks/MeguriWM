@@ -112,6 +112,7 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 - `meguriwm.resize.scale` と `meguriwm.resize.drag_outline` は `hl.config({ meguriwm = { resize = { … } } })` と書く。これも Hyprland ではエラーになる。
 - コマンドラインの `--no-animations` と `--no-borders` は、設定より優先する。
 - `--no-clip` は、`meguriwm.resize.scale = true` より広い。リサイズを拡縮して見せるのに加えて、ウィンドウをビューポートで切り取らない（[animation.md](animation.md#クリップを使えないとき)）。設定は、代役のスレッドとビューポートのクリップをそのまま使う。
+- `--drag-outline` は `meguriwm.resize.drag_outline = true` と同じ見せ方（[animation.md](animation.md#ドラッグ中)）で、設定より優先する。どちらも、次に始まるドラッグから効く。どちらのフラグも `config::Overrides` として設定の読み込みに渡すので、設定を読み直しても（自動リロード、`hl.config`）、argv の指定が設定に負けることはない。
 
 ### Scrolling
 
