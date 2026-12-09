@@ -105,10 +105,13 @@ Hyprland と同じく、`hl.*` の引数や値の誤りの多くは Lua のエ�
 | `misc.mouse_move_focuses_monitor`、`binds.window_direction_monitor_fallback`、`general.no_focus_fallback` | 複数のディスプレイ（[workspace.md](workspace.md#複数のディスプレイ)）。ポインタが入ったディスプレイにフォーカスする（既定 true）、方向のフォーカスと移動が隣のディスプレイへ続く（既定 true）、方向のフォーカスが回り込まない（既定 false） |
 | `binds.workspace_center_on`、`cursor.no_warps`、`cursor.warp_on_change_workspace`、`cursor.warp_on_monitor_change` | ポインタを動かすこと（[workspace.md](workspace.md#ポインタ)）。別のディスプレイへ切り替えたとき、ウィンドウ（1、既定）かディスプレイの中央（0）へ動かす、動かさない（既定 false）、切り替えで動かす（0〜2、既定 0）、別のディスプレイへの切り替えで動かす（-1〜2、既定 -1 で前者に従う） |
 | `meguriwm.super` | MeguriWM だけのキー。`"option"`（既定）か `"command"`。`SUPER` の意味を決める（[キー文字列](#キー文字列)）。Scrolling のトラックパッドとホイールで押すキーもこれである |
+| `meguriwm.resize.scale`、`meguriwm.resize.drag_outline` | リサイズの見せ方。`scale = true` で、大きさの変わるウィンドウを、アプリがリサイズする間、拡縮して見せる（既定 false。クリップして自分の大きさのまま見せる）。`drag_outline = true` で、リサイズのドラッグの間、ウィンドウはそのままにし、ボーダーだけをドラッグの位置に出す（既定 false。クリップするときだけ効く） |
 | `scrolling.*`、`gestures.scrolling.*`、`meguriwm.scrolling.*` | Scrolling レイアウト（[Scrolling](#scrolling)） |
 
 - `meguriwm.super` は `hl.config({ meguriwm = { super = "command" } })` と書く。Hyprland はこのキーを知らないので、同じファイルを Hyprland で読むと、このキーだけがエラーとして記録される（ほかの設定は効く）。両方で使うなら、MeguriWM 用のファイルに書き、共通の部分を `require` する。
+- `meguriwm.resize.scale` と `meguriwm.resize.drag_outline` は `hl.config({ meguriwm = { resize = { … } } })` と書く。これも Hyprland ではエラーになる。
 - コマンドラインの `--no-animations` と `--no-borders` は、設定より優先する。
+- `--no-clip` は、`meguriwm.resize.scale = true` より広い。リサイズを拡縮して見せるのに加えて、ウィンドウをビューポートで切り取らない（[animation.md](animation.md#クリップを使えないとき)）。設定は、代役のスレッドとビューポートのクリップをそのまま使う。
 
 ### Scrolling
 

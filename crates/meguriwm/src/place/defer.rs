@@ -50,7 +50,7 @@ impl Placer {
         now: Instant,
     ) {
         self.merge_deferred(world, sends, now);
-        let may = may && !self.moves() && self.caps.can_clip && self.stand_ins.enabled();
+        let may = may && !self.moves() && self.clips_resizes() && self.stand_ins.enabled();
         let fresh = |p: &Self, s: &Order| {
             p.resized_still(world, s) && !p.early.contains(&s.id) && !p.episodes.contains_key(&s.id)
         };

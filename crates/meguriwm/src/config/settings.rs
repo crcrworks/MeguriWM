@@ -15,7 +15,7 @@ use meguri_core::{
 use meguri_sys::input::Modifiers;
 use std::time::Duration;
 
-pub(super) const USED: [&str; 67] = [
+pub(super) const USED: [&str; 69] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -35,6 +35,8 @@ pub(super) const USED: [&str; 67] = [
     "animations.enabled",
     "misc.disable_autoreload",
     "meguriwm.super",
+    "meguriwm.resize.scale",
+    "meguriwm.resize.drag_outline",
     "input.follow_mouse",
     "input.follow_mouse_threshold",
     "input.mouse_refocus",
@@ -111,6 +113,12 @@ pub struct Settings {
     pub scrolling: ScrollingConfig,
     /// `layout` of `hl.workspace_rule`, of static filters only.
     pub layout_rules: Vec<LayoutRule>,
+    /// `meguriwm.resize.scale`: a window whose size changes is shown scaled instead
+    /// of clipped at its own size (`docs/design/non-stretch-resize.md`).
+    pub scale_resizes: bool,
+    /// `meguriwm.resize.drag_outline`: while a resize drag goes on, only the borders
+    /// are shown where it has the windows (with clipped resizes).
+    pub drag_outline: bool,
     /// `meguriwm.scrolling.trackpad_scroll`: SUPER and two fingers across scroll a tape.
     pub trackpad_scroll: bool,
     pub trackpad_scroll_speed: f64,
@@ -501,6 +509,8 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             layout,
             scrolling,
             layout_rules,
+            scale_resizes: store.bool("meguriwm.resize.scale"),
+            drag_outline: store.bool("meguriwm.resize.drag_outline"),
             trackpad_scroll: store.bool("meguriwm.scrolling.trackpad_scroll"),
             trackpad_scroll_speed: {
                 let v = store.float("meguriwm.scrolling.trackpad_scroll_speed");
@@ -663,6 +673,8 @@ mod tests {
                 layout: LayoutKind::Dwindle,
                 scrolling: ScrollingConfig::default(),
                 layout_rules: Vec::new(),
+                scale_resizes: false,
+                drag_outline: false,
                 trackpad_scroll: true,
                 trackpad_scroll_speed: 1.0,
                 trackpad_invert: false,
@@ -907,6 +919,27 @@ mod tests {
         assert_eq!(s.scrolling, ScrollingConfig::default(), "Niri's defaults");
         assert!(s.trackpad_scroll && !s.trackpad_invert && s.wheel_scroll);
         assert_eq!(s.trackpad_scroll_speed, 1.0);
+    }
+
+    #[test]
+    fn resize_visuals_are_meguriwm_s_and_clipped_by_default() {
+        let (s, notices) = settings_of("");
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(!s.scale_resizes, "clipped, at the windows' own sizes");
+        assert!(!s.drag_outline);
+
+        let (s, notices) = settings_of(
+            r#"hl.config({ meguriwm = { resize = { scale = true, drag_outline = true } } })"#,
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(s.scale_resizes && s.drag_outline);
+
+        // Hyprland knows neither key: one that reads the same file records them.
+        let config = config_of(r#"hl.config({ meguriwm = { resize = { scale = true } } })"#);
+        assert_eq!(config.errors(), Vec::<String>::new());
+        let (s, notices) = resolve(&config, Overrides::default());
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(s.scale_resizes && !s.drag_outline);
     }
 
     #[test]

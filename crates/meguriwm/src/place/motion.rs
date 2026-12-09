@@ -523,7 +523,7 @@ impl Placer {
             return;
         }
         // Only a resize drag is shown by borders alone.
-        let outline = self.caps.can_clip && self.outline && carried.is_none();
+        let outline = self.clips_resizes() && self.outline && carried.is_none();
         for t in targets {
             self.hold_dragged(world, t, companions, outline, now);
         }
@@ -665,7 +665,7 @@ impl Placer {
                     && !self.stand_ins.has(t.id)
                     // Of its size until now, the drag resizes it from here.
                     && !self.begin_dragged(world, t, last, companions, now)
-                    && self.caps.can_clip
+                    && self.clips_resizes()
                     && world
                         .window(t.id)
                         .is_some_and(|w| clip::resizes(w.frame.size, t.frame.size))
@@ -715,7 +715,7 @@ impl Placer {
         }
         if self.episodes.contains_key(&t.id) {
             self.retarget_episode(world, t.id, Some(shown), t.frame, now);
-        } else if !self.caps.can_clip {
+        } else if !self.clips_resizes() {
             self.ask_cover(world, t.id, waits, now);
         } else if !self.begin_dragged(world, t, frame, companions, now)
             && clip::resizes(frame.size, t.frame.size)
@@ -1106,7 +1106,7 @@ impl Placer {
                         // long ago: it is waited for from now, as at a pause.
                         self.stand_ins.plate_patience_from(s.id, now);
                     }
-                } else if self.caps.can_clip {
+                } else if self.clips_resizes() {
                     // Shown by its border alone, or of its size until the drag's
                     // last step; or held by an earlier resize without motions.
                     let begin = if dragged {
