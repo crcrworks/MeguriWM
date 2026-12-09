@@ -98,6 +98,13 @@ impl<C: Companions> Cx<'_, C> {
         if let Some(e) = self.episode(id) {
             return self.held_clipped(id, h, own, e);
         }
+        // Reset by this frame (its episode dropped, as `meguriwm.resize.scale` turned
+        // on): a show would come before the reset in the batch and be undone by it.
+        // `reset_shown` clears `shown` with the episode, so the next frame shows it
+        // again where the drag has it.
+        if self.resets.contains(&id) {
+            return true;
+        }
         let at = self.at;
         let there = own.is_some_and(|f| f.approx_eq(&h.rect, EPSILON));
         // Shown at its own frame and size by the last frame, which was answered.
@@ -499,7 +506,13 @@ impl Placer {
         let mut resets = std::mem::take(&mut self.resets);
         for id in resets.drain(..) {
             // A reset takes the clip off too: a viewport's is owed again, after it.
-            self.episodes.remove(&id);
+            let clipped = self.episodes.remove(&id).is_some();
+            // A window still held (a drag going on) was shown clipped: the reset puts
+            // it back at its own frame, so it is shown again, as the drag has it, by
+            // the next frame.
+            if clipped && let Some(h) = self.held.get_mut(&id) {
+                h.shown = None;
+            }
             self.unclipped(id);
             self.companion_clips.remove(&id);
             let later = frame(id).is_some_and(|f| companions.settle(id, f));

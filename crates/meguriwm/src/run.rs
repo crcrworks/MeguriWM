@@ -79,9 +79,10 @@ pub struct Options {
     pub redact: bool,
     pub no_animations: bool,
     pub no_borders: bool,
-    /// Resize by scaling, as without the bridge's clipping.
+    /// Resize by scaling, as without the bridge's clipping, whatever the config says.
     pub no_clip: bool,
-    /// Show resize drags by the borders alone until they end.
+    /// Show resize drags by the borders alone until they end, whatever the config
+    /// says.
     pub drag_outline: bool,
     pub state: Option<std::path::PathBuf>,
     pub no_restore: bool,
@@ -126,6 +127,8 @@ pub fn run(options: Options) -> Result<()> {
         config::Overrides {
             no_animations: options.no_animations,
             no_borders: options.no_borders,
+            no_clip: options.no_clip,
+            drag_outline: options.drag_outline,
         },
         hud.clone(),
         Some(socket_path.clone()),
@@ -183,6 +186,11 @@ pub fn run(options: Options) -> Result<()> {
             meguri_sys::input::pointer().map(|p| Point { x: p.x, y: p.y })
         })),
     }
+    // `--no-clip` shows every resize scaled, and leaves windows uncut to their
+    // viewports; `meguriwm.resize.scale` takes the clip of resizes alone away, which
+    // the core applies as it configures (as on a reload). Both flags go through
+    // `config::Overrides` too, so that a reload's `settings` still carries them and
+    // `Tiler::configure` does not put the config's values back over them.
     let placer = Placer::new(dock, animation, options.no_clip, options.drag_outline);
     let (mut tiler, handles) = Tiler::new(tiling, placer);
     let Handles {

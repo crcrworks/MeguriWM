@@ -234,6 +234,10 @@ impl Tiler {
             enabled: shadows,
             rules: shadow_rules,
         } = settings.shadows;
+        // Before the layout reads `can_clip`: `meguriwm.resize.scale` takes the clip
+        // of resizes away, leaving the bridge's capability for viewports and cameras.
+        self.placer.set_scale_resizes(settings.scale_resizes);
+        self.placer.set_drag_outline(settings.drag_outline);
         self.tiling.configure(TilingConfig {
             gaps: settings.gaps,
             gap_rules: settings.rules,

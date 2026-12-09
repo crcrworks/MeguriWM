@@ -33,6 +33,12 @@ hl.animation({ leaf = "global", enabled = true, speed = 8, bezier = "default" })
 -- hl.workspace_rule({ workspace = "w[tv1]", gaps_out = { top = 20, right = 300, bottom = 20, left = 300 } })
 -- hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bottom = 20, left = 150 } })
 
+-- How a resize is shown while the app resizes the window. By default the window is
+-- clipped, at its own size, as the drag has it. `scale = true` shows it scaled
+-- instead, as `--no-clip` does; `drag_outline = true` shows only the borders while a
+-- resize drag goes on (docs/development/config.md, "設定値").
+-- hl.config({ meguriwm = { resize = { scale = false, drag_outline = false } } })
+
 local mod = "SUPER" -- Option unless meguriwm.super is "command"
 
 for _, d in ipairs({ { "h", "left" }, { "j", "down" }, { "k", "up" }, { "l", "right" } }) do

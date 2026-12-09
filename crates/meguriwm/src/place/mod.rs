@@ -304,6 +304,10 @@ pub struct Placer {
     /// Clipped, a resize drag shows only the borders where it has the windows, which
     /// stay as they are until it ends.
     outline: bool,
+    /// `meguriwm.resize.scale` (or `--no-clip`): windows whose size changes are shown
+    /// scaled, as when the bridge cannot clip them. The clips of cameras and viewports
+    /// are still wanted, so the bridge's capability is what `caps.can_clip` says.
+    scale_resizes: bool,
     regroup: bool,
     /// A pass is due at once (the bridge came back).
     kick: bool,
@@ -383,8 +387,10 @@ pub struct Placer {
 impl Placer {
     /// `dock` must have passed [`bridge::check`], and, with an `animation`, be able
     /// to update windows ([`meguri_dock::DockInfo::can_update`]). `no_clip` shows
-    /// resizes scaled, as without [`meguri_dock::DockInfo::can_clip`]. `drag_outline`
-    /// shows only the borders while a resize drag goes on, when clipping.
+    /// resizes scaled, as without [`meguri_dock::DockInfo::can_clip`], and no window
+    /// cut to a viewport either. `drag_outline` shows only the borders while a resize
+    /// drag goes on, when clipping. [`Placer::set_scale_resizes`] takes the clip of
+    /// resizes alone away, as `meguriwm.resize.scale` does.
     pub fn new(
         dock: DockClient,
         animation: Option<Animation>,
@@ -405,6 +411,7 @@ impl Placer {
             groups: hello.can_group(),
             shades: hello.can_shade(),
             outline: drag_outline,
+            scale_resizes: no_clip,
             ..Self::with_link(Link::Ready(dock), animation)
         };
         p.caps.can_clip = clips && p.raises;
@@ -425,6 +432,7 @@ impl Placer {
                 can_clip: false,
             },
             outline: false,
+            scale_resizes: false,
             regroup: false,
             kick: false,
             managed: None,
@@ -482,8 +490,16 @@ impl Placer {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_scaled_resizes(mut self, scaled: bool) -> Self {
+        self.scale_resizes = scaled;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_clips(mut self, clips: bool) -> Self {
         self.caps.can_clip = clips;
+        // A placer without clips shows its resizes scaled.
+        self.scale_resizes = !clips;
         self
     }
 
@@ -495,6 +511,52 @@ impl Placer {
     pub(crate) fn with_outline(mut self, outline: bool) -> Self {
         self.outline = outline;
         self
+    }
+
+    /// `meguriwm.resize.scale`: resizes shown clipped at their own sizes from now on,
+    /// or scaled. A window being shown clipped is reset, its stand-ins and plate with
+    /// it, so that its resize goes on as a scaled one; turning clipping back on lets
+    /// the next resize of a window begin clipped.
+    pub fn set_scale_resizes(&mut self, scaled: bool) {
+        if scaled && !self.scale_resizes {
+            self.end_episodes();
+        }
+        self.scale_resizes = scaled;
+    }
+
+    /// `meguriwm.resize.drag_outline`: a resize drag shown by its borders alone from
+    /// now on, or again by its windows. A drag going on keeps the way it began: one
+    /// shown by its border alone never shows the window, so turning that on would
+    /// leave it where it was.
+    pub fn set_drag_outline(&mut self, outline: bool) {
+        self.outline = outline;
+    }
+
+    /// Every window shown clipped is reset by the next frame, so that its resize goes
+    /// on as a scaled one (`meguriwm.resize.scale`) or as a plain placement.
+    fn end_episodes(&mut self) {
+        let ids: Vec<WindowId> = self.episodes.keys().copied().collect();
+        for id in ids {
+            self.stand_ins.uncover(id);
+            self.stand_ins.unplate(id);
+            // A window still held (a drag going on) was shown clipped, and the reset
+            // puts it back at its own frame: shown as the drag has it no longer, so
+            // the frame after the reset shows it again. Its episode goes here, before
+            // the reset is sent, so [`Placer::reset_shown`] cannot tell by it.
+            if let Some(h) = self.held.get_mut(&id) {
+                h.shown = None;
+            }
+            // A viewport's clip is owed again after the reset.
+            self.unclipped(id);
+            self.resets.push(id);
+        }
+        self.episodes.clear();
+    }
+
+    /// Whether a window whose size changes is shown clipped at its own size: the
+    /// bridge can clip it, and the config asks for it.
+    pub(super) fn clips_resizes(&self) -> bool {
+        self.caps.can_clip && !self.scale_resizes
     }
 
     pub fn start(&mut self, inbox: Arc<Inbox>) -> std::io::Result<()> {
@@ -862,7 +924,7 @@ impl Placer {
         begin: Begin,
         now: Instant,
     ) -> bool {
-        if !self.caps.can_clip {
+        if !self.clips_resizes() {
             return false;
         }
         if self.episodes.contains_key(&id) {

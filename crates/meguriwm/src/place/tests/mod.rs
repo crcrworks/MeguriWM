@@ -8,6 +8,7 @@ mod drag;
 mod drag_clip;
 mod motion;
 mod plate;
+mod resize_modes;
 mod scrolling;
 mod stand_ins;
 

@@ -151,11 +151,13 @@ pub struct RunArgs {
     /// Draw no borders, whatever the config says.
     #[arg(long)]
     pub no_borders: bool,
-    /// Resize windows by scaling instead of clipping, for comparisons.
+    /// Resize windows by scaling instead of clipping, for comparisons, whatever
+    /// `meguriwm.resize.scale` says.
     #[arg(long)]
     pub no_clip: bool,
     /// While a resize drag goes on, show only the borders where it has the windows,
-    /// leaving the windows as they are until it ends (when clipping).
+    /// leaving the windows as they are until it ends (when clipping), whatever
+    /// `meguriwm.resize.drag_outline` says.
     #[arg(long)]
     pub drag_outline: bool,
     /// The session file, instead of $XDG_STATE_HOME/meguriwm/session or
