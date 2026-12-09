@@ -539,6 +539,13 @@ impl Placer {
         for id in ids {
             self.stand_ins.uncover(id);
             self.stand_ins.unplate(id);
+            // A window still held (a drag going on) was shown clipped, and the reset
+            // puts it back at its own frame: shown as the drag has it no longer, so
+            // the frame after the reset shows it again. Its episode goes here, before
+            // the reset is sent, so [`Placer::reset_shown`] cannot tell by it.
+            if let Some(h) = self.held.get_mut(&id) {
+                h.shown = None;
+            }
             // A viewport's clip is owed again after the reset.
             self.unclipped(id);
             self.resets.push(id);
