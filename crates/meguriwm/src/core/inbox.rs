@@ -1,7 +1,8 @@
 //! What reaches the core thread, and what it reports back of each batch.
 
 use crate::{
-    border, bridge, config, cover, observe::runloop::Mailbox, place::Placed, query::Snapshot,
+    border, bridge, clock::Screen, config, cover, observe::runloop::Mailbox, place::Placed,
+    query::Snapshot,
 };
 use meguri_core::{
     Change, Command, Effect, Event, Grab, Pid, Point, Rect, ReservedMap, Switch, WindowId, World,
@@ -58,6 +59,8 @@ pub(super) enum Input {
         id: WindowId,
     },
     DisplaysChanging,
+    /// A screen's display link stops calling once it goes away or sleeps.
+    RefreshClock(Option<Screen>),
     Quit {
         code: i32,
     },
@@ -105,6 +108,10 @@ impl Inbox {
 
     pub fn displays_changing(&self) {
         self.platform(Input::DisplaysChanging);
+    }
+
+    pub fn refresh_clock(&self, screen: Option<Screen>) {
+        self.platform(Input::RefreshClock(screen));
     }
 
     pub fn app_event(&self, pid: Pid, generation: u64, event: Event) {

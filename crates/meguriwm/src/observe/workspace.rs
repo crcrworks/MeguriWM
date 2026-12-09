@@ -1,7 +1,7 @@
 //! macOS 26 only delivers Space notifications to a process that runs `NSApplication`,
 //! so this owns the main thread.
 
-use crate::core::Inbox;
+use crate::{clock::Screen, core::Inbox};
 use block2::RcBlock;
 use meguri_core::{
     ActivationPolicy, AppInfo, Display, DisplayId, Event, Monitor, Pid, Rect, SpaceId,
@@ -17,7 +17,8 @@ use objc2_app_kit::{
     NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidHideApplicationNotification,
     NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
-    NSWorkspaceDidUnhideApplicationNotification,
+    NSWorkspaceDidUnhideApplicationNotification, NSWorkspaceDidWakeNotification,
+    NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
     NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSObjectProtocol, NSRect,
@@ -108,9 +109,11 @@ fn observe(
             NSWorkspaceDidUnhideApplicationNotification,
             NSWorkspaceActiveSpaceDidChangeNotification,
             NSApplicationDidChangeScreenParametersNotification,
+            NSWorkspaceDidWakeNotification,
+            NSWorkspaceScreensDidWakeNotification,
         )
     };
-    let (launch, terminate, activated, hide, unhide, space, screens) = names;
+    let (launch, terminate, activated, hide, unhide, space, screens, woke, screens_woke) = names;
 
     let (i, r) = (inbox.clone(), reported.clone());
     on(
@@ -179,8 +182,17 @@ fn observe(
         screens,
         Box::new(move |_| {
             i.event(Event::DisplaysChanged(displays(mtm, cid)));
+            i.refresh_clock(Screen::fastest(mtm));
         }),
     );
+    for name in [woke, screens_woke] {
+        let i = inbox.clone();
+        on(
+            &center,
+            name,
+            Box::new(move |_| i.refresh_clock(Screen::fastest(mtm))),
+        );
+    }
     tokens
 }
 

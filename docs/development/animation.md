@@ -437,6 +437,7 @@ Placer は、transform で見せられるか（`can_transform`）、クリップ
 ## フレームの時計
 
 - `NSScreen.displayLinkWithTarget:selector:`（macOS 14 以降）を使う。画面は起動時に、メインスレッドで、最大リフレッシュレートが最も高いものを 1 つ選ぶ。
+- 画面の構成が変わったとき（`NSApplicationDidChangeScreenParametersNotification`）と、スリープや画面のスリープから戻ったとき（`NSWorkspaceDidWakeNotification`、`NSWorkspaceScreensDidWakeNotification`）は、画面を選び直してリンクを作り直す。古いリンクは先に止める。リンクの画面が外れたり眠ったりすると、リンクは呼ばなくなる。クラムシェルでのディスプレイの切り替えやスリープの後、フレームが再試行タイマー（約 55ms おき、18〜20fps）でしか作られなくなっていた。画面が 1 つもない間はリンクを持たず、フレームは再試行タイマーで作る。
 - リンクはコアスレッドで作り、その run loop に common modes で入れる。PoC 4 と同じ構成で、QoS は user-interactive である（[poc1b/dl_thread.m](../research/probes/poc1b/dl_thread.m)）。
 - 希望するフレームレートは、最小・最大・希望とも、その画面の最大値にする。
 - 動いているウィンドウがあるときだけ動かし、それ以外は止めておく。アニメーションの後、アイドル時の CPU 時間は 5 秒で 0ms だった（`ps` の分解能は 10ms）。

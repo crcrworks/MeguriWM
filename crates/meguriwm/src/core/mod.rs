@@ -78,6 +78,14 @@ struct Batch {
     queries: Vec<mpsc::Sender<Arc<Snapshot>>>,
     ipc_states: Vec<u64>,
     dispatched: Vec<Dispatched>,
+    clock: ClockUpdate,
+}
+
+#[derive(Default)]
+enum ClockUpdate {
+    #[default]
+    Unchanged,
+    Screen(Option<Screen>),
 }
 
 /// When a batch was taken, and of what.
@@ -203,12 +211,7 @@ unsafe fn start_tiler(core: *mut Core, inbox: &Arc<Inbox>, startup: Startup) {
     }
     if tiler.placer.animates() {
         match startup.screen {
-            Some(screen) => {
-                // SAFETY: the core outlives the clock, and `tick` runs on its run loop.
-                this.clock = Some(objc2::rc::autoreleasepool(|_| unsafe {
-                    Clock::install(&screen, core.cast(), tick)
-                }));
-            }
+            Some(screen) => replace_clock(&mut this.clock, core, Some(screen)),
             None => {
                 eprintln!(
                     "meguriwm: no screen to take frames from; windows are placed without animations"
@@ -358,6 +361,7 @@ impl Core {
                 }
             }
             Input::DisplaysChanging => self.displays_changing(now, &mut batch.actions),
+            Input::RefreshClock(screen) => batch.clock = ClockUpdate::Screen(screen),
             Input::Drag(drag) => batch.drags.push(drag),
             Input::Pointer { at: to, under } => batch.moves.push((at, to, under)),
             Input::Configure(settings) => self.configure(*settings),
@@ -480,6 +484,9 @@ impl Core {
                 tiler.follow_mouse(&self.world, &batch.moves, &mut batch.actions);
             }
             tiler.raise_in_apps(&self.apps);
+        }
+        if let ClockUpdate::Screen(screen) = std::mem::take(&mut batch.clock) {
+            self.refresh_clock(screen);
         }
         self.dress_windows(&batch);
         self.arm_retry(Instant::now());
@@ -607,8 +614,9 @@ impl Core {
             return;
         };
         let style = tiler.configure(settings);
+        let animates = tiler.placer.animates();
         if let (Some(borders), Some(style)) = (&mut self.borders, style) {
-            let fade = if self.clock.is_some() {
+            let fade = if animates {
                 style.fade
             } else {
                 meguri_core::Animation {
@@ -692,6 +700,15 @@ impl Core {
         }
     }
 
+    fn refresh_clock(&mut self, screen: Option<Screen>) {
+        if !self.tiler.as_ref().is_some_and(|t| t.placer.animates()) {
+            return;
+        }
+        let core = (self as *mut Self).cast();
+        replace_clock(&mut self.clock, core, screen);
+        self.sync_clock();
+    }
+
     fn sync_clock(&self) {
         if let (Some(clock), Some(tiler)) = (&self.clock, &self.tiler) {
             clock.run(
@@ -745,6 +762,17 @@ impl Core {
                 .is_some_and(|handle| handle.generation() == generation),
         }
     }
+}
+
+fn replace_clock(slot: &mut Option<Clock>, core: *mut Core, screen: Option<Screen>) {
+    objc2::rc::autoreleasepool(|_| {
+        *slot = None;
+        if let Some(screen) = screen {
+            // SAFETY: the core is leaked and never moves (`run`), so `core` outlives
+            // the clock, and `tick` runs on this thread's run loop.
+            *slot = Some(unsafe { Clock::install(&screen, core.cast(), tick) });
+        }
+    });
 }
 
 fn drain_or_abort(info: *mut c_void) {
