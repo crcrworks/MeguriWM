@@ -201,6 +201,13 @@ pub enum Event {
     /// (1322 never arrived), so AX is the trigger; the title itself is re-read from
     /// WindowServer.
     WindowTitleChanged(WindowId),
+    /// From AX: a new element for the window was created (including a window ordered
+    /// back in before WindowServer reported it off screen).
+    WindowElementCreated(WindowId),
+    /// From AX: the window's element was destroyed. An app closing or ordering out a
+    /// window says so here first; WindowServer's notices follow when the close
+    /// animation ends.
+    WindowElementDestroyed(WindowId),
     FocusedWindowChanged {
         pid: Pid,
         id: Option<WindowId>,

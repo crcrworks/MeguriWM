@@ -228,13 +228,11 @@ impl AppThread {
         }
     }
 
-    fn attach(&mut self, element: Element) {
+    fn attach(&mut self, element: Element) -> Option<WindowId> {
         if self.windows.contains_key(&element) {
-            return;
+            return None;
         }
-        let Some(id) = element.window_id().map(WindowId) else {
-            return;
-        };
+        let id = element.window_id().map(WindowId)?;
         let _ = element.set_messaging_timeout(MESSAGING_TIMEOUT);
         let refcon = self.refcon();
         if let Some(observer) = &self.observer {
@@ -258,20 +256,23 @@ impl AppThread {
         }
         self.elements.insert(id, element.clone());
         self.windows.insert(element, id);
+        Some(id)
     }
 
     fn on_notification(&mut self, element: Element, name: &CFString) {
         if name == notification::window_created() {
-            self.attach(element);
+            if let Some(id) = self.attach(element) {
+                self.send(Event::WindowElementCreated(id));
+            }
         } else if name == notification::focused_window_changed() {
             let id = element.window_id().map(WindowId);
             self.send(Event::FocusedWindowChanged { pid: self.pid, id });
         } else if name == notification::element_destroyed() {
-            // Only bookkeeping: WindowServer reports the destruction to the core.
             if let Some(id) = self.windows.remove(&element)
                 && self.elements.get(&id) == Some(&element)
             {
                 self.elements.remove(&id);
+                self.send(Event::WindowElementDestroyed(id));
             }
         } else if name == notification::title_changed()
             && let Some(&id) = self.windows.get(&element)

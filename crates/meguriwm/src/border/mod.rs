@@ -288,7 +288,8 @@ impl Borders {
         let layered = placement.dock_layered();
         for w in world.windows() {
             let id = w.id;
-            let managed = placement.in_scope(w.pid)
+            let managed = !w.closing
+                && placement.in_scope(w.pid)
                 && matches!(world.manage(id), Some(Manage::Tile | Manage::Float(_)));
             let parked = managed && placement.parked(id);
             // Parked, but shown elsewhere cut to its display (a tile peeking in from
@@ -1016,6 +1017,23 @@ mod tests {
             ..peeking
         });
         assert_eq!(raises(&shown), [(0, true, true)], "{shown:?}");
+    }
+
+    #[test]
+    fn a_closing_window_has_its_border_ordered_out_until_it_is_shown_again() {
+        let mut rig = Rig::new();
+        rig.pass(SHOWN);
+        rig.made(0, 100);
+        rig.world.apply(Event::WindowElementDestroyed(ID));
+        assert_eq!(rig.pass(SHOWN), [Op::Hide { id: ID }]);
+        assert_eq!(rig.pass(SHOWN), []);
+        rig.world.apply(Event::Server {
+            notice: ServerNotice::OrderedIn,
+            id: ID,
+        });
+        assert_eq!(rig.pass(SHOWN), []);
+        rig.world.apply(Event::WindowElementCreated(ID));
+        assert_eq!(raises(&rig.pass(SHOWN)), [(0, true, true)]);
     }
 
     #[test]

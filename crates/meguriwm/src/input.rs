@@ -93,6 +93,13 @@ pub fn spawn_keys(
                 if !decision.fire.is_empty() {
                     run(&mut tap, &decision.fire, &keys, &to_config);
                 }
+                if !decision.swallow
+                    && !press.up
+                    && !press.repeat
+                    && press.modifiers.contains(Modifiers::COMMAND)
+                {
+                    keys.check_minimized();
+                }
                 decision.swallow
             });
             let filter_tap = tap.clone();

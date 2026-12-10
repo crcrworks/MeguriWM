@@ -25,12 +25,13 @@ use inbox::{Input, Move, Source, Stamped};
 use ipc::{Dispatched, Waits};
 use meguri_core::{Change, Command, Pid, Style, WindowId, World};
 use meguri_sys::{
+    input::Click,
     overlay,
     skylight::ConnectionId,
     thread::{Qos, set_current_qos},
 };
 use objc2_core_foundation::{CFRunLoop, CFRunLoopTimer};
-use observe::{Backoff, Settling, Subscription};
+use observe::{Backoff, MinimizeProbe, Settling, Subscription};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -59,6 +60,7 @@ struct Core {
     covers: Option<Covers>,
     clock: Option<Clock>,
     settling: Settling,
+    minimize_probe: MinimizeProbe,
     output: Box<dyn Output>,
     /// The commands of the waited IPC dispatches.
     waits: Waits,
@@ -158,6 +160,7 @@ fn run(
         spaces_warned: false,
         tiler,
         settling: Settling::default(),
+        minimize_probe: MinimizeProbe::default(),
         borders: None,
         covers: None,
         clock: None,
@@ -398,12 +401,16 @@ impl Core {
             }
             Input::Scroll(event) => self.scroll(event, &mut batch.actions),
             Input::Click(click) => {
+                if matches!(click, Click::Up { dragged: false, .. }) {
+                    self.minimize_probe.arm(now);
+                }
                 if let Some(tiler) = &mut self.tiler
                     && self.world.is_synced()
                 {
                     tiler.on_click(&self.world, self.cid, click);
                 }
             }
+            Input::CheckMinimized => self.minimize_probe.arm(now),
             Input::Bridge(reply) => self.bridge_reply(reply, &mut batch.actions),
             Input::Cover(reply) => self.cover_reply(reply),
             Input::Focused { id } => {
@@ -463,6 +470,10 @@ impl Core {
             tiler.expire(&self.world, begin, &mut batch.actions);
         }
         self.settle_displays(begin, &mut batch);
+        let check_minimized = self.minimize_probe.take_due(begin);
+        if check_minimized && self.world.is_synced() {
+            self.world.refresh_visible();
+        }
         let (listing, query) = self.read_windows(begin, &mut batch.changes);
         let commands = std::mem::take(&mut batch.commands);
         let drags = std::mem::take(&mut batch.drags);
@@ -660,6 +671,7 @@ impl Core {
     fn has_pending_work(&self) -> bool {
         let now = Instant::now();
         self.settling.deadline().is_some_and(|at| at <= now)
+            || self.minimize_probe.deadline().is_some_and(|at| at <= now)
             || self.world.wants_listing()
             || self.world.has_pending_reads()
             || self.subscription.failed
@@ -731,6 +743,7 @@ impl Core {
             .and_then(|t| t.wake(now))
             .into_iter()
             .chain(self.settling.deadline())
+            .chain(self.minimize_probe.deadline())
             .min()
             .map(|at| at.saturating_duration_since(now));
         let frames = self

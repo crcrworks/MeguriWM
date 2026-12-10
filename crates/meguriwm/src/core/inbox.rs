@@ -48,6 +48,7 @@ pub(super) enum Input {
     Scroll(ScrollEvent),
     /// The left button, for telling a click from a drag.
     Click(Click),
+    CheckMinimized,
     Bridge(bridge::Reply),
     Border(border::Reply),
     Cover(cover::Reply),
@@ -151,6 +152,10 @@ impl Inbox {
 
     pub fn click(&self, click: Click) {
         self.platform(Input::Click(click));
+    }
+
+    pub fn check_minimized(&self) {
+        self.platform(Input::CheckMinimized);
     }
 
     pub fn bridge(&self, reply: bridge::Reply) {

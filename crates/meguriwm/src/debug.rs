@@ -274,6 +274,7 @@ impl Printer {
                 world.window(*id).is_some_and(|w| w.minimized()),
                 manage_label(world.manage(*id))
             ),
+            Change::WindowClosing(id) => write!(out, "closing {}", self.window_label(world, *id)),
             Change::WindowState(id) => match world.window(*id) {
                 Some(w) => write!(
                     out,
