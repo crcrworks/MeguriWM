@@ -98,6 +98,26 @@ pub static MEGURIWM: &[Opt] = &[
     ),
     opt("meguriwm.scrolling.trackpad_invert", Kind::Bool, "false"),
     opt("meguriwm.scrolling.wheel_scroll", Kind::Bool, "true"),
+    opt("meguriwm.mouse.drag_title_bar", Kind::Bool, "true"),
+    opt(
+        "meguriwm.mouse.title_bar_height",
+        Kind::Int {
+            min: Some(0),
+            max: Some(200),
+            names: &[],
+        },
+        "28",
+    ),
+    opt("meguriwm.mouse.resize_on_border", Kind::Bool, "true"),
+    opt(
+        "meguriwm.mouse.border_grab_area",
+        Kind::Int {
+            min: Some(0),
+            max: Some(40),
+            names: &[],
+        },
+        "6",
+    ),
     opt(
         "meguriwm.scrolling.struts_left",
         Kind::Int {

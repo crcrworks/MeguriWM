@@ -7,7 +7,7 @@ use crate::{
         self,
         keymap::{Action, Dsp, Move, Tap},
     },
-    core::{Drag, Inbox},
+    core::{Drag, Inbox, PlainHandle},
 };
 use meguri_core::{
     Command, Direction, Grab, LayoutCommand, LayoutMsgError, MonitorRef, Point, Special, Toggle,
@@ -76,6 +76,7 @@ pub fn spawn_keys(
     active: Arc<AtomicBool>,
     left_ours: Arc<AtomicBool>,
     follows: Arc<AtomicBool>,
+    plain: PlainHandle,
     tap: Arc<Mutex<Tap>>,
     to_config: mpsc::Sender<config::Msg>,
 ) -> Result<(), String> {
@@ -95,11 +96,18 @@ pub fn spawn_keys(
                 }
                 decision.swallow
             });
-            let filter_tap = tap.clone();
-            let takes = Box::new(move |button: Button, modifiers: Modifiers| {
-                lock(&filter_tap).grab(number(button), modifiers).is_some()
-            });
             let point = |p: CGPoint| Point { x: p.x, y: p.y };
+            let filter_tap = tap.clone();
+            let filter_plain = plain.clone();
+            let takes = Box::new(move |button: Button, modifiers: Modifiers, at: CGPoint| {
+                if lock(&filter_tap).grab(number(button), modifiers).is_some() {
+                    return true;
+                }
+                // A plain left press over a tile: the tap holds it back, and hands it
+                // on to the app unless it turns out to be a drag of ours.
+                button == Button::Left && modifiers.is_empty() && filter_plain.takes(point(at))
+            });
+            let drag_plain = plain;
             let pointer = inbox.clone();
             let moves = Box::new(move |at: CGPoint, under: u32| {
                 if follows.load(Ordering::Relaxed) {
@@ -109,9 +117,17 @@ pub fn spawn_keys(
             let drags = Box::new(move |drag| match drag {
                 MouseDrag::Press(button, modifiers, at) => {
                     let grab = lock(&tap).grab(number(button), modifiers);
-                    // The keymap may have changed since the tap took the press; the
-                    // drag that follows still needs a press.
-                    inbox.drag(Drag::Press(grab.unwrap_or(Grab::Move), point(at)));
+                    match grab {
+                        // The keymap may have changed since the tap took the press;
+                        // the drag that follows still needs a press.
+                        Some(grab) => inbox.drag(Drag::Press(grab, point(at))),
+                        // A plain press over a tile: which tile it takes hold of, if
+                        // any, is the core's to say.
+                        None if modifiers.is_empty() && drag_plain.takes(point(at)) => {
+                            inbox.drag(Drag::PlainPress(point(at)));
+                        }
+                        None => inbox.drag(Drag::Press(Grab::Move, point(at))),
+                    }
                 }
                 MouseDrag::Move(at) => inbox.drag(Drag::Move(point(at))),
                 MouseDrag::Release { at, .. } => inbox.drag(Drag::Release(point(at))),

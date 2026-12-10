@@ -1,6 +1,6 @@
 use super::Tiling;
 use super::floating::MIN_FLOATING;
-use super::types::{Effect, Grab, Workspace};
+use super::types::{Effect, Grab, PlainGrab, PlainKind, PlainTargets, Workspace, plain_edge_of};
 use crate::event::WindowId;
 use crate::geometry::{Point, Rect, Size};
 use crate::layout::{Direction, InsertOptions};
@@ -24,12 +24,13 @@ enum Drag {
     Move(Moving),
 }
 
-/// `sides`: left or right, then up or down.
+/// `sides`: left or right, then up or down; `None` is an axis the drag leaves
+/// alone (a plain press on one edge takes one axis only).
 #[derive(Clone, Copy, Debug)]
 struct Resizing {
     id: WindowId,
     from: Point,
-    sides: [Direction; 2],
+    sides: [Option<Direction>; 2],
     kind: Dragged,
 }
 
@@ -90,8 +91,12 @@ fn opposite(side: Direction) -> Direction {
     }
 }
 
-fn dragged(frame: Rect, sides: [Direction; 2], travel: [f64; 2]) -> Rect {
-    let along = |start: f64, length: f64, from_start: bool, travel: f64| {
+fn dragged(frame: Rect, sides: [Option<Direction>; 2], travel: [f64; 2]) -> Rect {
+    let along = |start: f64, length: f64, side: Option<Direction>, travel: f64| {
+        let Some(side) = side else {
+            return (start.round(), length);
+        };
+        let from_start = side == Direction::Left || side == Direction::Up;
         let new = if from_start {
             length - travel
         } else {
@@ -105,18 +110,8 @@ fn dragged(frame: Rect, sides: [Direction; 2], travel: [f64; 2]) -> Rect {
         };
         (start.round(), new.round())
     };
-    let (x, width) = along(
-        frame.origin.x,
-        frame.size.width,
-        sides[0] == Direction::Left,
-        travel[0],
-    );
-    let (y, height) = along(
-        frame.origin.y,
-        frame.size.height,
-        sides[1] == Direction::Up,
-        travel[1],
-    );
+    let (x, width) = along(frame.origin.x, frame.size.width, sides[0], travel[0]);
+    let (y, height) = along(frame.origin.y, frame.size.height, sides[1], travel[1]);
     Rect::new(x, y, width, height)
 }
 
@@ -130,6 +125,147 @@ impl Tiling {
         {
             self.drag.current = None;
         }
+    }
+
+    /// What a plain left press at `at` takes hold of, among the tiles shown there:
+    /// the title bar of the one under the pointer, or the edge of one whose frame
+    /// the press is within [`MouseSettings::border_grab_area`] of (inside or
+    /// outside). Floating windows are not offered: a plain drag over one stays the
+    /// app's.
+    ///
+    /// Edges win over a title bar in their band, because the top of every window is
+    /// both macOS's own vertical resize zone and the title bar: a press there must
+    /// resize, as the app would, not pick the tile up. Outside that band the title
+    /// bar moves. The edges of the tiles a press is nearer win over those it is
+    /// farther from, so that the gap between two tiles takes the nearer side of it.
+    pub fn plain_grabs(&self, world: &World, at: Point) -> Vec<PlainGrab> {
+        let mouse = &self.config.mouse;
+        if !mouse.drag_title_bar && !mouse.resize_on_border {
+            return Vec::new();
+        }
+        // Tiles do not overlap: each is laid out in its own share.
+        let shown: Vec<(WindowId, Rect)> = self
+            .targets
+            .iter()
+            .filter(|t| self.is_tiled(t.id))
+            .filter(|t| !self.is_physically_parked(t.id) && !self.under_special(t.id))
+            .map(|t| (t.id, t.frame))
+            .filter(|(id, frame)| {
+                world.window(*id).is_some() && frame.size.width > 0.0 && frame.size.height > 0.0
+            })
+            .collect();
+        let mut out = Vec::new();
+        // An edge first: its band reaches exactly where the app resizes, the title
+        // bar's top edge included.
+        if mouse.resize_on_border {
+            let grab = mouse.border_grab_area.max(0.0);
+            let nearest = shown
+                .iter()
+                .filter_map(|&(id, frame)| {
+                    let sides = plain_edge_of(frame, at, grab)?;
+                    // How far outside the frame the press is: a press inside it is
+                    // nearer than one in a gap.
+                    let dx = (frame.origin.x - at.x).max(at.x - frame.max_x()).max(0.0);
+                    let dy = (frame.origin.y - at.y).max(at.y - frame.max_y()).max(0.0);
+                    Some((dx.hypot(dy), id, frame, sides))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, id, frame, sides)) = nearest {
+                out.push(PlainGrab {
+                    id,
+                    kind: PlainKind::Resize(sides),
+                    area: frame,
+                });
+                return out;
+            }
+        }
+        if mouse.drag_title_bar {
+            let bar = mouse.title_bar_height.max(0.0);
+            if let Some(&(id, frame)) = shown
+                .iter()
+                .find(|(_, frame)| frame.contains(at) && at.y < frame.origin.y + bar)
+            {
+                out.push(PlainGrab {
+                    id,
+                    kind: PlainKind::Move,
+                    area: frame,
+                });
+            }
+        }
+        out
+    }
+
+    /// The tiles laid out at the last update, where a plain left press takes hold of
+    /// them ([`PlainTargets`]): what the input thread decides a press with.
+    ///
+    /// A tile parked off its display, or under an open special workspace, is left
+    /// out, as it is for [`Tiling::plain_grabs`].
+    pub fn plain_targets(&self, world: &World) -> PlainTargets {
+        let mut frames: Vec<Rect> = self
+            .targets
+            .iter()
+            .filter(|t| self.is_tiled(t.id))
+            .filter(|t| !self.is_physically_parked(t.id) && !self.under_special(t.id))
+            .map(|t| t.frame)
+            .collect();
+        frames.sort_by(|a, b| a.origin.y.total_cmp(&b.origin.y));
+        // A floating window shown is the app's to drag: it stops a plain press from
+        // being taken for a tile's underneath.
+        let floating: Vec<Rect> = self
+            .floating
+            .keys()
+            .filter(|id| !self.is_physically_parked(**id))
+            .filter_map(|&id| world.window(id).map(|w| w.frame))
+            .filter(|frame| !hidden(*frame, world.displays()))
+            .collect();
+        PlainTargets {
+            mouse: self.config.mouse,
+            frames,
+            floating,
+        }
+    }
+
+    /// Takes hold of a tile as a plain left press does: [`Tiling::plain_grabs`]'
+    /// offer, begun. Returns whether a drag began.
+    pub fn begin_plain_drag(
+        &mut self,
+        world: &World,
+        id: WindowId,
+        kind: PlainKind,
+        at: Point,
+    ) -> bool {
+        match kind {
+            PlainKind::Move if self.config.mouse.drag_title_bar => {
+                self.begin_drag(world, Grab::Move, id, at)
+            }
+            PlainKind::Resize(sides) if self.config.mouse.resize_on_border => {
+                self.begin_resize_sides(world, id, at, sides)
+            }
+            _ => false,
+        }
+    }
+
+    /// A resize drag along `sides` (left or right, then up or down), whatever the
+    /// point is: a plain press on an edge takes exactly those sides.
+    pub(super) fn begin_resize_sides(
+        &mut self,
+        world: &World,
+        id: WindowId,
+        at: Point,
+        sides: [Option<Direction>; 2],
+    ) -> bool {
+        self.end_drag(world);
+        let Some(w) = world.window(id) else {
+            return false;
+        };
+        if !self.in_scope(world, w.pid) || self.is_physically_parked(id) || self.under_special(id) {
+            return false;
+        }
+        if !self.begin_resize_with(world, id, at, sides) {
+            return false;
+        }
+        self.settle(self.placed.get(&id).copied());
+        true
     }
 
     pub fn begin_drag(&mut self, world: &World, grab: Grab, id: WindowId, at: Point) -> bool {
@@ -181,17 +317,27 @@ impl Tiling {
     fn begin_resize(&mut self, world: &World, id: WindowId, at: Point) -> bool {
         let c = self.frame_of(world, id).center();
         let sides = [
-            if at.x < c.x {
+            Some(if at.x < c.x {
                 Direction::Left
             } else {
                 Direction::Right
-            },
-            if at.y < c.y {
+            }),
+            Some(if at.y < c.y {
                 Direction::Up
             } else {
                 Direction::Down
-            },
+            }),
         ];
+        self.begin_resize_with(world, id, at, sides)
+    }
+
+    fn begin_resize_with(
+        &mut self,
+        world: &World,
+        id: WindowId,
+        at: Point,
+        sides: [Option<Direction>; 2],
+    ) -> bool {
         let kind = if let Some(workspace) = self.tape_of(id) {
             if self.area_of_ws(world, workspace).is_none() {
                 return false;
@@ -348,6 +494,9 @@ impl Tiling {
                 let edge = |side| edges[SIDES.iter().position(|s| *s == side).unwrap_or(0)];
                 let mut changed = false;
                 for (side, travel) in drag.sides.into_iter().zip(travel) {
+                    let Some(side) = side else {
+                        continue;
+                    };
                     let other = opposite(side);
                     match (edge(side), edge(other)) {
                         (Some(from), keep) => {
@@ -408,12 +557,12 @@ impl Tiling {
                 }
                 let cfg = &self.config.scrolling;
                 let edges = [
-                    if drag.sides[0] == Direction::Left {
+                    if drag.sides[0] == Some(Direction::Left) {
                         ResizeEdge::Left
                     } else {
                         ResizeEdge::Right
                     },
-                    if drag.sides[1] == Direction::Up {
+                    if drag.sides[1] == Some(Direction::Up) {
                         ResizeEdge::Top
                     } else {
                         ResizeEdge::Bottom
@@ -421,6 +570,9 @@ impl Tiling {
                 ];
                 let mut changed = false;
                 for i in 0..2 {
+                    if drag.sides[i].is_none() {
+                        continue;
+                    }
                     let delta = travel[i] - applied[i];
                     changed |= s.drag_resize_edge(id, edges[i], delta, area, gaps, cfg);
                 }

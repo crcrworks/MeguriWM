@@ -71,3 +71,18 @@ hl.bind(mod .. " + SHIFT + S", hl.dsp.window.move({ workspace = "special:magic" 
 
 hl.bind(mod .. " + mouse:0", hl.dsp.window.drag(), { mouse = true })   -- the left button
 hl.bind(mod .. " + mouse:1", hl.dsp.window.resize(), { mouse = true }) -- the right button
+
+-- Without Option: grabbing a tile's title bar moves it, and the edge of one resizes
+-- it, as macOS windows are grabbed. Set either to false to only have the bindings
+-- above (meguriwm.mouse.drag_title_bar, title_bar_height, resize_on_border,
+-- border_grab_area).
+hl.config({
+    meguriwm = {
+        mouse = {
+            drag_title_bar   = true,
+            title_bar_height = 28,
+            resize_on_border = true,
+            border_grab_area = 6,
+        },
+    },
+})

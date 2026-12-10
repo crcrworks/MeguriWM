@@ -38,10 +38,11 @@ pub use session::SavedLayout;
 pub use stacking::{Layer, Stacked, floats_to_raise, in_front_at};
 pub use switch::Slide;
 pub use tiling::{
-    Binding, Command, Effect, Grab, Insets, MonitorReserve, MonitorSettings, PointerSource,
-    ReservedMap, Scope, ScrollHint, ScrollingCamera, Settings, Shift, SpecialSettings, Switch,
-    Target, Tiling, TilingConfig, Toggle, WorkArea, WorkspaceLayout, WorkspaceParse, WorkspaceRef,
-    class_of, resolve_workspace, work_area,
+    Binding, Command, Effect, Grab, Insets, MonitorReserve, MonitorSettings, MouseSettings,
+    PLAIN_INSIDE, PlainGrab, PlainKind, PlainTargets, PointerSource, ReservedMap, Scope,
+    ScrollHint, ScrollingCamera, Settings, Shift, SpecialSettings, Switch, Target, Tiling,
+    TilingConfig, Toggle, WorkArea, WorkspaceLayout, WorkspaceParse, WorkspaceRef, class_of,
+    plain_edge_of, resolve_workspace, work_area,
 };
 pub use window_rule::WindowRule;
 pub use workspace::{Label, Special, Workspace};

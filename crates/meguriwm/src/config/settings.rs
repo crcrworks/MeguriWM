@@ -15,7 +15,7 @@ use meguri_core::{
 use meguri_sys::input::Modifiers;
 use std::time::Duration;
 
-pub(super) const USED: [&str; 70] = [
+pub(super) const USED: [&str; 74] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -86,6 +86,10 @@ pub(super) const USED: [&str; 70] = [
     "meguriwm.scrolling.wheel_scroll",
     "meguriwm.scrolling.struts_left",
     "meguriwm.scrolling.struts_right",
+    "meguriwm.mouse.drag_title_bar",
+    "meguriwm.mouse.title_bar_height",
+    "meguriwm.mouse.resize_on_border",
+    "meguriwm.mouse.border_grab_area",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,6 +133,18 @@ pub struct Settings {
     pub trackpad_invert: bool,
     /// `meguriwm.scrolling.wheel_scroll`: SUPER and the wheel go a column on.
     pub wheel_scroll: bool,
+    /// `meguriwm.mouse.drag_title_bar`: a plain left drag on a tile's title bar
+    /// picks it up, as Option + left drag does.
+    pub drag_title_bar: bool,
+    /// `meguriwm.mouse.title_bar_height`: the strip at the top of a tile that is
+    /// its title bar, in points.
+    pub title_bar_height: f64,
+    /// `meguriwm.mouse.resize_on_border`: a plain left drag on the gap beside a
+    /// tile resizes it, as Option + right drag does.
+    pub resize_on_border: bool,
+    /// `meguriwm.mouse.border_grab_area`: how far outside a tile's frame a plain
+    /// left press still takes its edge, in points.
+    pub border_grab_area: f64,
 }
 
 /// Which windows have their shadow: all, unless `decoration.shadow.enabled` is false,
@@ -531,6 +547,10 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             },
             trackpad_invert: store.bool("meguriwm.scrolling.trackpad_invert"),
             wheel_scroll: store.bool("meguriwm.scrolling.wheel_scroll"),
+            drag_title_bar: store.bool("meguriwm.mouse.drag_title_bar"),
+            title_bar_height: store.int("meguriwm.mouse.title_bar_height").max(0) as f64,
+            resize_on_border: store.bool("meguriwm.mouse.resize_on_border"),
+            border_grab_area: store.int("meguriwm.mouse.border_grab_area").max(0) as f64,
         }
     })
 }
@@ -689,6 +709,10 @@ mod tests {
                 trackpad_scroll_speed: 1.0,
                 trackpad_invert: false,
                 wheel_scroll: true,
+                drag_title_bar: true,
+                title_bar_height: 28.0,
+                resize_on_border: true,
+                border_grab_area: 6.0,
             }
         );
 
@@ -1273,6 +1297,54 @@ mod tests {
             notices[NO_EFFECT].iter().collect::<Vec<_>>(),
             ["border_size of hl.workspace_rule"]
         );
+    }
+
+    #[test]
+    fn the_plain_mouse_keys_resolve_with_their_defaults_and_their_bounds() {
+        let (s, notices) = settings_of("");
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(s.drag_title_bar);
+        assert_eq!(s.title_bar_height, 28.0);
+        assert!(s.resize_on_border);
+        assert_eq!(s.border_grab_area, 6.0);
+        let (s, notices) = settings_of(
+            r#"hl.config({ meguriwm = { mouse = {
+                drag_title_bar = false,
+                title_bar_height = 40,
+                resize_on_border = false,
+                border_grab_area = 12,
+            } } })"#,
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(!s.drag_title_bar);
+        assert_eq!(s.title_bar_height, 40.0);
+        assert!(!s.resize_on_border);
+        assert_eq!(s.border_grab_area, 12.0);
+        // Out of range is a config error, which leaves the default.
+        type Getter = fn(&Settings) -> f64;
+        let out_of_range: [(&str, f64, Getter); 2] = [
+            (
+                "meguriwm = { mouse = { title_bar_height = -1 } }",
+                28.0,
+                |s: &Settings| s.title_bar_height,
+            ),
+            (
+                "meguriwm = { mouse = { border_grab_area = 99 } }",
+                6.0,
+                |s: &Settings| s.border_grab_area,
+            ),
+        ];
+        for (text, kept, of) in out_of_range {
+            let source = Source {
+                path: None,
+                dir: std::env::temp_dir(),
+                text: format!("hl.config({{ {text} }})"),
+            };
+            let config = Config::load(&source, Rc::new(Dry)).unwrap();
+            assert_eq!(config.errors().len(), 1, "{text}: {:?}", config.errors());
+            let (s, _) = resolve(&config, Overrides::default());
+            assert_eq!(of(&s), kept, "{text}");
+        }
     }
 
     #[test]

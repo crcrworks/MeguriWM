@@ -157,6 +157,19 @@ MeguriWM だけのキー（`meguriwm.scrolling.*`）は、`hl.config({ meguriwm 
 | `meguriwm.scrolling.wheel_scroll` | `true` | `SUPER` + ホイールの 1 ノッチで隣の列へ移る |
 | `meguriwm.scrolling.struts_left`、`meguriwm.scrolling.struts_right` | `0` | `work` の左右から、さらに空ける幅（0〜500pt）。隣の列がその帯に覗く |
 
+ポインタの操作（`meguriwm.mouse.*`）は、Option（`SUPER`）なしの左ボタンで、タイルを直接動かし・大きさを変える。Hyprland の `bindm` を書かなくても、macOS のウィンドウを掴むのと同じ手で効く（[tiling.md](tiling.md#マウスでの移動)）。
+
+| キー | 既定 | 内容 |
+|---|---|---|
+| `meguriwm.mouse.drag_title_bar` | `true` | タイルの上部の帯（タイトルバー）を左で掴んで動かすと、そのタイルを持ち上げ、離した点で並びを変える。Option + 左のドラッグと同じ |
+| `meguriwm.mouse.title_bar_height` | `28` | その帯の高さ（pt）。`0` ならタイトルバーでは何も始まらない |
+| `meguriwm.mouse.resize_on_border` | `true` | タイルの枠の際（内側も外側も）を左で掴んで動かすと、その辺の分割を動かす。縦の隙間は左右の辺、横の隙間は上下の辺、角は両方 |
+| `meguriwm.mouse.border_grab_area` | `6` | 枠の外側の、どこまでをその辺とみなすか（pt）。`0` なら枠の内側だけ |
+
+- 掴むのは、表示されているタイルだけである。浮動のウィンドウ、隠れたワークスペースやテープの画面外に置いたウィンドウ、開いているスペシャルワークスペースの下のウィンドウは対象にしない（浮動のウィンドウの上では、アプリのドラッグがそのまま通る）。
+- 押して 3pt 動かすまではクリックのままである。動かさずに離せば、押下と解放がそのままアプリへ届く（メニューやタイトルバーのダブルクリックなどが効く）。
+- 修飾キーが付いた押下は、これらの操作にはならない（Option + 左は今までどおりキーマップのドラッグである）。
+
 - カメラの規則は、`meguriwm.scrolling.focus_fit` を書けばそれ、なければ `scrolling.focus_fit_method` を書けばそれ、どちらも書かなければ `on_overflow` である。Hyprland の設定をそのまま読んでも、`focus_fit_method` を書いていなければ Niri の動きになる。
 - ホイールの向き: ノッチの量が正なら左の列へ、負なら右の列へ移る。macOS の量にはシステムの「ナチュラルなスクロール」がもう入っているので、それを入れていると、回す向きと移る向きが逆になる。`trackpad_invert` はホイールには効かない。
 - `hl.get_scrolling_offset()` は、フォーカス中のディスプレイの前面のワークスペース（スペシャルワークスペースが開いていればそちら）が Scrolling なら、そのカメラの位置（`work` の左端に見せるテープの点、`camera_x`。空のテープでは `0`）を返す。Scrolling 以外なら `nil`。

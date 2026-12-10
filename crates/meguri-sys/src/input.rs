@@ -209,8 +209,9 @@ pub enum MouseDrag {
 
 pub type DragHandler = Box<dyn FnMut(MouseDrag) + Send>;
 
-/// Whether a press with these modifiers starts a drag of the tap's.
-pub type DragFilter = Box<dyn Fn(Button, Modifiers) -> bool + Send>;
+/// Whether a press with these modifiers, at this point (global top-left), starts a
+/// drag of the tap's.
+pub type DragFilter = Box<dyn Fn(Button, Modifiers, CGPoint) -> bool + Send>;
 
 /// How far (points) the pointer must go from a press before it drags: a click that
 /// shakes a little is still a click.
@@ -327,7 +328,7 @@ impl DragState {
                     }
                 }
                 let modifiers = Modifiers::from_flags(flags);
-                if !(self.takes)(button, modifiers) {
+                if !(self.takes)(button, modifiers, at) {
                     return Verdict::Pass;
                 }
                 self.set_down(button, true);
@@ -1332,7 +1333,7 @@ mod tests {
         let log = seen.clone();
         let state = DragState {
             handler: Box::new(move |d| log.lock().unwrap().push(d)),
-            takes: Box::new(|_, m| m == Modifiers::OPTION),
+            takes: Box::new(|_, m, _| m == Modifiers::OPTION),
             port: None,
             drag: None,
             down: [false; 2],

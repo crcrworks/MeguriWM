@@ -199,6 +199,7 @@ pub fn run(options: Options) -> Result<()> {
         follows,
         scroll,
         click_super,
+        plain,
     } = handles;
     tiler.warps = options.pointer.is_none();
     // Drawn on this thread once `workspace::run` runs its run loop.
@@ -288,6 +289,7 @@ pub fn run(options: Options) -> Result<()> {
             keys_active,
             left_ours,
             follows,
+            plain,
             config.tap.clone(),
             config.tx.clone(),
         )

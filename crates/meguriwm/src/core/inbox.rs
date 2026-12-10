@@ -81,7 +81,12 @@ pub(super) enum Input {
 /// Points are global top-left.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drag {
+    /// The keymap's grab of a mouse button, taken under the pointer.
     Press(Grab, Point),
+    /// A plain left press, taken when a tile is under it (`plain` says so, decided by
+    /// the tiles laid out at the last update): the tile it comes to hold is decided
+    /// when it is let go of, or has moved far enough to be a drag.
+    PlainPress(Point),
     Move(Point),
     Release(Point),
 }

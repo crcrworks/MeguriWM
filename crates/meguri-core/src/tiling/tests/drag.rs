@@ -282,3 +282,234 @@ fn a_carried_window_that_leaves_ends_the_move() {
     assert_eq!(frames(&mut t, &world).len(), 2);
     assert!(t.is_tiled(WindowId(2)));
 }
+
+/// A plain left press in a tile's title bar takes it to move, the gap beside it to
+/// resize: without Option, as the pointer's own gestures.
+#[test]
+fn a_plain_press_takes_a_title_bar_to_move_and_a_gap_to_resize() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1, 2]);
+    settle(&mut t, &mut world);
+    // The window's frame has the border taken off (none here), so 1 is LEFT and 2
+    // RIGHT: 505 x 30 is in 2's title bar, 500 x 300 is in the gap between them.
+    let at_point = |t: &Tiling, p| t.plain_grabs(&world, p);
+    assert_eq!(
+        at_point(&t, at(700.0, 40.0)),
+        [PlainGrab {
+            id: WindowId(2),
+            kind: PlainKind::Move,
+            area: RIGHT,
+        }]
+    );
+    // Two points into the gap from the left of 2: its left edge, and only its left
+    // edge, so the press is not also a vertical resize.
+    assert_eq!(
+        at_point(&t, at(503.0, 300.0)),
+        [PlainGrab {
+            id: WindowId(2),
+            kind: PlainKind::Resize([Some(Direction::Left), None]),
+            area: RIGHT,
+        }],
+        "the gap takes the nearer side of it"
+    );
+    // Inside 2 but not in its title bar, away from any edge: nothing.
+    assert_eq!(at_point(&t, at(700.0, 300.0)), []);
+    // The outer gap takes the outer edge.
+    assert_eq!(
+        at_point(&t, at(2.0, 300.0)),
+        [PlainGrab {
+            id: WindowId(1),
+            kind: PlainKind::Resize([Some(Direction::Left), None]),
+            area: LEFT,
+        }]
+    );
+    // A corner takes both, where the press is outside 1 (above it: 1 starts at 30).
+    assert_eq!(
+        at_point(&t, at(3.0, 27.0)),
+        [PlainGrab {
+            id: WindowId(1),
+            kind: PlainKind::Resize([Some(Direction::Left), Some(Direction::Up)]),
+            area: LEFT,
+        }]
+    );
+    // A press in the title bar just inside the top edge still takes the edge: that
+    // strip is macOS's own vertical resize zone, so it must resize, not move.
+    assert_eq!(
+        at_point(&t, at(3.0, 33.0))[0].kind,
+        PlainKind::Resize([Some(Direction::Left), Some(Direction::Up)])
+    );
+    // Below the edge band the title bar moves the tile.
+    assert_eq!(
+        at_point(&t, at(400.0, 50.0))[0].kind,
+        PlainKind::Move,
+        "down in the title bar, clear of the edges"
+    );
+}
+
+#[test]
+fn a_plain_drag_on_an_edge_resizes_the_tile_it_belongs_to() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1, 2]);
+    settle(&mut t, &mut world);
+    // As a plain press takes the left edge of 2, and moves it 40 points left.
+    let grab = t.plain_grabs(&world, at(503.0, 300.0))[0];
+    assert!(t.begin_plain_drag(&world, grab.id, grab.kind, at(503.0, 300.0)));
+    assert_eq!(t.dragging(), Some((WindowId(2), Grab::Resize)));
+    assert_eq!(t.drag_to(&world, at(463.0, 300.0)), Effect::Relayout);
+    assert_eq!(
+        sorted(frames(&mut t, &world)),
+        [
+            (1, Rect::new(0.0, 30.0, 455.0, 600.0)),
+            (2, Rect::new(465.0, 30.0, 535.0, 600.0)),
+        ],
+        "1 gives up 40 points, and 2's right side stays"
+    );
+    t.end_drag(&world);
+    // The title bar moves it instead.
+    let grab = t.plain_grabs(&world, at(700.0, 40.0))[0];
+    assert_eq!(grab.kind, PlainKind::Move);
+    assert!(t.begin_plain_drag(&world, grab.id, grab.kind, at(700.0, 40.0)));
+    assert_eq!(t.dragging(), Some((WindowId(2), Grab::Move)));
+    assert_eq!(t.drag_to(&world, at(200.0, 300.0)), Effect::Relayout);
+    assert_eq!(t.take_picked_up(), Some(WindowId(2)));
+    assert_eq!(t.end_drag(&world), Some((WindowId(2), Grab::Move)));
+    assert_eq!(
+        sorted(frames(&mut t, &world)),
+        [
+            (1, Rect::new(505.0, 30.0, 495.0, 600.0)),
+            (2, Rect::new(0.0, 30.0, 495.0, 600.0)),
+        ],
+        "let go over the left half of 1, it takes that half"
+    );
+}
+
+#[test]
+fn floating_parked_and_hidden_tiles_are_never_plain_grabbed() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1, 2]);
+    settle(&mut t, &mut world);
+    // A floating window is the app's, edge and title bar alike.
+    float_at(&mut t, &mut world, 1, FLOAT);
+    assert!(
+        t.plain_grabs(&world, at(700.0, 40.0))
+            .iter()
+            .all(|g| g.id != WindowId(1))
+    );
+    assert!(
+        t.plain_grabs(&world, at(FLOAT.origin.x, FLOAT.origin.y + 4.0))
+            .iter()
+            .all(|g| g.id != WindowId(1))
+    );
+    // A tile of a hidden workspace is parked, and no press finds it there.
+    let mut elsewhere = super::world();
+    let mut hidden = tiling();
+    tiles(&mut hidden, &mut elsewhere, &[1, 2]);
+    settle(&mut hidden, &mut elsewhere);
+    assert_eq!(
+        hidden.command(&elsewhere, go(2), None),
+        Effect::Switched(None)
+    );
+    hidden.update(&elsewhere);
+    assert!(
+        hidden.plain_grabs(&elsewhere, at(700.0, 40.0)).is_empty(),
+        "hidden"
+    );
+}
+
+#[test]
+fn plain_grabs_follow_the_mouse_settings() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1, 2]);
+    settle(&mut t, &mut world);
+    for (drag_title_bar, resize_on_border, taller, edges) in [
+        (true, true, true, true),
+        (false, true, false, true),
+        (true, false, true, false),
+        (false, false, false, false),
+    ] {
+        reconfigure(&mut t, |c| {
+            c.mouse.drag_title_bar = drag_title_bar;
+            c.mouse.resize_on_border = resize_on_border;
+        });
+        let what = format!("{drag_title_bar} {resize_on_border}");
+        assert_eq!(
+            t.plain_grabs(&world, at(700.0, 40.0))
+                .iter()
+                .any(|g| g.kind == PlainKind::Move),
+            taller,
+            "{what}"
+        );
+        // A point three points into the gap, which no title bar reaches.
+        assert_eq!(
+            t.plain_grabs(&world, at(508.0, 300.0))
+                .iter()
+                .any(|g| matches!(g.kind, PlainKind::Resize(_))),
+            edges,
+            "{what}"
+        );
+    }
+    // The inside band reaches as far in as macOS resizes from, and turning the
+    // settings off leaves every press the app's.
+    reconfigure(&mut t, |c| {
+        c.mouse.drag_title_bar = true;
+        c.mouse.resize_on_border = true;
+    });
+    assert!(
+        matches!(
+            t.plain_grabs(&world, at(513.0, 300.0))[0].kind,
+            PlainKind::Resize(_)
+        ),
+        "8 points inside 2's left edge is still its edge"
+    );
+    reconfigure(&mut t, |c| c.mouse.resize_on_border = false);
+    assert_eq!(t.plain_grabs(&world, at(513.0, 300.0)), []);
+    reconfigure(&mut t, |c| c.mouse.drag_title_bar = false);
+    assert_eq!(t.plain_grabs(&world, at(700.0, 40.0)), []);
+}
+
+#[test]
+fn the_tap_decides_plain_presses_from_the_tiles_it_was_last_told_about() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1, 2]);
+    settle(&mut t, &mut world);
+    let targets = t.plain_targets(&world);
+    assert!(targets.takes(at(700.0, 40.0)), "a title bar");
+    assert!(targets.takes(at(503.0, 300.0)), "a gap");
+    assert!(!targets.takes(at(700.0, 300.0)), "the middle of a tile");
+    // Its settings come along with it.
+    reconfigure(&mut t, |c| {
+        c.mouse.drag_title_bar = false;
+        c.mouse.resize_on_border = false;
+    });
+    let none = t.plain_targets(&world);
+    assert!(!none.takes(at(700.0, 40.0)));
+    assert!(!none.takes(at(503.0, 300.0)));
+}
+
+/// A floating window over a tile is the app's to drag: no plain press in it is taken
+/// for the tile's underneath.
+#[test]
+fn a_floating_window_stops_a_plain_press_from_taking_the_tile_under_it() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1]);
+    settle(&mut t, &mut world);
+    // Floating over the tile's title bar.
+    float_at(&mut t, &mut world, 9, FLOAT);
+    put(&mut world, 9, FIXED, Rect::new(100.0, 25.0, 300.0, 200.0));
+    t.update(&world);
+    let targets = t.plain_targets(&world);
+    assert!(
+        targets.takes(at(400.0, 40.0)),
+        "beside it, the tile's title bar is still the tap's"
+    );
+    assert!(
+        !targets.takes(at(200.0, 40.0)),
+        "over the floating window it is not"
+    );
+}
