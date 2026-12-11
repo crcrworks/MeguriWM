@@ -491,6 +491,35 @@ fn the_tap_decides_plain_presses_from_the_tiles_it_was_last_told_about() {
     assert!(!none.takes(at(503.0, 300.0)));
 }
 
+/// The tap also needs the kind of grab and the app it belongs to: a title bar is only
+/// the tile's when the app does not draw it itself (a browser's tab strip), and that
+/// is asked per app. The offer is the one `plain_grabs` makes to the core.
+#[test]
+fn the_tap_is_told_which_grab_and_which_app_a_press_takes() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1, 2]);
+    settle(&mut t, &mut world);
+    let targets = t.plain_targets(&world);
+    assert_eq!(
+        targets.hit(at(700.0, 40.0)),
+        Some((PlainHit::TitleBar, Pid(10))),
+        "a title bar"
+    );
+    assert_eq!(
+        targets.hit(at(503.0, 300.0)),
+        Some((PlainHit::Edge, Pid(10))),
+        "the gap beside 2"
+    );
+    assert_eq!(targets.hit(at(700.0, 300.0)), None, "the middle of a tile");
+    let grabs = t.plain_grabs(&world, at(700.0, 40.0));
+    assert_eq!(grabs.len(), 1);
+    assert_eq!(grabs[0].id, WindowId(2));
+    assert_eq!(grabs[0].kind, PlainKind::Move);
+    let grabs = t.plain_grabs(&world, at(503.0, 300.0));
+    assert!(matches!(grabs[0].kind, PlainKind::Resize(_)));
+}
+
 /// A floating window over a tile is the app's to drag: no plain press in it is taken
 /// for the tile's underneath.
 #[test]

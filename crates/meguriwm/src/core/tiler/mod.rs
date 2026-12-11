@@ -26,8 +26,8 @@ use crate::{
     session::Saver,
 };
 use meguri_core::{
-    Change, Command, Effect, Grab, Hover, Pid, PlainTargets, Point, Style, Switch, Tiling,
-    TilingConfig, Window, WindowId, World,
+    Change, Command, Effect, Grab, Hover, Pid, PlainHit, PlainTargets, Point, Style, Switch,
+    Tiling, TilingConfig, Window, WindowId, World,
 };
 use meguri_sys::{
     display,
@@ -158,11 +158,21 @@ pub struct Handles {
 pub struct PlainHandle(Arc<Mutex<PlainTargets>>);
 
 impl PlainHandle {
-    /// Whether a plain left press at `at` may be a drag's of a tile.
-    pub fn takes(&self, at: Point) -> bool {
+    /// What a plain left press at `at` may take hold of, and the app it belongs to: the
+    /// drag tap asks what is under the press by app before taking it.
+    pub fn hit(&self, at: Point) -> Option<(PlainHit, Pid)> {
         match self.0.lock() {
-            Ok(t) => t.takes(at),
-            Err(poisoned) => poisoned.into_inner().takes(at),
+            Ok(t) => t.hit(at),
+            Err(poisoned) => poisoned.into_inner().hit(at),
+        }
+    }
+
+    /// A point in each shown tile and its app: the tap has these classified while the
+    /// pointer moves, so a title-bar press does not have to wait for the answer.
+    pub fn apps(&self) -> Vec<(Pid, Point)> {
+        match self.0.lock() {
+            Ok(t) => t.apps(),
+            Err(poisoned) => poisoned.into_inner().apps(),
         }
     }
 

@@ -1,6 +1,8 @@
 use super::Tiling;
 use super::floating::MIN_FLOATING;
-use super::types::{Effect, Grab, PlainGrab, PlainKind, PlainTargets, Workspace, plain_edge_of};
+use super::types::{
+    Effect, Grab, PlainGrab, PlainKind, PlainTargets, PlainTile, Workspace, plain_edge_of,
+};
 use crate::event::WindowId;
 use crate::geometry::{Point, Rect, Size};
 use crate::layout::{Direction, InsertOptions};
@@ -201,14 +203,21 @@ impl Tiling {
     /// A tile parked off its display, or under an open special workspace, is left
     /// out, as it is for [`Tiling::plain_grabs`].
     pub fn plain_targets(&self, world: &World) -> PlainTargets {
-        let mut frames: Vec<Rect> = self
+        let mut tiles: Vec<PlainTile> = self
             .targets
             .iter()
             .filter(|t| self.is_tiled(t.id))
             .filter(|t| !self.is_physically_parked(t.id) && !self.under_special(t.id))
-            .map(|t| t.frame)
+            .filter(|t| t.frame.size.width > 0.0 && t.frame.size.height > 0.0)
+            .filter_map(|t| {
+                world.window(t.id).map(|w| PlainTile {
+                    id: t.id,
+                    pid: w.pid,
+                    frame: t.frame,
+                })
+            })
             .collect();
-        frames.sort_by(|a, b| a.origin.y.total_cmp(&b.origin.y));
+        tiles.sort_by(|a, b| a.frame.origin.y.total_cmp(&b.frame.origin.y));
         // A floating window shown is the app's to drag: it stops a plain press from
         // being taken for a tile's underneath.
         let floating: Vec<Rect> = self
@@ -220,7 +229,7 @@ impl Tiling {
             .collect();
         PlainTargets {
             mouse: self.config.mouse,
-            frames,
+            tiles,
             floating,
         }
     }

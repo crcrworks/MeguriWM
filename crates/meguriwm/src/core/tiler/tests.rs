@@ -2354,11 +2354,11 @@ fn plain_targets_are_published_for_the_tap_and_carry_the_mouse_settings() {
     // starts at (20, 50): 20 points down is its title bar (and clear of the edge),
     // 300 its middle.
     assert!(
-        published.takes(Point { x: 500.0, y: 70.0 }),
+        published.hit(Point { x: 500.0, y: 70.0 }).is_some(),
         "the title bar"
     );
     assert!(
-        !published.takes(Point { x: 500.0, y: 300.0 }),
+        published.hit(Point { x: 500.0, y: 300.0 }).is_none(),
         "the middle of a tile"
     );
     let settings = TilingConfig {
@@ -2379,5 +2379,5 @@ fn plain_targets_are_published_for_the_tap_and_carry_the_mouse_settings() {
         };
         rig.tiler.place(&scene, &[], None, &mut actions);
     }
-    assert!(!published.takes(Point { x: 500.0, y: 70.0 }));
+    assert!(published.hit(Point { x: 500.0, y: 70.0 }).is_none());
 }
