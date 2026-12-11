@@ -29,7 +29,7 @@ pub use reserve::{
 pub use rules::class_of;
 pub use types::{
     Binding, Command, Effect, Grab, MonitorSettings, MouseSettings, PLAIN_INSIDE, PLAIN_SIDES,
-    PlainGrab, PlainKind, PlainTargets, PlainTile, PointerSource, Scope, ScrollHint,
+    PlainGrab, PlainHit, PlainKind, PlainTargets, PlainTile, PointerSource, Scope, ScrollHint,
     ScrollingCamera, Settings, Shift, SpecialSettings, Switch, Target, TilingConfig, Toggle,
     WorkspaceParse, WorkspaceRef, movable_sides, plain_edge_of, side_index,
 };

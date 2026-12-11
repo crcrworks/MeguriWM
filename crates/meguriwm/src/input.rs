@@ -10,16 +10,18 @@ use crate::{
     core::{Drag, Inbox, PlainHandle},
 };
 use meguri_core::{
-    Command, Direction, Grab, LayoutCommand, LayoutMsgError, MonitorRef, Point, Special, Toggle,
-    UnsupportedLayoutMsg, WindowId, WorkspaceRef,
+    Command, Direction, Grab, LayoutCommand, LayoutMsgError, MonitorRef, Pid, PlainHit, Point,
+    Special, Toggle, UnsupportedLayoutMsg, WindowId, WorkspaceRef,
 };
 use meguri_sys::{
+    ax,
     input::{self, Button, KeyPress, Modifiers, MouseDrag},
     skylight,
     thread::{Qos, set_current_qos},
 };
 use objc2_core_foundation::{CFRunLoop, CGPoint};
 use std::{
+    collections::{HashMap, HashSet},
     io::BufRead,
     sync::{
         Arc, Mutex,
@@ -27,7 +29,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How often [`PlainOverlay`] looks: often enough that a window appearing under a
@@ -138,6 +140,189 @@ fn run(tap: &mut Tap, fire: &[usize], inbox: &Inbox, to_config: &mpsc::Sender<co
     }
 }
 
+/// How long the answer for an app is trusted before it is asked again: an app does not
+/// change whether it draws its own title bar, but a mis-timed first answer is not kept
+/// for the session.
+const CLASSIFIED_FOR: Duration = Duration::from_secs(60);
+
+/// How often the tiles' apps are classified while the pointer moves. One AX query per
+/// app is enough; this only keeps a burst of moves from asking again and again.
+const WARM_EVERY: Duration = Duration::from_millis(250);
+
+struct Probe {
+    pid: Pid,
+    at: CGPoint,
+}
+
+/// What a plain press must pass before the tap takes it: a title bar the app draws
+/// itself is app content (a browser's tab strip is inside it), so the press stays the
+/// app's. A window above the tiles (the screenshot selection, a menu) is
+/// [`PlainOverlay`]'s to refuse before this is asked.
+///
+/// The app's answer is asked from the tap's thread without waiting for AX: an app's
+/// title bar is classified by a thread of its own and cached, and a title-bar press
+/// whose app is not classified yet is left to the app. The next press on that title bar
+/// is the tile's if the app has a native one.
+#[derive(Clone)]
+struct PlainGate {
+    cache: Arc<Mutex<HashMap<Pid, (bool, Instant)>>>,
+    asking: Arc<Mutex<HashSet<Pid>>>,
+    warmed: Arc<Mutex<Instant>>,
+    /// None when the classifying thread could not start: then no app is known to draw
+    /// its own title bar, and a title bar is the tile's as it was before.
+    probes: Option<mpsc::Sender<Probe>>,
+}
+
+impl PlainGate {
+    fn spawn() -> Self {
+        let (probes, queue) = mpsc::channel::<Probe>();
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        let asking = Arc::new(Mutex::new(HashSet::new()));
+        let worker_cache = cache.clone();
+        let worker_asking = asking.clone();
+        let spawned = thread::Builder::new()
+            .name("meguri-title-bars".into())
+            .spawn(move || {
+                // Only here does AX wait, and only for the app being classified.
+                for Probe { pid, at } in queue {
+                    let answer = ax::self_drawn_title_bar(at);
+                    // A different app under the point (a window over the tile, or the
+                    // tile gone) says nothing about this one: ask again next press. An
+                    // app that cannot answer at all is taken to draw its own title bar,
+                    // so its press stays its own.
+                    let drawn = match answer {
+                        Some((owner, full)) if owner == pid.0 => full,
+                        Some(_) => {
+                            if let Ok(mut asking) = worker_asking.lock() {
+                                asking.remove(&pid);
+                            }
+                            continue;
+                        }
+                        None => true,
+                    };
+                    if let Ok(mut cache) = worker_cache.lock() {
+                        cache.insert(pid, (drawn, Instant::now()));
+                    }
+                    if let Ok(mut asking) = worker_asking.lock() {
+                        asking.remove(&pid);
+                    }
+                }
+            })
+            .is_ok();
+        Self {
+            cache,
+            asking,
+            warmed: Arc::new(Mutex::new(Instant::now())),
+            probes: spawned.then_some(probes),
+        }
+    }
+
+    /// Whether a plain press of `hit` on `pid`'s tile at `at` is the tap's. A window
+    /// above the normal level under the press is [`PlainOverlay`]'s to refuse; this
+    /// only asks whether the app draws its own title bar.
+    fn allows(&self, hit: PlainHit, pid: Pid, at: Point) -> bool {
+        let self_drawn = match hit {
+            PlainHit::TitleBar => self.self_drawn(pid, cg(at)),
+            PlainHit::Edge => None,
+        };
+        plain_allowed(hit, self_drawn)
+    }
+
+    /// Whether there is anything to classify now: the pointer moves come far too often
+    /// to ask the tiles on each one.
+    fn wants_warm(&self) -> bool {
+        self.probes.is_some()
+            && self
+                .warmed
+                .lock()
+                .map(|warmed| warmed.elapsed() >= WARM_EVERY)
+                .unwrap_or(false)
+    }
+
+    /// Classify the apps of the tiles shown, now and then, so that a title-bar press
+    /// finds its app known: `apps` is a point in each tile and the app it belongs to.
+    fn warm(&self, apps: &[(Pid, Point)]) {
+        let Some(probes) = &self.probes else {
+            return;
+        };
+        {
+            let mut warmed = match self.warmed.lock() {
+                Ok(warmed) => warmed,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if warmed.elapsed() < WARM_EVERY {
+                return;
+            }
+            *warmed = Instant::now();
+        }
+        let Ok(cache) = self.cache.lock() else {
+            return;
+        };
+        let unknown: Vec<(Pid, Point)> = apps
+            .iter()
+            .filter(|(pid, _)| {
+                !cache
+                    .get(pid)
+                    .is_some_and(|&(_, asked)| asked.elapsed() < CLASSIFIED_FOR)
+            })
+            .copied()
+            .collect();
+        drop(cache);
+        for (pid, at) in unknown {
+            let ask = self
+                .asking
+                .lock()
+                .map(|mut asking| asking.insert(pid))
+                .unwrap_or(false);
+            if ask {
+                let _ = probes.send(Probe { pid, at: cg(at) });
+            }
+        }
+    }
+
+    /// Whether the app draws the window's title bar itself, when known. Asks for the
+    /// answer when it is not, and says `None` meanwhile: the press then stays the app's.
+    fn self_drawn(&self, pid: Pid, at: CGPoint) -> Option<bool> {
+        if let Ok(cache) = self.cache.lock()
+            && let Some(&(drawn, asked)) = cache.get(&pid)
+            && asked.elapsed() < CLASSIFIED_FOR
+        {
+            return Some(drawn);
+        }
+        let Some(probes) = &self.probes else {
+            return Some(false);
+        };
+        let ask = self
+            .asking
+            .lock()
+            .map(|mut asking| asking.insert(pid))
+            .unwrap_or(false);
+        if ask {
+            let _ = probes.send(Probe { pid, at });
+        }
+        None
+    }
+}
+
+/// What the tap does with the answer from AX: a title bar is the tile's only when its
+/// app does not draw it itself and is known not to (a press whose app is not classified
+/// yet stays the app's). An edge needs no answer; a window above the tiles is
+/// [`PlainOverlay`]'s to refuse.
+fn plain_allowed(hit: PlainHit, self_drawn: Option<bool>) -> bool {
+    match hit {
+        PlainHit::Edge => true,
+        PlainHit::TitleBar => self_drawn == Some(false),
+    }
+}
+
+fn point(at: CGPoint) -> Point {
+    Point { x: at.x, y: at.y }
+}
+
+fn cg(at: Point) -> CGPoint {
+    CGPoint::new(at.x, at.y)
+}
+
 /// Key bindings act only while `active` is set (an app in scope is frontmost).
 /// Otherwise every key passes through, so MeguriWM takes no shortcut away from the
 /// other apps (Option + L types @ on some layouts); a key held from before still comes
@@ -168,32 +353,45 @@ pub fn spawn_keys(
                 }
                 decision.swallow
             });
-            let point = |p: CGPoint| Point { x: p.x, y: p.y };
             let overlay = PlainOverlay::spawn(plain.clone());
+            let gate = PlainGate::spawn();
             let filter_tap = tap.clone();
             let filter_plain = plain.clone();
             let filter_overlay = overlay.clone();
+            let filter_gate = gate.clone();
             // What the filter decided for the press in hand: the handler must not
             // decide again, or a plain press the tap swallowed could become an
             // unconditional move when the answer changed between the two calls.
             let plain_taken = Arc::new(AtomicBool::new(false));
             let filter_taken = plain_taken.clone();
             let takes = Box::new(move |button: Button, modifiers: Modifiers, at: CGPoint| {
+                // A press with a binding is the keymap's; a plain left press over a
+                // tile is the tap's until the core says otherwise. What is under it
+                // decides whether it may be one: a window above the tiles keeps it
+                // ([`PlainOverlay`]), and a title bar the app draws itself keeps it
+                // ([`PlainGate`]).
+                filter_gate.warm(&filter_plain.apps());
                 let grab = lock(&filter_tap).grab(number(button), modifiers).is_some();
-                // A plain left press over a tile: the tap holds it back, and hands it
-                // on to the app unless it turns out to be a drag of ours. A window
-                // above the tiles under the press (the screenshot selection) keeps it.
                 let plain = !grab
                     && button == Button::Left
                     && modifiers.is_empty()
                     && !filter_overlay.above()
-                    && filter_plain.takes(point(at));
+                    && filter_plain
+                        .hit(point(at))
+                        .is_some_and(|(hit, pid)| filter_gate.allows(hit, pid, point(at)));
                 filter_taken.store(plain, Ordering::Relaxed);
                 grab || plain
             });
             let drag_taken = plain_taken;
+            let move_gate = gate;
+            let move_plain = plain;
             let pointer = inbox.clone();
             let moves = Box::new(move |at: CGPoint, under: u32| {
+                // Classify the tiles' apps before a press needs them: a move is cheap
+                // and comes long before a title bar is pressed.
+                if move_gate.wants_warm() {
+                    move_gate.warm(&move_plain.apps());
+                }
                 if follows.load(Ordering::Relaxed) {
                     pointer.pointer(point(at), under);
                 }
@@ -463,6 +661,33 @@ mod tests {
         assert!(plain_press_is_ours(Some(0)), "a tile's own window");
         assert!(plain_press_is_ours(Some(-2147483625)), "the desktop");
         assert!(plain_press_is_ours(None), "nothing under the pointer");
+    }
+
+    /// What the tap asks of AX before it swallows a title-bar press: a title bar is
+    /// the tile's only when the app does not draw it itself and is known not to. An
+    /// edge needs no answer from AX, and an app not classified yet keeps its press.
+    #[test]
+    fn a_self_drawn_title_bar_keeps_a_plain_press() {
+        assert!(
+            plain_allowed(PlainHit::Edge, None),
+            "an edge needs no answer"
+        );
+        assert!(
+            plain_allowed(PlainHit::Edge, Some(true)),
+            "the edge band of a self-drawn window is still the tile's"
+        );
+        assert!(
+            plain_allowed(PlainHit::TitleBar, Some(false)),
+            "a native title bar"
+        );
+        assert!(
+            !plain_allowed(PlainHit::TitleBar, Some(true)),
+            "a title bar the app draws itself"
+        );
+        assert!(
+            !plain_allowed(PlainHit::TitleBar, None),
+            "an app not classified yet keeps its press"
+        );
     }
 
     #[test]

@@ -252,9 +252,14 @@ impl Tiling {
             .iter()
             .filter(|t| self.is_tiled(t.id))
             .filter(|t| !self.is_physically_parked(t.id) && !self.under_special(t.id))
-            .map(|t| PlainTile {
-                frame: t.frame,
-                moves: self.plain_moves(world, t.id),
+            .filter(|t| t.frame.size.width > 0.0 && t.frame.size.height > 0.0)
+            .filter_map(|t| {
+                world.window(t.id).map(|w| PlainTile {
+                    id: t.id,
+                    pid: w.pid,
+                    frame: t.frame,
+                    moves: self.plain_moves(world, t.id),
+                })
             })
             .collect();
         tiles.sort_by(|a, b| a.frame.origin.y.total_cmp(&b.frame.origin.y));
