@@ -982,3 +982,102 @@ fn a_sliver_parked_in_a_left_corner_at_another_size_keeps_its_point_on_the_displ
     let on = bounds.intersection(&frame);
     assert!(on.size.width > 0.0 && on.size.height > 0.0, "{frame}");
 }
+
+/// Which sides of a tape tile a plain edge drag moves: the column's width from its
+/// left or right, and its share of the column from its top or bottom only against
+/// the tile above or below it. A tape has no opposite side to stand in (as a dwindle
+/// tile does), so a side with no tile there moves nothing, and is the app's.
+fn plain_resize_at(t: &Tiling, world: &World, at: Point) -> Option<[Option<Direction>; 2]> {
+    match t.plain_grabs(world, at).first().map(|g| g.kind) {
+        Some(PlainKind::Resize(sides)) => Some(sides),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_plain_press_on_a_tape_tile_takes_only_the_sides_that_move() {
+    // The only tile of the only column: left and right resize the column; nothing
+    // is above or below it.
+    let mut world = world();
+    let mut t = scrolling();
+    tiles(&mut t, &mut world, &[1]);
+    settle(&mut t, &mut world);
+    let lone = frames(&mut t, &world)[0].1;
+    for at in [
+        at(lone.origin.x - 2.0, 300.0),
+        at(lone.max_x() + 2.0, 300.0),
+    ] {
+        assert!(plain_resize_at(&t, &world, at).is_some(), "{at:?}");
+        assert!(t.plain_targets(&world).takes(at), "{at:?}");
+    }
+    // A press 2 points inside the bottom edge is past the title bar: nothing there.
+    assert_eq!(t.plain_grabs(&world, at(300.0, lone.max_y() - 2.0)), []);
+    assert!(!t.plain_targets(&world).takes(at(300.0, lone.max_y() - 2.0)));
+    // The top edge is inside the title bar, which moves the tile; it is no resize.
+    assert!(plain_resize_at(&t, &world, at(300.0, lone.origin.y + 2.0)).is_none());
+
+    // Two tiles in one column: 2 on top of 1. The top one moves its bottom edge,
+    // the bottom one its top, and neither moves the side facing the area's border.
+    let mut paired = super::world();
+    let mut t = scrolling();
+    tiles(&mut t, &mut paired, &[1, 2]);
+    settle(&mut t, &mut paired);
+    // 1 focused, so 2's column is the one to its right, and comes under it.
+    focus(&mut paired, 1);
+    t.update(&paired);
+    assert_eq!(
+        t.command(
+            &paired,
+            scroll(ScrollingCommand::Consume { right: true }),
+            W1
+        ),
+        Effect::Relayout
+    );
+    settle(&mut t, &mut paired);
+    let both = frames(&mut t, &paired);
+    assert_eq!(both.len(), 2, "{both:?}");
+    let mut by_y: Vec<(WindowId, Rect)> = both
+        .iter()
+        .map(|&(id, frame)| (WindowId(id), frame))
+        .collect();
+    by_y.sort_by(|a, b| a.1.origin.y.total_cmp(&b.1.origin.y));
+    let (top_id, top) = by_y[0];
+    let (bottom_id, bottom) = by_y[1];
+    assert_eq!(top.size.width, bottom.size.width, "one column");
+    assert!(top.max_y() < bottom.origin.y, "stacked");
+    assert!(plain_resize_at(&t, &paired, at(300.0, top.max_y() - 2.0)).is_some());
+    assert!(plain_resize_at(&t, &paired, at(300.0, bottom.origin.y + 2.0)).is_some());
+    // The top tile has nothing above it, the bottom one nothing below: those edges
+    // would move nothing, so they stay the app's.
+    assert!(plain_resize_at(&t, &paired, at(300.0, top.origin.y + 2.0)).is_none());
+    assert_eq!(t.plain_grabs(&paired, at(300.0, bottom.max_y() - 2.0)), []);
+    assert!(
+        !t.plain_targets(&paired)
+            .takes(at(300.0, bottom.max_y() - 2.0))
+    );
+    // Left and right of either still resize the column.
+    for at in [
+        at(top.origin.x - 2.0, 300.0),
+        at(bottom.max_x() + 2.0, 300.0),
+    ] {
+        assert!(plain_resize_at(&t, &paired, at).is_some(), "{at:?}");
+    }
+    // And the split between them really moves.
+    let at_bottom = at(300.0, top.max_y() - 2.0);
+    let grab = t.plain_grabs(&paired, at_bottom)[0];
+    assert_eq!(grab.id, top_id);
+    assert!(t.begin_plain_drag(&paired, grab.id, grab.kind, at_bottom));
+    assert_eq!(
+        t.drag_to(&paired, at(300.0, top.max_y() - 40.0)),
+        Effect::Relayout
+    );
+    let after = frames(&mut t, &paired);
+    let top_after = after.iter().find(|(id, _)| *id == top_id.0).expect("top");
+    assert!(
+        top_after.1.size.height < top.size.height,
+        "{bottom_id:?} below; {top:?} -> {:?}",
+        top_after.1
+    );
+    let _ = bottom_id;
+    t.end_drag(&paired);
+}

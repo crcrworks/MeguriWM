@@ -577,6 +577,14 @@ impl Scrolling {
             .find_map(|(c, col)| col.position(id).map(|t| (c, t)))
     }
 
+    /// Its place in its column and how many tiles the column has: an edge drag moves
+    /// its top only against the tile above it and its bottom only against the one
+    /// below, so these say whether either is there ([`Self::drag_resize_edge`]).
+    pub fn column_place(&self, id: WindowId) -> Option<(usize, usize)> {
+        let (c, t) = self.column_of(id)?;
+        Some((t, self.cols[c].tiles.len()))
+    }
+
     /// Whether focus can go no farther `dir` on the tape (without wrapping).
     pub fn at_edge(&self, dir: Direction) -> bool {
         let Some(col) = self.cols.get(self.active_col) else {

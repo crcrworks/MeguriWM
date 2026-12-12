@@ -587,3 +587,44 @@ fn a_lone_tile_offers_no_edge_to_resize() {
         PlainKind::Move
     ));
 }
+
+/// A tile as wide as the area — the top of a display split top and bottom — has no
+/// split to its left or right, and none above it: only its bottom edge can move
+/// anything, and the others stay the app's rather than being swallowed.
+#[test]
+fn a_full_width_row_takes_only_the_side_with_a_split_below_it() {
+    let mut world = world_on(vec![display(
+        1,
+        "1",
+        "",
+        Rect::new(0.0, 0.0, 600.0, 1000.0),
+        7,
+    )]);
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1, 2]);
+    settle(&mut t, &mut world);
+    let rows = frames(&mut t, &world);
+    let upper = rows.iter().find(|(id, _)| *id == 1).expect("1").1;
+    assert_eq!(upper.size.width, 600.0, "1 is as wide as the area");
+    for at in [
+        at(upper.origin.x + 2.0, upper.origin.y + 100.0),
+        at(upper.max_x() - 2.0, upper.origin.y + 100.0),
+    ] {
+        assert_eq!(t.plain_grabs(&world, at), [], "{at:?}: nothing beside it");
+        assert!(!t.plain_targets(&world).takes(at), "{at:?}");
+    }
+    // 2 is below it, so the bottom edge moves that split, and so does the top edge
+    // (the side on the border of the area moves the opposite one instead).
+    assert_eq!(
+        t.plain_grabs(&world, at(300.0, upper.max_y() - 2.0))[0].kind,
+        PlainKind::Resize([None, Some(Direction::Down)])
+    );
+    assert_eq!(
+        t.plain_grabs(&world, at(300.0, upper.origin.y + 2.0))[0].kind,
+        PlainKind::Resize([None, Some(Direction::Up)])
+    );
+    assert!(
+        t.plain_targets(&world)
+            .takes(at(300.0, upper.max_y() - 2.0))
+    );
+}

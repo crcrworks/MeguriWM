@@ -406,12 +406,19 @@ pub struct PlainTargets {
 pub struct PlainTile {
     /// Where it is shown, border not taken off.
     pub frame: Rect,
-    /// Which axes an edge drag of it can move a split of: left or right, then up or
-    /// down. A side on the border of the area has no split of its own, and the
-    /// opposite side of the axis stands in for it; with neither, the drag would
-    /// move nothing, so the press stays the app's.
-    pub resizes: [bool; 2],
+    /// The sides of it a plain edge drag moves a split of, in the order of
+    /// [`PLAIN_SIDES`]. A side with nothing to move from it is not an edge for the
+    /// tap, so the press stays the app's rather than being swallowed for nothing.
+    pub moves: [bool; 4],
 }
+
+/// The sides of a tile in the order [`PlainTile::moves`] is indexed by.
+pub const PLAIN_SIDES: [Direction; 4] = [
+    Direction::Left,
+    Direction::Right,
+    Direction::Up,
+    Direction::Down,
+];
 
 impl PlainTargets {
     /// Whether a plain left press at `at` may take hold of a tile, as
@@ -428,20 +435,25 @@ impl PlainTargets {
                 && at.y < tile.frame.origin.y + self.mouse.title_bar_height)
                 || (self.mouse.resize_on_border
                     && plain_edge_of(tile.frame, at, self.mouse.border_grab_area)
-                        .is_some_and(|sides| resizable_sides(sides, tile.resizes) != [None, None]))
+                        .is_some_and(|sides| movable_sides(sides, tile.moves) != [None, None]))
         })
     }
 }
 
-/// `sides` without the axes `resizes` says a drag moves nothing on.
-pub fn resizable_sides(
-    sides: [Option<Direction>; 2],
-    resizes: [bool; 2],
-) -> [Option<Direction>; 2] {
-    [
-        sides[0].filter(|_| resizes[0]),
-        sides[1].filter(|_| resizes[1]),
-    ]
+/// `sides` without the ones `moves` (in the order of [`PLAIN_SIDES`]) says a drag
+/// of that tile moves nothing from.
+pub fn movable_sides(sides: [Option<Direction>; 2], moves: [bool; 4]) -> [Option<Direction>; 2] {
+    sides.map(|side| side.filter(|side| moves[side_index(*side)]))
+}
+
+/// Where `side` is in [`PLAIN_SIDES`].
+pub const fn side_index(side: Direction) -> usize {
+    match side {
+        Direction::Left => 0,
+        Direction::Right => 1,
+        Direction::Up => 2,
+        Direction::Down => 3,
+    }
 }
 
 /// How far inside a tile's frame a plain press still takes its edge. macOS resizes
