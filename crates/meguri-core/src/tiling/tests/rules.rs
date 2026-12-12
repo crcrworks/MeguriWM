@@ -28,6 +28,25 @@ fn window_rules_float_or_tile_a_window_as_it_is_first_managed() {
 }
 
 #[test]
+fn a_window_on_all_spaces_is_not_managed_or_parked() {
+    let mut world = world();
+    let mut t = tiling();
+    open(&mut world, 1, 10, STANDARD);
+    t.update(&world);
+    open_with(&mut world, 2, 10, FIXED | WindowTags::ON_ALL_SPACES, FLOAT);
+    assert_eq!(frames(&mut t, &world), [(1, VISIBLE)]);
+    assert_eq!(t.workspace_of(WindowId(2)), None);
+    t.command(&world, go(2), None);
+    let targets = frames(&mut t, &world);
+    assert_eq!(
+        targets,
+        [(1, PARKED)],
+        "the sticky window stays where it is"
+    );
+    assert!(!t.is_parked(WindowId(2)));
+}
+
+#[test]
 fn a_window_floated_by_a_rule_floats_still_when_it_becomes_tileable() {
     use window_rule::Static;
     let mut world = world();

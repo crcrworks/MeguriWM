@@ -83,6 +83,9 @@ pub enum IgnoreReason {
     OffScreen,
     Level(i32),
     ChildWindow,
+    /// On every Space (Quick Look's preview, a desktop element): not part of a
+    /// workspace, so the tiling never moves it.
+    OnAllSpaces,
 }
 
 /// Only what it is attached to is kept, for [`World::focused_toplevel`], with its
@@ -603,6 +606,9 @@ pub fn classify(w: &Window, app: Option<&App>) -> Manage {
     }
     if w.fullscreen() {
         return Manage::Ignore(IgnoreReason::NativeFullscreen);
+    }
+    if w.tags.has(WindowTags::ON_ALL_SPACES) {
+        return Manage::Ignore(IgnoreReason::OnAllSpaces);
     }
     if w.parent.is_some() {
         return Manage::Ignore(IgnoreReason::ChildWindow);

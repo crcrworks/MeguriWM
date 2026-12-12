@@ -32,6 +32,7 @@ M1.5 で、ウィンドウの発見・状態・種別・タイトルを AX か�
    - 後から起動したアプリ、ディスプレイや Space の変化でも、同じ列挙をする。
 3. 候補のうち、既知のアプリのトップレベルのウィンドウ（親がなく、tags に DOCUMENT か FLOATING がある）を追跡する。
    - 子ウィンドウ、開いている最中のシート、メニューバーなど WindowServer 自身のウィンドウは追跡しない。
+   - tags に ON_ALL_SPACES（bit 11）を持つウィンドウは追跡するが、どのワークスペースのものでもないので、分類で管理対象外にする。Quick Look のプレビューがこれである。
    - 既知のアプリのウィンドウを追跡しなかったときは、`WindowSkipped` を出す（debug では `skip`）。
    - 追跡しない子ウィンドウでも、親の ID は覚える（`World` の `children`。ログ用に level と tags も持つ）。キーウィンドウがポップアップのとき、マウスに従うフォーカスは、それが属する追跡中のウィンドウにフォーカスがあるものとして扱うためである（`World::focused_toplevel`、[tiling.md](tiling.md#マウスに従うフォーカス)）。
      - 親をたどるのは、追跡しない子ウィンドウの親と、追跡中のウィンドウの親の両方である（後から親を持った追跡中のウィンドウもある）。見るのはキーウィンドウを含めて 8 つまでとし、古い親の対応が輪になっても止まる。
@@ -61,13 +62,14 @@ M1.5 で、ウィンドウの発見・状態・種別・タイトルを AX か�
 | 2 | tags に MINIATURIZED | ignore:minimized |
 | 3 | アプリが隠れている、または tags に HIDDEN | ignore:hidden |
 | 4 | tags に FULL_SCREEN（未検証） | ignore:fullscreen |
-| 5 | 親がある | ignore:child |
-| 6 | attributes の bit 1 がない（order out、close、背面のタブ） | ignore:off-screen |
-| 7 | level が 0〜8 の範囲外（メニュー、ステータス、デスクトップ） | ignore:level |
-| 8 | tags に FLOATING、または level が 1〜8 | float:floating |
-| 9 | tags に DOCUMENT がない | ignore:not-window |
-| 10 | tags に TILE_CAPABLE | tile |
-| 11 | それ以外（サイズ固定、パネル、ダイアログ） | float:not-tileable |
+| 5 | tags に ON_ALL_SPACES（Quick Look のプレビューなど） | ignore:on-all-spaces |
+| 6 | 親がある | ignore:child |
+| 7 | attributes の bit 1 がない（order out、close、背面のタブ） | ignore:off-screen |
+| 8 | level が 0〜8 の範囲外（メニュー、ステータス、デスクトップ） | ignore:level |
+| 9 | tags に FLOATING、または level が 1〜8 | float:floating |
+| 10 | tags に DOCUMENT がない | ignore:not-window |
+| 11 | tags に TILE_CAPABLE | tile |
+| 12 | それ以外（サイズ固定、パネル、ダイアログ） | float:not-tileable |
 
 判断事項:
 
@@ -206,6 +208,7 @@ cargo build && tools/fixture/build.sh && tools/fixture/e2e.py && tools/fixture/e
 - 最小化を知るのは、アニメーションが終わったとき（816）になる。MINIATURIZED は開始時点で立つが、開始時にそのウィンドウに届く通知がない。1327 は開始時に届くが、payload にウィンドウを含まない。
 - 別の Space にあるウィンドウの扱いは未検証。この Mac は Space が 1 つ。Space を切り替えると、表示中のディスプレイの現在の Space を列挙し直す。
 - ネイティブフルスクリーンの判定（tags の FULL_SCREEN）は未検証。
+- tags の ON_ALL_SPACES（bit 11）は、Quick Look のプレビューのように全 Space に出るウィンドウを管理対象から外すために見る。これを無視すると、プレビューが特定のワークスペースに属するものとして扱われ、そのワークスペースが表示されていない間に右下の隅へ park される。
 - 画面収録の許可がない場合、タイトルは取れない（AX で補うことはしない）。常駐モードで許可を前提にするかは未定。
 - プロセスで最初の `SLSWindowQueryWindows` は遅い。単体のプローブで 6.5ms、`debug` の起動時の同期では 9〜21ms かかった。2 回目からは 0.1〜0.2ms になる。起動時の同期が遅れるだけで、実行中のバッチには影響しない。
 - `SLSWindowQueryWindows` は通常 0.1ms 以下だが、4〜5ms かかることがある。

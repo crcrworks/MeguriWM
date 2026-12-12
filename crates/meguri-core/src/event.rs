@@ -93,6 +93,9 @@ impl WindowTags {
     pub const DOCUMENT: u64 = 1 << 0;
     /// Floats above normal windows: floating panels, windows raised to a floating level.
     pub const FLOATING: u64 = 1 << 1;
+    /// On every Space (a Quick Look panel, a desktop element): it belongs to no one
+    /// workspace, so it is not tiled, floated or parked with one.
+    pub const ON_ALL_SPACES: u64 = 1 << 11;
     /// The owning app is hidden.
     pub const HIDDEN: u64 = 1 << 39;
     /// Native fullscreen. Not verified yet: entering it switches the visible Space.
@@ -105,8 +108,12 @@ impl WindowTags {
 
     /// Bits whose change can change how the window is managed (minimizing is
     /// reported on its own).
-    pub const STATE: u64 =
-        Self::DOCUMENT | Self::FLOATING | Self::HIDDEN | Self::FULL_SCREEN | Self::TILE_CAPABLE;
+    pub const STATE: u64 = Self::DOCUMENT
+        | Self::FLOATING
+        | Self::ON_ALL_SPACES
+        | Self::HIDDEN
+        | Self::FULL_SCREEN
+        | Self::TILE_CAPABLE;
 
     pub fn has(self, bits: u64) -> bool {
         self.0 & bits == bits

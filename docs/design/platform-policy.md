@@ -48,6 +48,7 @@ M1.5 で fixture を使って検証し、移行した（[検証記録](../resear
 | タイトル | `SLSWindowQueryWindows` の flags bit 0 + `SLSWindowIteratorCopyTitle`。発見時と、AX の `AXTitleChanged` を受けたときに読む | 済（変更の通知だけ AX） | 1322 はタイトルを変えても届かなかった。**画面収録の許可が必要**（ないと NULL。`kCGWindowName` と同じ） |
 | 最小化・アプリを隠す・表示中か | tags の MINIATURIZED（bit 60）と HIDDEN（bit 39）、attributes の bit 1 | 済 | 815 は状態の変わらないウィンドウにも届くので、きっかけにだけ使う |
 | 役割（標準 / 浮動 / それ以外） | tags の DOCUMENT・FLOATING・TILE_CAPABLE、level、親 | 済 | AX の subrole は、最小化中や隠したアプリのウィンドウで `AXDialog` に変わる |
+| 全 Space に出るか | tags の ON_ALL_SPACES（bit 11） | 済 | Quick Look のプレビューなど。ワークスペースに属さないので管理対象外にする |
 | サイズ固定か | tags の TILE_CAPABLE（bit 57）で代用 | 済 | 制約の API（`SLSWindowIteratorGetConstraints`、`SLSPackagesGetWindowConstraints`）は、他アプリのウィンドウでは常に 0x0 を返す |
 | ネイティブフルスクリーン | tags の FULL_SCREEN（bit 42） | 候補 | ユーザーの表示中の Space が切り替わるため、未検証 |
 | 前面アプリ・キーウィンドウ | `SLPSGetKeyFocusProcess`、`_SLPSGetFrontProcess`。1334 / 1335 / 808 を起点に読み直す | 候補 | rift は「payload の対象は競合するので、まとめてから WindowServer に問い合わせる」としている。現状は AX と NSWorkspace |

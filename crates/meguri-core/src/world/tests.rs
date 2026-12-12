@@ -363,6 +363,20 @@ fn minimizing_and_ordering_out_come_from_tags_and_attributes() {
 }
 
 #[test]
+fn a_window_becoming_one_on_all_spaces_is_no_longer_managed() {
+    let mut w = tracking(&[10]);
+    let sticky = tagged(10, STANDARD | WindowTags::ON_ALL_SPACES);
+    assert_eq!(
+        w.apply(reread(vec![sticky])),
+        vec![Change::WindowState(WindowId(10))]
+    );
+    assert_eq!(
+        w.manage(WindowId(10)),
+        Some(Manage::Ignore(IgnoreReason::OnAllSpaces))
+    );
+}
+
+#[test]
 fn title_changes_from_ax_reread_the_title_from_the_server() {
     let mut w = tracking(&[10]);
     w.apply(Event::WindowTitleChanged(WindowId(99)));
@@ -593,6 +607,11 @@ fn classification() {
             "fullscreen window",
             tagged(7, STANDARD | WindowTags::FULL_SCREEN),
             Manage::Ignore(IgnoreReason::NativeFullscreen),
+        ),
+        (
+            "Quick Look preview on all Spaces",
+            tagged(9, STANDARD | WindowTags::ON_ALL_SPACES),
+            Manage::Ignore(IgnoreReason::OnAllSpaces),
         ),
         (
             "window of a hidden app",
