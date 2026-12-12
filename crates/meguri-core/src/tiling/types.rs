@@ -393,29 +393,55 @@ pub enum PlainKind {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlainTargets {
     pub mouse: MouseSettings,
-    /// The frames of the tiles shown, border not taken off.
-    pub frames: Vec<Rect>,
+    /// The tiles shown, border not taken off, and which of their edges a drag can
+    /// move.
+    pub tiles: Vec<PlainTile>,
     /// The frames of the floating windows shown: a plain press inside one is the
     /// app's, whatever tile it covers.
     pub floating: Vec<Rect>,
 }
 
+/// A tile a plain left press may take hold of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlainTile {
+    /// Where it is shown, border not taken off.
+    pub frame: Rect,
+    /// Which axes an edge drag of it can move a split of: left or right, then up or
+    /// down. A side on the border of the area has no split of its own, and the
+    /// opposite side of the axis stands in for it; with neither, the drag would
+    /// move nothing, so the press stays the app's.
+    pub resizes: [bool; 2],
+}
+
 impl PlainTargets {
     /// Whether a plain left press at `at` may take hold of a tile, as
     /// [`super::Tiling::plain_grabs`] would find: in a title bar, or within the grab
-    /// area of an edge. Conservative: a press it takes may still be nothing.
+    /// area of an edge the drag can move. Conservative: a press it takes may still
+    /// be nothing.
     pub fn takes(&self, at: Point) -> bool {
         if self.floating.iter().any(|frame| frame.contains(at)) {
             return false;
         }
-        self.frames.iter().any(|&frame| {
+        self.tiles.iter().any(|tile| {
             (self.mouse.drag_title_bar
-                && frame.contains(at)
-                && at.y < frame.origin.y + self.mouse.title_bar_height)
+                && tile.frame.contains(at)
+                && at.y < tile.frame.origin.y + self.mouse.title_bar_height)
                 || (self.mouse.resize_on_border
-                    && plain_edge_of(frame, at, self.mouse.border_grab_area).is_some())
+                    && plain_edge_of(tile.frame, at, self.mouse.border_grab_area)
+                        .is_some_and(|sides| resizable_sides(sides, tile.resizes) != [None, None]))
         })
     }
+}
+
+/// `sides` without the axes `resizes` says a drag moves nothing on.
+pub fn resizable_sides(
+    sides: [Option<Direction>; 2],
+    resizes: [bool; 2],
+) -> [Option<Direction>; 2] {
+    [
+        sides[0].filter(|_| resizes[0]),
+        sides[1].filter(|_| resizes[1]),
+    ]
 }
 
 /// How far inside a tile's frame a plain press still takes its edge. macOS resizes

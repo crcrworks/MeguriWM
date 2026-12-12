@@ -29,9 +29,9 @@ pub use reserve::{
 pub use rules::class_of;
 pub use types::{
     Binding, Command, Effect, Grab, MonitorSettings, MouseSettings, PLAIN_INSIDE, PlainGrab,
-    PlainKind, PlainTargets, PointerSource, Scope, ScrollHint, ScrollingCamera, Settings, Shift,
-    SpecialSettings, Switch, Target, TilingConfig, Toggle, WorkspaceParse, WorkspaceRef,
-    plain_edge_of,
+    PlainKind, PlainTargets, PlainTile, PointerSource, Scope, ScrollHint, ScrollingCamera,
+    Settings, Shift, SpecialSettings, Switch, Target, TilingConfig, Toggle, WorkspaceParse,
+    WorkspaceRef, plain_edge_of, resizable_sides,
 };
 pub use workspaces::resolve_workspace;
 

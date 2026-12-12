@@ -324,27 +324,66 @@ fn a_plain_press_takes_a_title_bar_to_move_and_a_gap_to_resize() {
             area: LEFT,
         }]
     );
-    // A corner takes both, where the press is outside 1 (above it: 1 starts at 30).
+    // A corner takes the side the drag can move, where the press is outside 1
+    // (above it: 1 starts at 30). Both tiles are as tall as the area, so neither has
+    // a split up or down: the top edge moves nothing, and only the left side is
+    // offered.
     assert_eq!(
         at_point(&t, at(3.0, 27.0)),
         [PlainGrab {
             id: WindowId(1),
-            kind: PlainKind::Resize([Some(Direction::Left), Some(Direction::Up)]),
+            kind: PlainKind::Resize([Some(Direction::Left), None]),
             area: LEFT,
         }]
     );
-    // A press in the title bar just inside the top edge still takes the edge: that
-    // strip is macOS's own vertical resize zone, so it must resize, not move.
+    // A press in the title bar just inside the top edge still takes the edge that
+    // can move: the left side of 1 here, as the vertical one has nothing to move.
     assert_eq!(
         at_point(&t, at(3.0, 33.0))[0].kind,
-        PlainKind::Resize([Some(Direction::Left), Some(Direction::Up)])
+        PlainKind::Resize([Some(Direction::Left), None])
     );
+    // Clear of the edges, the top strip of a tile as tall as the area moves it: the
+    // vertical edge there would resize nothing, so the press is the title bar's.
+    assert_eq!(at_point(&t, at(200.0, 33.0))[0].kind, PlainKind::Move);
     // Below the edge band the title bar moves the tile.
     assert_eq!(
         at_point(&t, at(400.0, 50.0))[0].kind,
         PlainKind::Move,
         "down in the title bar, clear of the edges"
     );
+    // Stacked tiles do have a split up and down: their top and bottom edges resize.
+    let mut stacked_world = super::world();
+    let mut stacked = tiling();
+    tiles(&mut stacked, &mut stacked_world, &[1, 2, 3, 4]);
+    settle(&mut stacked, &mut stacked_world);
+    // 1 is as tall as the area; 2 sits over (3 | 4), and the split between them is
+    // the one their bottom and top edges move.
+    assert_eq!(
+        stacked.plain_grabs(&stacked_world, at(520.0, 323.0))[0].kind,
+        PlainKind::Resize([None, Some(Direction::Down)]),
+        "2's bottom edge, against 3 and 4"
+    );
+    assert_eq!(
+        stacked.plain_grabs(&stacked_world, at(520.0, 333.0))[0].kind,
+        PlainKind::Resize([None, Some(Direction::Up)]),
+        "3's top edge, against 2"
+    );
+    // And it moves: 2's bottom edge dragged 20 points up takes 20 from 2.
+    let grab = stacked.plain_grabs(&stacked_world, at(520.0, 323.0))[0];
+    assert!(stacked.begin_plain_drag(&stacked_world, grab.id, grab.kind, at(520.0, 323.0)));
+    assert_eq!(
+        stacked.drag_to(&stacked_world, at(520.0, 303.0)),
+        Effect::Relayout
+    );
+    assert_eq!(
+        sorted(frames(&mut stacked, &stacked_world))[1]
+            .1
+            .size
+            .height,
+        275.0,
+        "2 gives 20 points up"
+    );
+    stacked.end_drag(&stacked_world);
 }
 
 #[test]
@@ -512,4 +551,39 @@ fn a_floating_window_stops_a_plain_press_from_taking_the_tile_under_it() {
         !targets.takes(at(200.0, 40.0)),
         "over the floating window it is not"
     );
+}
+
+/// The only tile of a workspace has no split in either direction, so an edge drag
+/// would move nothing: the tap leaves those presses to the app rather than
+/// swallowing a gesture that does nothing.
+#[test]
+fn a_lone_tile_offers_no_edge_to_resize() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1]);
+    settle(&mut t, &mut world);
+    let lone = frames(&mut t, &world)[0].1;
+    for point in [
+        at(lone.origin.x - 2.0, 300.0),
+        at(lone.max_x() + 2.0, 300.0),
+        at(400.0, lone.origin.y - 2.0),
+        at(400.0, lone.max_y() + 2.0),
+    ] {
+        assert!(
+            t.plain_grabs(&world, point).is_empty(),
+            "{point:?}: nothing to move, so no grab"
+        );
+        assert!(!t.plain_targets(&world).takes(point), "{point:?}");
+        assert!(!t.begin_plain_drag(
+            &world,
+            WindowId(1),
+            PlainKind::Resize([Some(Direction::Left), None]),
+            point
+        ));
+    }
+    // Its title bar still moves it.
+    assert!(matches!(
+        t.plain_grabs(&world, at(400.0, 40.0))[0].kind,
+        PlainKind::Move
+    ));
 }

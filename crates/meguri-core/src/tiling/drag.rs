@@ -1,6 +1,10 @@
 use super::Tiling;
+use super::WorkspaceLayout;
 use super::floating::MIN_FLOATING;
-use super::types::{Effect, Grab, PlainGrab, PlainKind, PlainTargets, Workspace, plain_edge_of};
+use super::types::{
+    Effect, Grab, PlainGrab, PlainKind, PlainTargets, PlainTile, Workspace, plain_edge_of,
+    resizable_sides,
+};
 use crate::event::WindowId;
 use crate::geometry::{Point, Rect, Size};
 use crate::layout::{Direction, InsertOptions};
@@ -138,6 +142,10 @@ impl Tiling {
     /// resize, as the app would, not pick the tile up. Outside that band the title
     /// bar moves. The edges of the tiles a press is nearer win over those it is
     /// farther from, so that the gap between two tiles takes the nearer side of it.
+    ///
+    /// An edge whose axis has no split to move either ([`Tiling::plain_resizes`]) is
+    /// not an edge at all: the drag would move nothing, so the press stays the app's
+    /// rather than being swallowed for no effect.
     pub fn plain_grabs(&self, world: &World, at: Point) -> Vec<PlainGrab> {
         let mouse = &self.config.mouse;
         if !mouse.drag_title_bar && !mouse.resize_on_border {
@@ -162,7 +170,13 @@ impl Tiling {
             let nearest = shown
                 .iter()
                 .filter_map(|&(id, frame)| {
-                    let sides = plain_edge_of(frame, at, grab)?;
+                    let sides = resizable_sides(
+                        plain_edge_of(frame, at, grab)?,
+                        self.plain_resizes(world, id),
+                    );
+                    if sides == [None, None] {
+                        return None;
+                    }
                     // How far outside the frame the press is: a press inside it is
                     // nearer than one in a gap.
                     let dx = (frame.origin.x - at.x).max(at.x - frame.max_x()).max(0.0);
@@ -195,20 +209,52 @@ impl Tiling {
         out
     }
 
+    /// Which axes a plain edge drag of `id` moves a split of: left or right, then up
+    /// or down. A side on the border of the area has no split of its own, and the
+    /// drag moves the opposite side of that axis instead ([`Tiling::resize_to`]);
+    /// when neither has one there is nothing to move, and the edge is not offered.
+    fn plain_resizes(&self, world: &World, id: WindowId) -> [bool; 2] {
+        let Some(&workspace) = self.placed.get(&id) else {
+            return [false, false];
+        };
+        // A tape resizes its column and its share of it whatever the neighbours.
+        if matches!(
+            self.trees.get(&workspace),
+            Some(WorkspaceLayout::Scrolling(_))
+        ) {
+            return [true, true];
+        }
+        let (Some(area), Some(tree), gaps) = (
+            self.area_of_ws(world, workspace),
+            self.trees.get(&workspace).and_then(|t| t.dwindle()),
+            self.gaps_of(workspace),
+        ) else {
+            return [false, false];
+        };
+        let edge = |side| tree.edge(id, area, gaps, &self.config.dwindle, side);
+        [
+            edge(Direction::Left).is_some() || edge(Direction::Right).is_some(),
+            edge(Direction::Up).is_some() || edge(Direction::Down).is_some(),
+        ]
+    }
+
     /// The tiles laid out at the last update, where a plain left press takes hold of
     /// them ([`PlainTargets`]): what the input thread decides a press with.
     ///
     /// A tile parked off its display, or under an open special workspace, is left
     /// out, as it is for [`Tiling::plain_grabs`].
     pub fn plain_targets(&self, world: &World) -> PlainTargets {
-        let mut frames: Vec<Rect> = self
+        let mut tiles: Vec<PlainTile> = self
             .targets
             .iter()
             .filter(|t| self.is_tiled(t.id))
             .filter(|t| !self.is_physically_parked(t.id) && !self.under_special(t.id))
-            .map(|t| t.frame)
+            .map(|t| PlainTile {
+                frame: t.frame,
+                resizes: self.plain_resizes(world, t.id),
+            })
             .collect();
-        frames.sort_by(|a, b| a.origin.y.total_cmp(&b.origin.y));
+        tiles.sort_by(|a, b| a.frame.origin.y.total_cmp(&b.frame.origin.y));
         // A floating window shown is the app's to drag: it stops a plain press from
         // being taken for a tile's underneath.
         let floating: Vec<Rect> = self
@@ -220,7 +266,7 @@ impl Tiling {
             .collect();
         PlainTargets {
             mouse: self.config.mouse,
-            frames,
+            tiles,
             floating,
         }
     }
@@ -239,7 +285,11 @@ impl Tiling {
                 self.begin_drag(world, Grab::Move, id, at)
             }
             PlainKind::Resize(sides) if self.config.mouse.resize_on_border => {
-                self.begin_resize_sides(world, id, at, sides)
+                // The tap decided from what it was last told; the layout may have
+                // changed since. An axis with nothing to move is left out, and a
+                // press that moves nothing is not a drag at all.
+                let sides = resizable_sides(sides, self.plain_resizes(world, id));
+                sides != [None, None] && self.begin_resize_sides(world, id, at, sides)
             }
             _ => false,
         }
