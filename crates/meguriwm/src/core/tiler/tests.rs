@@ -2381,3 +2381,98 @@ fn plain_targets_are_published_for_the_tap_and_carry_the_mouse_settings() {
     }
     assert!(!published.takes(Point { x: 500.0, y: 70.0 }));
 }
+
+/// The only tile of a workspace has no split to move in either direction: the tap
+/// must leave its edges to the app, not swallow a press that would resize nothing.
+#[test]
+fn the_tap_leaves_a_sole_tiles_edges_to_the_app() {
+    let mut rig = Rig::new();
+    let mut actions = Vec::new();
+    {
+        let scene = Scene {
+            cid: 0,
+            world: &rig.world,
+            apps: &HashMap::new(),
+            borders: &None,
+            own_windows: false,
+        };
+        rig.tiler.place(&scene, &[], None, &mut actions);
+    }
+    let published = rig.tiler.handles.plain.clone();
+    let frame = rig.tiler.tiling.targets()[0].frame;
+    for at in [
+        Point {
+            x: frame.origin.x - 2.0,
+            y: 300.0,
+        },
+        Point {
+            x: frame.max_x() + 2.0,
+            y: 300.0,
+        },
+        Point {
+            x: 500.0,
+            y: frame.origin.y - 2.0,
+        },
+        Point {
+            x: 500.0,
+            y: frame.max_y() + 2.0,
+        },
+    ] {
+        assert!(!published.takes(at), "{at:?}: nothing to resize");
+    }
+    assert!(
+        published.takes(Point { x: 500.0, y: 70.0 }),
+        "its title bar still moves it"
+    );
+}
+
+/// A plain left press on the split between two tiles is taken by the tap and
+/// begins a resize, as a plain press in a title bar begins a move.
+#[test]
+fn a_plain_press_on_the_split_between_two_tiles_begins_a_resize() {
+    let mut rig = Rig::new();
+    rig.add([window(2, 0, None, Rect::new(0.0, 30.0, 1000.0, 600.0))]);
+    let scene = Scene {
+        cid: 0,
+        world: &rig.world,
+        apps: &HashMap::new(),
+        borders: &None,
+        own_windows: false,
+    };
+    let mut actions = Vec::new();
+    rig.tiler.place(&scene, &[], None, &mut actions);
+    let targets = rig.tiler.tiling.plain_targets(&rig.world);
+    assert_eq!(targets.tiles.len(), 2, "{:#?}", targets.tiles);
+    let mut xs: Vec<(f64, f64)> = targets
+        .tiles
+        .iter()
+        .map(|t| (t.frame.origin.x, t.frame.max_x()))
+        .collect();
+    xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // The middle of the gap between them, at the middle of their height.
+    let split = Point {
+        x: (xs[0].1 + xs[1].0) / 2.0,
+        y: 330.0,
+    };
+    assert!(targets.takes(split), "the tap takes the gap press");
+    let mut pass = Pass::default();
+    let drags = [
+        Drag::PlainPress(split),
+        Drag::Move(Point {
+            x: split.x - 40.0,
+            y: split.y,
+        }),
+    ];
+    rig.tiler.run_drags(&scene, &drags, &mut pass, &mut actions);
+    assert!(
+        matches!(
+            actions.last(),
+            Some(Action::DragBegan(Grab::Resize, Some(_)))
+        ),
+        "{actions:?}"
+    );
+    assert!(matches!(
+        rig.tiler.tiling.dragging(),
+        Some((_, Grab::Resize))
+    ));
+}

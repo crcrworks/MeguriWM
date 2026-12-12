@@ -1,6 +1,10 @@
 use super::Tiling;
+use super::WorkspaceLayout;
 use super::floating::MIN_FLOATING;
-use super::types::{Effect, Grab, PlainGrab, PlainKind, PlainTargets, Workspace, plain_edge_of};
+use super::types::{
+    Effect, Grab, PLAIN_SIDES, PlainGrab, PlainKind, PlainTargets, PlainTile, Workspace,
+    movable_sides, plain_edge_of,
+};
 use crate::event::WindowId;
 use crate::geometry::{Point, Rect, Size};
 use crate::layout::{Direction, InsertOptions};
@@ -129,15 +133,18 @@ impl Tiling {
 
     /// What a plain left press at `at` takes hold of, among the tiles shown there:
     /// the title bar of the one under the pointer, or the edge of one whose frame
-    /// the press is within [`MouseSettings::border_grab_area`] of (inside or
-    /// outside). Floating windows are not offered: a plain drag over one stays the
-    /// app's.
+    /// the press is within `MouseSettings::border_grab_area` of (inside or outside).
+    /// Floating windows are not offered: a plain drag over one stays the app's.
     ///
     /// Edges win over a title bar in their band, because the top of every window is
     /// both macOS's own vertical resize zone and the title bar: a press there must
     /// resize, as the app would, not pick the tile up. Outside that band the title
     /// bar moves. The edges of the tiles a press is nearer win over those it is
     /// farther from, so that the gap between two tiles takes the nearer side of it.
+    ///
+    /// An edge the drag would move nothing from (`Tiling::plain_moves`) is not an
+    /// edge at all: the press stays the app's rather than being swallowed for no
+    /// effect.
     pub fn plain_grabs(&self, world: &World, at: Point) -> Vec<PlainGrab> {
         let mouse = &self.config.mouse;
         if !mouse.drag_title_bar && !mouse.resize_on_border {
@@ -162,7 +169,11 @@ impl Tiling {
             let nearest = shown
                 .iter()
                 .filter_map(|&(id, frame)| {
-                    let sides = plain_edge_of(frame, at, grab)?;
+                    let sides =
+                        movable_sides(plain_edge_of(frame, at, grab)?, self.plain_moves(world, id));
+                    if sides == [None, None] {
+                        return None;
+                    }
                     // How far outside the frame the press is: a press inside it is
                     // nearer than one in a gap.
                     let dx = (frame.origin.x - at.x).max(at.x - frame.max_x()).max(0.0);
@@ -195,20 +206,58 @@ impl Tiling {
         out
     }
 
+    /// The sides of `id` a plain edge drag moves a split of, in the order of
+    /// [`PLAIN_SIDES`].
+    ///
+    /// A tile of a dwindle tree moves the grabbed side's split, or the opposite
+    /// side's when the grabbed one lies on the border of the area
+    /// ([`Tiling::resize_to`]): a side moves when either has one.
+    ///
+    /// A tile of a tape resizes its column whichever side is grabbed, but its top and
+    /// bottom only against the tile above and below it in that column: the first tile
+    /// moves nothing up, the last nothing down, and a lone column both. The tape has
+    /// no opposite-side stand-in, so those sides are the app's.
+    fn plain_moves(&self, world: &World, id: WindowId) -> [bool; 4] {
+        let Some(&workspace) = self.placed.get(&id) else {
+            return [false; 4];
+        };
+        match self.trees.get(&workspace) {
+            Some(WorkspaceLayout::Scrolling(s)) => match s.column_place(id) {
+                Some((t, count)) => [true, true, t > 0, t + 1 < count],
+                None => [false; 4],
+            },
+            Some(WorkspaceLayout::Dwindle(_)) => {
+                let (Some(area), Some(tree)) = (
+                    self.area_of_ws(world, workspace),
+                    self.trees.get(&workspace).and_then(|t| t.dwindle()),
+                ) else {
+                    return [false; 4];
+                };
+                let gaps = self.gaps_of(workspace);
+                let edge = |side| tree.edge(id, area, gaps, &self.config.dwindle, side);
+                PLAIN_SIDES.map(|side| edge(side).is_some() || edge(opposite(side)).is_some())
+            }
+            None => [false; 4],
+        }
+    }
+
     /// The tiles laid out at the last update, where a plain left press takes hold of
     /// them ([`PlainTargets`]): what the input thread decides a press with.
     ///
     /// A tile parked off its display, or under an open special workspace, is left
     /// out, as it is for [`Tiling::plain_grabs`].
     pub fn plain_targets(&self, world: &World) -> PlainTargets {
-        let mut frames: Vec<Rect> = self
+        let mut tiles: Vec<PlainTile> = self
             .targets
             .iter()
             .filter(|t| self.is_tiled(t.id))
             .filter(|t| !self.is_physically_parked(t.id) && !self.under_special(t.id))
-            .map(|t| t.frame)
+            .map(|t| PlainTile {
+                frame: t.frame,
+                moves: self.plain_moves(world, t.id),
+            })
             .collect();
-        frames.sort_by(|a, b| a.origin.y.total_cmp(&b.origin.y));
+        tiles.sort_by(|a, b| a.frame.origin.y.total_cmp(&b.frame.origin.y));
         // A floating window shown is the app's to drag: it stops a plain press from
         // being taken for a tile's underneath.
         let floating: Vec<Rect> = self
@@ -220,7 +269,7 @@ impl Tiling {
             .collect();
         PlainTargets {
             mouse: self.config.mouse,
-            frames,
+            tiles,
             floating,
         }
     }
@@ -239,7 +288,11 @@ impl Tiling {
                 self.begin_drag(world, Grab::Move, id, at)
             }
             PlainKind::Resize(sides) if self.config.mouse.resize_on_border => {
-                self.begin_resize_sides(world, id, at, sides)
+                // The tap decided from what it was last told; the layout may have
+                // changed since. A side with nothing to move is left out, and a
+                // press that moves nothing is not a drag at all.
+                let sides = movable_sides(sides, self.plain_moves(world, id));
+                sides != [None, None] && self.begin_resize_sides(world, id, at, sides)
             }
             _ => false,
         }

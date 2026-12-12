@@ -393,28 +393,66 @@ pub enum PlainKind {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlainTargets {
     pub mouse: MouseSettings,
-    /// The frames of the tiles shown, border not taken off.
-    pub frames: Vec<Rect>,
+    /// The tiles shown, border not taken off, and which of their edges a drag can
+    /// move.
+    pub tiles: Vec<PlainTile>,
     /// The frames of the floating windows shown: a plain press inside one is the
     /// app's, whatever tile it covers.
     pub floating: Vec<Rect>,
 }
 
+/// A tile a plain left press may take hold of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlainTile {
+    /// Where it is shown, border not taken off.
+    pub frame: Rect,
+    /// The sides of it a plain edge drag moves a split of, in the order of
+    /// [`PLAIN_SIDES`]. A side with nothing to move from it is not an edge for the
+    /// tap, so the press stays the app's rather than being swallowed for nothing.
+    pub moves: [bool; 4],
+}
+
+/// The sides of a tile in the order [`PlainTile::moves`] is indexed by.
+pub const PLAIN_SIDES: [Direction; 4] = [
+    Direction::Left,
+    Direction::Right,
+    Direction::Up,
+    Direction::Down,
+];
+
 impl PlainTargets {
     /// Whether a plain left press at `at` may take hold of a tile, as
     /// [`super::Tiling::plain_grabs`] would find: in a title bar, or within the grab
-    /// area of an edge. Conservative: a press it takes may still be nothing.
+    /// area of an edge the drag can move. Conservative: a press it takes may still
+    /// be nothing.
     pub fn takes(&self, at: Point) -> bool {
         if self.floating.iter().any(|frame| frame.contains(at)) {
             return false;
         }
-        self.frames.iter().any(|&frame| {
+        self.tiles.iter().any(|tile| {
             (self.mouse.drag_title_bar
-                && frame.contains(at)
-                && at.y < frame.origin.y + self.mouse.title_bar_height)
+                && tile.frame.contains(at)
+                && at.y < tile.frame.origin.y + self.mouse.title_bar_height)
                 || (self.mouse.resize_on_border
-                    && plain_edge_of(frame, at, self.mouse.border_grab_area).is_some())
+                    && plain_edge_of(tile.frame, at, self.mouse.border_grab_area)
+                        .is_some_and(|sides| movable_sides(sides, tile.moves) != [None, None]))
         })
+    }
+}
+
+/// `sides` without the ones `moves` (in the order of [`PLAIN_SIDES`]) says a drag
+/// of that tile moves nothing from.
+pub fn movable_sides(sides: [Option<Direction>; 2], moves: [bool; 4]) -> [Option<Direction>; 2] {
+    sides.map(|side| side.filter(|side| moves[side_index(*side)]))
+}
+
+/// Where `side` is in [`PLAIN_SIDES`].
+pub const fn side_index(side: Direction) -> usize {
+    match side {
+        Direction::Left => 0,
+        Direction::Right => 1,
+        Direction::Up => 2,
+        Direction::Down => 3,
     }
 }
 
