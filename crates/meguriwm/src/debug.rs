@@ -693,6 +693,7 @@ fn ignore_label(reason: &IgnoreReason) -> String {
         IgnoreReason::OffScreen => "off-screen".to_owned(),
         IgnoreReason::Level(level) => format!("level{level}"),
         IgnoreReason::ChildWindow => "child".to_owned(),
+        IgnoreReason::OnAllSpaces => "on-all-spaces".to_owned(),
     }
 }
 
