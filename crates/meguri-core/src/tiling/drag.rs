@@ -259,16 +259,15 @@ impl Tiling {
             .collect();
         tiles.sort_by(|a, b| a.frame.origin.y.total_cmp(&b.frame.origin.y));
         // A floating window shown is the app's to drag: it stops a plain press from
-        // being taken for a tile's underneath. One the user cannot see is not in the
-        // way: a fully transparent window is not found at the point by WindowServer
-        // either, so the press there is the tile's (or the desktop's), not its own.
-        // A minimized or ordered-out one is not shown at its old frame at all.
+        // being taken for a tile's underneath. One WindowServer passes over is not in
+        // the way ([`Window::takes_a_press`]): the press there is the tile's (or the
+        // desktop's), not its own.
         let floating: Vec<Rect> = self
             .floating
             .keys()
             .filter(|id| !self.is_physically_parked(**id))
             .filter_map(|&id| world.window(id))
-            .filter(|w| w.alpha > 0.0 && w.on_screen && !w.minimized())
+            .filter(|w| w.takes_a_press())
             .map(|w| w.frame)
             .filter(|frame| !hidden(*frame, world.displays()))
             .collect();
