@@ -12,15 +12,54 @@ macOS（Apple Silicon）向けの Rust 製タイリングウィンドウマネ�
 
 - Apple Silicon Mac / macOS 26.2 または 27.2.1
 - SIP 完全無効化（`csrutil status` が `disabled`）およびカーネル引数 `-arm64e_preview_abi` の設定（設定後の再起動が必要）
-- Rust（edition 2024 対応）と Xcode Command Line Tools
+- Xcode Command Line Tools（Cargo でインストールする場合は edition 2024 対応の Rust も必要）
 - yabai / skhd などの他のウィンドウマネージャが稼働していないこと
 
 `meguriwm doctor` で前提条件を満たしているか確認できます。
 
 ## インストール
 
+### Nix Flakes
+
+Apple Silicon Mac（`aarch64-darwin`）で利用できます。既定のパッケージは `meguriwm` です。
+
+```sh
+nix run github:heisannn/MeguriWM -- --help
+nix profile add github:heisannn/MeguriWM
+```
+
+nix-darwin や Home Manager で管理する場合は、利用側の `flake.nix` に入力を追加します。
+
+```nix
+inputs.meguriwm.url = "github:heisannn/MeguriWM";
+```
+
+`outputs` で受け取った `inputs` を参照できるモジュールで、次のように指定します。Home Manager では `environment.systemPackages` を `home.packages` に置き換えてください。
+
+```nix
+{ pkgs, ... }:
+{
+  environment.systemPackages = [
+    inputs.meguriwm.packages.${pkgs.stdenv.hostPlatform.system}.default
+    # ステータスバーも使う場合
+    # inputs.meguriwm.packages.${pkgs.stdenv.hostPlatform.system}.meguribar
+  ];
+}
+```
+
+Dock 用のネイティブコードはビルドする Mac の `/usr/bin/xcrun` と `/usr/bin/codesign` を使います。Nix のサンドボックスでこれらのツールへのアクセスが制限されている場合はビルドできません。
+
+### Cargo
+
 ```sh
 cargo install --path crates/meguriwm
+```
+
+### サービスの登録と起動
+
+どちらの方法でも、インストール後にターミナルで実行します。
+
+```sh
 meguriwm service install
 meguriwm service start
 ```
