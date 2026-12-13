@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[command(
     name = "meguriwm",
     version,
-    about = "Performance-focused tiling window manager for macOS 26",
+    about = "Performance-focused tiling window manager for macOS 26 and 27",
     after_help = "Run as the logged-in user. Only the injector helper is elevated.\n\
                   No security settings or scripting additions are installed.",
     arg_required_else_help = true

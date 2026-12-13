@@ -66,9 +66,9 @@ impl Preflight {
         })
     }
     pub fn validate(&self) -> Result<()> {
-        if self.macos.split('.').next() != Some("26") {
+        if !matches!(self.macos.split('.').next(), Some("26" | "27")) {
             return Err(Error::Precondition(format!(
-                "this injector targets macOS 26; found {}",
+                "this injector targets macOS 26 or 27; found {}",
                 self.macos
             )));
         }
@@ -255,5 +255,38 @@ fn lock() -> Result<OwnedFd> {
             return Err(Error::Timeout("another injection operation"));
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_preflight(macos: &str) -> Preflight {
+        Preflight {
+            macos: macos.into(),
+            sip: "System Integrity Protection status: disabled.".into(),
+            boot_args: "-arm64e_preview_abi".into(),
+            dock: DockIdentity {
+                pid: 1,
+                uid: 501,
+                start_us: 1,
+            },
+            competing_processes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validate_accepts_macos_26_and_27() {
+        assert!(valid_preflight("26.2").validate().is_ok());
+        assert!(valid_preflight("27.2.1").validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_unsupported_macos() {
+        let err = valid_preflight("15.6").validate().unwrap_err();
+        assert!(err.to_string().contains("targets macOS 26 or 27; found 15.6"));
+        let err = valid_preflight("28.0").validate().unwrap_err();
+        assert!(err.to_string().contains("targets macOS 26 or 27; found 28.0"));
     }
 }

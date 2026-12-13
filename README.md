@@ -6,11 +6,11 @@ macOS（Apple Silicon）向けの Rust 製タイリングウィンドウマネ�
 
 - **パフォーマンス重視**: SkyLight などの macOS 非公開 API や Dock への注入を活用し、低遅延なウィンドウ操作・アニメーション・ボーダー描画・仮想ワークスペースなどを実現しています。
 - **SIP 要件**: 現状は **SIP の完全無効化** が必須です。今後は SIP 有効な環境にも対応予定です。
-- **対応バージョン**: **macOS 26.2** で開発しています。非公開 API を多数利用しているため、他の macOS バージョンでは機能しない可能性があります。
+- **対応バージョン**: **macOS 26.2 / 27.2.1** で開発・確認しています。非公開 API を多数利用しているため、他の macOS バージョンでは機能しない可能性があります。
 
 ## 前提条件
 
-- Apple Silicon Mac / macOS 26.2
+- Apple Silicon Mac / macOS 26.2 または 27.2.1
 - SIP 完全無効化（`csrutil status` が `disabled`）およびカーネル引数 `-arm64e_preview_abi` の設定（設定後の再起動が必要）
 - Rust（edition 2024 対応）と Xcode Command Line Tools
 - yabai / skhd などの他のウィンドウマネージャが稼働していないこと
