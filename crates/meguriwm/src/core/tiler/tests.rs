@@ -2477,7 +2477,7 @@ fn a_plain_press_on_the_split_between_two_tiles_begins_a_resize() {
     ));
 }
 
-/// A floating window WindowServer passes over (its own alpha is 0) belongs to no
+/// A floating window WindowServer passes over (the app's alpha for it is 0) belongs to no
 /// press: the tap takes the press for the tile under it, and the core must begin the
 /// same grab, or the press the tap already swallowed would reach neither the tile nor
 /// the app. One with alpha is the app's at both stages.
