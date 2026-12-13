@@ -553,6 +553,40 @@ fn a_floating_window_stops_a_plain_press_from_taking_the_tile_under_it() {
     );
 }
 
+/// A floating window the user cannot see does not hold presses: WindowServer passes
+/// over a fully transparent one, so the tile (or the desktop in the gap) is what is
+/// there. Left in, its frame vetoed the press and the drag never began — the Option+A
+/// workspace's OpenBot window, alpha 0 and 960 points wide, covered its only split.
+#[test]
+fn an_invisible_floating_window_does_not_stop_a_plain_edge_grab() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1, 2]);
+    settle(&mut t, &mut world);
+    let over_both = Rect::new(400.0, 30.0, 300.0, 600.0);
+    open_with_alpha(&mut world, 9, 10, FIXED, over_both, 0.0);
+    t.update(&world);
+    assert_eq!(world.window(WindowId(9)).map(|w| w.frame), Some(over_both));
+    assert!(!t.is_tiled(WindowId(9)), "it floats there");
+    let targets = t.plain_targets(&world);
+    assert!(
+        targets.takes(at(503.0, 300.0)),
+        "the split is the tiles', not the invisible window's"
+    );
+    let grab = t.plain_grabs(&world, at(503.0, 300.0))[0];
+    assert!(t.begin_plain_drag(&world, grab.id, grab.kind, at(503.0, 300.0)));
+    assert_eq!(t.dragging(), Some((WindowId(2), Grab::Resize)));
+    t.end_drag(&world);
+    // Shown, the same window holds the press again.
+    open_with_alpha(&mut world, 9, 10, FIXED, over_both, 1.0);
+    t.update(&world);
+    let targets = t.plain_targets(&world);
+    assert!(
+        !targets.takes(at(503.0, 300.0)),
+        "a visible one is the app's"
+    );
+}
+
 /// The only tile of a workspace has no split in either direction, so an edge drag
 /// would move nothing: the tap leaves those presses to the app rather than
 /// swallowing a gesture that does nothing.

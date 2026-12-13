@@ -95,13 +95,26 @@ pub(super) fn world() -> World {
 }
 
 pub(super) fn open_with(world: &mut World, id: u32, pid: i32, tags: u64, bounds: Rect) {
+    open_with_alpha(world, id, pid, tags, bounds, 1.0);
+}
+
+/// A window as it is seen by WindowServer, at `alpha` too: 0 is a fully transparent
+/// one, which the hit test passes over.
+pub(super) fn open_with_alpha(
+    world: &mut World,
+    id: u32,
+    pid: i32,
+    tags: u64,
+    bounds: Rect,
+    alpha: f32,
+) {
     world.apply(Event::ServerWindows {
         windows: vec![ServerWindow {
             id: WindowId(id),
             pid: Pid(pid),
             bounds,
             level: 0,
-            alpha: 1.0,
+            alpha,
             parent: None,
             tags: WindowTags(tags),
             on_screen: true,
