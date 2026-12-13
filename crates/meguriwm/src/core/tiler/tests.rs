@@ -2476,3 +2476,91 @@ fn a_plain_press_on_the_split_between_two_tiles_begins_a_resize() {
         Some((_, Grab::Resize))
     ));
 }
+
+/// A floating window WindowServer passes over (the app's alpha for it is 0) belongs to no
+/// press: the tap takes the press for the tile under it, and the core must begin the
+/// same grab, or the press the tap already swallowed would reach neither the tile nor
+/// the app. One with alpha is the app's at both stages.
+#[test]
+fn a_press_window_server_passes_over_is_taken_for_the_tile_below_it() {
+    let mut rig = Rig::new();
+    rig.add([window(2, 0, None, Rect::new(0.0, 30.0, 1000.0, 600.0))]);
+    let b = WindowId(2);
+    let over_both = Rect::new(400.0, 30.0, 300.0, 600.0);
+    let float = |alpha| ServerWindow {
+        alpha,
+        tags: WindowTags(WindowTags::DOCUMENT | WindowTags::FLOATING),
+        ..window(3, 0, None, over_both)
+    };
+    // The middle of the gap between the two tiles, at the middle of their height.
+    let split_between = |tiler: &Tiler, world: &World| {
+        let targets = tiler.tiling.plain_targets(world);
+        let mut xs: Vec<(f64, f64)> = targets
+            .tiles
+            .iter()
+            .map(|t| (t.frame.origin.x, t.frame.max_x()))
+            .collect();
+        xs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Point {
+            x: (xs[0].1 + xs[1].0) / 2.0,
+            y: 330.0,
+        }
+    };
+    let plain_began = |rig: &mut Rig, under: Option<WindowId>, actions: &mut Vec<Action>| {
+        let from = split_between(&rig.tiler, &rig.world);
+        let scene = Scene {
+            cid: 0,
+            world: &rig.world,
+            apps: &HashMap::new(),
+            borders: &None,
+            own_windows: false,
+        };
+        rig.tiler.plain_began_under(
+            &scene,
+            from,
+            Point {
+                x: from.x - 40.0,
+                y: from.y,
+            },
+            under,
+            actions,
+        );
+    };
+    // Shown, the floating window is the app's at both stages.
+    rig.add([float(1.0)]);
+    assert!(
+        !rig.tiler
+            .tiling
+            .plain_targets(&rig.world)
+            .takes(split_between(&rig.tiler, &rig.world)),
+        "the tap leaves it to the app"
+    );
+    assert!(!rig.tiler.press_is_a_tile(&rig.world, b, Some(WindowId(3))));
+    let mut actions = Vec::new();
+    plain_began(&mut rig, Some(WindowId(3)), &mut actions);
+    assert_eq!(actions, [], "the core begins nothing");
+    assert_eq!(rig.tiler.tiling.dragging(), None);
+    // Transparent, WindowServer passes over it: the tile's edge is the one taken, and
+    // the resize the tap already swallowed begins.
+    rig.add([float(0.0)]);
+    assert!(
+        rig.tiler
+            .tiling
+            .plain_targets(&rig.world)
+            .takes(split_between(&rig.tiler, &rig.world)),
+        "the tap takes it for the tile"
+    );
+    assert!(rig.tiler.press_is_a_tile(&rig.world, b, Some(WindowId(3))));
+    plain_began(&mut rig, Some(WindowId(3)), &mut actions);
+    assert!(
+        matches!(
+            actions.last(),
+            Some(Action::DragBegan(Grab::Resize, Some(_)))
+        ),
+        "{actions:?}"
+    );
+    assert!(matches!(
+        rig.tiler.tiling.dragging(),
+        Some((_, Grab::Resize))
+    ));
+}

@@ -57,6 +57,23 @@ impl Window {
         self.tags.has(WindowTags::MINIATURIZED)
     }
 
+    /// Whether WindowServer's hit test finds this window at a point at all: one it
+    /// has no alpha for is passed over, so a press there belongs to what is behind
+    /// it.
+    ///
+    /// `alpha` is the app's own, as WindowServer reports it
+    /// (`SLSWindowIteratorGetAlpha`). It is not the system alpha the Dock bridge
+    /// sets to fade a window (`SLSTransactionSetWindowSystemAlpha`; the system
+    /// multiplies the two), so a window MeguriWM has faded still reports the app's
+    /// value here and still holds a press as far as this says. Nor is it how an app
+    /// paints its content: an app that draws transparent pixels still has alpha 1.
+    /// Both decisions that must agree on this — the tap's `PlainTargets` and the
+    /// core's `press_is_a_tile` — ask this, so a press cannot be taken at one stage
+    /// and dropped at the other.
+    pub fn takes_a_press(&self) -> bool {
+        self.alpha > 0.0
+    }
+
     pub fn fullscreen(&self) -> bool {
         self.tags.has(WindowTags::FULL_SCREEN)
     }

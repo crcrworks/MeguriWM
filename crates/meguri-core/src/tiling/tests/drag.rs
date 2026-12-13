@@ -553,10 +553,11 @@ fn a_floating_window_stops_a_plain_press_from_taking_the_tile_under_it() {
     );
 }
 
-/// A floating window the user cannot see does not hold presses: WindowServer passes
-/// over a fully transparent one, so the tile (or the desktop in the gap) is what is
-/// there. Left in, its frame vetoed the press and the drag never began — the Option+A
-/// workspace's OpenBot window, alpha 0 and 960 points wide, covered its only split.
+/// A floating window WindowServer passes over does not hold presses: the alpha the app
+/// gave it is 0 (not transparent pixels it draws, nor the system alpha MeguriWM fades
+/// with), so the tile (or the desktop in the gap) is what is there. Left in, its frame
+/// vetoed the press and the drag never began — the Option+A workspace's OpenBot
+/// window, alpha 0 and 960 points wide, covered its only split.
 #[test]
 fn an_invisible_floating_window_does_not_stop_a_plain_edge_grab() {
     let mut world = world();

@@ -733,9 +733,22 @@ impl Tiler {
         at: Point,
         actions: &mut Vec<Action>,
     ) {
-        let world = scene.world;
         let own = std::process::id() as i32;
         let under = skylight::window_at(scene.cid, CGPoint::new(from.x, from.y), own).map(WindowId);
+        self.plain_began_under(scene, from, at, under, actions);
+    }
+
+    /// [`Tiler::plain_began`] with what WindowServer found at the press given, so a
+    /// test can hand it the answer it cannot ask for.
+    fn plain_began_under(
+        &mut self,
+        scene: &Scene<'_>,
+        from: Point,
+        at: Point,
+        under: Option<WindowId>,
+        actions: &mut Vec<Action>,
+    ) {
+        let world = scene.world;
         let take = self
             .tiling
             .plain_grabs(world, from)
@@ -767,11 +780,17 @@ impl Tiler {
     /// tile's. It is another window's when WindowServer finds one of ours that is
     /// not `id` (a floating window over it, another tile whose edge is not the one
     /// grabbed), or a window of ours that is no tile at all (a menu, the Dock).
+    ///
+    /// A window WindowServer finds but has no alpha for is passed over, exactly as
+    /// the tap's list leaves it out ([`Window::takes_a_press`]): taken for another
+    /// window's here, the grab would never begin, and the tap has already swallowed
+    /// the press, so it would not reach the app either.
     fn press_is_a_tile(&self, world: &World, id: WindowId, under: Option<WindowId>) -> bool {
         let Some(under) = under.filter(|&u| u != id) else {
             return true;
         };
         match world.window(under) {
+            Some(w) if !w.takes_a_press() => true,
             Some(w) => {
                 !self.tiling.in_scope(world, w.pid)
                     || !(self.tiling.is_tiled(under) || self.tiling.workspace_of(under).is_some())
