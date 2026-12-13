@@ -15,6 +15,7 @@ use meguri_core::{
 };
 use meguri_sys::{
     input::{self, Button, KeyPress, Modifiers, MouseDrag},
+    skylight,
     thread::{Qos, set_current_qos},
 };
 use objc2_core_foundation::{CFRunLoop, CGPoint};
@@ -26,7 +27,78 @@ use std::{
         mpsc,
     },
     thread,
+    time::Duration,
 };
+
+/// How often [`PlainOverlay`] looks: often enough that a window appearing under a
+/// pointer that does not move (the screenshot selection) is seen before a press a
+/// person would make after it.
+const OVERLAY_POLL: Duration = Duration::from_millis(50);
+
+/// Whether a plain press is the tiling's with a window of `level` under the pointer.
+/// A window above the normal level (the screenshot selection at 24, a menu, a
+/// notification banner, the Dock) keeps the press: it is that window's, not a tile's.
+/// The desktop (a negative level) and a normal window (0) leave it to the tile.
+fn plain_press_is_ours(level: Option<i32>) -> bool {
+    level.is_none_or(|level| level <= 0)
+}
+
+/// Set while a window above the normal level is under the pointer: a plain press
+/// there must go to that window (the screenshot selection is the one that matters).
+///
+/// The drag tap decides a press inside WindowServer's callback, which must not ask
+/// WindowServer (it waits for the tap), so a thread of its own keeps the answer. It
+/// asks WindowServer only while the pointer is over a tile a plain press could take
+/// (`PlainHandle::takes`): elsewhere no plain press can be refused, and the polling
+/// costs nothing but the pointer's location.
+#[derive(Clone, Default)]
+struct PlainOverlay(Arc<AtomicBool>);
+
+impl PlainOverlay {
+    fn spawn(plain: PlainHandle) -> Self {
+        let above = Arc::new(AtomicBool::new(false));
+        let flag = above.clone();
+        let spawned = thread::Builder::new()
+            .name("meguri-overlays".into())
+            .spawn(move || {
+                let own = std::process::id() as i32;
+                let cid = skylight::main_connection();
+                loop {
+                    // A pointer that cannot be read, or is not over a tile a plain
+                    // press could take, leaves the press as it was: this only ever
+                    // refuses one.
+                    let above = input::pointer()
+                        .filter(|&at| plain.takes(Point { x: at.x, y: at.y }))
+                        .is_some_and(|at| !plain_press_is_ours(under_level(cid, at, own)));
+                    flag.store(above, Ordering::Relaxed);
+                    thread::sleep(OVERLAY_POLL);
+                }
+            })
+            .is_ok();
+        if !spawned {
+            crate::run::warn(format_args!(
+                "no thread for the windows above the tiles; a screenshot selection may move a tile"
+            ));
+        }
+        Self(above)
+    }
+
+    /// Whether the pointer is under a window above the normal level.
+    fn above(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The WindowServer level of the topmost window at `at` that this process does not
+/// own, if it found one.
+fn under_level(cid: i32, at: CGPoint, own: i32) -> Option<i32> {
+    let wid = skylight::window_at(cid, at, own)?;
+    skylight::query_windows(cid, &[wid], 0)?
+        .records
+        .into_iter()
+        .next()
+        .map(|w| w.level)
+}
 
 fn number(button: Button) -> u32 {
     match button {
@@ -97,17 +169,29 @@ pub fn spawn_keys(
                 decision.swallow
             });
             let point = |p: CGPoint| Point { x: p.x, y: p.y };
+            let overlay = PlainOverlay::spawn(plain.clone());
             let filter_tap = tap.clone();
             let filter_plain = plain.clone();
+            let filter_overlay = overlay.clone();
+            // What the filter decided for the press in hand: the handler must not
+            // decide again, or a plain press the tap swallowed could become an
+            // unconditional move when the answer changed between the two calls.
+            let plain_taken = Arc::new(AtomicBool::new(false));
+            let filter_taken = plain_taken.clone();
             let takes = Box::new(move |button: Button, modifiers: Modifiers, at: CGPoint| {
-                if lock(&filter_tap).grab(number(button), modifiers).is_some() {
-                    return true;
-                }
+                let grab = lock(&filter_tap).grab(number(button), modifiers).is_some();
                 // A plain left press over a tile: the tap holds it back, and hands it
-                // on to the app unless it turns out to be a drag of ours.
-                button == Button::Left && modifiers.is_empty() && filter_plain.takes(point(at))
+                // on to the app unless it turns out to be a drag of ours. A window
+                // above the tiles under the press (the screenshot selection) keeps it.
+                let plain = !grab
+                    && button == Button::Left
+                    && modifiers.is_empty()
+                    && !filter_overlay.above()
+                    && filter_plain.takes(point(at));
+                filter_taken.store(plain, Ordering::Relaxed);
+                grab || plain
             });
-            let drag_plain = plain;
+            let drag_taken = plain_taken;
             let pointer = inbox.clone();
             let moves = Box::new(move |at: CGPoint, under: u32| {
                 if follows.load(Ordering::Relaxed) {
@@ -121,9 +205,9 @@ pub fn spawn_keys(
                         // The keymap may have changed since the tap took the press;
                         // the drag that follows still needs a press.
                         Some(grab) => inbox.drag(Drag::Press(grab, point(at))),
-                        // A plain press over a tile: which tile it takes hold of, if
-                        // any, is the core's to say.
-                        None if modifiers.is_empty() && drag_plain.takes(point(at)) => {
+                        // The tap took it as a plain press over a tile (see `takes`);
+                        // which tile it takes hold of, if any, is the core's to say.
+                        None if drag_taken.load(Ordering::Relaxed) => {
                             inbox.drag(Drag::PlainPress(point(at)));
                         }
                         None => inbox.drag(Drag::Press(Grab::Move, point(at))),
@@ -364,6 +448,22 @@ pub fn spawn_stdin(inbox: Arc<Inbox>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plain press is the tiling's only while no window above the normal level is
+    /// under the pointer. The screenshot selection is a level 24 window of
+    /// `com.apple.screencaptureui` over every tile; a menu is above it too. The
+    /// desktop under a press in a gap is at a negative level and a tile's own window
+    /// at 0, so both stay the tile's.
+    #[test]
+    fn a_window_above_the_normal_level_keeps_a_plain_press() {
+        assert!(!plain_press_is_ours(Some(24)), "the screenshot selection");
+        assert!(!plain_press_is_ours(Some(101)), "a menu");
+        assert!(!plain_press_is_ours(Some(20)), "the Dock");
+        assert!(!plain_press_is_ours(Some(1)), "above normal");
+        assert!(plain_press_is_ours(Some(0)), "a tile's own window");
+        assert!(plain_press_is_ours(Some(-2147483625)), "the desktop");
+        assert!(plain_press_is_ours(None), "nothing under the pointer");
+    }
 
     #[test]
     fn display_commands_take_hyprland_s_names() {
