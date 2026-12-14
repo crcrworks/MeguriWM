@@ -4,7 +4,7 @@
 use crate::{
     bridge,
     clock::Screen,
-    config,
+    config::{self, keymap::Tap},
     core::{self, Handles, Tiler},
     debug::{self, Printer},
     decor::{
@@ -296,7 +296,14 @@ pub fn run(options: Options) -> Result<()> {
         bars: groupbars,
         left: bar_left,
     };
-    if let Err(e) = spawn_scroll_taps(inbox.clone(), scroll, click_super, bars, options.keys) {
+    if let Err(e) = spawn_scroll_taps(
+        inbox.clone(),
+        scroll,
+        click_super,
+        bars,
+        options.keys,
+        config.tap.clone(),
+    ) {
         warn(format_args!("{e}"));
     }
     if options.commands_stdin {
@@ -311,69 +318,109 @@ struct GroupBarTap {
     left: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// What a press or scroll on a group bar does, as Hyprland's
-/// `CHyprGroupBarDecoration`: a left press on a tab shows and focuses it (between
-/// tabs, the one shown), a middle press closes its window
-/// (`middle_click_close`), and a scroll goes through the tabs (`scrolling`). With
-/// `meguriwm.super` held, a press or scroll is the drag's or the tape's.
+/// What the group bar tap does with an event it takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BarTake {
+    Swallow,
+    Command(Command),
+    Close(WindowId),
+}
+
 fn on_groupbar(
     inbox: &core::Inbox,
     bars: &Mutex<GroupBarHitMap>,
     sup: Modifiers,
+    takes_mouse: impl Fn(u32, Modifiers) -> bool,
     stepper: &mut ScrollStepper,
     event: GroupBarEvent,
 ) -> bool {
-    let bars = bars.lock().unwrap_or_else(|e| e.into_inner());
+    let take = groupbar_take(
+        &bars.lock().unwrap_or_else(|e| e.into_inner()),
+        sup,
+        takes_mouse,
+        stepper,
+        event,
+    );
+    match take {
+        None => return false,
+        Some(BarTake::Swallow) => {}
+        Some(BarTake::Command(command)) => inbox.command(command, None),
+        Some(BarTake::Close(id)) => inbox.close_window(id),
+    }
+    true
+}
+
+/// Whether a mouse binding takes a press of `button` (0 left, 1 right) with these
+/// modifiers.
+fn mouse_binds(tap: &Mutex<Tap>) -> impl Fn(u32, Modifiers) -> bool + '_ {
+    |button, modifiers| {
+        tap.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .grab(button, modifiers)
+            .is_some()
+    }
+}
+
+/// What a press or scroll on a group bar does, as Hyprland's
+/// `CHyprGroupBarDecoration`: a left press on a tab shows and focuses it (between
+/// tabs, the one shown), a middle press closes its window
+/// (`middle_click_close`), and a scroll goes through the tabs (`scrolling`),
+/// leaving the focus where it is. A press a mouse binding takes (`takes_mouse`:
+/// its button and modifiers) is the binding's, as Hyprland runs those before the
+/// decorations; with `meguriwm.super` held, a press or scroll is the drag's or
+/// the tape's. `None` lets the event through.
+fn groupbar_take(
+    bars: &GroupBarHitMap,
+    sup: Modifiers,
+    takes_mouse: impl Fn(u32, Modifiers) -> bool,
+    stepper: &mut ScrollStepper,
+    event: GroupBarEvent,
+) -> Option<BarTake> {
     if bars.is_empty() {
-        return false;
+        return None;
     }
     let held = |m: Modifiers| !sup.is_empty() && m.contains(sup);
     let point = |p: objc2_core_foundation::CGPoint| Point { x: p.x, y: p.y };
     match event {
         GroupBarEvent::LeftClick { at, modifiers } => {
-            if held(modifiers) {
-                return false;
+            if held(modifiers) || takes_mouse(0, modifiers) {
+                return None;
             }
             let at = point(at);
-            let Some(hit) = bars.hit_tab(at).or_else(|| bars.hit_current(at)) else {
-                return false;
-            };
-            drop(bars);
-            let focus = GroupCommand::FocusMember {
-                group: hit.group,
-                index: hit.index,
-            };
-            inbox.command(Command::Group(focus), None);
-            true
+            let hit = bars.hit_tab(at).or_else(|| bars.hit_current(at))?;
+            stepper.reset();
+            Some(BarTake::Command(Command::Group(
+                GroupCommand::FocusMember {
+                    group: hit.group,
+                    index: hit.index,
+                },
+            )))
         }
         GroupBarEvent::MiddleClick { at } => {
             let at = point(at);
             if !bars.on_bar(at) {
-                return false;
+                return None;
             }
-            let close = bars.hit_tab(at).filter(|_| bars.middle_click_close());
-            drop(bars);
-            if let Some(hit) = close {
-                inbox.close_window(hit.window);
-            }
-            true
+            stepper.reset();
+            Some(
+                match bars.hit_tab(at).filter(|_| bars.middle_click_close()) {
+                    Some(hit) => BarTake::Close(hit.window),
+                    None => BarTake::Swallow,
+                },
+            )
         }
         GroupBarEvent::Scroll(scroll) => {
             if held(scroll.modifiers) {
-                return false;
+                return None;
             }
-            let Some(bar) = bars.hit_scroll(point(scroll.location)) else {
-                return false;
-            };
-            drop(bars);
-            if let Some(index) = stepper.step(bar, &scroll) {
-                let focus = GroupCommand::FocusMember {
+            let bar = bars.hit_scroll(point(scroll.location))?;
+            Some(match stepper.step(bar, &scroll) {
+                Some(index) => BarTake::Command(Command::Group(GroupCommand::SwitchMember {
                     group: bar.group,
                     index,
-                };
-                inbox.command(Command::Group(focus), None);
-            }
-            true
+                })),
+                None => BarTake::Swallow,
+            })
         }
     }
 }
@@ -387,6 +434,7 @@ fn spawn_scroll_taps(
     click_super: Arc<AtomicU8>,
     bars: GroupBarTap,
     keys: bool,
+    tap: Arc<Mutex<Tap>>,
 ) -> std::result::Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
     thread::Builder::new()
@@ -407,7 +455,7 @@ fn spawn_scroll_taps(
             let mut stepper = ScrollStepper::default();
             let on_bar = Box::new(move |e| {
                 let sup = Modifiers(sup.load(Ordering::Relaxed));
-                on_groupbar(&taps, &bars.bars, sup, &mut stepper, e)
+                on_groupbar(&taps, &bars.bars, sup, mouse_binds(&tap), &mut stepper, e)
             });
             match sys_input::install_groupbar_tap(bars.left, on_bar) {
                 Ok(()) => installed += 1,
@@ -623,6 +671,156 @@ pub fn parse_area(s: &str) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{
+        keymap::{Action, Bind, Dsp, Flags, Keymap},
+        keys::Trigger,
+    };
+    use crate::decor::groupbar::{GroupBarSpec, GroupBarTab};
+    use meguri_core::{Grab, GroupBarConfig, GroupId};
+    use meguri_sys::input::{MomentumPhase, ScrollEvent, ScrollPhase};
+    use objc2_core_foundation::CGPoint;
+    use std::time::Instant;
+
+    /// One bar of tabs 1, 2, 3 at the top of a window, 2 showing.
+    fn bars() -> GroupBarHitMap {
+        let spec = GroupBarSpec {
+            group_id: GroupId(4),
+            anchor: WindowId(2),
+            frame: Rect::new(0.0, 30.0, 900.0, 20.0),
+            scale: 2.0,
+            space: Some(7),
+            level: 0,
+            sublevel: 0,
+            locked: false,
+            focused: false,
+            tabs: (1..=3)
+                .map(|id| GroupBarTab {
+                    window: WindowId(id),
+                    title: String::new(),
+                    active: id == 2,
+                })
+                .collect(),
+        };
+        GroupBarHitMap::new(&[spec], &GroupBarConfig::default(), |_| Vec::new())
+    }
+
+    fn drag_bind(mods: Modifiers, button: u32) -> Tap {
+        Tap::new(Arc::new(Keymap {
+            generation: 1,
+            binds: vec![Bind {
+                id: 0,
+                submap: String::new(),
+                reset: None,
+                mods,
+                trigger: Trigger::Mouse(button),
+                flags: Flags::default(),
+                action: Action::Dsp(Dsp::Drag(Grab::Move)),
+            }],
+        }))
+    }
+
+    const FIRST_TAB: CGPoint = CGPoint { x: 10.0, y: 40.0 };
+
+    #[test]
+    fn a_press_a_mouse_binding_takes_goes_to_it_not_to_the_bar() {
+        let tap = Mutex::new(drag_bind(Modifiers::CONTROL, 0));
+        let bars = bars();
+        let mut stepper = ScrollStepper::default();
+        let mut press = |modifiers| {
+            groupbar_take(
+                &bars,
+                Modifiers::OPTION,
+                mouse_binds(&tap),
+                &mut stepper,
+                GroupBarEvent::LeftClick {
+                    at: FIRST_TAB,
+                    modifiers,
+                },
+            )
+        };
+        assert_eq!(press(Modifiers::CONTROL), None, "CTRL + mouse:0 is bound");
+        assert_eq!(press(Modifiers::OPTION), None, "meguriwm.super: the drag's");
+        assert_eq!(
+            press(Modifiers::default()),
+            Some(BarTake::Command(Command::Group(
+                GroupCommand::FocusMember {
+                    group: GroupId(4),
+                    index: 0,
+                }
+            )))
+        );
+        assert_eq!(
+            press(Modifiers::SHIFT),
+            Some(BarTake::Command(Command::Group(
+                GroupCommand::FocusMember {
+                    group: GroupId(4),
+                    index: 0,
+                }
+            ))),
+            "no binding of SHIFT"
+        );
+    }
+
+    #[test]
+    fn a_scroll_on_a_bar_switches_its_tab_without_taking_the_focus() {
+        let tap = Mutex::new(Tap::default());
+        let bars = bars();
+        let mut stepper = ScrollStepper::default();
+        let scroll = |modifiers| {
+            GroupBarEvent::Scroll(ScrollEvent {
+                continuous: false,
+                phase: ScrollPhase::None,
+                momentum: MomentumPhase::None,
+                delta_x: 0.0,
+                delta_y: -1.0,
+                modifiers,
+                location: FIRST_TAB,
+                at: Instant::now(),
+            })
+        };
+        let sup = Modifiers::OPTION;
+        assert_eq!(
+            groupbar_take(
+                &bars,
+                sup,
+                mouse_binds(&tap),
+                &mut stepper,
+                scroll(Modifiers::default())
+            ),
+            Some(BarTake::Command(Command::Group(
+                GroupCommand::SwitchMember {
+                    group: GroupId(4),
+                    index: 2,
+                }
+            )))
+        );
+        assert_eq!(
+            groupbar_take(&bars, sup, mouse_binds(&tap), &mut stepper, scroll(sup)),
+            None,
+            "meguriwm.super: the tape's"
+        );
+        let click = GroupBarEvent::LeftClick {
+            at: FIRST_TAB,
+            modifiers: Modifiers::default(),
+        };
+        groupbar_take(&bars, sup, mouse_binds(&tap), &mut stepper, click);
+        assert_eq!(
+            groupbar_take(
+                &bars,
+                sup,
+                mouse_binds(&tap),
+                &mut stepper,
+                scroll(Modifiers::default())
+            ),
+            Some(BarTake::Command(Command::Group(
+                GroupCommand::SwitchMember {
+                    group: GroupId(4),
+                    index: 2,
+                }
+            ))),
+            "a click forgets the step pending: from the tab shown again"
+        );
+    }
 
     #[test]
     fn areas_need_four_finite_numbers_and_a_positive_size() {

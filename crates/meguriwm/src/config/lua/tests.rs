@@ -952,6 +952,7 @@ fn state() -> Snapshot {
             index_in_column: None,
         }),
         group: None,
+        group_denied: false,
     };
     Snapshot {
         windows: vec![
@@ -1005,6 +1006,8 @@ fn state() -> Snapshot {
         focus_order: [2, 1, 3, 4].map(WindowId).to_vec(),
         workspace_history: vec![(two, b), (one, a)],
         groups: Vec::new(),
+        global_group_lock: false,
+        ignore_group_lock: false,
     }
 }
 
@@ -2110,7 +2113,7 @@ fn grouped_state() -> Snapshot {
     s.groups = vec![crate::query::GroupInfo {
         id: gid,
         workspace: Some(Workspace::numbered(1)),
-        locked: true,
+        locked: false,
         denied: false,
         current_index: 0,
         members: vec![WindowId(1), WindowId(4)],
@@ -2131,7 +2134,7 @@ fn groups_are_read_as_hl_group_and_changed_through_it() {
         assert(w[1].address == "0x1" and w[2].address == "0x2" and w[3].address == "0x4")
         assert(w[1].group == g and w[3].group == g and w[2].group == nil)
         assert(tostring(g) == "HL.Group(0x7)")
-        assert(g.size == 2 and g.current_index == 1 and g.locked and not g.denied)
+        assert(g.size == 2 and g.current_index == 1 and not g.locked and not g.denied)
         assert(g.current == w[1] and #g.members == 2 and g.members[2] == w[3])
         assert(g.bogus == nil)
         g.size = 3
@@ -2214,4 +2217,94 @@ fn a_group_denied_takes_no_window_through_hl_group() {
     );
     assert_errors(&config, &["HL.Group:add: target group is denied"]);
     assert!(host.commands.borrow().is_empty());
+}
+
+/// [`grouped_state`] with window 3 brought to workspace 1 in a group of its own,
+/// both mapped and showing.
+fn two_groups_state() -> Snapshot {
+    use meguri_core::{GroupId, WindowId, Workspace};
+    let mut s = grouped_state();
+    for w in &mut s.windows {
+        match w.id.0 {
+            3 => {
+                w.workspace = Some(Workspace::numbered(1));
+                w.monitor = Some(s.workspaces[0].monitor);
+                w.group = Some(GroupId(8));
+            }
+            4 => w.mapped = true,
+            _ => {}
+        }
+    }
+    s.workspaces[0].group_count = 2;
+    s.groups.push(crate::query::GroupInfo {
+        id: GroupId(8),
+        workspace: Some(Workspace::numbered(1)),
+        locked: false,
+        denied: false,
+        current_index: 0,
+        members: vec![WindowId(3)],
+    });
+    s
+}
+
+#[test]
+fn a_window_is_not_added_to_a_group_locked_nor_out_of_one() {
+    let adds = r#"
+        local ws = hl.get_active_workspace()
+        local g, h = ws:get_groups()[1], ws:get_groups()[2]
+        g:add(hl.get_window("address:0x2"))
+        g:add(hl.get_window("address:0x3"))
+    "#;
+    let refused = "HL.Group:add: window cannot be added to group";
+    let check = |s: Snapshot, errors: &[&str], added: &[u32]| {
+        let (config, host) = load_with(adds, s);
+        assert_errors(&config, errors);
+        let windows: Vec<u32> = host
+            .commands
+            .borrow()
+            .iter()
+            .map(|c| match c {
+                Command::Group(meguri_core::GroupCommand::AddToGroup { window, .. }) => window.0,
+                c => panic!("{c:?}"),
+            })
+            .collect();
+        assert_eq!(windows, added);
+    };
+    check(two_groups_state(), &[], &[2, 3]);
+
+    let mut target = two_groups_state();
+    target.groups[0].locked = true;
+    check(target, &[refused, refused], &[]);
+
+    let mut source = two_groups_state();
+    source.groups[1].locked = true;
+    check(source, &[refused], &[2]);
+
+    let mut every = two_groups_state();
+    every.global_group_lock = true;
+    check(every, &[refused, refused], &[]);
+
+    let mut ignored = two_groups_state();
+    ignored.global_group_lock = true;
+    ignored.groups[0].locked = true;
+    ignored.ignore_group_lock = true;
+    check(ignored, &[], &[2, 3]);
+
+    let mut denied = two_groups_state();
+    denied.windows[1].group_denied = true;
+    check(denied, &[refused], &[3]);
+}
+
+#[test]
+fn a_workspace_counts_each_group_as_one_window() {
+    let (config, _) = load_with(
+        r#"
+        local ws = hl.get_active_workspace()
+        assert(ws.windows == 3, ws.windows)
+        assert(#ws:get_windows() == 4)
+        assert(not ws.is_empty)
+        "#,
+        two_groups_state(),
+    );
+    assert_errors(&config, &[]);
 }

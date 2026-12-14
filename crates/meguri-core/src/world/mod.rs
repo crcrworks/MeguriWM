@@ -88,14 +88,16 @@ pub enum IgnoreReason {
     ChildWindow,
 }
 
-/// Only what it is attached to is kept, for [`World::focused_toplevel`], with its
-/// level and tags for the log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What it is attached to, for [`World::focused_toplevel`], and where it shows as
+/// it was read, for what it covers; its tags for the log.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Child {
     pub pid: Pid,
     pub parent: WindowId,
     pub level: i32,
     pub tags: WindowTags,
+    pub frame: Rect,
+    pub on_screen: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,6 +248,10 @@ impl World {
 
     pub fn child(&self, id: WindowId) -> Option<&Child> {
         self.children.get(&id)
+    }
+
+    pub fn children(&self) -> impl Iterator<Item = &Child> + '_ {
+        self.children.values()
     }
 
     /// Whether the key window of the frontmost app is one not read yet: a window
@@ -563,6 +569,8 @@ impl World {
                             parent,
                             level: s.level,
                             tags: s.tags,
+                            frame: s.bounds,
+                            on_screen: s.on_screen,
                         };
                         self.children.insert(s.id, child);
                         IgnoreReason::ChildWindow

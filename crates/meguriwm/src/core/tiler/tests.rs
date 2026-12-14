@@ -2543,7 +2543,7 @@ fn the_scene_shows_the_bars_of_the_groups_shown_with_their_tabs() {
     );
     assert!(scene.has_overlays() && !scene.dims());
 
-    let hits = rig.tiler.groupbar_hits(&rig.world, &scene);
+    let hits = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
     let first = Point {
         x: rect.origin.x + 1.0,
         y: rect.origin.y + rect.size.height / 2.0,
@@ -2560,7 +2560,7 @@ fn the_scene_shows_the_bars_of_the_groups_shown_with_their_tabs() {
     assert_eq!(*rig.tiler.handles.groupbars.lock().unwrap(), hits);
     rig.add([window(3, 3, None, Rect::new(0.0, 0.0, 300.0, 300.0))]);
     let scene = rig.tiler.scene(&rig.world, 0);
-    let covered = rig.tiler.groupbar_hits(&rig.world, &scene);
+    let covered = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
     assert_eq!(covered.hit_tab(first), None);
     assert!(
         covered
@@ -2617,4 +2617,230 @@ fn a_group_of_one_shows_its_bar_unless_disable_when_only() {
     rig.reconfigure(|c| c.group.groupbar.disable_when_only = true);
     rig.tiler.tiling.update(&rig.world);
     assert!(rig.tiler.scene(&rig.world, 0).groupbars.is_empty());
+}
+
+/// Group 1, 2, 3 with 3 showing and focused.
+fn group_of_three() -> (Rig, meguri_core::GroupId) {
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    group_command(&mut rig, G::Toggle, 1);
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    rig.key(2);
+    rig.tiler.tiling.update(&rig.world);
+    rig.add([window(3, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    rig.key(3);
+    rig.tiler.tiling.update(&rig.world);
+    let g = rig.tiler.tiling.group_of(WindowId(1)).unwrap().clone();
+    assert_eq!(g.members(), [WindowId(1), WindowId(2), WindowId(3)]);
+    assert_eq!(g.current(), WindowId(3));
+    (rig, g.id())
+}
+
+#[test]
+fn group_next_twice_in_one_batch_steps_twice() {
+    use meguri_core::GroupCommand as G;
+    let (mut rig, _) = group_of_three();
+    let mut pass = Pass::default();
+    let mut actions = Vec::new();
+    rig.tiler.run_commands(
+        &rig.world,
+        vec![
+            (Command::Group(G::Next), None),
+            (Command::Group(G::Next), None),
+        ],
+        &mut pass,
+        &mut actions,
+    );
+    rig.tiler.tiling.update(&rig.world);
+    let g = rig.tiler.tiling.group_of(WindowId(1)).unwrap();
+    assert_eq!(g.current(), WindowId(2), "3 → 1 → 2, {actions:?}");
+    let focused: Vec<u32> = rig.focus_requests().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(focused, [1, 2]);
+}
+
+#[test]
+fn a_child_popup_over_a_bar_covers_its_tabs() {
+    use meguri_core::GroupCommand as G;
+    let (mut rig, _) = group_of_three();
+    let scene = rig.tiler.scene(&rig.world, 0);
+    let rect = scene.groupbars[0].frame;
+    let first = Point {
+        x: rect.origin.x + 1.0,
+        y: rect.origin.y + rect.size.height / 2.0,
+    };
+    assert!(
+        rig.tiler
+            .groupbar_hits(&rig.world, &scene, 0)
+            .hit_tab(first)
+            .is_some()
+    );
+    rig.add([window(9, 101, Some(3), Rect::new(0.0, 0.0, 200.0, 200.0))]);
+    assert!(
+        rig.world.window(WindowId(9)).is_none(),
+        "a child, not tracked"
+    );
+    let hits = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
+    assert_eq!(hits.hit_tab(first), None);
+    assert!(!hits.on_bar(first));
+    assert!(
+        hits.hit_tab(Point {
+            x: rect.max_x() - 1.0,
+            ..first
+        })
+        .is_some(),
+        "clear of the popup"
+    );
+    rig.apply(Event::Server {
+        notice: meguri_core::ServerNotice::RemovedFromSpace,
+        id: WindowId(9),
+    });
+    assert!(
+        rig.tiler
+            .groupbar_hits(&rig.world, &scene, 0)
+            .hit_tab(first)
+            .is_some(),
+        "closed"
+    );
+    group_command(&mut rig, G::Toggle, 3);
+}
+
+/// A window that floats by itself, where it is.
+fn floater(id: u32, frame: Rect) -> ServerWindow {
+    ServerWindow {
+        tags: WindowTags(WindowTags::DOCUMENT),
+        ..window(id, 0, None, frame)
+    }
+}
+
+/// Window 2 floating at `frame` in a group of its own, window 3 floating away from
+/// it.
+fn floating_group(frame: Rect) -> (Rig, Rect) {
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    rig.apply(Event::AppActivated(PID));
+    rig.add([
+        floater(2, frame),
+        floater(3, Rect::new(600.0, 400.0, 300.0, 200.0)),
+    ]);
+    group_command(&mut rig, G::Toggle, 2);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert_eq!(
+        scene.groupbars.len(),
+        1,
+        "{:?}",
+        rig.tiler.tiling.group_bars()
+    );
+    let bar = scene.groupbars[0].frame;
+    (rig, bar)
+}
+
+#[test]
+fn a_floating_window_in_front_of_a_floating_groupbar_covers_it() {
+    let (mut rig, bar) = floating_group(Rect::new(100.0, 200.0, 400.0, 300.0));
+    let mid = bar.center();
+    rig.key(2);
+    assert!(
+        rig.tiler
+            .groupbar_hits(&rig.world, &rig.tiler.scene(&rig.world, 0), 0)
+            .on_bar(mid)
+    );
+    // Window 3 moved over the bar, of the same level and sublevel.
+    rig.add([floater(3, Rect::new(50.0, 100.0, 300.0, 200.0))]);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert_eq!(
+        (scene.groupbars[0].level, scene.groupbars[0].sublevel),
+        (0, rig.tiler.placer.sublevel(WindowId(3)))
+    );
+    let hits = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
+    assert!(
+        hits.on_bar(mid),
+        "behind the group's window, which is focused"
+    );
+    rig.key(3);
+    let hits = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
+    assert_eq!(hits.hit_tab(mid), None, "the window focused is in front");
+    assert!(!hits.on_bar(mid));
+    assert!(
+        hits.on_bar(Point {
+            x: bar.max_x() - 1.0,
+            ..mid
+        }),
+        "clear of it"
+    );
+}
+
+#[test]
+fn a_floating_window_focused_last_covers_a_floating_groupbar() {
+    let (mut rig, bar) = floating_group(Rect::new(100.0, 200.0, 400.0, 300.0));
+    let mid = bar.center();
+    rig.add([
+        floater(3, Rect::new(50.0, 100.0, 300.0, 200.0)),
+        floater(4, Rect::new(600.0, 400.0, 300.0, 200.0)),
+    ]);
+    // The focus ends on 4, clear of the bar.
+    for id in [2, 3, 4] {
+        rig.key(id);
+        rig.tiler.history.observe(&rig.world, &rig.tiler.tiling);
+    }
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert!(
+        !rig.tiler.groupbar_hits(&rig.world, &scene, 0).on_bar(mid),
+        "3 focused after the group's window"
+    );
+    for id in [3, 2, 4] {
+        rig.key(id);
+        rig.tiler.history.observe(&rig.world, &rig.tiler.tiling);
+    }
+    assert!(rig.tiler.groupbar_hits(&rig.world, &scene, 0).on_bar(mid));
+}
+
+#[test]
+fn a_floating_groupbar_at_the_top_of_a_display_is_clear_of_its_window() {
+    let (mut rig, bar) = floating_group(Rect::new(100.0, 35.0, 400.0, 300.0));
+    rig.key(2);
+    assert_eq!(bar.origin.y, 30.0, "clipped to what the display shows");
+    assert!(bar.max_y() <= 35.0, "above its window: {bar:?}");
+    let hits = rig
+        .tiler
+        .groupbar_hits(&rig.world, &rig.tiler.scene(&rig.world, 0), 0);
+    assert!(hits.hit_tab(bar.center()).is_some());
+    assert!(!hits.on_bar(Point { x: 300.0, y: 40.0 }), "on the window");
+}
+
+#[test]
+fn a_scroll_on_the_bar_of_a_group_unfocused_takes_no_focus() {
+    use meguri_core::GroupCommand as G;
+    let (mut rig, gid) = group_of_three();
+    rig.add([floater(5, Rect::new(600.0, 400.0, 300.0, 200.0))]);
+    rig.key(5);
+    rig.tiler.tiling.update(&rig.world);
+    rig.focus_requests();
+    let mut actions = Vec::new();
+    rig.tiler.run_commands(
+        &rig.world,
+        vec![(
+            Command::Group(G::SwitchMember {
+                group: gid,
+                index: 0,
+            }),
+            None,
+        )],
+        &mut Pass::default(),
+        &mut actions,
+    );
+    assert!(
+        matches!(
+            actions[..],
+            [Action::Command {
+                effect: Effect::Relayout,
+                ..
+            }]
+        ),
+        "{actions:?}"
+    );
+    rig.tiler.tiling.update(&rig.world);
+    assert_eq!(rig.tiler.tiling.group(gid).unwrap().current(), WindowId(1));
+    assert_eq!(rig.focus_requests(), [], "the focus stays on 5");
 }

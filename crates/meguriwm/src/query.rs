@@ -29,6 +29,8 @@ pub struct WindowInfo {
     /// For a tile: its layout and, on a tape, its column (`win.layout`).
     pub layout: Option<WindowLayoutDto>,
     pub group: Option<GroupId>,
+    /// Kept out of groups (`denywindowfromgroup`, a `group = "deny"` rule).
+    pub group_denied: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +190,10 @@ pub struct Snapshot {
     /// workspaces stay out of).
     pub workspace_history: Vec<(Workspace, Monitor)>,
     pub groups: Vec<GroupInfo>,
+    /// `lockgroups`: every group refuses windows.
+    pub global_group_lock: bool,
+    /// `binds.ignore_group_lock`.
+    pub ignore_group_lock: bool,
 }
 
 impl Snapshot {
@@ -254,6 +260,7 @@ impl Snapshot {
                 fullscreen: w.fullscreen(),
                 layout,
                 group: tiling.group_of(w.id).map(Group::id),
+                group_denied: tiling.is_denied_from_group(w.id),
             });
         }
         let has = |id: WindowId| windows.iter().any(|w| w.id == id);
@@ -306,6 +313,8 @@ impl Snapshot {
             focus_order,
             workspace_history: history.workspaces.clone(),
             groups,
+            global_group_lock: tiling.groups().global_lock(),
+            ignore_group_lock: tiling.config().group.ignore_group_lock,
         }
     }
 
@@ -403,6 +412,15 @@ pub struct History {
 }
 
 impl History {
+    /// Whether `a` was focused after `b`: one never focused comes last.
+    pub fn focused_after(&self, a: WindowId, b: WindowId) -> bool {
+        let at = |id| self.focus.iter().position(|&w| w == id);
+        match (at(a), at(b)) {
+            (Some(a), Some(b)) => a > b,
+            (a, b) => a.is_some() && b.is_none(),
+        }
+    }
+
     pub fn observe(&mut self, world: &World, tiling: &Tiling) {
         let window = tiling
             .focused_window(world)

@@ -325,8 +325,21 @@ pub struct ScrollHit {
 pub struct ScrollStepper {
     group: Option<GroupId>,
     sum: f64,
-    stepped: Option<(GroupId, usize, Instant)>,
+    stepped: Option<PendingStep>,
 }
+
+/// Steps sent that the bar may not show yet: until it does, the next goes on from
+/// the last, not from the tab the bar still shows. `path` runs from the tab shown
+/// when they began to the last one stepped to.
+#[derive(Clone, Debug)]
+struct PendingStep {
+    group: GroupId,
+    path: Vec<usize>,
+    at: Instant,
+}
+
+/// The most steps kept pending; older ones the bar has shown long since.
+const PENDING_STEPS: usize = 8;
 
 impl ScrollStepper {
     pub fn step(&mut self, bar: ScrollHit, e: &ScrollEvent) -> Option<usize> {
@@ -335,23 +348,40 @@ impl ScrollStepper {
         if n == 0 {
             return None;
         }
-        let from = match self.stepped {
-            Some((g, i, at))
-                if g == bar.group
-                    && i < n
-                    && e.at.saturating_duration_since(at) < PENDING_STEP_TTL =>
+        // The bar showing a tab off the steps pending, the tab was switched
+        // otherwise (a click, a binding) meanwhile.
+        let mut path = match self.stepped.take() {
+            Some(p)
+                if p.group == bar.group
+                    && p.path.iter().all(|&i| i < n)
+                    && e.at.saturating_duration_since(p.at) < PENDING_STEP_TTL
+                    && p.path.contains(&bar.current) =>
             {
-                i
+                p.path
             }
-            _ => bar.current,
+            _ => vec![bar.current],
         };
+        let from = *path.last()?;
         let to = if forward {
             (from + 1) % n
         } else {
             (from + n - 1) % n
         };
-        self.stepped = Some((bar.group, to, e.at));
+        path.push(to);
+        if path.len() > PENDING_STEPS {
+            path.remove(0);
+        }
+        self.stepped = Some(PendingStep {
+            group: bar.group,
+            path,
+            at: e.at,
+        });
         Some(to)
+    }
+
+    /// The tab was switched by a click: a step pending no longer stands.
+    pub fn reset(&mut self) {
+        self.stepped = None;
     }
 
     fn direction(&mut self, group: GroupId, e: &ScrollEvent) -> Option<bool> {
@@ -847,5 +877,56 @@ mod tests {
             Some(1),
             "before the first, the last"
         );
+    }
+
+    #[test]
+    fn a_tab_switched_otherwise_while_a_step_is_pending_is_stepped_from() {
+        let notch = |at| ScrollEvent {
+            at,
+            ..scroll(-1.0, false, ScrollPhase::None, MomentumPhase::None)
+        };
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let at = |current| ScrollHit {
+            group: GroupId(1),
+            current,
+            count: 3,
+        };
+        let mut s = ScrollStepper::default();
+        assert_eq!(s.step(at(2), &notch(t)), Some(0));
+        assert_eq!(
+            s.step(at(1), &notch(ms(250))),
+            Some(2),
+            "tab 1 clicked meanwhile: on from it"
+        );
+        assert_eq!(s.step(at(2), &notch(ms(300))), Some(0), "the bar caught up");
+        assert_eq!(s.step(at(0), &notch(ms(310))), Some(1), "caught up again");
+        s.reset();
+        assert_eq!(
+            s.step(at(0), &notch(ms(320))),
+            Some(1),
+            "a click forgets the step pending"
+        );
+    }
+
+    #[test]
+    fn steps_go_on_while_the_bar_is_more_than_one_behind() {
+        let notch = |at| ScrollEvent {
+            at,
+            ..scroll(-1.0, false, ScrollPhase::None, MomentumPhase::None)
+        };
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let at = |current| ScrollHit {
+            group: GroupId(1),
+            current,
+            count: 5,
+        };
+        let mut s = ScrollStepper::default();
+        assert_eq!(s.step(at(0), &notch(t)), Some(1));
+        assert_eq!(s.step(at(0), &notch(ms(5))), Some(2), "not told yet");
+        assert_eq!(s.step(at(1), &notch(ms(10))), Some(3), "told of the first");
+        assert_eq!(s.step(at(1), &notch(ms(15))), Some(4));
+        assert_eq!(s.step(at(3), &notch(ms(20))), Some(0), "round");
     }
 }

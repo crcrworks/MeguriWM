@@ -270,7 +270,14 @@ fn workspace_field(lua: &Lua, v: &Snapshot, ws: Workspace, key: &str) -> mlua::R
             .iter()
             .filter(move |w| w.mapped && w.workspace == Some(ws))
     };
-    let count = mapped().count() as i64;
+    // A group counts once, as its member showing (Hyprland's `getWindowCount`).
+    let count = mapped()
+        .filter(|w| {
+            w.group
+                .and_then(|gid| v.group(gid))
+                .is_none_or(|g| g.current() == w.id)
+        })
+        .count() as i64;
     Ok(match key {
         "name" | "addressable_name" => name_of(ws).into_lua(lua)?,
         "id" => match ws {
@@ -436,6 +443,10 @@ fn group_add(lua: &Lua, (this, win, index): (AnyUserData, Value, Value)) -> mlua
         error(lua, format!("{WHAT}: target group is denied"));
         return Ok(());
     }
+    if !can_join(&v, &g, window) {
+        error(lua, format!("{WHAT}: window cannot be added to group"));
+        return Ok(());
+    }
     group_command(
         lua,
         GroupCommand::AddToGroup {
@@ -445,6 +456,18 @@ fn group_add(lua: &Lua, (this, win, index): (AnyUserData, Value, Value)) -> mlua
         },
     );
     Ok(())
+}
+
+/// As Hyprland's `canBeGroupedInto`: neither the group nor the one the window
+/// leaves locked (each, or every group), unless the lock is ignored, and the
+/// window not kept out of groups.
+fn can_join(v: &Snapshot, g: &GroupInfo, window: WindowId) -> bool {
+    let Some(w) = v.window(window) else {
+        return false;
+    };
+    let locked = |g: &GroupInfo| !v.ignore_group_lock && (v.global_group_lock || g.locked);
+    let source = w.group.and_then(|gid| v.group(gid));
+    !locked(g) && !source.is_some_and(locked) && !w.group_denied
 }
 
 /// `g:remove(window)`, or `g:remove(index)` from 1.

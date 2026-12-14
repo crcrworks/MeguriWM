@@ -13,7 +13,7 @@ use meguri_core::{
     workspace::{display_at, hidden},
 };
 use meguri_sys::skylight::{self, ConnectionId};
-use std::collections::HashMap;
+use std::{cell::OnceCell, collections::HashMap};
 
 impl Tiler {
     /// `restack`: windows reordered, shown again or moved to another Space; the
@@ -32,7 +32,7 @@ impl Tiler {
             return;
         }
         let scene = self.scene(world, cid);
-        self.publish_groupbar_hits(self.groupbar_hits(world, &scene));
+        self.publish_groupbar_hits(self.groupbar_hits(world, &scene, cid));
         let focus = world.focused_toplevel();
         let restacked = reorders(restack, self.decorated_focus, focus) && scene.has_overlays();
         self.decorated_focus = focus;
@@ -45,9 +45,33 @@ impl Tiler {
         self.decorated = Some(scene);
     }
 
-    pub(super) fn groupbar_hits(&self, world: &World, scene: &Scene) -> GroupBarHitMap {
+    pub(super) fn groupbar_hits(
+        &self,
+        world: &World,
+        scene: &Scene,
+        cid: ConnectionId,
+    ) -> GroupBarHitMap {
+        // Front to back as WindowServer has them, asked for once a floating bar has
+        // a window of its level and sublevel over it. Connection 0 is none.
+        let depth = OnceCell::new();
+        let depth = || {
+            depth.get_or_init(|| {
+                if cid == 0 {
+                    return None;
+                }
+                let mut spaces: Vec<u64> = scene.groupbars.iter().filter_map(|b| b.space).collect();
+                spaces.sort_unstable();
+                spaces.dedup();
+                skylight::list_windows(cid, &spaces).map(|ids| {
+                    ids.into_iter()
+                        .enumerate()
+                        .map(|(i, wid)| (wid, i))
+                        .collect::<HashMap<u32, usize>>()
+                })
+            })
+        };
         GroupBarHitMap::new(&scene.groupbars, &scene.groupbar_config, |bar| {
-            self.covering(world, bar)
+            self.covering(world, bar, &depth)
         })
     }
 
@@ -65,11 +89,18 @@ impl Tiler {
 
     /// The frames of the windows in front of `bar` where they overlap it: those of a
     /// higher level or sublevel, and with the same, the floating windows in front of
-    /// a tile. Others there of the same level and sublevel may be behind or in front.
-    fn covering(&self, world: &World, bar: &GroupBarSpec) -> Vec<Rect> {
+    /// a tile, or those in front of the floating window it is over. The child
+    /// windows (popups, menus) count by their level.
+    fn covering<'a>(
+        &self,
+        world: &World,
+        bar: &GroupBarSpec,
+        depth: &dyn Fn() -> &'a Option<HashMap<u32, usize>>,
+    ) -> Vec<Rect> {
         let tiling = &self.tiling;
         let over_tile = tiling.is_tiled(bar.anchor);
-        world
+        let ours = (bar.level, bar.sublevel);
+        let windows = world
             .windows()
             .filter(|w| {
                 w.id != bar.anchor
@@ -79,15 +110,45 @@ impl Tiler {
             })
             .filter(|w| {
                 let at = (w.level, self.placer.sublevel(w.id));
-                let ours = (bar.level, bar.sublevel);
                 at > ours
                     || (at == ours
-                        && over_tile
-                        && !tiling.is_tiled(w.id)
-                        && tiling.workspace_of(w.id).is_some())
+                        && if over_tile {
+                            !tiling.is_tiled(w.id) && tiling.workspace_of(w.id).is_some()
+                        } else {
+                            self.in_front(world, w.id, bar.anchor, depth())
+                        })
             })
-            .map(|w| w.frame.intersection(&bar.frame))
+            .map(|w| w.frame);
+        let children = world
+            .children()
+            .filter(|c| c.on_screen && c.frame.intersects(&bar.frame) && (c.level, 0) > ours)
+            .map(|c| c.frame);
+        windows
+            .chain(children)
+            .map(|frame| frame.intersection(&bar.frame))
             .collect()
+    }
+
+    /// Whether `a` shows in front of `b` of the same level and sublevel: as
+    /// WindowServer orders them (`depth`, front to back), or else the one focused,
+    /// or the one focused last.
+    fn in_front(
+        &self,
+        world: &World,
+        a: WindowId,
+        b: WindowId,
+        depth: &Option<HashMap<u32, usize>>,
+    ) -> bool {
+        if let Some(depth) = depth
+            && let (Some(da), Some(db)) = (depth.get(&a.0), depth.get(&b.0))
+        {
+            return da < db;
+        }
+        match world.focused_toplevel() {
+            Some(f) if f == b => false,
+            Some(f) if f == a => true,
+            _ => self.history.focused_after(a, b),
+        }
     }
 
     pub(super) fn scene(&self, world: &World, cid: ConnectionId) -> Scene {

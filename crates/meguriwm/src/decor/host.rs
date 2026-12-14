@@ -869,28 +869,13 @@ fn tile(
     holder
 }
 
-/// As Hyprland renders `col.*` for `gradients`: vertical from bottom to top,
-/// fading a single colour to transparent at the top.
+/// As Hyprland renders `col.*` for `gradients`: vertical from bottom to top, a
+/// single colour as solid as it is (cairo fills with a pattern of one stop).
 fn gradient_layer(g: &Gradient) -> Retained<CALayer> {
     let layer = CAGradientLayer::layer();
-    let stops = g.colors();
-    let (colors, locations): (Vec<CFRetained<CGColor>>, Vec<Retained<NSNumber>>) =
-        if stops.len() <= 1 {
-            let base = g.first().components();
-            let top = [base[0], base[1], base[2], 0.0];
-            (
-                vec![color(base), color(top)],
-                vec![NSNumber::new_f64(0.0), NSNumber::new_f64(1.0)],
-            )
-        } else {
-            let last = (stops.len() - 1) as f64;
-            (
-                stops.iter().map(|c| color(c.components())).collect(),
-                (0..stops.len())
-                    .map(|i| NSNumber::new_f64(i as f64 / last))
-                    .collect(),
-            )
-        };
+    let (stops, at) = gradient_stops(g);
+    let colors: Vec<CFRetained<CGColor>> = stops.into_iter().map(color).collect();
+    let locations: Vec<Retained<NSNumber>> = at.into_iter().map(NSNumber::new_f64).collect();
     let colors = CFArray::from_retained_objects(&colors);
     // SAFETY: a CFArray is an NSArray (toll-free bridged), of CGColors, which
     // `colors` takes.
@@ -902,6 +887,20 @@ fn gradient_layer(g: &Gradient) -> Retained<CALayer> {
     layer.setStartPoint(CGPoint::new(0.5, 0.0));
     layer.setEndPoint(CGPoint::new(0.5, 1.0));
     Retained::into_super(layer)
+}
+
+/// The colours of a gradient layer and where they are, from 0 to 1.
+fn gradient_stops(g: &Gradient) -> (Vec<[f64; 4]>, Vec<f64>) {
+    let stops = g.colors();
+    if stops.len() <= 1 {
+        let base = g.first().components();
+        return (vec![base, base], vec![0.0, 1.0]);
+    }
+    let last = (stops.len() - 1) as f64;
+    (
+        stops.iter().map(|c| c.components()).collect(),
+        (0..stops.len()).map(|i| i as f64 / last).collect(),
+    )
 }
 
 /// `font_family` (the system font when empty or not found) at `font_size` and
@@ -1068,5 +1067,27 @@ impl Row {
             CGPoint::new(x, centred(s.height)),
             CGSize::new(w, s.height),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meguri_core::Color;
+
+    #[test]
+    fn a_gradient_of_one_colour_is_solid_top_to_bottom() {
+        let (stops, at) = gradient_stops(&Gradient::solid(Color::argb(0x6633ccff)));
+        let alpha: Vec<f64> = stops.iter().map(|c| (c[3] * 10.0).round() / 10.0).collect();
+        assert_eq!(alpha, [0.4, 0.4], "no fade to transparent");
+        assert_eq!(stops[0], stops[1]);
+        assert_eq!(at, [0.0, 1.0]);
+        let two = Gradient::new(&[Color::argb(0xff000000), Color::argb(0x80ffffff)], 0.0);
+        let (stops, at) = gradient_stops(&two);
+        assert_eq!(
+            stops,
+            [[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 128.0 / 255.0]]
+        );
+        assert_eq!(at, [0.0, 1.0]);
     }
 }

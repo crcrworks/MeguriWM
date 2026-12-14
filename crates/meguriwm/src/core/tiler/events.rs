@@ -467,6 +467,7 @@ impl Observer {
                             offscreen,
                             layout,
                             group,
+                            group_denied: tiling.is_denied_from_group(w.id),
                         },
                         parked,
                         mark,

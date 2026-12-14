@@ -47,7 +47,7 @@ impl Tiling {
             .filter(|&id| !self.focus_elsewhere(world, id))
     }
 
-    pub(super) fn focus_elsewhere(&self, world: &World, id: WindowId) -> bool {
+    pub fn focus_elsewhere(&self, world: &World, id: WindowId) -> bool {
         if self.settings.area.is_some() {
             return false;
         }
