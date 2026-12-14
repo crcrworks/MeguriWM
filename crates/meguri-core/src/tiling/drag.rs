@@ -298,6 +298,11 @@ impl Tiling {
                     y: m.at.y - f.origin.y,
                 }
             });
+            // Out of a group of more, the next member taking its place; a group of
+            // one is carried along.
+            if m.tile && self.groups.group_of(id).is_some_and(|g| g.len() > 1) {
+                self.leave_group(world, id);
+            }
             if m.tile
                 && let Some(ws) = self.placed.remove(&id)
             {
@@ -473,6 +478,10 @@ impl Tiling {
         };
         let ws = self.workspace_at(world, m.id, frame).unwrap_or(home);
         self.drag.lifted = None;
+        if let Some(gid) = self.drop_group(m.id, m.at, m.tile) {
+            self.drop_into_group(world, m.id, gid);
+            return done;
+        }
         if m.tile && self.wants_tile(world, m.id) {
             self.floating.remove(&m.id);
             self.settle(Some(ws));

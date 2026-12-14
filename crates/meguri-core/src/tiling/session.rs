@@ -1,11 +1,11 @@
 use super::Tiling;
 use super::floating::Restore;
 use super::layouts::WorkspaceLayout;
-use super::types::Workspace;
+use super::types::{Toggle, Workspace};
 use crate::event::WindowId;
 use crate::layout::Dwindle;
 use crate::scrolling::{CameraState, Scrolling};
-use crate::session::{Choice, SavedLayout, SavedWindow, Session};
+use crate::session::{Choice, SavedGroup, SavedLayout, SavedWindow, Session};
 use crate::workspace::hidden;
 use crate::world::World;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +36,16 @@ impl Tiling {
             remembered: self.remembered.iter().map(|(&m, &n)| (m, n)).collect(),
             homes: self.homes.iter().map(|(&ws, &m)| (ws, m)).collect(),
             returns: self.returns.iter().map(|(&ws, &m)| (ws, m)).collect(),
+            groups: self
+                .groups
+                .groups()
+                .map(|g| SavedGroup {
+                    current: g.current_index(),
+                    locked: g.is_locked(),
+                    members: g.members().to_vec(),
+                })
+                .collect(),
+            lock_groups: self.groups.global_lock(),
             ..Session::default()
         };
         // A tile carried by a move is saved in its tree or tape as it was before.
@@ -68,6 +78,7 @@ impl Tiling {
                 restore: self.floats.restore.get(&id).map(|r| r.frame),
                 pinned: self.pinned.contains(&id),
                 float: self.floats.sizes.get(&id).copied(),
+                denied: self.groups.is_denied(id),
             });
         }
         session.windows.extend(
@@ -128,6 +139,20 @@ impl Tiling {
         self.homes.extend(session.homes);
         self.returns.extend(session.returns);
         self.recent.extend(session.recent);
+        // Members not seen yet stay in their groups while their apps run
+        // ([`Tiling::sync_groups`]).
+        let lock = if session.lock_groups {
+            Toggle::On
+        } else {
+            Toggle::Off
+        };
+        self.groups.set_global_lock(lock);
+        for g in session.groups {
+            self.groups.restore_group(g.members, g.current, g.locked);
+        }
+        for w in session.windows.iter().filter(|w| w.denied) {
+            self.groups.set_denied(w.id, Toggle::On);
+        }
         self.saved.windows = session.windows.into_iter().map(|w| (w.id, w)).collect();
         self.saved.layouts = session.layouts.into_iter().collect();
     }

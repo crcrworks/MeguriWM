@@ -248,6 +248,7 @@ impl Tiler {
             layout_rules: settings.layout_rules,
             can_clip: self.placer.caps().can_clip,
             can_transform: self.placer.caps().can_transform,
+            group: meguri_core::GroupConfig::default(),
         });
         self.sup = settings.sup;
         self.handles

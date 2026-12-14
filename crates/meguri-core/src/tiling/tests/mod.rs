@@ -3,6 +3,7 @@
 
 mod commands;
 mod drag;
+mod groups;
 mod layout;
 mod layoutmsg;
 mod monitors;

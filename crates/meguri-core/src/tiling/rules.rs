@@ -191,6 +191,7 @@ impl Tiling {
             floating: self.floating.contains_key(&id),
             pinned: self.pinned.contains(&id),
             focused: focused == Some(id),
+            grouped: self.groups.is_grouped(id),
             workspace: ws.map(|ws| self.facts(ws)),
         };
         Some(say(&self.config.window_rules, &subject))
@@ -244,6 +245,7 @@ impl Tiling {
                     // focused.
                     pinned: false,
                     focused: false,
+                    grouped: false,
                     workspace: self
                         .monitor_at(world, w.frame)
                         .and_then(|m| self.active(m))
@@ -269,6 +271,7 @@ impl Tiling {
     }
 
     pub(super) fn arrived(&mut self, world: &World, id: WindowId) {
+        self.apply_group_rule(id);
         if !self.floating.contains_key(&id) {
             self.rules.arrivals.remove(&id);
             return;

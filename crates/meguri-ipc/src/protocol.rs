@@ -969,6 +969,9 @@ pub struct WorkspaceDto {
     /// `"dwindle"` or `"scrolling"`. Older servers omit it.
     #[serde(default = "default_tiled_layout")]
     pub tiled_layout: String,
+    /// Groups whose member showing is here. Older servers omit it.
+    #[serde(default)]
+    pub group_count: u32,
 }
 
 fn default_tiled_layout() -> String {
@@ -1019,6 +1022,23 @@ pub struct WindowDto {
     pub focused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<WindowLayoutDto>,
+    /// The group it is in; none for a window in no group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupDto>,
+}
+
+/// A window's group, as each of its members reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDto {
+    pub id: u64,
+    /// Locked itself, or every group locked.
+    pub locked: bool,
+    /// The window reporting it is denied from groups (always false while in one).
+    pub denied: bool,
+    /// The member showing.
+    pub current: u32,
+    /// In the order of the tabs.
+    pub members: Vec<u32>,
 }
 
 /// The frontmost regular app, managed or not (§5.1).

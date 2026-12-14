@@ -14,6 +14,9 @@ impl Tiling {
         subject: WindowId,
         dir: Direction,
     ) -> Effect {
+        if let Some(effect) = self.cycle_in_group(world, subject, dir) {
+            return effect;
+        }
         if let Some(effect) = self.scroll_focus_toward(world, subject, dir) {
             return effect;
         }
@@ -256,6 +259,7 @@ impl Tiling {
             .filter(|t| {
                 Some(t.id) != subject
                     && !self.is_workspace_hidden(t.id)
+                    && !self.groups.is_hidden_member(t.id)
                     && self.is_tiled(t.id)
                     && allowed(t.id)
             })
@@ -296,7 +300,11 @@ impl Tiling {
         let same_tree = self
             .targets
             .iter()
-            .filter(|t| t.id != subject && self.placed.get(&t.id) == Some(&ws))
+            .filter(|t| {
+                t.id != subject
+                    && self.placed.get(&t.id) == Some(&ws)
+                    && !self.groups.is_hidden_member(t.id)
+            })
             .map(|t| (t.id, t.frame));
         let Some(other) = neighbor(from, dir, same_tree) else {
             return Effect::None;

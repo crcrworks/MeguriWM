@@ -56,7 +56,7 @@ impl Tiling {
 
     /// In a corner off the displays, whichever the reason.
     pub fn is_physically_parked(&self, id: WindowId) -> bool {
-        self.is_workspace_hidden(id) || self.is_viewport_offscreen(id)
+        self.is_workspace_hidden(id) || self.is_viewport_offscreen(id) || self.is_group_hidden(id)
     }
 
     /// Every tile of a tape shown at the last update, out of view ones too.
@@ -282,7 +282,22 @@ impl Tiling {
             let Some(w) = world.window(p.id) else {
                 continue;
             };
-            let logical = outset(p.logical, -border);
+            // A group's bar takes the top of its place, shown only while it is.
+            let place = match super::group::bar_of(
+                &self.groups,
+                &self.config.group.groupbar,
+                p.id,
+                p.logical,
+            ) {
+                Some((window, bar)) => {
+                    if p.visibility != TileVisibility::Offscreen {
+                        self.group_bars.push(bar);
+                    }
+                    window
+                }
+                None => p.logical,
+            };
+            let logical = outset(place, -border);
             self.scroll_hints.insert(
                 p.id,
                 ScrollHint {
@@ -368,12 +383,13 @@ impl Tiling {
             })
     }
 
-    /// The tape `id` is a tile of.
+    /// The tape `id` is a tile of: not a member of a group that does not show.
     pub(super) fn tape_of(&self, id: WindowId) -> Option<Workspace> {
         self.placed
             .get(&id)
             .copied()
             .filter(|ws| matches!(self.trees.get(ws), Some(WorkspaceLayout::Scrolling(_))))
+            .filter(|_| !self.groups.is_hidden_member(id))
     }
 
     /// Focus moved to `window` on tape `ws`: as a command does it.

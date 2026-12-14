@@ -449,6 +449,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 }),
                 angle,
                 glow,
+                ..Style::default()
             }),
             // Windows that do not move with motions still follow drags by transforms
             // (the app resizes once, as the drag ends), and the switches and fades

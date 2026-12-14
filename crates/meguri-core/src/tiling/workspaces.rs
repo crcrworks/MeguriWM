@@ -435,16 +435,17 @@ impl Tiling {
         }
     }
 
+    /// A member of a group stands for the one showing.
     pub(super) fn preferred(&self, world: &World, ws: Workspace) -> Option<WindowId> {
         self.recent
             .get(&ws)
-            .copied()
+            .map(|&id| self.groups.group_of(id).map_or(id, |g| g.current()))
             .filter(|&id| self.workspace_of(id) == Some(ws) && world.window(id).is_some())
             .or_else(|| self.trees.get(&ws).and_then(|t| t.first()))
             .or_else(|| {
                 self.floating
                     .iter()
-                    .find(|(_, w)| **w == ws)
+                    .find(|&(id, w)| *w == ws && !self.groups.is_hidden_member(*id))
                     .map(|(id, _)| *id)
             })
     }
@@ -488,7 +489,14 @@ impl Tiling {
             return Effect::None;
         }
         let home = self.move_home(world, to, monitor, follow);
-        if self.placed.contains_key(&subject) {
+        // Out of a group of more, the next member showing in its place; a group of
+        // one goes along with it.
+        if self.groups.group_of(subject).is_some_and(|g| g.len() > 1) {
+            self.leave_group(world, subject);
+        }
+        if let Some(gid) = self.group_to_join(to, subject) {
+            self.join_group(world, subject, gid, None);
+        } else if self.placed.contains_key(&subject) {
             self.remove_tile(world, from, subject);
             self.insert(world, to, subject, None, None);
         } else {
@@ -610,6 +618,8 @@ impl Tiling {
         }
         let across = self.focused != Some(m);
         self.focused = Some(m);
+        // A member of a group that does not show shows in its group's place.
+        let shown_in_group = self.activate_member(world, id);
         self.recent.insert(ws, id);
         // Its tape shows it before its workspace slides in.
         let camera = self.focus_scrolling_window(id, crate::scrolling::FocusTrigger::Hard, world);
@@ -634,10 +644,31 @@ impl Tiling {
         }
         if switched {
             Effect::Switched(Some(id))
-        } else if camera {
+        } else if camera || shown_in_group {
             Effect::FocusAndRelayout(id)
         } else {
             Effect::Focus(id)
+        }
+    }
+
+    /// `group.group_on_movetoworkspace`: the solitary group of `to` that `id`, in no
+    /// group, goes into.
+    fn group_to_join(&self, to: Workspace, id: WindowId) -> Option<crate::group::GroupId> {
+        if !self.config.group.group_on_movetoworkspace
+            || self.groups.is_grouped(id)
+            || self.groups.is_denied(id)
+        {
+            return None;
+        }
+        match self.workspace_groups(to)[..] {
+            [gid]
+                if !self
+                    .groups
+                    .is_locked(gid, self.config.group.ignore_group_lock) =>
+            {
+                Some(gid)
+            }
+            _ => None,
         }
     }
 }

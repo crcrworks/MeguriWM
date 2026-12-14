@@ -1161,6 +1161,30 @@ impl Scrolling {
         Some(col)
     }
 
+    /// `new` takes the place of `old` on the tape: its column's width, its share of
+    /// the column's height, the active column and the camera stay. False when `old`
+    /// is not on the tape or `new` is.
+    pub fn replace(&mut self, old: WindowId, new: WindowId) -> bool {
+        if old == new || self.contains(new) {
+            return false;
+        }
+        let Some((c, t)) = self.column_of(old) else {
+            return false;
+        };
+        let tile = &mut self.cols[c].tiles[t];
+        tile.id = new;
+        // The narrowest its app lets it be is of the window, not of its place.
+        tile.observed_min_width = None;
+        for slot in self.away_slots.values_mut() {
+            for s in &mut slot.col_siblings {
+                if *s == old {
+                    *s = new;
+                }
+            }
+        }
+        true
+    }
+
     /// The window closed (or left the workspace). False for one not in.
     pub fn remove(&mut self, id: WindowId, area: Rect, gaps: Gaps, cfg: &ScrollingConfig) -> bool {
         let removed = self.detach(id, area, gaps, cfg);
@@ -2689,6 +2713,27 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn a_window_replaced_takes_its_place_on_the_tape() {
+        let cfg = ScrollingConfig::default();
+        let mut s = tape(3, &cfg);
+        assert!(s.consume(false, AREA, GAPS, &cfg));
+        let before = placements(&s, &cfg, ctx());
+        let camera = cam(&s, &cfg);
+        let active = s.active_col();
+        assert!(s.replace(w(2), w(9)));
+        assert!(!s.contains(w(2)) && s.contains(w(9)));
+        assert_eq!(cam(&s, &cfg), camera);
+        assert_eq!(s.active_col(), active);
+        let after = placements(&s, &cfg, ctx());
+        for (a, b) in before.iter().zip(&after) {
+            assert_eq!(a.logical, b.logical);
+            assert_eq!(b.id, if a.id == w(2) { w(9) } else { a.id });
+        }
+        assert!(!s.replace(w(2), w(5)));
+        assert!(!s.replace(w(9), w(1)));
     }
 
     // ---- Gaps and widths -----------------------------------------------------

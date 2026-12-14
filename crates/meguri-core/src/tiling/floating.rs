@@ -338,8 +338,12 @@ impl Tiling {
 
     pub(super) fn set_pin(&mut self, subject: WindowId, toggle: Toggle) -> Effect {
         // Only a floating window qualifies, as in Hyprland; not a tile a move
-        // carries, which floats only until it is let go.
-        if !self.floating.contains_key(&subject) || self.carried_tile() == Some(subject) {
+        // carries, which floats only until it is let go. Nor one of a group, whose
+        // members are of one workspace.
+        if !self.floating.contains_key(&subject)
+            || self.carried_tile() == Some(subject)
+            || self.groups.is_grouped(subject)
+        {
             return Effect::None;
         }
         let pinned = self.pinned.contains(&subject);

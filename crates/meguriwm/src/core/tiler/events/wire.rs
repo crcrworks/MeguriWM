@@ -75,6 +75,7 @@ impl Observer {
             fullscreen: info.fullscreen,
             focused: self.focused == Some(info.id),
             layout: info.layout.clone(),
+            group: None,
         }
     }
 
@@ -137,6 +138,7 @@ impl Observer {
             window_count: seen.windows,
             last_window: seen.last_window.map(|id| id.0),
             tiled_layout: seen.tiled_layout.as_str().to_owned(),
+            group_count: 0,
         }
     }
 

@@ -1232,6 +1232,22 @@ impl Dwindle {
         true
     }
 
+    /// `new` takes the leaf of `old`, every split kept. False when `old` is not in
+    /// the tree or `new` is.
+    pub fn replace(&mut self, old: WindowId, new: WindowId) -> bool {
+        if old == new || !self.contains(old) || self.contains(new) {
+            return false;
+        }
+        if let Some(root) = &mut self.root {
+            root.for_each_leaf(&mut |w| {
+                if *w == old {
+                    *w = new;
+                }
+            });
+        }
+        true
+    }
+
     pub fn layout(
         &self,
         area: Rect,
@@ -1670,6 +1686,25 @@ mod tests {
         let mut out = Vec::new();
         d.layout(AREA, GAPS, &CFG, &mut out);
         out.into_iter().map(|(id, r)| (id.0, r)).collect()
+    }
+
+    #[test]
+    fn a_window_replaced_takes_its_leaf_and_the_splits_stay() {
+        let mut d = Dwindle::default();
+        for id in 1..=3 {
+            ins(&mut d, w(id), Some(w(id.max(2) - 1)), None, AREA, GAPS);
+        }
+        let before = frames(&d);
+        assert!(d.replace(w(2), w(9)));
+        let after = frames(&d);
+        assert_eq!(after.len(), 3);
+        for ((a, ra), (b, rb)) in before.iter().zip(&after) {
+            assert_eq!(ra, rb);
+            assert_eq!(*b, if *a == 2 { 9 } else { *a });
+        }
+        assert!(!d.replace(w(2), w(5)));
+        assert!(!d.replace(w(9), w(1)));
+        assert!(!d.replace(w(9), w(9)));
     }
 
     #[test]

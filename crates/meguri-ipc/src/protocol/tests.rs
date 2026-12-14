@@ -60,6 +60,7 @@ pub(crate) fn sample_workspace() -> WorkspaceDto {
         window_count: 3,
         last_window: Some(421),
         tiled_layout: "dwindle".into(),
+        group_count: 0,
     }
 }
 
@@ -84,6 +85,7 @@ pub(crate) fn sample_window() -> WindowDto {
         fullscreen: false,
         focused: true,
         layout: None,
+        group: None,
     }
 }
 
@@ -114,6 +116,7 @@ pub(crate) fn sample_state() -> StateDto {
                 window_count: 0,
                 last_window: None,
                 tiled_layout: "dwindle".into(),
+                group_count: 0,
             },
         ],
         windows: vec![sample_window()],
