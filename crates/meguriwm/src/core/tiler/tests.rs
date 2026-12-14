@@ -2492,3 +2492,126 @@ fn groups_are_observed_snapshotted_and_fed_as_the_core_has_them() {
     assert!(state.windows.iter().all(|w| w.group.is_none()));
     assert_eq!(ws(&state), 0);
 }
+
+/// Window 1 made a group and 2 opened into it, focused: the bar shows above them.
+#[test]
+fn the_scene_shows_the_bars_of_the_groups_shown_with_their_tabs() {
+    use crate::decor::groupbar::GroupBarTab;
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    group_command(&mut rig, G::Toggle, 1);
+    let mut two = window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0));
+    two.title = Some("Two".into());
+    rig.add([two]);
+    rig.key(2);
+    let g = rig.tiler.tiling.group_of(WindowId(1)).unwrap().clone();
+    assert_eq!(g.members(), [WindowId(1), WindowId(2)]);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    let rect = rig.tiler.tiling.group_bars()[0].rect;
+    assert_eq!(scene.groupbars.len(), 1);
+    let bar = &scene.groupbars[0];
+    assert_eq!(
+        (bar.group_id, bar.anchor, bar.frame, bar.scale, bar.space),
+        (g.id(), WindowId(2), rect, 1.0, Some(7))
+    );
+    assert_eq!(
+        (bar.level, bar.sublevel),
+        (0, rig.tiler.placer.sublevel(WindowId(2)))
+    );
+    assert!(bar.focused && !bar.locked);
+    assert_eq!(
+        bar.tabs,
+        [
+            GroupBarTab {
+                window: WindowId(1),
+                title: "Fixture".into(),
+                active: false,
+            },
+            GroupBarTab {
+                window: WindowId(2),
+                title: "Two".into(),
+                active: true,
+            },
+        ],
+        "a window without a title shows its app's name"
+    );
+    assert_eq!(
+        scene.groupbar_config,
+        rig.tiler.tiling.config().group.groupbar
+    );
+    assert!(scene.has_overlays() && !scene.dims());
+
+    // The input tap finds its tabs.
+    let hits = rig.tiler.groupbar_hits(&rig.world, &scene);
+    let first = Point {
+        x: rect.origin.x + 1.0,
+        y: rect.origin.y + rect.size.height / 2.0,
+    };
+    assert_eq!(hits.hit_tab(first), Some((g.id(), 0, WindowId(1))));
+    rig.tiler.publish_groupbar_hits(hits.clone());
+    assert_eq!(*rig.tiler.handles.groupbars.lock().unwrap(), hits);
+    // A window of a higher level over the bar takes the clicks there.
+    rig.add([window(3, 3, None, Rect::new(0.0, 0.0, 300.0, 300.0))]);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    let covered = rig.tiler.groupbar_hits(&rig.world, &scene);
+    assert_eq!(covered.hit_tab(first), None);
+    assert!(
+        covered
+            .hit_tab(Point {
+                x: rect.max_x() - 1.0,
+                ..first
+            })
+            .is_some()
+    );
+
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: true,
+            toggle: Toggle::On,
+        },
+        2,
+    );
+    assert!(
+        rig.tiler.scene(&rig.world, 0).groupbars[0].locked,
+        "every group locked"
+    );
+    rig.key(3);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert!(!scene.groupbars[0].focused, "the focus elsewhere");
+
+    // Turned off, and dissolved, no bar shows.
+    rig.reconfigure(|c| c.group.groupbar.enabled = false);
+    rig.tiler.tiling.update(&rig.world);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert!(scene.groupbars.is_empty());
+    assert_eq!(
+        scene.groupbar_config,
+        meguri_core::GroupBarConfig::default()
+    );
+    rig.reconfigure(|c| c.group.groupbar.enabled = true);
+    rig.tiler.tiling.update(&rig.world);
+    assert_eq!(rig.tiler.scene(&rig.world, 0).groupbars.len(), 1);
+    // Of the member shown: one hidden takes no command.
+    group_command(&mut rig, G::Toggle, 2);
+    assert!(
+        rig.tiler.scene(&rig.world, 0).groupbars.is_empty(),
+        "dissolved"
+    );
+}
+
+#[test]
+fn a_group_of_one_shows_its_bar_unless_disable_when_only() {
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    group_command(&mut rig, G::Toggle, 1);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert_eq!(scene.groupbars.len(), 1);
+    assert_eq!(scene.groupbars[0].tabs.len(), 1);
+    assert!(scene.groupbars[0].tabs[0].active);
+    rig.reconfigure(|c| c.group.groupbar.disable_when_only = true);
+    rig.tiler.tiling.update(&rig.world);
+    assert!(rig.tiler.scene(&rig.world, 0).groupbars.is_empty());
+}

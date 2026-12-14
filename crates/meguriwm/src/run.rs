@@ -8,7 +8,8 @@ use crate::{
     core::{self, Handles, Tiler},
     debug::{self, Printer},
     decor::{
-        Decorations, Hud,
+        Decorations, GroupBarHitMap, Hud,
+        groupbar::ScrollStepper,
         hud::{self, Spec},
     },
     input, ipc,
@@ -16,12 +17,14 @@ use crate::{
     place::Placer,
     session::{self, Saver},
 };
-use meguri_core::{Command, Pid, Point, Rect, ReservedMap, Scope, Settings, Tiling, WindowId};
+use meguri_core::{
+    Command, GroupCommand, Pid, Point, Rect, ReservedMap, Scope, Settings, Tiling, WindowId,
+};
 use meguri_dock::{BUILD_ID, DockBridge, DockClient, Error, Preflight, Result, SudoMode};
 use meguri_ipc::ErrorCode;
 use meguri_sys::{
     ax,
-    input::{self as sys_input, Modifiers, ScrollTapHandle},
+    input::{self as sys_input, GroupBarEvent, Modifiers, ScrollTapHandle},
     signal::Termination,
     skylight,
     thread::{Qos, set_current_qos},
@@ -191,6 +194,7 @@ pub fn run(options: Options) -> Result<()> {
         follows,
         scroll,
         click_super,
+        groupbars,
     } = handles;
     tiler.warps = options.pointer.is_none();
     // Drawn on this thread once `workspace::run` runs its run loop.
@@ -274,6 +278,7 @@ pub fn run(options: Options) -> Result<()> {
         .map_err(|e| Error::Precondition(format!("signal thread: {e}")))?;
     server::register(cid, inbox.clone()).map_err(Error::Precondition)?;
     let _ = config.tx.send(config::Msg::Attach(inbox.clone()));
+    let bar_left = left_ours.clone();
     if options.keys {
         input::spawn_keys(
             inbox.clone(),
@@ -287,7 +292,11 @@ pub fn run(options: Options) -> Result<()> {
     }
     // Without them only swipes and wheel notches over tapes are lost, and a click on
     // a column partly in view leaves it there.
-    if let Err(e) = spawn_scroll_taps(inbox.clone(), scroll, click_super, options.keys) {
+    let bars = GroupBarTap {
+        bars: groupbars,
+        left: bar_left,
+    };
+    if let Err(e) = spawn_scroll_taps(inbox.clone(), scroll, click_super, bars, options.keys) {
         warn(format_args!("{e}"));
     }
     if options.commands_stdin {
@@ -297,12 +306,86 @@ pub fn run(options: Options) -> Result<()> {
     workspace::run(mtm, cid, inbox)
 }
 
-/// The scroll tap (with `keys`: like the key tap, it swallows input) and the click
-/// watcher, on a thread of their own so neither waits on the key tap's handling.
+/// What the group bar tap shares with the core: where the bars are, and the flag of
+/// a left press taken ([`Handles::left_ours`]).
+struct GroupBarTap {
+    bars: Arc<Mutex<GroupBarHitMap>>,
+    left: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What a press or scroll on a group bar does, as Hyprland's
+/// `CHyprGroupBarDecoration`: a left press on a tab shows and focuses it (between
+/// tabs, the one shown), a middle press closes its window
+/// (`middle_click_close`), and a scroll goes through the tabs (`scrolling`). With
+/// `meguriwm.super` held, a press or scroll is the drag's or the tape's.
+fn on_groupbar(
+    inbox: &core::Inbox,
+    bars: &Mutex<GroupBarHitMap>,
+    sup: Modifiers,
+    stepper: &mut ScrollStepper,
+    event: GroupBarEvent,
+) -> bool {
+    let bars = bars.lock().unwrap_or_else(|e| e.into_inner());
+    if bars.is_empty() {
+        return false;
+    }
+    let held = |m: Modifiers| !sup.is_empty() && m.contains(sup);
+    let point = |p: objc2_core_foundation::CGPoint| Point { x: p.x, y: p.y };
+    match event {
+        GroupBarEvent::LeftClick { at, modifiers } => {
+            if held(modifiers) {
+                return false;
+            }
+            let at = point(at);
+            let Some((group, index, _)) = bars.hit_tab(at).or_else(|| bars.hit_current(at)) else {
+                return false;
+            };
+            drop(bars);
+            let focus = GroupCommand::FocusMember { group, index };
+            inbox.command(Command::Group(focus), None);
+            true
+        }
+        GroupBarEvent::MiddleClick { at } => {
+            let at = point(at);
+            if !bars.on_bar(at) {
+                return false;
+            }
+            let close = bars.hit_tab(at).filter(|_| bars.middle_click_close());
+            drop(bars);
+            if let Some((_, _, window)) = close {
+                inbox.close_window(window);
+            }
+            true
+        }
+        GroupBarEvent::Scroll(scroll) => {
+            if held(scroll.modifiers) {
+                return false;
+            }
+            let Some(bar) = bars.hit_scroll(point(scroll.location)) else {
+                return false;
+            };
+            drop(bars);
+            // Of the group scrolled, focused or not.
+            if let Some(index) = stepper.step(bar, &scroll) {
+                let focus = GroupCommand::FocusMember {
+                    group: bar.group,
+                    index,
+                };
+                inbox.command(Command::Group(focus), None);
+            }
+            true
+        }
+    }
+}
+
+/// The scroll tap (with `keys`: like the key tap, it swallows input), the group bar
+/// tap and the click watcher, on a thread of their own so none waits on the key
+/// tap's handling.
 fn spawn_scroll_taps(
     inbox: Arc<core::Inbox>,
     scroll: ScrollTapHandle,
     click_super: Arc<AtomicU8>,
+    bars: GroupBarTap,
     keys: bool,
 ) -> std::result::Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -319,6 +402,18 @@ fn spawn_scroll_taps(
                         "no tap for scrolling ({e}); tapes are not swiped"
                     )),
                 }
+            }
+            let (taps, sup) = (inbox.clone(), click_super.clone());
+            let mut stepper = ScrollStepper::default();
+            let on_bar = Box::new(move |e| {
+                let sup = Modifiers(sup.load(Ordering::Relaxed));
+                on_groupbar(&taps, &bars.bars, sup, &mut stepper, e)
+            });
+            match sys_input::install_groupbar_tap(bars.left, on_bar) {
+                Ok(()) => installed += 1,
+                Err(e) => warn(format_args!(
+                    "no tap for group bars ({e}); their tabs are not clicked nor scrolled"
+                )),
             }
             // A press with `meguriwm.super` held is the drag tap's.
             let skips = Box::new(move |held: Modifiers| {

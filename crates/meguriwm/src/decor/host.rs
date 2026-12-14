@@ -1,4 +1,4 @@
-//! The windows that show the dims and the notifications: SkyLight windows of the
+//! The windows that show the dims, the group bars and the notifications: SkyLight windows of the
 //! main connection, each carrying a Core Animation layer tree (`cgs`'s
 //! [`CgsWindow`] and [`WindowSurface`]), made and driven on the main thread, which
 //! runs `NSApplication` and is otherwise idle.
@@ -8,8 +8,10 @@
 //! a `CABackdropLayer` in its tree ([`backdrop_blur`]), which WindowServer composites
 //! whatever the app's policy (`NSGlassEffectView` would need an `NSWindow`). The
 //! windows let events through (`cgs` tags them so), have no shadow, and are made once
-//! per display (the dims) or once (the notifications), then only reshaped, ordered in
-//! and out: making Core Animation windows is slow (`docs/research/calayer-overlays.md`).
+//! per display (the dims), per group shown (the bars, whose windows are kept for the
+//! next groups once theirs go) or once (the notifications), then only reshaped,
+//! ordered in and out: making Core Animation windows is slow
+//! (`docs/research/calayer-overlays.md`).
 //!
 //! Anything WindowServer refuses is warned of once and leaves that decoration out.
 //!
@@ -20,6 +22,7 @@
 
 use super::{
     dim::{Anchor, Backdrop, Kind, Place, Scene, Shown, Step},
+    groupbar::{self, Corners, GroupBarSpec},
     hud::{self, Hud},
 };
 use crate::run::warn;
@@ -28,14 +31,21 @@ use cgs::compositor::{
     backdrop_blur,
 };
 use dispatch2::{DispatchQueue, DispatchTime};
-use meguri_core::Rect;
+use meguri_core::{Gradient, GroupBarConfig, GroupId, Rect, WindowId};
 use meguri_sys::overlay::try_lock_overlays;
 use objc2::{MainThreadMarker, rc::Retained, runtime::AnyObject};
-use objc2_app_kit::NSFont;
+use objc2_app_kit::{
+    NSFont, NSFontManager, NSFontTraitMask, NSFontWeight, NSFontWeightBlack, NSFontWeightBold,
+    NSFontWeightHeavy, NSFontWeightLight, NSFontWeightMedium, NSFontWeightRegular,
+    NSFontWeightSemibold, NSFontWeightThin, NSFontWeightUltraLight,
+};
 use objc2_core_foundation::{CFArray, CFNumber, CFRetained, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
-use objc2_foundation::NSString;
-use objc2_quartz_core::{CALayer, CATextLayer, CATransaction, kCATruncationEnd};
+use objc2_foundation::{NSArray, NSNumber, NSString};
+use objc2_quartz_core::{
+    CACornerMask, CAGradientLayer, CALayer, CATextLayer, CATransaction, kCAAlignmentCenter,
+    kCATruncationEnd,
+};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -56,6 +66,10 @@ const HUD_RADIUS: f64 = 9.0;
 const MAX_DELAY: Duration = Duration::from_secs(86_400);
 /// How soon what found the overlay lock held is tried again.
 const RETRY: Duration = Duration::from_millis(1);
+/// How many windows of bars gone are kept, ordered out, for the groups to come.
+const BAR_POOL: usize = 8;
+/// The blur under the tabs with `group.groupbar.blur`.
+const BAR_BLUR: f64 = 20.0;
 
 #[link(name = "SkyLight", kind = "framework")]
 unsafe extern "C" {
@@ -105,6 +119,12 @@ pub(super) struct Host {
     shown: Shown,
     slots: HashMap<u32, Slot>,
     notes: Option<Plate>,
+    bars: HashMap<GroupId, BarPlate>,
+    /// Windows of bars gone, ordered out, oldest first.
+    bar_pool: Vec<BarPlate>,
+    bar_config: GroupBarConfig,
+    /// A bar's window could not be made: not tried again until the config changes.
+    bars_failed: bool,
     place: Option<Place>,
     fade_in: Duration,
     fade_out: Duration,
@@ -349,6 +369,10 @@ impl Host {
             shown: Shown::default(),
             slots: HashMap::new(),
             notes: None,
+            bars: HashMap::new(),
+            bar_pool: Vec::new(),
+            bar_config: GroupBarConfig::default(),
+            bars_failed: false,
             place: None,
             fade_in: Duration::ZERO,
             fade_out: Duration::ZERO,
@@ -388,6 +412,7 @@ impl Host {
         for step in self.shown.steps(&scene.displays, restacked) {
             self.step(step);
         }
+        self.show_bars(&scene.groupbars, &scene.groupbar_config, restacked);
         drop(lock);
         if scene.hud != self.place {
             self.place = scene.hud;
@@ -464,6 +489,59 @@ impl Host {
                     order_out_after(fade, display, kind, hides);
                 }
             }
+        }
+    }
+
+    /// Shows `bars`, each in its group's window: one gone goes back to the pool,
+    /// one new takes a window from it.
+    fn show_bars(&mut self, bars: &[GroupBarSpec], cfg: &GroupBarConfig, restacked: bool) {
+        if *cfg != self.bar_config {
+            self.bar_config = cfg.clone();
+            self.bars_failed = false;
+            for bar in self.bars.values_mut().chain(&mut self.bar_pool) {
+                bar.drawn = None;
+            }
+        }
+        let gone: Vec<GroupId> = self
+            .bars
+            .keys()
+            .copied()
+            .filter(|g| !bars.iter().any(|b| b.group_id == *g))
+            .collect();
+        for g in gone {
+            if let Some(mut bar) = self.bars.remove(&g) {
+                bar.hide();
+                if self.bar_pool.len() >= BAR_POOL {
+                    self.bar_pool.remove(0);
+                }
+                self.bar_pool.push(bar);
+            }
+        }
+        let mut error = None;
+        for spec in bars {
+            if !self.bars.contains_key(&spec.group_id) {
+                let bar = match self.bar_pool.pop() {
+                    Some(bar) => bar,
+                    None if self.bars_failed => continue,
+                    None => match BarPlate::new(cg(spec.frame), spec.scale) {
+                        Ok(bar) => bar,
+                        Err(e) => {
+                            self.bars_failed = true;
+                            error = Some(e);
+                            continue;
+                        }
+                    },
+                };
+                self.bars.insert(spec.group_id, bar);
+            }
+            if let Some(bar) = self.bars.get_mut(&spec.group_id)
+                && let Err(e) = bar.show(spec, &self.bar_config, restacked)
+            {
+                error = Some(e);
+            }
+        }
+        if let Some(e) = error {
+            self.failed("a group bar", e);
         }
     }
 
@@ -604,6 +682,295 @@ fn order_out_after(delay: Duration, display: u32, kind: Kind, hides: u64) {
             p.order_out_after(hides);
         }
     });
+}
+
+/// A group's bar: its window, where it was ordered (its level, sublevel and the
+/// window it is in front of; none while ordered out) and what its layers show.
+struct BarPlate {
+    plate: Plate,
+    ordered: Option<(i32, i32, WindowId)>,
+    /// None to draw again.
+    drawn: Option<GroupBarSpec>,
+}
+
+/// Whether `a` and `b` draw alike: a bar moved, or ordered elsewhere, is not drawn
+/// again.
+fn same_look(a: &GroupBarSpec, b: &GroupBarSpec) -> bool {
+    a.frame.size.approx_eq(&b.frame.size, 0.01)
+        && a.scale == b.scale
+        && a.locked == b.locked
+        && a.focused == b.focused
+        && a.tabs == b.tabs
+}
+
+impl BarPlate {
+    fn new(frame: CGRect, scale: f64) -> Result<Self, CgsWindowError> {
+        let plate = Plate::new(frame, scale)?;
+        {
+            let _t = LayerTransaction::disabled();
+            plate.tint.removeFromSuperlayer();
+            plate.body.setOpacity(1.0);
+        }
+        Ok(Self {
+            plate,
+            ordered: None,
+            drawn: None,
+        })
+    }
+
+    /// Reshaped only when moved or resized, drawn again only when it looks
+    /// otherwise, and ordered again when its window may have gone in front of it.
+    fn show(
+        &mut self,
+        spec: &GroupBarSpec,
+        cfg: &GroupBarConfig,
+        restacked: bool,
+    ) -> Result<(), CgsWindowError> {
+        let frame = cg(spec.frame);
+        if !Rect::approx_eq(&rect_of(self.plate.frame), &spec.frame, 0.01)
+            || self.plate.scale != spec.scale
+        {
+            self.plate.fit(frame, spec.scale)?;
+        }
+        self.plate.join(spec.space);
+        if self.drawn.as_ref().is_none_or(|d| !same_look(d, spec)) {
+            self.draw(spec, cfg);
+            self.drawn = Some(spec.clone());
+        }
+        let at = (spec.level, spec.sublevel, spec.anchor);
+        let was = self.ordered.replace(at);
+        if was.is_none_or(|(level, sublevel, _)| (level, sublevel) != (at.0, at.1)) {
+            self.plate.window.set_level(spec.level)?;
+            self.plate.window.set_sublevel(spec.sublevel)?;
+        }
+        // Put at another level or sublevel, it went in front of the windows there.
+        if was != Some(at) || restacked {
+            self.plate.window.order_above(Some(spec.anchor.0))?;
+        }
+        Ok(())
+    }
+
+    fn hide(&mut self) {
+        if self.ordered.take().is_some() {
+            let _ = self.plate.window.order_out();
+        }
+    }
+
+    fn draw(&self, spec: &GroupBarSpec, cfg: &GroupBarConfig) {
+        let body = &self.plate.body;
+        let height = spec.frame.size.height;
+        // Layers go bottom-left up; the layout goes top-left down.
+        let flip = |r: Rect| {
+            CGRect::new(
+                CGPoint::new(r.origin.x, height - r.origin.y - r.size.height),
+                CGSize::new(r.size.width, r.size.height),
+            )
+        };
+        let layouts = groupbar::layout_tabs(spec.frame.size, spec.tabs.len(), cfg);
+        let count = layouts.len();
+        let blur = cfg.blur.then_some(BAR_BLUR);
+        let scale = spec.scale;
+        let mtm = MainThreadMarker::new();
+        let mut fonts: Vec<(u16, Retained<NSFont>)> = Vec::new();
+        let _t = LayerTransaction::disabled().flush_on_commit();
+        // SAFETY: an empty list of sublayers.
+        unsafe { body.setSublayers(None) };
+        for (i, (tab, at)) in spec.tabs.iter().zip(&layouts).enumerate() {
+            let style = groupbar::tab_style(spec, tab, cfg);
+            if at.indicator_rect.area() > 0.0 {
+                let fill = CALayer::layer();
+                fill.setBackgroundColor(Some(&color(style.indicator.components())));
+                let corners = groupbar::corners(i, count, cfg.round_only_edges, cfg.stacked);
+                let radius = f64::from(cfg.rounding.max(0));
+                body.addSublayer(&tile(
+                    flip(at.indicator_rect),
+                    fill,
+                    radius,
+                    corners,
+                    blur,
+                    scale,
+                ));
+            }
+            if cfg.gradients
+                && let Some(strip) = at.strip_rect
+            {
+                let corners =
+                    groupbar::corners(i, count, cfg.gradient_round_only_edges, cfg.stacked);
+                let radius = f64::from(cfg.gradient_rounding.max(0));
+                let fill = gradient_layer(style.gradient);
+                body.addSublayer(&tile(flip(strip), fill, radius, corners, blur, scale));
+            }
+            if let Some(r) = at.title_rect
+                && !tab.title.is_empty()
+            {
+                let font = match fonts.iter().find(|(w, _)| *w == style.weight) {
+                    Some((_, font)) => font.clone(),
+                    None => {
+                        let font = bar_font(&cfg.font_family, cfg.font_size, style.weight, mtm);
+                        fonts.push((style.weight, font.clone()));
+                        font
+                    }
+                };
+                let text = title_layer(&tab.title, &font, style.text.components(), scale);
+                let line = text.preferredFrameSize().height;
+                let r = flip(r);
+                text.setFrame(CGRect::new(
+                    CGPoint::new(r.origin.x, r.origin.y + (r.size.height - line) / 2.0),
+                    CGSize::new(r.size.width, line),
+                ));
+                body.addSublayer(&text);
+            }
+        }
+    }
+}
+
+fn rect_of(r: CGRect) -> Rect {
+    Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
+}
+
+/// Top-down corners to Core Animation's, whose y goes up.
+fn corner_mask(c: Corners) -> CACornerMask {
+    let bit = |on: bool, b: usize| if on { b } else { 0 };
+    CACornerMask(
+        bit(c.bottom_left, 1) | bit(c.bottom_right, 2) | bit(c.top_left, 4) | bit(c.top_right, 8),
+    )
+}
+
+/// `fill` at `rect`, rounded at `corners` (at most half its height or width), over
+/// a blur of `blur`.
+fn tile(
+    rect: CGRect,
+    fill: Retained<CALayer>,
+    radius: f64,
+    corners: Corners,
+    blur: Option<f64>,
+    scale: f64,
+) -> Retained<CALayer> {
+    let radius = radius
+        .min(rect.size.height / 2.0)
+        .min(rect.size.width / 2.0)
+        .max(0.0);
+    let round = |layer: &CALayer| {
+        layer.setCornerRadius(radius);
+        layer.setMaskedCorners(corner_mask(corners));
+        layer.setMasksToBounds(radius > 0.0);
+        layer.setContentsScale(scale);
+    };
+    let Some(blur) = blur.and_then(backdrop_blur) else {
+        fill.setFrame(rect);
+        round(&fill);
+        return fill;
+    };
+    let holder = CALayer::layer();
+    holder.setFrame(rect);
+    round(&holder);
+    holder.setMasksToBounds(true);
+    blur.setFrame(bounds(rect.size));
+    fill.setFrame(bounds(rect.size));
+    fill.setContentsScale(scale);
+    holder.addSublayer(&blur);
+    holder.addSublayer(&fill);
+    holder
+}
+
+/// As Hyprland renders `col.*` for `gradients`: vertical from bottom to top,
+/// fading a single colour to transparent at the top.
+fn gradient_layer(g: &Gradient) -> Retained<CALayer> {
+    let layer = CAGradientLayer::layer();
+    let stops = g.colors();
+    let (colors, locations): (Vec<CFRetained<CGColor>>, Vec<Retained<NSNumber>>) =
+        if stops.len() <= 1 {
+            let base = g.first().components();
+            let top = [base[0], base[1], base[2], 0.0];
+            (
+                vec![color(base), color(top)],
+                vec![NSNumber::new_f64(0.0), NSNumber::new_f64(1.0)],
+            )
+        } else {
+            let last = (stops.len() - 1) as f64;
+            (
+                stops.iter().map(|c| color(c.components())).collect(),
+                (0..stops.len())
+                    .map(|i| NSNumber::new_f64(i as f64 / last))
+                    .collect(),
+            )
+        };
+    let colors = CFArray::from_retained_objects(&colors);
+    // SAFETY: a CFArray is an NSArray (toll-free bridged), of CGColors, which
+    // `colors` takes.
+    unsafe {
+        let colors = &*(CFRetained::as_ptr(&colors).as_ptr() as *const NSArray);
+        layer.setColors(Some(colors));
+    }
+    layer.setLocations(Some(&NSArray::from_retained_slice(&locations)));
+    layer.setStartPoint(CGPoint::new(0.5, 0.0));
+    layer.setEndPoint(CGPoint::new(0.5, 1.0));
+    Retained::into_super(layer)
+}
+
+/// `font_family` (the system font when empty or not found) at `font_size` and
+/// `weight` (CSS: 400 regular, 700 bold).
+fn bar_font(
+    family: &str,
+    size: i32,
+    weight: u16,
+    mtm: Option<MainThreadMarker>,
+) -> Retained<NSFont> {
+    let size = f64::from(size.max(1));
+    if !family.is_empty() {
+        let name = NSString::from_str(family);
+        // NSFontManager's weights go from 1 to 14: 5 is regular, 9 bold.
+        let steps = ((f64::from(weight) - 100.0) / 75.0 + 1.0)
+            .round()
+            .clamp(1.0, 14.0) as isize;
+        let found = mtm.and_then(|mtm| {
+            NSFontManager::sharedFontManager(mtm).fontWithFamily_traits_weight_size(
+                &name,
+                NSFontTraitMask(0),
+                steps,
+                size,
+            )
+        });
+        if let Some(font) = found.or_else(|| NSFont::fontWithName_size(&name, size)) {
+            return font;
+        }
+    }
+    NSFont::systemFontOfSize_weight(size, system_weight(weight))
+}
+
+fn system_weight(weight: u16) -> NSFontWeight {
+    // SAFETY: AppKit's constants, read only.
+    unsafe {
+        match weight {
+            0..=149 => NSFontWeightUltraLight,
+            150..=249 => NSFontWeightThin,
+            250..=349 => NSFontWeightLight,
+            350..=449 => NSFontWeightRegular,
+            450..=549 => NSFontWeightMedium,
+            550..=649 => NSFontWeightSemibold,
+            650..=749 => NSFontWeightBold,
+            750..=849 => NSFontWeightHeavy,
+            _ => NSFontWeightBlack,
+        }
+    }
+}
+
+/// A title centred in its tab, cut short with an ellipsis.
+fn title_layer(s: &str, font: &NSFont, rgba: [f64; 4], scale: f64) -> Retained<CATextLayer> {
+    let layer = CATextLayer::layer();
+    let string = NSString::from_str(s);
+    // SAFETY: an NSFont is a CTFont (toll-free bridged), which `font` takes; the
+    // string is an NSString, which `string` takes.
+    unsafe {
+        layer.setFont(Some(&*(std::ptr::from_ref(font).cast::<CFType>())));
+        layer.setString(Some(AsRef::<AnyObject>::as_ref(&*string)));
+        layer.setTruncationMode(kCATruncationEnd);
+        layer.setAlignmentMode(kCAAlignmentCenter);
+    }
+    layer.setFontSize(font.pointSize());
+    layer.setForegroundColor(Some(&color(rgba)));
+    layer.setContentsScale(scale);
+    layer
 }
 
 /// A notification's layers: a rounded, blurred pill with a stripe of its colour,

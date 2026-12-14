@@ -1,13 +1,17 @@
 //! What the decorations show after a batch ([`crate::decor`]): the dims of the
-//! special workspaces open and of the windows with `dim_around`, and where the
-//! notifications go.
+//! special workspaces open and of the windows with `dim_around`, the bars of the
+//! groups shown, and where the notifications go.
 
 use super::Tiler;
 use crate::decor::{
-    Scene,
+    GroupBarHitMap, Scene,
     dim::{Facts, Place, Stacked, plan},
+    groupbar::{GroupBarSpec, GroupBarTab},
 };
-use meguri_core::{Display, WindowId, Workspace, World, workspace::hidden};
+use meguri_core::{
+    Display, GroupBarConfig, Rect, WindowId, Workspace, World,
+    workspace::{display_at, hidden},
+};
 use meguri_sys::skylight::{self, ConnectionId};
 use std::collections::HashMap;
 
@@ -20,12 +24,17 @@ impl Tiler {
         cid: ConnectionId,
         restack: &[WindowId],
     ) {
-        if self.decorations.is_none() || !world.is_synced() || self.stopping.is_some() {
+        if self.stopping.is_some() {
+            self.publish_groupbar_hits(GroupBarHitMap::default());
+            return;
+        }
+        if self.decorations.is_none() || !world.is_synced() {
             return;
         }
         let scene = self.scene(world, cid);
+        self.publish_groupbar_hits(self.groupbar_hits(world, &scene));
         let focus = world.focused_toplevel();
-        let restacked = reorders(restack, self.decorated_focus, focus) && scene.dims();
+        let restacked = reorders(restack, self.decorated_focus, focus) && scene.has_overlays();
         self.decorated_focus = focus;
         if !restacked && self.decorated.as_ref() == Some(&scene) {
             return;
@@ -34,6 +43,54 @@ impl Tiler {
             decorations.show(scene.clone(), restacked);
         }
         self.decorated = Some(scene);
+    }
+
+    /// Where the input tap finds the bars of `scene`, and the windows in front of
+    /// each.
+    pub(super) fn groupbar_hits(&self, world: &World, scene: &Scene) -> GroupBarHitMap {
+        GroupBarHitMap::new(&scene.groupbars, &scene.groupbar_config, |bar| {
+            self.covering(world, bar)
+        })
+    }
+
+    /// Hands the input tap what it finds bars by, when that changed.
+    pub(super) fn publish_groupbar_hits(&mut self, hits: GroupBarHitMap) {
+        if hits == self.groupbar_hits {
+            return;
+        }
+        *self
+            .handles
+            .groupbars
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hits.clone();
+        self.groupbar_hits = hits;
+    }
+
+    /// The frames of the windows in front of `bar` where they overlap it: those of a
+    /// higher level or sublevel, and with the same, the floating windows in front of
+    /// a tile. Others there of the same level and sublevel may be behind or in front.
+    fn covering(&self, world: &World, bar: &GroupBarSpec) -> Vec<Rect> {
+        let tiling = &self.tiling;
+        let over_tile = tiling.is_tiled(bar.anchor);
+        world
+            .windows()
+            .filter(|w| {
+                w.id != bar.anchor
+                    && w.on_screen
+                    && !w.minimized()
+                    && w.frame.intersects(&bar.frame)
+            })
+            .filter(|w| {
+                let at = (w.level, self.placer.sublevel(w.id));
+                let ours = (bar.level, bar.sublevel);
+                at > ours
+                    || (at == ours
+                        && over_tile
+                        && !tiling.is_tiled(w.id)
+                        && tiling.workspace_of(w.id).is_some())
+            })
+            .map(|w| w.frame.intersection(&bar.frame))
+            .collect()
     }
 
     pub(super) fn scene(&self, world: &World, cid: ConnectionId) -> Scene {
@@ -141,12 +198,74 @@ impl Tiler {
                 scale: d.scale,
                 space: d.current_space.map(|s| s.0),
             });
+        let groupbars = self.groupbars(world, focused);
+        let groupbar_config = if groupbars.is_empty() {
+            GroupBarConfig::default()
+        } else {
+            tiling.config().group.groupbar.clone()
+        };
         Scene {
             displays: plan(dim, layered, &facts),
             hud,
             fade_in: dim.fade_in,
             fade_out: dim.fade_out,
+            groupbars,
+            groupbar_config,
         }
+    }
+
+    /// The bars of the groups shown, but of those whose window moves or is dragged:
+    /// a bar would stay where the window goes meanwhile, so it shows once the window
+    /// is there.
+    fn groupbars(&self, world: &World, focused: Option<WindowId>) -> Vec<GroupBarSpec> {
+        let tiling = &self.tiling;
+        tiling
+            .group_bars()
+            .iter()
+            .filter(|bar| !self.placer.shown_elsewhere(bar.current))
+            .filter_map(|bar| {
+                let g = tiling.group(bar.group_id)?;
+                let anchor = world.window(bar.current)?;
+                if anchor.minimized() || anchor.fullscreen() {
+                    return None;
+                }
+                let display = display_at(world.displays(), bar.rect)?;
+                Some(GroupBarSpec {
+                    group_id: g.id(),
+                    anchor: bar.current,
+                    frame: bar.rect,
+                    scale: display.scale,
+                    space: display.current_space.map(|s| s.0),
+                    level: anchor.level,
+                    sublevel: self.placer.sublevel(bar.current),
+                    locked: tiling.groups().is_locked(g.id(), false),
+                    focused: focused == Some(bar.current),
+                    tabs: g
+                        .members()
+                        .iter()
+                        .map(|&m| GroupBarTab {
+                            window: m,
+                            title: title(world, m),
+                            active: m == bar.current,
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// Its title, or its app's name while it has none.
+fn title(world: &World, id: WindowId) -> String {
+    let Some(w) = world.window(id) else {
+        return String::new();
+    };
+    match w.title.as_deref().filter(|t| !t.is_empty()) {
+        Some(t) => t.to_owned(),
+        None => world
+            .app(w.pid)
+            .map(|a| a.info.name.clone())
+            .unwrap_or_default(),
     }
 }
 

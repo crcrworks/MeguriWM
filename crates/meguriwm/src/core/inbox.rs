@@ -46,6 +46,8 @@ pub(super) enum Input {
     },
     /// A scroll the scroll tap took: a trackpad swipe of a tape, or a wheel notch.
     Scroll(ScrollEvent),
+    /// Closed as its close button closes it: a middle click on its tab.
+    CloseWindow(WindowId),
     /// The left button, for telling a click from a drag.
     Click(Click),
     CheckMinimized,
@@ -152,6 +154,11 @@ impl Inbox {
 
     pub fn click(&self, click: Click) {
         self.platform(Input::Click(click));
+    }
+
+    /// Asks its app to close it, as its close button does.
+    pub fn close_window(&self, id: WindowId) {
+        self.platform(Input::CloseWindow(id));
     }
 
     pub fn check_minimized(&self) {

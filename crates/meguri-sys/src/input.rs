@@ -1302,6 +1302,180 @@ unsafe extern "C-unwind" fn on_scroll(
     }
 }
 
+/// A press or a scroll the group bar tap hands on. Points are global top-left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GroupBarEvent {
+    LeftClick {
+        at: CGPoint,
+        modifiers: Modifiers,
+    },
+    /// The middle button (button number 2).
+    MiddleClick {
+        at: CGPoint,
+    },
+    Scroll(ScrollEvent),
+}
+
+/// `true` takes the event: no app sees it, nor, for a press, the drags and the
+/// release of its button that follow. It runs in the tap's callback.
+pub type GroupBarHandler = Box<dyn FnMut(GroupBarEvent) -> bool + Send>;
+
+struct GroupBarState {
+    handler: GroupBarHandler,
+    /// Set from a left press taken until that button comes up ([`install_drag_tap`]'s
+    /// `left`).
+    left: Arc<AtomicBool>,
+    port: Option<CFRetained<CFMachPort>>,
+    /// The left and the middle button: a press taken is down, and its drags and
+    /// release are taken too.
+    taken: [bool; 2],
+}
+
+const MIDDLE_BUTTON: i64 = 2;
+
+impl GroupBarState {
+    fn take_left(&mut self, taken: bool) {
+        if std::mem::replace(&mut self.taken[0], taken) != taken {
+            self.left.store(taken, Ordering::Release);
+        }
+    }
+
+    /// Whether to swallow the event. `button`: its button number; `scroll`: read
+    /// for a scroll only.
+    fn decide(
+        &mut self,
+        kind: CGEventType,
+        at: CGPoint,
+        flags: u64,
+        button: i64,
+        scroll: impl FnOnce() -> ScrollEvent,
+    ) -> bool {
+        match kind {
+            CGEventType::LeftMouseDown => {
+                // A press taken before it lost its release.
+                self.take_left(false);
+                let modifiers = Modifiers::from_flags(flags);
+                let take = (self.handler)(GroupBarEvent::LeftClick { at, modifiers });
+                self.take_left(take);
+                take
+            }
+            CGEventType::LeftMouseDragged => self.taken[0],
+            CGEventType::LeftMouseUp => {
+                let taken = self.taken[0];
+                self.take_left(false);
+                taken
+            }
+            CGEventType::OtherMouseDown => {
+                self.taken[1] =
+                    button == MIDDLE_BUTTON && (self.handler)(GroupBarEvent::MiddleClick { at });
+                self.taken[1]
+            }
+            CGEventType::OtherMouseDragged => self.taken[1],
+            CGEventType::OtherMouseUp => std::mem::take(&mut self.taken[1]),
+            CGEventType::ScrollWheel => (self.handler)(GroupBarEvent::Scroll(scroll())),
+            _ => false,
+        }
+    }
+
+    /// After the tap was off: a release may have gone by meanwhile.
+    fn recheck(&mut self) {
+        use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
+        if self.taken[0] && !Button::Left.is_down() {
+            self.take_left(false);
+        }
+        let middle = CGEventSource::button_state(
+            CGEventSourceStateID::CombinedSessionState,
+            CGMouseButton::Center,
+        );
+        if self.taken[1] && !middle {
+            self.taken[1] = false;
+        }
+    }
+}
+
+/// Hands `handler` the left and middle presses and the scrolls, before any app sees
+/// them; those it takes (on a group bar) go no further. The tap cannot ask
+/// WindowServer what is under the pointer, so `handler` knows where the bars are.
+pub fn install_groupbar_tap(left: Arc<AtomicBool>, handler: GroupBarHandler) -> Result<(), String> {
+    let state = Box::into_raw(Box::new(GroupBarState {
+        handler,
+        left,
+        port: None,
+        taken: [false; 2],
+    }));
+    let mask = [
+        CGEventType::LeftMouseDown,
+        CGEventType::LeftMouseDragged,
+        CGEventType::LeftMouseUp,
+        CGEventType::OtherMouseDown,
+        CGEventType::OtherMouseDragged,
+        CGEventType::OtherMouseUp,
+        CGEventType::ScrollWheel,
+    ]
+    .iter()
+    .fold(0u64, |m, t| m | 1 << t.0);
+    // SAFETY: `state` is leaked, so it outlives the tap; the callback is below.
+    let port = unsafe {
+        CGEvent::tap_create(
+            CGEventTapLocation::SessionEventTap,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            mask,
+            Some(on_groupbar),
+            state.cast(),
+        )
+    };
+    let Some(port) = port else {
+        // SAFETY: the tap was not created, so nothing else holds `state`.
+        drop(unsafe { Box::from_raw(state) });
+        return Err("CGEventTapCreate failed (Accessibility access missing?)".into());
+    };
+    let source = CFMachPort::new_run_loop_source(None, Some(&port), 0)
+        .ok_or("CFMachPortCreateRunLoopSource failed")?;
+    let run_loop = CFRunLoop::current().ok_or("no run loop")?;
+    // SAFETY: live run loop and source; the mode is a CF constant.
+    unsafe { run_loop.add_source(Some(&source), kCFRunLoopCommonModes) };
+    CGEvent::tap_enable(&port, true);
+    // SAFETY: callbacks only run on this thread's run loop, which is not running yet.
+    unsafe { (*state).port = Some(port) };
+    Ok(())
+}
+
+unsafe extern "C-unwind" fn on_groupbar(
+    _proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    info: *mut c_void,
+) -> *mut CGEvent {
+    // SAFETY: `info` is the leaked `GroupBarState`; callbacks of one run loop never
+    // overlap.
+    let state = unsafe { &mut *info.cast::<GroupBarState>() };
+    if kind == CGEventType::TapDisabledByTimeout || kind == CGEventType::TapDisabledByUserInput {
+        if let Some(port) = &state.port {
+            CGEvent::tap_enable(port, true);
+        }
+        let _ = catch_unwind(AssertUnwindSafe(|| state.recheck()));
+        return event.as_ptr();
+    }
+    // SAFETY: the tap passes a live event for the duration of the call.
+    let e = unsafe { event.as_ref() };
+    let at = CGEvent::location(Some(e));
+    let flags = CGEvent::flags(Some(e)).0;
+    let button = CGEvent::integer_value_field(Some(e), CGEventField::MouseEventButtonNumber);
+    // A panic must not unwind into the event system; let the event through.
+    let swallow = catch_unwind(AssertUnwindSafe(|| {
+        state.decide(kind, at, flags, button, || {
+            ScrollEvent::from_event(e, Instant::now())
+        })
+    }))
+    .unwrap_or(false);
+    if swallow {
+        std::ptr::null_mut()
+    } else {
+        event.as_ptr()
+    }
+}
+
 /// Reads the combined session state, so it costs no IPC to any app.
 pub fn left_button_down() -> bool {
     Button::Left.is_down()
@@ -1343,6 +1517,92 @@ mod tests {
             moved: false,
         };
         (state, seen)
+    }
+
+    fn groupbar_state(on_bar: bool) -> (GroupBarState, Arc<Mutex<Vec<GroupBarEvent>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let state = GroupBarState {
+            handler: Box::new(move |e| {
+                log.lock().unwrap().push(e);
+                on_bar
+            }),
+            left: Arc::new(AtomicBool::new(false)),
+            port: None,
+            taken: [false; 2],
+        };
+        (state, seen)
+    }
+
+    fn no_scroll() -> ScrollEvent {
+        unreachable!("not a scroll")
+    }
+
+    #[test]
+    fn a_press_taken_on_a_bar_takes_its_drags_and_release() {
+        let (mut state, seen) = groupbar_state(true);
+        let p = CGPoint::new(3.0, 4.0);
+        let shift = CGEventFlags::MaskShift.0;
+        assert!(state.decide(CGEventType::LeftMouseDown, p, shift, 0, no_scroll));
+        assert!(
+            state.left.load(Ordering::Acquire),
+            "no app sees the button held"
+        );
+        assert!(state.decide(CGEventType::LeftMouseDragged, p, 0, 0, no_scroll));
+        assert!(state.decide(CGEventType::LeftMouseUp, p, 0, 0, no_scroll));
+        assert!(!state.left.load(Ordering::Acquire));
+        assert!(
+            !state.decide(CGEventType::LeftMouseUp, p, 0, 0, no_scroll),
+            "not ours"
+        );
+        assert!(
+            !state.decide(CGEventType::OtherMouseDown, p, 0, 3, no_scroll),
+            "button 4"
+        );
+        assert!(state.decide(CGEventType::OtherMouseDown, p, 0, MIDDLE_BUTTON, no_scroll));
+        assert!(state.decide(CGEventType::OtherMouseUp, p, 0, MIDDLE_BUTTON, no_scroll));
+        assert!(!state.decide(CGEventType::OtherMouseUp, p, 0, MIDDLE_BUTTON, no_scroll));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                GroupBarEvent::LeftClick {
+                    at: p,
+                    modifiers: Modifiers::SHIFT
+                },
+                GroupBarEvent::MiddleClick { at: p },
+            ]
+        );
+    }
+
+    #[test]
+    fn presses_and_scrolls_off_a_bar_go_on_to_the_app() {
+        let (mut state, seen) = groupbar_state(false);
+        let p = CGPoint::new(3.0, 4.0);
+        for kind in [
+            CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseDragged,
+            CGEventType::LeftMouseUp,
+            CGEventType::OtherMouseDown,
+            CGEventType::OtherMouseUp,
+        ] {
+            assert!(!state.decide(kind, p, 0, MIDDLE_BUTTON, no_scroll));
+        }
+        assert!(!state.left.load(Ordering::Acquire));
+        let scroll = ScrollEvent {
+            continuous: false,
+            phase: ScrollPhase::None,
+            momentum: MomentumPhase::None,
+            delta_x: 0.0,
+            delta_y: -1.0,
+            modifiers: Modifiers::default(),
+            location: p,
+            at: Instant::now(),
+        };
+        assert!(!state.decide(CGEventType::ScrollWheel, p, 0, 0, || scroll));
+        assert_eq!(
+            seen.lock().unwrap().last(),
+            Some(&GroupBarEvent::Scroll(scroll))
+        );
     }
 
     const OPTION: u64 = CGEventFlags::MaskAlternate.0;

@@ -410,6 +410,11 @@ impl Core {
                     tiler.on_click(&self.world, self.cid, click);
                 }
             }
+            Input::CloseWindow(id) => {
+                if let Some(app) = self.world.window(id).and_then(|w| self.apps.get(&w.pid)) {
+                    app.close(id);
+                }
+            }
             Input::CheckMinimized => self.minimize_probe.arm(now),
             Input::Bridge(reply) => self.bridge_reply(reply, &mut batch.actions),
             Input::Cover(reply) => self.cover_reply(reply),

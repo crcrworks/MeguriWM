@@ -58,6 +58,7 @@ pub mod attr {
         minimum_size = "AXMinimumSize";
         enhanced_user_interface = "AXEnhancedUserInterface";
         main = "AXMain";
+        close_button = "AXCloseButton";
     }
 }
 
@@ -65,6 +66,7 @@ pub mod action {
     use super::*;
     cf_strings! {
         raise = "AXRaise";
+        press = "AXPress";
     }
 }
 
@@ -311,6 +313,15 @@ impl Element {
     pub fn minimum_size(&self) -> Option<CGSize> {
         let size = self.copy(attr::minimum_size()).ok()??;
         value_size(size).filter(|s| plausible_minimum_size(*s))
+    }
+
+    /// Presses the window's close button, as a click on it does: the app may ask
+    /// first (unsaved changes). A window without one is left open.
+    pub fn close(&self) -> Result<()> {
+        let button = self
+            .element(attr::close_button())?
+            .ok_or(AxError::ATTRIBUTE_UNSUPPORTED)?;
+        button.perform(action::press())
     }
 
     pub fn window_id(&self) -> Option<u32> {
