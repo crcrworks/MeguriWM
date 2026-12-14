@@ -2283,3 +2283,212 @@ fn a_click_on_a_column_peeking_in_on_a_tape_that_scrolls_no_more_focuses_nothing
     );
     assert!(!rig.tiler.reconfigured);
 }
+
+fn group_command(rig: &mut Rig, cmd: meguri_core::GroupCommand, subject: u32) {
+    rig.tiler
+        .tiling
+        .command(&rig.world, Command::Group(cmd), Some(WindowId(subject)));
+    rig.tiler.tiling.update(&rig.world);
+}
+
+#[test]
+fn borders_take_the_colours_of_groups_locked_groups_and_windows_denied() {
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    rig.world.take_listing();
+    rig.world.take_reads();
+    rig.world.apply(Event::ActiveSpaceChanged);
+    let (mut borders, painter) = Borders::detached();
+    let style = Style::default();
+    let colour = |rig: &mut Rig, borders: &mut Borders| {
+        rig.tiler
+            .update_borders(borders, &rig.world, &[], Instant::now());
+        painter
+            .try_iter()
+            .flatten()
+            .filter_map(|op| match op {
+                border::Op::Make { id, color, .. } | border::Op::Recolor { id, color }
+                    if id == WindowId(1) =>
+                {
+                    Some(color.border)
+                }
+                _ => None,
+            })
+            .last()
+    };
+    assert_eq!(colour(&mut rig, &mut borders), Some(style.inactive));
+    borders.answer(border::Reply::Made {
+        id: WindowId(1),
+        make: 0,
+        window: 100,
+        radius: 9.0,
+    });
+    group_command(&mut rig, G::DenyFromGroup(Toggle::On), 1);
+    assert_eq!(colour(&mut rig, &mut borders), Some(style.nogroup_inactive));
+    group_command(&mut rig, G::DenyFromGroup(Toggle::Off), 1);
+    group_command(&mut rig, G::Toggle, 1);
+    assert_eq!(colour(&mut rig, &mut borders), Some(style.group_inactive));
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: false,
+            toggle: Toggle::On,
+        },
+        1,
+    );
+    assert_eq!(
+        colour(&mut rig, &mut borders),
+        Some(style.group_locked_inactive)
+    );
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: false,
+            toggle: Toggle::Off,
+        },
+        1,
+    );
+    assert_eq!(colour(&mut rig, &mut borders), Some(style.group_inactive));
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: true,
+            toggle: Toggle::On,
+        },
+        1,
+    );
+    assert_eq!(
+        colour(&mut rig, &mut borders),
+        Some(style.group_locked_inactive),
+        "every group locked"
+    );
+    group_command(&mut rig, G::Toggle, 1);
+    assert_eq!(colour(&mut rig, &mut borders), Some(style.inactive));
+}
+
+/// Window 1 made a group and 2 opened into it, as the observer, the snapshot and the
+/// IPC state see them.
+#[test]
+fn groups_are_observed_snapshotted_and_fed_as_the_core_has_them() {
+    use meguri_core::{GroupCommand as G, Workspace};
+    use meguri_ipc::GroupDto;
+    let (mut rig, events, feed, _) = feeding();
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    observed_all(&mut rig, &events);
+    batch_of(&feed);
+    group_command(&mut rig, G::Toggle, 1);
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    rig.key(2);
+    let seen = observed_all(&mut rig, &events);
+    assert!(seen.contains(&CoreEvent::WorkspaceChanged), "{seen:?}");
+    let g = rig
+        .tiler
+        .tiling
+        .group_of(WindowId(1))
+        .expect("grouped")
+        .clone();
+    // The events fed say so too.
+    let fed = batch_of(&feed);
+    let wired: Vec<&meguri_ipc::Event> = fed
+        .iter()
+        .flat_map(|f| match f {
+            IpcFeed::Batch { events, .. } => events.iter().map(|i| &i.1).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let opened = wired.iter().find_map(|e| match e {
+        meguri_ipc::Event::WindowOpen(open) => Some(&open.window),
+        _ => None,
+    });
+    assert_eq!(
+        opened
+            .and_then(|w| w.group.as_ref())
+            .map(|g| g.members.clone()),
+        Some(vec![1, 2]),
+        "{wired:?}"
+    );
+    let counted = wired.iter().find_map(|e| match e {
+        meguri_ipc::Event::WorkspaceChanged(c) => c.workspaces.iter().find(|w| w.id == "1"),
+        _ => None,
+    });
+    assert_eq!(counted.map(|w| w.group_count), Some(1), "{wired:?}");
+    assert_eq!(g.members(), [WindowId(1), WindowId(2)]);
+    assert_eq!(g.current(), WindowId(2));
+    assert!(rig.tiler.tiling.is_group_hidden(WindowId(1)));
+
+    let (one, two) = (info(&rig, 1), info(&rig, 2));
+    assert_eq!((one.group, two.group), (Some(g.id()), Some(g.id())));
+    assert_eq!(
+        one.frame, two.frame,
+        "where its group shows, not its corner"
+    );
+
+    let dto = |locked| GroupDto {
+        id: g.id().0,
+        locked,
+        denied: false,
+        current: 2,
+        members: vec![1, 2],
+    };
+    let state = rig.tiler.ipc_state(&rig.world);
+    assert_eq!(state.windows[0].group, Some(dto(false)));
+    assert_eq!(state.windows[1].group, Some(dto(false)));
+    assert_eq!(state.windows[0].frame, state.windows[1].frame);
+    let ws = |state: &meguri_ipc::StateDto| {
+        state
+            .workspaces
+            .iter()
+            .find(|w| w.id == "1")
+            .unwrap()
+            .group_count
+    };
+    assert_eq!(ws(&state), 1);
+
+    let snapshot = crate::query::Snapshot::new(&rig.world, &rig.tiler.tiling, &rig.tiler.history);
+    let shown = |id| snapshot.window(WindowId(id)).unwrap();
+    assert_eq!(shown(1).group, Some(g.id()));
+    assert_eq!(shown(1).frame, shown(2).frame);
+    assert_eq!(
+        snapshot.groups,
+        [crate::query::GroupInfo {
+            id: g.id(),
+            workspace: Some(Workspace::numbered(1)),
+            locked: false,
+            denied: false,
+            current_index: 1,
+            members: vec![WindowId(1), WindowId(2)],
+        }]
+    );
+    assert_eq!(
+        snapshot
+            .workspace(Workspace::numbered(1))
+            .unwrap()
+            .group_count,
+        1
+    );
+
+    // Every group locked is told as each one's lock.
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: true,
+            toggle: Toggle::On,
+        },
+        2,
+    );
+    observed_all(&mut rig, &events);
+    let state = rig.tiler.ipc_state(&rig.world);
+    assert_eq!(state.windows[1].group, Some(dto(true)));
+    let snapshot = crate::query::Snapshot::new(&rig.world, &rig.tiler.tiling, &rig.tiler.history);
+    assert!(!snapshot.groups[0].locked, "not locked itself");
+
+    // Dissolved, the workspace changes and the windows are in none.
+    group_command(&mut rig, G::Toggle, 2);
+    let seen = observed_all(&mut rig, &events);
+    assert!(seen.contains(&CoreEvent::WorkspaceChanged), "{seen:?}");
+    assert_eq!((info(&rig, 1).group, info(&rig, 2).group), (None, None));
+    let state = rig.tiler.ipc_state(&rig.world);
+    assert!(state.windows.iter().all(|w| w.group.is_none()));
+    assert_eq!(ws(&state), 0);
+}

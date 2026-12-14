@@ -4,7 +4,7 @@ Exact reference for `hl.config`, value formats, curves, the animation tree, live
 
 ## Table of Contents
 
-1. [All 67 Active `hl.config` Keys (+ 2 Conditional)](#1-all-67-active-hlconfig-keys--2-conditional)
+1. [All 118 Active `hl.config` Keys (+ 2 Conditional)](#1-all-118-active-hlconfig-keys--2-conditional)
 2. [Color & Gap Value Formats](#2-color--gap-value-formats)
 3. [Curves (`hl.curve`) & Animation Tree (`hl.animation`)](#3-curves-hlcurve--animation-tree-hlanimation)
 4. [Live Reconfiguration vs Restart-Only & Reload Semantics](#4-live-reconfiguration-vs-restart-only--reload-semantics)
@@ -12,7 +12,7 @@ Exact reference for `hl.config`, value formats, curves, the animation tree, live
 
 ---
 
-## 1. All 67 Active `hl.config` Keys (+ 2 Conditional)
+## 1. All 118 Active `hl.config` Keys (+ 2 Conditional)
 
 ### Syntax
 
@@ -43,6 +43,7 @@ hl.config({ ["general.gaps_in"] = 5, general = { ["col.active_border"] = "#33ccf
 | `general.border_size` | Int | `1` | `0..20` | Border width in pt; `0` disables borders. **Restart required** to change |
 | `general.col.active_border` | Gradient | `"0xffffffff"` | color, or `{ colors = {...}, angle = n }` | Focused window border. Supports up to **10 colors** and `angle` (degrees: `0` = left→right, `90` = top→bottom), blended in OkLab via Core Animation (CPU fallback uses first color only) |
 | `general.col.inactive_border` | Gradient | `"0xff444444"` | same as above | Unfocused window border |
+| `general.col.nogroup_border_active`, `general.col.nogroup_border` | Gradient | `"0xffff00ff"`, `"0xffffaaff"` | same as above | Border of a window denied from groups (`hl.dsp.window.deny_from_group`), focused and not |
 | `general.layout` | String | `"dwindle"` | `"dwindle"` or `"scrolling"` | Default layout for workspaces without a `layout` workspace rule. Any other string emits a notice and falls back to `"dwindle"` |
 | `general.no_focus_fallback` | Bool | `false` | | `true`: directional focus with no neighbor (and no display to cross to) does nothing instead of wrapping around from the display's opposite edge |
 
@@ -145,6 +146,25 @@ These keys are MeguriWM extensions (errors in upstream Hyprland):
 | `cursor.no_warps` | Bool | `false` | | Never warp the pointer on focus changes |
 | `cursor.warp_on_change_workspace` | Int | `0` | `0..2` or `"disable"`, `"enable"`, `"force"` | Warp on same-monitor workspace switch (`2` ignores `cursor.no_warps`) |
 | `cursor.warp_on_monitor_change` | Int | `-1` | `-1..2` or `"same_as_warp_on_change_workspace"`(-1), `"disable"`, `"enable"`, `"force"` | Warp on cross-monitor focus (`-1` inherits `warp_on_change_workspace`) |
+
+### Groups (`group.*`)
+
+Hyprland's window groups (tabs): a group shows one member at a time in its place. A window rule's `border_color` wins over these colours.
+
+| Key | Type | Default | Behavior |
+|---|---|---|---|
+| `group.auto_group` | Bool | `true` | A window opening while a group is focused joins it |
+| `group.insert_after_current` | Bool | `true` | A window joins right after the member showing, else at the end |
+| `group.focus_removed_window` | Bool | `true` | `window.move({ out_of_group })` focuses the window taken out |
+| `group.drag_into_group` | Int | `1` | `0` / `"disabled"`, `1` / `"enabled"`, `2` / `"only_into_groupbar"` |
+| `group.merge_groups_on_drag`, `group.merge_groups_on_groupbar` | Bool | `true` | A group dragged onto another merges into it |
+| `group.merge_floated_into_tiled_on_groupbar` | Bool | `false` | A floating group dropped on a tiled group's bar merges into it |
+| `group.group_on_movetoworkspace` | Bool | `false` | A window moved to a workspace joins its only unlocked group |
+| `group.col.border_active`, `group.col.border_inactive` | Gradient | `"0x66ffff00"`, `"0x66777700"` | Border of a group's members |
+| `group.col.border_locked_active`, `group.col.border_locked_inactive` | Gradient | `"0x66775500"`, `"0x66ff5500"` | Border of a locked group's members (or of every group, after `group.lock({ all = true })`) |
+| `group.groupbar.*` | | Hyprland's | All 35 groupbar keys (`enabled`, `height`, `stacked`, `gaps_in`, `gaps_out`, `keep_upper_gap`, `indicator_height`, `indicator_gap`, `render_titles`, `gradients`, `font_*`, `text_*`, `col.*`, `rounding*`, ...). `text_color_inactive`, `text_color_locked_active` and `text_color_locked_inactive` left unset take `text_color` |
+| `binds.ignore_group_lock` | Bool | `false` | Windows join locked groups too |
+| `binds.movefocus_cycles_groupfirst` | Bool | `false` | Directional focus goes through a group's members before leaving it |
 
 ### Misc & MeguriWM-Specific
 

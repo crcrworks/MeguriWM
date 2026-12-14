@@ -8,7 +8,7 @@ use meguri_core::{
     Color, Gradient,
     border::MAX_STOPS,
     scrolling::{ColumnWidth, MIN_COL_RATIO},
-    window_rule::BorderColor,
+    window_rule::{BorderColor, GroupRule},
 };
 
 const WORKSPACE_RULE_FIELDS: [(&str, value::Kind); 15] = {
@@ -232,9 +232,9 @@ fn workspace_layout(lua: &Lua, workspace: &str, name: &str) -> Option<LayoutKind
 
 /// The effects of `hl.window_rule` other than those MeguriWM acts on (`float`,
 /// `tile`, `pin`, `center`, `workspace`, `move`, `size`, `no_shadow`, `dim_around`,
-/// `border_size`, `border_color` and `scrolling_width`), with their kinds, as
+/// `border_size`, `border_color`, `scrolling_width` and `group`), with their kinds, as
 /// Hyprland's `WINDOW_RULE_EFFECT_DESCS`.
-const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 48] = {
+const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 47] = {
     use value::Kind;
     const STR: Kind = Kind::Str { choices: &[] };
     const INT: Kind = Kind::Int {
@@ -249,7 +249,6 @@ const WINDOW_RULE_EFFECTS: [(&str, value::Kind); 48] = {
         ("no_initial_focus", Kind::Bool),
         ("fullscreen_state", STR),
         ("monitor", STR),
-        ("group", STR),
         ("suppress_event", STR),
         ("content", STR),
         ("no_close_for", INT),
@@ -351,12 +350,11 @@ fn stoi(s: &str) -> i64 {
 }
 
 /// The match properties of `hl.window_rule` that no window has in MeguriWM.
-const NO_SUCH_MATCH: [&str; 10] = [
+const NO_SUCH_MATCH: [&str; 9] = [
     "xwayland",
     "content",
     "xdg_tag",
     "tag",
-    "group",
     "modal",
     "fullscreen",
     "fullscreen_state_internal",
@@ -587,6 +585,11 @@ pub(super) fn hl_window_rule(lua: &Lua, args: MultiValue) -> mlua::Result<Value>
             "scrolling_width" => scrolling_width(&v),
             "move" => expression_vec2(&v).map(|e| Some(Static::Move(e))),
             "size" => expression_vec2(&v).map(|e| Some(Static::Size(e))),
+            "group" => match value::parse(value::Kind::Str { choices: &[] }, &v) {
+                Ok(value::Value::Str(text)) => Ok(Some(Static::Group(GroupRule::parse(&text)))),
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            },
             "workspace" => match value::parse(value::Kind::Str { choices: &[] }, &v) {
                 Ok(value::Value::Str(text)) => rule_workspace(lua, &text)?,
                 Ok(_) => Ok(None),

@@ -275,7 +275,12 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 |---|---|---|---|
 | `focus` | `{ direction }` / `{ workspace, on_current_monitor? }` / `{ monitor }` | Core (`Inbox`) | フォーカス移動・ワークスペース切替（`COUNT` 超過など未対応セレクタは `unavailable`） |
 | `window.focus_id` | `{ id }` | Core (`Inbox`) | 指定 `WindowId` へ直接フォーカス（§7.2 の `Command::FocusWindow`） |
-| `window.move` | `{ direction, id? }` / `{ workspace, follow?, id? }` / `{ monitor, follow?, id? }` | Core (`Inbox`) | ウィンドウ移動 |
+| `window.move` | `{ direction, group_aware?, id? }` / `{ workspace, follow?, id? }` / `{ monitor, follow?, id? }` / `{ into_group, id? }` / `{ into_or_create_group, id? }` / `{ out_of_group: true\|direction, id? }` | Core (`Inbox`) | ウィンドウ移動。`group_aware: true` は Hyprland の `movewindoworgroup`、`into_group` / `into_or_create_group` / `out_of_group` はグループへの出し入れ（向きは `direction` と同じ語） |
+| `window.deny_from_group` | `{ action?: "toggle"\|"on"\|"off"\|"set"\|"unset", id? }` | Core (`Inbox`) | グループに入れないウィンドウにする（`denywindowfromgroup`） |
+| `group.toggle` / `group.next` / `group.prev` | `{ id? }` | Core (`Inbox`) | グループ化・解除（`togglegroup`）と表示メンバーの切替（`changegroupactive f` / `b`） |
+| `group.active` | `{ index, id? }` | Core (`Inbox`) | `index` 番目（1 から。0 以下は最後）を表示。`index` は整数で必須 |
+| `group.move_window` | `{ forward?: bool, id? }` | Core (`Inbox`) | 表示中のメンバーをタブ 1 つ前後へ（既定 `forward: true`） |
+| `group.lock` / `group.lock_active` | `{ all?: bool, action?: "toggle"\|"lock"\|"unlock"\|"on"\|"off", id? }` | Core (`Inbox`) | グループのロック（`all: true` で全グループ、`lockgroups`）。`group.lock_active` は `all` なし |
 | `window.swap` | `{ direction, id? }` | Core (`Inbox`) | 隣接タイルと入替 |
 | `window.float` | `{ action?: "toggle"\|"on"\|"off", id? }` | Core (`Inbox`) | 浮動切替 |
 | `window.pin` | `{ action?: "toggle"\|"on"\|"off", id? }` | Core (`Inbox`) | ピン留め切替 |
@@ -289,7 +294,7 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 | `reload_config` | `{}` | Config (`Msg::Reload`) | MeguriWM 設定リロード |
 | `notify` | `{ text, color?, duration_ms?, icon? }` | `Arc<Hud>` | 既存 HUD 通知を表示 |
 
-- すべての `window.*` 操作と `layout` は任意の `id` を受け取り、既存の `Inbox::command(cmd, subject)` に乗せる（省略時はフォーカス中ウィンドウ。`layout` の `preselect` は、そのウィンドウのワークスペースに効く）。Scrolling のメッセージは `id` のウィンドウのテープに効き、それがテープのタイルでなければ（浮動のウィンドウ、ウィンドウなし）、そのモニタ（なければフォーカス中のモニタ）の前面ワークスペース（スペシャル優先）が Scrolling ならそのテープに効く。
+- すべての `window.*` / `group.*` 操作と `layout` は任意の `id` を受け取り、既存の `Inbox::command(cmd, subject)` に乗せる（省略時はフォーカス中ウィンドウ。`layout` の `preselect` は、そのウィンドウのワークスペースに効く）。Scrolling のメッセージは `id` のウィンドウのテープに効き、それがテープのタイルでなければ（浮動のウィンドウ、ウィンドウなし）、そのモニタ（なければフォーカス中のモニタ）の前面ワークスペース（スペシャル優先）が Scrolling ならそのテープに効く。
 
 ### 5.3 イベント購読系（`subscribe` / `unsubscribe`）
 

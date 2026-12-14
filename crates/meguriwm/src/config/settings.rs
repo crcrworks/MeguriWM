@@ -3,9 +3,10 @@
 use super::lua::{Config, Notices};
 pub use crate::decor::Dim;
 use meguri_core::{
-    Animation, Binding, BorderAngle, Color, DwindleConfig, Filter, FollowMouse, FollowSettings,
-    ForceSplit, GapRule, Gaps, Glow, Gradient, LayoutKind, LayoutRule, MonitorRef, MonitorSettings,
-    ShadowRule, Sides, SpecialSettings, SplitBias, Style, StyleRule, WindowRule, Workspace,
+    Animation, Binding, BorderAngle, Color, DragIntoGroup, DwindleConfig, Filter, FollowMouse,
+    FollowSettings, ForceSplit, GapRule, Gaps, Glow, Gradient, GroupBarConfig, GroupConfig,
+    LayoutKind, LayoutRule, MonitorRef, MonitorSettings, ShadowRule, Sides, SpecialSettings,
+    SplitBias, Style, StyleRule, WindowRule, Workspace,
     scrolling::{
         ColumnWidth, FocusFitMethod, FollowFocusMode, MIN_COL_RATIO, ScrollDirection,
         ScrollingConfig,
@@ -15,7 +16,7 @@ use meguri_core::{
 use meguri_sys::input::Modifiers;
 use std::time::Duration;
 
-pub(super) const USED: [&str; 67] = [
+pub(super) const USED: [&str; 118] = [
     "general.gaps_in",
     "general.gaps_out",
     "general.gaps_workspaces",
@@ -83,6 +84,57 @@ pub(super) const USED: [&str; 67] = [
     "meguriwm.scrolling.wheel_scroll",
     "meguriwm.scrolling.struts_left",
     "meguriwm.scrolling.struts_right",
+    "binds.ignore_group_lock",
+    "binds.movefocus_cycles_groupfirst",
+    "general.col.nogroup_border",
+    "general.col.nogroup_border_active",
+    "group.auto_group",
+    "group.insert_after_current",
+    "group.focus_removed_window",
+    "group.drag_into_group",
+    "group.merge_groups_on_drag",
+    "group.merge_groups_on_groupbar",
+    "group.merge_floated_into_tiled_on_groupbar",
+    "group.group_on_movetoworkspace",
+    "group.col.border_active",
+    "group.col.border_inactive",
+    "group.col.border_locked_active",
+    "group.col.border_locked_inactive",
+    "group.groupbar.blur",
+    "group.groupbar.col.active",
+    "group.groupbar.col.inactive",
+    "group.groupbar.col.locked_active",
+    "group.groupbar.col.locked_inactive",
+    "group.groupbar.disable_when_only",
+    "group.groupbar.enabled",
+    "group.groupbar.font_family",
+    "group.groupbar.font_size",
+    "group.groupbar.font_weight_active",
+    "group.groupbar.font_weight_inactive",
+    "group.groupbar.gaps_in",
+    "group.groupbar.gaps_out",
+    "group.groupbar.gradient_round_only_edges",
+    "group.groupbar.gradient_rounding",
+    "group.groupbar.gradient_rounding_power",
+    "group.groupbar.gradients",
+    "group.groupbar.height",
+    "group.groupbar.indicator_gap",
+    "group.groupbar.indicator_height",
+    "group.groupbar.keep_upper_gap",
+    "group.groupbar.middle_click_close",
+    "group.groupbar.priority",
+    "group.groupbar.render_titles",
+    "group.groupbar.round_only_edges",
+    "group.groupbar.rounding",
+    "group.groupbar.rounding_power",
+    "group.groupbar.scrolling",
+    "group.groupbar.stacked",
+    "group.groupbar.text_color",
+    "group.groupbar.text_color_inactive",
+    "group.groupbar.text_color_locked_active",
+    "group.groupbar.text_color_locked_inactive",
+    "group.groupbar.text_offset",
+    "group.groupbar.text_padding",
 ];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -117,6 +169,8 @@ pub struct Settings {
     pub trackpad_invert: bool,
     /// `meguriwm.scrolling.wheel_scroll`: SUPER and the wheel go a column on.
     pub wheel_scroll: bool,
+    /// `group.*`, and `binds.ignore_group_lock` and `movefocus_cycles_groupfirst`.
+    pub group: GroupConfig,
 }
 
 /// Which windows have their shadow: all, unless `decoration.shadow.enabled` is false,
@@ -297,6 +351,7 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
         };
         let active = gradient("general.col.active_border");
         let inactive = gradient("general.col.inactive_border");
+        let group = group(store, &gradient);
         // The glow has one colour; `color_inactive` the config did not set (its
         // default -1, stored as 0xffffffff, is also white) takes `color`, as Hyprland's
         // `setByUser`.
@@ -449,7 +504,12 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
                 }),
                 angle,
                 glow,
-                ..Style::default()
+                group_active: gradient("group.col.border_active"),
+                group_inactive: gradient("group.col.border_inactive"),
+                group_locked_active: gradient("group.col.border_locked_active"),
+                group_locked_inactive: gradient("group.col.border_locked_inactive"),
+                nogroup_active: gradient("general.col.nogroup_border_active"),
+                nogroup_inactive: gradient("general.col.nogroup_border"),
             }),
             // Windows that do not move with motions still follow drags by transforms
             // (the app resizes once, as the drag ends), and the switches and fades
@@ -513,8 +573,73 @@ fn settings(config: &Config, overrides: Overrides, notices: &mut Notices) -> Set
             },
             trackpad_invert: store.bool("meguriwm.scrolling.trackpad_invert"),
             wheel_scroll: store.bool("meguriwm.scrolling.wheel_scroll"),
+            group,
         }
     })
+}
+
+/// Hyprland's `group.*` and its two `binds.*`. The text colours of a groupbar left
+/// unset (-1) are `None`, to take `text_color`.
+fn group(store: &super::value::Store, gradient: &impl Fn(&str) -> Gradient) -> GroupConfig {
+    let bar = |key: &str| format!("group.groupbar.{key}");
+    let int = |key: &str| store.int(&bar(key)) as i32;
+    let float = |key: &str| {
+        let v = store.float(&bar(key));
+        if v.is_finite() { v } else { 2.0 }
+    };
+    let flag = |key: &str| store.bool(&bar(key));
+    let weight = |key: &str| store.font_weight(&bar(key)).clamp(0, i64::from(u16::MAX)) as u16;
+    let text = |key: &str| store.color(&bar(key)).map(Color::argb);
+    GroupConfig {
+        auto_group: store.bool("group.auto_group"),
+        insert_after_current: store.bool("group.insert_after_current"),
+        focus_removed_window: store.bool("group.focus_removed_window"),
+        merge_groups_on_drag: store.bool("group.merge_groups_on_drag"),
+        merge_groups_on_groupbar: store.bool("group.merge_groups_on_groupbar"),
+        merge_floated_into_tiled_on_groupbar: store
+            .bool("group.merge_floated_into_tiled_on_groupbar"),
+        group_on_movetoworkspace: store.bool("group.group_on_movetoworkspace"),
+        drag_into_group: DragIntoGroup::from_int(store.int("group.drag_into_group")),
+        ignore_group_lock: store.bool("binds.ignore_group_lock"),
+        movefocus_cycles_groupfirst: store.bool("binds.movefocus_cycles_groupfirst"),
+        groupbar: GroupBarConfig {
+            enabled: flag("enabled"),
+            disable_when_only: flag("disable_when_only"),
+            font_family: store.str(&bar("font_family")).to_owned(),
+            font_size: int("font_size"),
+            font_weight_active: weight("font_weight_active"),
+            font_weight_inactive: weight("font_weight_inactive"),
+            gradients: flag("gradients"),
+            height: int("height"),
+            indicator_gap: int("indicator_gap"),
+            indicator_height: int("indicator_height"),
+            priority: int("priority"),
+            render_titles: flag("render_titles"),
+            text_offset: int("text_offset"),
+            text_padding: int("text_padding"),
+            scrolling: flag("scrolling"),
+            rounding: int("rounding"),
+            rounding_power: float("rounding_power"),
+            gradient_rounding: int("gradient_rounding"),
+            gradient_rounding_power: float("gradient_rounding_power"),
+            round_only_edges: flag("round_only_edges"),
+            gradient_round_only_edges: flag("gradient_round_only_edges"),
+            text_color: text("text_color").unwrap_or(Color::argb(0xffffffff)),
+            text_color_inactive: text("text_color_inactive"),
+            text_color_locked_active: text("text_color_locked_active"),
+            text_color_locked_inactive: text("text_color_locked_inactive"),
+            gaps_in: int("gaps_in"),
+            gaps_out: int("gaps_out"),
+            keep_upper_gap: flag("keep_upper_gap"),
+            stacked: flag("stacked"),
+            blur: flag("blur"),
+            middle_click_close: flag("middle_click_close"),
+            col_active: gradient(&bar("col.active")),
+            col_inactive: gradient(&bar("col.inactive")),
+            col_locked_active: gradient(&bar("col.locked_active")),
+            col_locked_inactive: gradient(&bar("col.locked_inactive")),
+        },
+    }
 }
 
 /// Hyprland's `scrolling.*` and `gestures.scrolling.*`, with MeguriWM's
@@ -668,6 +793,7 @@ mod tests {
                 trackpad_scroll_speed: 1.0,
                 trackpad_invert: false,
                 wheel_scroll: true,
+                group: GroupConfig::default(),
             }
         );
 
@@ -1267,5 +1393,151 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn group_options_are_used_and_go_into_the_group_config_and_border_colours() {
+        let (s, notices) = settings_of(
+            r#"hl.config({
+                binds = { ignore_group_lock = true, movefocus_cycles_groupfirst = true },
+                general = { col = {
+                    nogroup_border = "0xff112233",
+                    nogroup_border_active = { colors = { "0xff445566", "0xff778899" }, angle = 45 },
+                } },
+                group = {
+                    auto_group = false,
+                    insert_after_current = false,
+                    focus_removed_window = false,
+                    drag_into_group = "only_into_groupbar",
+                    merge_groups_on_drag = false,
+                    merge_groups_on_groupbar = false,
+                    merge_floated_into_tiled_on_groupbar = true,
+                    group_on_movetoworkspace = true,
+                    col = {
+                        border_active = "0xff00ff00",
+                        border_inactive = "0xff0000ff",
+                        border_locked_active = "0xffff0000",
+                        border_locked_inactive = "0xff00ffff",
+                    },
+                    groupbar = {
+                        enabled = false,
+                        disable_when_only = true,
+                        font_family = "Menlo",
+                        font_size = 12,
+                        font_weight_active = "bold",
+                        font_weight_inactive = 300,
+                        gradients = true,
+                        height = 20,
+                        indicator_gap = 1,
+                        indicator_height = 4,
+                        priority = 5,
+                        render_titles = false,
+                        text_offset = -2,
+                        text_padding = 3,
+                        scrolling = false,
+                        rounding = 6,
+                        rounding_power = 3.5,
+                        gradient_rounding = 7,
+                        gradient_rounding_power = 4.5,
+                        round_only_edges = false,
+                        gradient_round_only_edges = false,
+                        text_color = "0xff010203",
+                        text_color_inactive = "0xff040506",
+                        text_color_locked_active = "0xff070809",
+                        text_color_locked_inactive = "0xff0a0b0c",
+                        gaps_in = 5,
+                        gaps_out = 6,
+                        keep_upper_gap = false,
+                        stacked = true,
+                        blur = true,
+                        middle_click_close = false,
+                        col = {
+                            active = "0xff111111",
+                            inactive = "0xff222222",
+                            locked_active = "0xff333333",
+                            locked_inactive = { colors = { "0xff444444", "0xff555555" }, angle = 90 },
+                        },
+                    },
+                },
+            })"#,
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        let solid = |argb| Gradient::solid(Color::argb(argb));
+        let pair = |a, b, angle| Gradient::new(&[Color::argb(a), Color::argb(b)], angle);
+        assert_eq!(
+            s.group,
+            GroupConfig {
+                auto_group: false,
+                insert_after_current: false,
+                focus_removed_window: false,
+                merge_groups_on_drag: false,
+                merge_groups_on_groupbar: false,
+                merge_floated_into_tiled_on_groupbar: true,
+                group_on_movetoworkspace: true,
+                drag_into_group: DragIntoGroup::OnlyIntoGroupbar,
+                ignore_group_lock: true,
+                movefocus_cycles_groupfirst: true,
+                groupbar: GroupBarConfig {
+                    enabled: false,
+                    disable_when_only: true,
+                    font_family: "Menlo".into(),
+                    font_size: 12,
+                    font_weight_active: 700,
+                    font_weight_inactive: 300,
+                    gradients: true,
+                    height: 20,
+                    indicator_gap: 1,
+                    indicator_height: 4,
+                    priority: 5,
+                    render_titles: false,
+                    text_offset: -2,
+                    text_padding: 3,
+                    scrolling: false,
+                    rounding: 6,
+                    rounding_power: 3.5,
+                    gradient_rounding: 7,
+                    gradient_rounding_power: 4.5,
+                    round_only_edges: false,
+                    gradient_round_only_edges: false,
+                    text_color: Color::argb(0xff010203),
+                    text_color_inactive: Some(Color::argb(0xff040506)),
+                    text_color_locked_active: Some(Color::argb(0xff070809)),
+                    text_color_locked_inactive: Some(Color::argb(0xff0a0b0c)),
+                    gaps_in: 5,
+                    gaps_out: 6,
+                    keep_upper_gap: false,
+                    stacked: true,
+                    blur: true,
+                    middle_click_close: false,
+                    col_active: solid(0xff111111),
+                    col_inactive: solid(0xff222222),
+                    col_locked_active: solid(0xff333333),
+                    col_locked_inactive: pair(0xff444444, 0xff555555, 90.0),
+                },
+            }
+        );
+        let border = s.border.unwrap();
+        assert_eq!(border.group_active, solid(0xff00ff00));
+        assert_eq!(border.group_inactive, solid(0xff0000ff));
+        assert_eq!(border.group_locked_active, solid(0xffff0000));
+        assert_eq!(border.group_locked_inactive, solid(0xff00ffff));
+        assert_eq!(border.nogroup_active, pair(0xff445566, 0xff778899, 45.0));
+        assert_eq!(border.nogroup_inactive, solid(0xff112233));
+    }
+
+    #[test]
+    fn groupbar_text_colours_left_unset_fall_back_to_text_color() {
+        let (s, notices) = settings_of(
+            r#"hl.config({ group = { groupbar = {
+                text_color = "0xff010203", text_color_locked_active = "0xff070809" } } })"#,
+        );
+        assert!(notices.is_empty(), "{notices:?}");
+        let bar = &s.group.groupbar;
+        assert_eq!(bar.text_color, Color::argb(0xff010203));
+        assert_eq!(bar.text_color_inactive, None);
+        assert_eq!(bar.text_color_locked_active, Some(Color::argb(0xff070809)));
+        assert_eq!(bar.text_color_locked_inactive, None);
+        let (s, _) = settings_of("");
+        assert_eq!(s.group, GroupConfig::default());
     }
 }

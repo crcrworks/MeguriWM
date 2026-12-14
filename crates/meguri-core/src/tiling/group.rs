@@ -353,8 +353,7 @@ impl Tiling {
             }
             self.floating.remove(&m);
             self.pinned.remove(&m);
-            self.groups
-                .add(target, m, false, Some(insert_at + offset));
+            self.groups.add(target, m, false, Some(insert_at + offset));
             self.choose_kind(world, m, tiled);
             if tiled {
                 self.placed.insert(m, ws);

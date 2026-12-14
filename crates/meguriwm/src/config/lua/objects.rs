@@ -9,10 +9,10 @@ use super::{
     dispatch::{monitor as monitor_ref, workspace as workspace_ref},
     error, notice, st, string_of, truthy, type_name,
 };
-use crate::query::{MonitorInfo, Snapshot, WindowInfo};
+use crate::query::{GroupInfo, MonitorInfo, Snapshot, WindowInfo};
 use meguri_core::{
-    Label, Monitor, MonitorRef, Point, WindowId, Workspace, WorkspaceRef, monitor_near,
-    resolve_monitor, resolve_workspace, window_rule::Pattern,
+    Command, GroupCommand, GroupId, Label, Monitor, MonitorRef, Point, WindowId, Workspace,
+    WorkspaceRef, monitor_near, resolve_monitor, resolve_workspace, window_rule::Pattern,
 };
 use mlua::{AnyUserData, Lua, MetaMethod, MultiValue, UserData, UserDataMethods, Value};
 use std::sync::Arc;
@@ -48,6 +48,9 @@ pub(super) struct WorkspaceUd(pub Workspace);
 #[derive(Clone, Copy)]
 pub(super) struct MonitorUd(pub Monitor);
 
+#[derive(Clone, Copy)]
+pub(super) struct GroupUd(pub GroupId);
+
 /// The key of a field, as `luaL_checkstring` takes it.
 fn key_of(key: &Value) -> mlua::Result<String> {
     string_of(key).ok_or_else(|| {
@@ -79,6 +82,10 @@ fn workspace(lua: &Lua, ws: Workspace) -> mlua::Result<Value> {
 
 fn monitor(lua: &Lua, m: Monitor) -> mlua::Result<Value> {
     Ok(Value::UserData(lua.create_userdata(MonitorUd(m))?))
+}
+
+fn group(lua: &Lua, id: GroupId) -> mlua::Result<Value> {
+    Ok(Value::UserData(lua.create_userdata(GroupUd(id))?))
 }
 
 fn windows(lua: &Lua, ids: impl IntoIterator<Item = WindowId>) -> mlua::Result<Value> {
@@ -219,7 +226,11 @@ fn window_field(lua: &Lua, v: &Snapshot, w: &WindowInfo, key: &str) -> mlua::Res
             None => Value::Nil,
         },
         "active" => Value::Boolean(v.focused_window == Some(w.id)),
-        // `group`, `swallowing`, `xdg_tag`, `xdg_description`, a floating window's
+        "group" => match w.group.filter(|&g| v.group(g).is_some()) {
+            Some(g) => group(lua, g)?,
+            None => Value::Nil,
+        },
+        // `swallowing`, `xdg_tag`, `xdg_description`, a floating window's
         // `layout`, and keys Hyprland does not have.
         _ => Value::Nil,
     })
@@ -286,7 +297,7 @@ fn workspace_field(lua: &Lua, v: &Snapshot, ws: Workspace, key: &str) -> mlua::R
             Some(id) => window(lua, id)?,
             None => Value::Nil,
         },
-        "groups" => Value::Integer(0),
+        "groups" => Value::Integer(i64::from(info.group_count)),
         "get_windows" => Value::Function(lua.create_function(|lua, this: AnyUserData| {
             let ws = this.borrow::<WorkspaceUd>()?.0;
             let v = view(lua);
@@ -299,11 +310,177 @@ fn workspace_field(lua: &Lua, v: &Snapshot, ws: Workspace, key: &str) -> mlua::R
             )
         })?),
         "get_groups" => Value::Function(lua.create_function(|lua, this: AnyUserData| {
-            this.borrow::<WorkspaceUd>()?;
-            lua.create_table()
+            let ws = this.borrow::<WorkspaceUd>()?.0;
+            let v = view(lua);
+            let t = lua.create_table()?;
+            for (i, g) in v
+                .groups
+                .iter()
+                .filter(|g| g.workspace == Some(ws))
+                .enumerate()
+            {
+                t.raw_set(i + 1, group(lua, g.id)?)?;
+            }
+            Ok(t)
         })?),
         _ => Value::Nil,
     })
+}
+
+impl UserData for GroupUd {
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
+            let key = key_of(&key)?;
+            let v = view(lua);
+            match v.group(this.0) {
+                Some(g) => group_field(lua, g, &key),
+                None => Ok(Value::Nil),
+            }
+        });
+        m.add_meta_method(MetaMethod::NewIndex, |lua, _, _: MultiValue| {
+            read_only(lua);
+            Ok(())
+        });
+        m.add_meta_method(MetaMethod::Eq, |_, this, other: Value| {
+            Ok(matches!(&other, Value::UserData(u) if u.borrow::<GroupUd>().is_ok_and(|o| o.0 == this.0)))
+        });
+        m.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
+            Ok(match view(lua).group(this.0) {
+                Some(_) => format!("HL.Group(0x{:x})", this.0.0),
+                None => "HL.Group(expired)".to_owned(),
+            })
+        });
+    }
+}
+
+fn group_field(lua: &Lua, g: &GroupInfo, key: &str) -> mlua::Result<Value> {
+    Ok(match key {
+        "locked" => Value::Boolean(g.locked),
+        "denied" => Value::Boolean(g.denied),
+        "size" => Value::Integer(g.members.len() as i64),
+        "current_index" => Value::Integer(g.current_index as i64 + 1),
+        "current" => window(lua, g.current())?,
+        "members" => windows(lua, g.members.iter().copied())?,
+        "add" => Value::Function(lua.create_function(group_add)?),
+        "remove" => Value::Function(lua.create_function(group_remove)?),
+        _ => Value::Nil,
+    })
+}
+
+/// The group of `self` and the snapshot it is in, or an error said for `what`.
+fn group_self(lua: &Lua, this: &AnyUserData, what: &str) -> mlua::Result<Option<GroupInfo>> {
+    let id = this.borrow::<GroupUd>()?.0;
+    let found = view(lua).group(id).cloned();
+    if found.is_none() {
+        error(lua, format!("{what}: group object is expired"));
+    }
+    Ok(found)
+}
+
+/// A live window of the snapshot, or an error said for `what`.
+fn window_object(lua: &Lua, v: &Snapshot, arg: &Value, what: &str) -> Option<WindowId> {
+    let id = match arg {
+        Value::UserData(u) => u.borrow::<WindowUd>().ok().map(|w| w.0),
+        _ => None,
+    };
+    let Some(id) = id else {
+        error(lua, format!("{what}: expected a window object"));
+        return None;
+    };
+    if v.window(id).is_none() {
+        error(lua, format!("{what}: window object is expired"));
+        return None;
+    }
+    Some(id)
+}
+
+/// An index from 1 to `max`, as Hyprland's `indexFromArg`: `Err` once said.
+fn index_arg(lua: &Lua, arg: &Value, max: usize, what: &str) -> Result<usize, ()> {
+    let Value::Integer(i) = *arg else {
+        error(lua, format!("{what}: index must be an integer"));
+        return Err(());
+    };
+    match usize::try_from(i) {
+        Ok(i) if (1..=max).contains(&i) => Ok(i - 1),
+        _ => {
+            error(lua, format!("{what}: index out of range"));
+            Err(())
+        }
+    }
+}
+
+fn group_command(lua: &Lua, cmd: GroupCommand) {
+    let host = st(lua).host.clone();
+    host.command(Command::Group(cmd));
+    // The next query sees what it did.
+    forget(lua);
+}
+
+/// `g:add(window, index?)`: `index` from 1 to one past the last member.
+fn group_add(lua: &Lua, (this, win, index): (AnyUserData, Value, Value)) -> mlua::Result<()> {
+    const WHAT: &str = "HL.Group:add";
+    let Some(g) = group_self(lua, &this, WHAT)? else {
+        return Ok(());
+    };
+    let v = view(lua);
+    let Some(window) = window_object(lua, &v, &win, WHAT) else {
+        return Ok(());
+    };
+    let index = match index {
+        Value::Nil => None,
+        i => match index_arg(lua, &i, g.members.len() + 1, WHAT) {
+            Ok(i) => Some(i),
+            Err(()) => return Ok(()),
+        },
+    };
+    if g.members.contains(&window) {
+        return Ok(());
+    }
+    if g.denied {
+        error(lua, format!("{WHAT}: target group is denied"));
+        return Ok(());
+    }
+    group_command(
+        lua,
+        GroupCommand::AddToGroup {
+            group: g.id,
+            window,
+            index,
+        },
+    );
+    Ok(())
+}
+
+/// `g:remove(window)`, or `g:remove(index)` from 1.
+fn group_remove(lua: &Lua, (this, which): (AnyUserData, Value)) -> mlua::Result<()> {
+    const WHAT: &str = "HL.Group:remove";
+    let Some(g) = group_self(lua, &this, WHAT)? else {
+        return Ok(());
+    };
+    let window = if let Value::Integer(_) = which {
+        match index_arg(lua, &which, g.members.len(), WHAT) {
+            Ok(i) => g.members[i],
+            Err(()) => return Ok(()),
+        }
+    } else {
+        let v = view(lua);
+        let Some(id) = window_object(lua, &v, &which, WHAT) else {
+            return Ok(());
+        };
+        id
+    };
+    if !g.members.contains(&window) {
+        error(lua, format!("{WHAT}: window is not a group member"));
+        return Ok(());
+    }
+    group_command(
+        lua,
+        GroupCommand::RemoveFromGroup {
+            group: g.id,
+            window,
+        },
+    );
+    Ok(())
 }
 
 impl UserData for MonitorUd {

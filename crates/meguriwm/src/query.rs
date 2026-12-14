@@ -1,8 +1,8 @@
 //! The core makes a [`Snapshot`] only when the config thread asks for one.
 
 use meguri_core::{
-    ActivationPolicy, Display, Insets, LayoutKind, Monitor, Pid, Rect, Special, Tiling, WindowId,
-    WorkArea, Workspace, World, class_of, workspace::display_at,
+    ActivationPolicy, Display, Group, GroupId, Insets, LayoutKind, Monitor, Pid, Rect, Special,
+    Tiling, WindowId, WorkArea, Workspace, World, class_of, workspace::display_at,
 };
 use meguri_ipc::{WindowLayoutColumnDto, WindowLayoutDto};
 use std::{collections::HashMap, sync::Arc};
@@ -28,6 +28,26 @@ pub struct WindowInfo {
     pub fullscreen: bool,
     /// For a tile: its layout and, on a tape, its column (`win.layout`).
     pub layout: Option<WindowLayoutDto>,
+    pub group: Option<GroupId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupInfo {
+    pub id: GroupId,
+    /// That of its member showing.
+    pub workspace: Option<Workspace>,
+    /// Locked itself; `lockgroups` aside.
+    pub locked: bool,
+    /// Its member showing is denied from groups.
+    pub denied: bool,
+    pub current_index: usize,
+    pub members: Vec<WindowId>,
+}
+
+impl GroupInfo {
+    pub fn current(&self) -> WindowId {
+        self.members[self.current_index]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -40,6 +60,8 @@ pub struct WorkspaceInfo {
     /// shown, 0 for one with no columns; `None` for a workspace that is no tape, or a
     /// tape with columns not shown.
     pub scrolling_offset: Option<f64>,
+    /// The groups whose member showing is here.
+    pub group_count: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -169,6 +191,7 @@ pub struct Snapshot {
     /// the latest last, with that display (Hyprland's history, which special
     /// workspaces stay out of).
     pub workspace_history: Vec<(Workspace, Monitor)>,
+    pub groups: Vec<GroupInfo>,
 }
 
 impl Snapshot {
@@ -185,6 +208,21 @@ impl Snapshot {
             .collect();
         let targets: HashMap<WindowId, Rect> =
             tiling.targets().iter().map(|t| (t.id, t.frame)).collect();
+        // A tile of a tape is where its column shows: out of view, it is parked.
+        let frame_of = |id: WindowId| {
+            tiling
+                .scroll_hints()
+                .get(&id)
+                .map(|h| h.logical)
+                .or_else(|| unparked.get(&id).copied())
+                .or_else(|| {
+                    targets
+                        .get(&id)
+                        .filter(|_| !tiling.is_physically_parked(id))
+                        .copied()
+                })
+                .or_else(|| world.window(id).map(|w| w.frame))
+        };
         let mut windows = Vec::new();
         for w in world.windows() {
             let away = tiling.away_from(w.id);
@@ -195,19 +233,9 @@ impl Snapshot {
             let Some(app) = world.app(w.pid) else {
                 continue;
             };
-            // A tile of a tape is where its column shows: out of view, it is parked.
-            let frame = tiling
-                .scroll_hints()
-                .get(&w.id)
-                .map(|h| h.logical)
-                .or_else(|| unparked.get(&w.id).copied())
-                .or_else(|| {
-                    targets
-                        .get(&w.id)
-                        .filter(|_| !tiling.is_physically_parked(w.id))
-                        .copied()
-                })
-                .unwrap_or(w.frame);
+            // A member of a group not showing is where the member that shows is.
+            let shows = tiling.group_of(w.id).map_or(w.id, Group::current);
+            let frame = frame_of(shows).unwrap_or(w.frame);
             let monitor = workspace
                 .and_then(|ws| tiling.monitor_of(ws))
                 .or_else(|| display_at(displays, frame).map(|d| d.monitor));
@@ -230,6 +258,7 @@ impl Snapshot {
                 offscreen: tiling.is_viewport_offscreen(w.id),
                 fullscreen: w.fullscreen(),
                 layout,
+                group: tiling.group_of(w.id).map(Group::id),
             });
         }
         let has = |id: WindowId| windows.iter().any(|w| w.id == id);
@@ -253,6 +282,19 @@ impl Snapshot {
                 last_window: tiling.recent(workspace).filter(|&id| has(id)),
                 tiled_layout: tiling.workspace_layout_kind(workspace),
                 scrolling_offset: scrolling_offset(tiling, workspace),
+                group_count: tiling.workspace_groups(workspace).len() as u32,
+            })
+            .collect();
+        let groups = tiling
+            .groups()
+            .groups()
+            .map(|g| GroupInfo {
+                id: g.id(),
+                workspace: tiling.workspace_of(g.current()),
+                locked: g.is_locked(),
+                denied: tiling.is_denied_from_group(g.current()),
+                current_index: g.current_index(),
+                members: g.members().to_vec(),
             })
             .collect();
         let monitors = laid_out
@@ -268,6 +310,7 @@ impl Snapshot {
             focused_monitor: tiling.focused_monitor(),
             focus_order,
             workspace_history: history.workspaces.clone(),
+            groups,
         }
     }
 
@@ -288,6 +331,10 @@ impl Snapshot {
 
     pub fn workspace(&self, ws: Workspace) -> Option<&WorkspaceInfo> {
         self.workspaces.iter().find(|w| w.workspace == ws)
+    }
+
+    pub fn group(&self, id: GroupId) -> Option<&GroupInfo> {
+        self.groups.iter().find(|g| g.id == id)
     }
 
     pub fn monitor(&self, m: Monitor) -> Option<&MonitorInfo> {

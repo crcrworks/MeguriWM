@@ -105,7 +105,7 @@ Always **call** the factory (`hl.dsp.focus({...})`, not `hl.dsp.focus`). Actions
 | 2 | `hl.dsp.focus({ workspace = ws, on_current_monitor = bool })` | Switch workspace (`1`..`10`, `"+N"`, `"-N"`, `"r+N"`, `"r-N"`, `"r~N"`, `"special"`, `"special:<name>"`, or `HL.Workspace`). `on_current_monitor = true` brings it to the focused display |
 | 3 | `hl.dsp.focus({ monitor = mon })` | Focus a display (monitor selector or `HL.Monitor`) |
 | 4 | `hl.dsp.window.swap({ direction = dir })` | Swap the focused tile with its neighbor in `dir` (on scrolling workspaces: swaps with adjacent column's active window or vertically within the column) |
-| 5 | `hl.dsp.window.move({ direction = dir })` | Move the focused window in `dir` (crosses to the adjacent display at the edge; `group_aware` has no effect). On scrolling workspaces (Niri style): left/right moves a single-window column or expels from a multi-window column; up/down reorders within the column |
+| 5 | `hl.dsp.window.move({ direction = dir })` | Move the focused window in `dir` (crosses to the adjacent display at the edge; `group_aware = true` moves into a group there, or out of its own group, as `movewindoworgroup`). On scrolling workspaces (Niri style): left/right moves a single-window column or expels from a multi-window column; up/down reorders within the column |
 | 6 | `hl.dsp.window.move({ workspace = ws, follow = bool })` | Move the focused window to `ws`; `follow` defaults to `true` (switch along), `false` moves silently |
 | 7 | `hl.dsp.window.move({ monitor = mon, follow = bool })` | Move the focused window to `mon`'s shown workspace (`follow` defaults to `true`) |
 | 8 | `hl.dsp.window.float({ action = act })` | `"toggle"` (default), `"enable"`/`"on"`, `"disable"`/`"off"` |
@@ -122,6 +122,14 @@ Always **call** the factory (`hl.dsp.focus({...})`, not `hl.dsp.focus`). Actions
 | 19 | `hl.dsp.reload_config()` | Reload the config from disk |
 | 20 | `hl.dsp.exit()` | Restore hidden windows and exit MeguriWM |
 | 21 | `hl.dsp.no_op()` | Do nothing (useful with `catchall`) |
+| 22 | `hl.dsp.window.move({ into_group = dir })`, `({ into_or_create_group = dir })` | Move the focused window into the group in `dir` (`into_or_create_group` makes a group of the window there when it is in none) |
+| 23 | `hl.dsp.window.move({ out_of_group = true \| dir })` | Take the focused window out of its group (toward `dir` if given) |
+| 24 | `hl.dsp.window.deny_from_group({ action = act })` | Keep the focused window out of groups (`"on"`/`"enable"`/`"set"`, `"off"`/`"disable"`/`"unset"`, default toggle) |
+| 25 | `hl.dsp.group.toggle()` | Make the focused window a group, or dissolve its group |
+| 26 | `hl.dsp.group.next()`, `hl.dsp.group.prev()` | Show the next / previous member of the focused group |
+| 27 | `hl.dsp.group.active({ index = n })` | Show member `n` (from 1; `0` or less for the last). `index` required |
+| 28 | `hl.dsp.group.move_window({ forward = bool })` | Move the member showing one tab forward (default) or back |
+| 29 | `hl.dsp.group.lock({ all = bool, action = act })` | Lock the focused group (`all = true`: every group). `act`: `"lock"`/`"on"`/`"enable"`/`"set"`, `"unlock"`/`"off"`/`"disable"`/`"unset"`, default toggle. `group.lock_active({ action })` is its deprecated form |
 
 `hl.dispatch(hl.dsp.window.drag())` / `hl.dispatch(hl.dsp.window.resize())` return `{ ok = false, code = "unavailable" }` (they only work bound to a mouse button). Dispatcher userdata cannot be called directly (`dsp()` is an error).
 
@@ -251,6 +259,7 @@ All objects are read-only (`obj.x = 1` records a config error) and support `==` 
 | `content_type` | string | Always `"none"` |
 | `fullscreen_handler` | string | Always `"default"` |
 | `xwayland`, `pin_fullscreened`, `allowed_over_fullscreen`, `inhibiting_idle`, `tearing_hint` | bool | Always `false` |
+| `group` | `HL.Group` \| `nil` | The group it is in |
 
 ### `HL.Workspace`
 | Field / Method | Type | Notes |
@@ -268,9 +277,23 @@ All objects are read-only (`obj.x = 1` records a config error) and support `==` 
 | `fullscreen_mode` | integer | `2` if `has_fullscreen`, else `0` |
 | `fullscreen_window` | `HL.Window` \| `nil` | Fullscreen window if any |
 | `has_urgent`, `is_persistent` | bool | Always `false` |
-| `groups` | integer | Always `0` |
+| `groups` | integer | Groups whose member showing is on this workspace |
 | `:get_windows()` | method → array | Returns all `HL.Window` belonging to this workspace (including unmapped) |
-| `:get_groups()` | method → `{}` | Always empty |
+| `:get_groups()` | method → array | Those groups as `HL.Group` |
+
+### `HL.Group`
+| Field / Method | Type | Notes |
+|---|---|---|
+| `locked` | bool | Locked itself (`group.lock({ all = true })` aside) |
+| `denied` | bool | Its member showing is denied from groups |
+| `size` | integer | Number of members |
+| `current_index` | integer | Member showing, from 1 |
+| `current` | `HL.Window` | Member showing |
+| `members` | array | `HL.Window`s in tab order |
+| `:add(window, index?)` | method | Add `window` (an `HL.Window`) at `index` (`1..size+1`; default last). Errors on a bad index or a denied group |
+| `:remove(window \| index)` | method | Take a member out, by `HL.Window` or index (`1..size`) |
+
+An `HL.Group` whose group is gone reads as `nil` fields and prints `HL.Group(expired)`.
 
 ### `HL.Monitor`
 | Field / Method | Type | Notes |
@@ -330,11 +353,10 @@ All objects are read-only (`obj.x = 1` records a config error) and support `==` 
 
 ## 8. Unsupported `hl.dsp.*` Dispatchers (Left Out If Bound)
 
-All 53 Hyprland dispatchers exist on `hl.dsp`, but the following 37 are **not supported** in MeguriWM (binding them leaves the binding out with a notice; calling via `hl.dispatch` returns `{ ok = false, code = "unavailable" }`):
+All 53 Hyprland dispatchers exist on `hl.dsp`, but the following 29 are **not supported** in MeguriWM (binding them leaves the binding out with a notice; calling via `hl.dispatch` returns `{ ok = false, code = "unavailable" }`):
 
 - Global: `exec_raw`, `pass`, `send_shortcut`, `send_key_state`, `dpms`, `event`, `global`, `force_renderer_reload`, `force_idle`, `release_input_capture`
-- Window: `window.close`, `window.kill`, `window.signal`, `window.fullscreen`, `window.fullscreen_state`, `window.pseudo`, `window.center`, `window.cycle_next`, `window.tag`, `window.clear_tags`, `window.toggle_swallow`, `window.bring_to_top`, `window.alter_zorder`, `window.set_prop`, `window.deny_from_group`
+- Window: `window.close`, `window.kill`, `window.signal`, `window.fullscreen`, `window.fullscreen_state`, `window.pseudo`, `window.center`, `window.cycle_next`, `window.tag`, `window.clear_tags`, `window.toggle_swallow`, `window.bring_to_top`, `window.alter_zorder`, `window.set_prop`
 - Workspace: `workspace.rename`, `workspace.change_id`, `workspace.show`
-- Group: `group.toggle`, `group.next`, `group.prev`, `group.active`, `group.move_window`, `group.lock`, `group.lock_active`
 - Cursor: `cursor.move`, `cursor.move_to_corner`
-- Unsupported arguments on active dispatchers: `window = ...` selectors, `focus({ window | last | urgent_or_last })`, `window.move({ x, y })`, `window.move({ into_group | ... })`, `window.swap({ target | with | other | next | prev })`, `window.resize({ x, y })` without `relative = true`, `layout(...)` messages for master/monocle or `movetoroot` with a non-`active` window selector, workspace selectors `> 10` or `e+1`/`m~1`/`name:*`.
+- Unsupported arguments on active dispatchers: `window = ...` selectors, `focus({ window | last | urgent_or_last })`, `window.move({ x, y })`, `window.swap({ target | with | other | next | prev })`, `window.resize({ x, y })` without `relative = true`, `layout(...)` messages for master/monocle or `movetoroot` with a non-`active` window selector, workspace selectors `> 10` or `e+1`/`m~1`/`name:*`.

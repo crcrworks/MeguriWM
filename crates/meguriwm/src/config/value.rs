@@ -251,6 +251,22 @@ impl Store {
         }
     }
 
+    /// ARGB, or `None` for -1: Hyprland's colour left unset, which falls back to
+    /// another.
+    pub fn color(&self, key: &str) -> Option<u32> {
+        match self.get(key) {
+            Some(Value::Color(v)) => u32::try_from(*v).ok(),
+            other => panic!("{key} is not a colour: {other:?}"),
+        }
+    }
+
+    pub fn font_weight(&self, key: &str) -> i64 {
+        match self.get(key) {
+            Some(Value::FontWeight(v)) => *v,
+            other => panic!("{key} is not a font weight: {other:?}"),
+        }
+    }
+
     pub fn gradient(&self, key: &str) -> (&[u32], f64) {
         match self.get(key) {
             Some(Value::Gradient { colors, angle }) => (colors, *angle),

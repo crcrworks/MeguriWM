@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 
 use meguri_core::{
-    Command, Direction, FiniteF64, Label, LayoutCommand, LayoutMsgError, MonitorRef,
+    Command, Direction, FiniteF64, GroupCommand, Label, LayoutCommand, LayoutMsgError, MonitorRef,
     ScrollingCommand, Special, Toggle, UnsupportedLayoutMsg, WindowId, WorkspaceParse,
     WorkspaceRef,
 };
@@ -115,6 +115,12 @@ pub fn parse(req: &DispatchRequest, cx: &mut Context<'_>) -> Result<Action, Fail
             subject: None,
         })
     };
+    let group = |cmd| {
+        Ok(Action::Core {
+            command: Command::Group(cmd),
+            subject: a.window_id("id")?,
+        })
+    };
     match req.name.as_str() {
         "focus" => {
             let given: Vec<_> = ["direction", "workspace", "monitor"]
@@ -145,12 +151,37 @@ pub fn parse(req: &DispatchRequest, cx: &mut Context<'_>) -> Result<Action, Fail
         }
         "window.move" => {
             let subject = a.window_id("id")?;
-            let given: Vec<_> = ["direction", "workspace", "monitor"]
-                .into_iter()
-                .filter(|k| a.has(k))
-                .collect();
+            let given: Vec<_> = [
+                "direction",
+                "workspace",
+                "monitor",
+                "into_group",
+                "into_or_create_group",
+                "out_of_group",
+            ]
+            .into_iter()
+            .filter(|k| a.has(k))
+            .collect();
             let command = match given.as_slice() {
+                ["direction"] if a.bool("group_aware", false)? => {
+                    Command::Group(GroupCommand::MoveOrGroup(a.direction()?))
+                }
                 ["direction"] => Command::Move(a.direction()?),
+                ["into_group"] => Command::Group(GroupCommand::MoveInto(direction_of(
+                    a.get("into_group"),
+                    "into_group",
+                )?)),
+                ["into_or_create_group"] => Command::Group(GroupCommand::MoveIntoOrCreate(
+                    direction_of(a.get("into_or_create_group"), "into_or_create_group")?,
+                )),
+                ["out_of_group"] => {
+                    Command::Group(GroupCommand::MoveOut(match a.get("out_of_group") {
+                        Value::Bool(true) => None,
+                        v => Some(direction_of(v, "out_of_group").map_err(|_| {
+                            invalid("`out_of_group` must be true or left, right, up or down")
+                        })?),
+                    }))
+                }
                 ["workspace"] => Command::MoveToWorkspace {
                     to: workspace(a.get("workspace"), cx)?,
                     follow: a.bool("follow", true)?,
@@ -161,7 +192,8 @@ pub fn parse(req: &DispatchRequest, cx: &mut Context<'_>) -> Result<Action, Fail
                 },
                 _ => {
                     return Err(invalid(
-                        "window.move takes exactly one of `direction`, `workspace`, `monitor`",
+                        "window.move takes exactly one of `direction`, `workspace`, `monitor`, \
+                         `into_group`, `into_or_create_group`, `out_of_group`",
                     ));
                 }
             };
@@ -204,6 +236,27 @@ pub fn parse(req: &DispatchRequest, cx: &mut Context<'_>) -> Result<Action, Fail
                 subject: a.window_id("id")?,
             })
         }
+        "group.toggle" => group(GroupCommand::Toggle),
+        "group.next" => group(GroupCommand::Next),
+        "group.prev" => group(GroupCommand::Prev),
+        "group.active" => {
+            let index = a
+                .opt_int("index")?
+                .ok_or_else(|| invalid("`index` is required"))?;
+            group(GroupCommand::Active(index))
+        }
+        "group.move_window" => group(GroupCommand::MoveWindow {
+            forward: a.bool("forward", true)?,
+        }),
+        "group.lock" => group(GroupCommand::Lock {
+            all: a.bool("all", false)?,
+            toggle: a.group_toggle()?,
+        }),
+        "group.lock_active" => group(GroupCommand::Lock {
+            all: false,
+            toggle: a.group_toggle()?,
+        }),
+        "window.deny_from_group" => group(GroupCommand::DenyFromGroup(a.group_toggle()?)),
         "workspace.move" => {
             if !a.has("monitor") {
                 return Err(invalid("`monitor` is required"));
@@ -357,12 +410,18 @@ impl Args<'_> {
     }
 
     fn direction(&self) -> Result<Direction, Failure> {
-        match self.get("direction").as_str() {
-            Some("left" | "l") => Ok(Direction::Left),
-            Some("right" | "r") => Ok(Direction::Right),
-            Some("up" | "u" | "t") => Ok(Direction::Up),
-            Some("down" | "d" | "b") => Ok(Direction::Down),
-            _ => Err(invalid("`direction` must be left, right, up or down")),
+        direction_of(self.get("direction"), "direction")
+    }
+
+    /// As [`Args::toggle`], with the words of `lockgroups` and
+    /// `denywindowfromgroup`: `lock` / `set` and `unlock` / `unset`.
+    fn group_toggle(&self) -> Result<Toggle, Failure> {
+        match self.get("action") {
+            Value::String(s) if matches!(s.as_str(), "lock" | "set") => Ok(Toggle::On),
+            Value::String(s) if matches!(s.as_str(), "unlock" | "unset") => Ok(Toggle::Off),
+            _ => self.toggle().map_err(|_| {
+                invalid("`action` must be toggle, on (lock, set) or off (unlock, unset)")
+            }),
         }
     }
 
@@ -399,6 +458,16 @@ impl Args<'_> {
                 .map(Some)
                 .ok_or_else(|| invalid(format!("`{k}` is not a valid integer"))),
         }
+    }
+}
+
+fn direction_of(v: &Value, k: &str) -> Result<Direction, Failure> {
+    match v.as_str() {
+        Some("left" | "l") => Ok(Direction::Left),
+        Some("right" | "r") => Ok(Direction::Right),
+        Some("up" | "u" | "t") => Ok(Direction::Up),
+        Some("down" | "d" | "b") => Ok(Direction::Down),
+        _ => Err(invalid(format!("`{k}` must be left, right, up or down"))),
     }
 }
 
@@ -790,5 +859,145 @@ mod tests {
         specials.admit("special").unwrap();
         let long = "x".repeat(WorkspaceRef::MAX_SPECIAL_NAME + 1);
         assert_eq!(specials.admit(&long).unwrap_err().0, ErrorCode::InvalidArgs);
+    }
+
+    #[test]
+    fn group_dispatchers() {
+        use GroupCommand as G;
+        let group = |g| Command::Group(g);
+        for (name, args, expected) in [
+            ("group.toggle", json!({}), group(G::Toggle)),
+            ("group.next", Value::Null, group(G::Next)),
+            ("group.prev", json!({}), group(G::Prev)),
+            ("group.active", json!({"index": 2}), group(G::Active(2))),
+            ("group.active", json!({"index": -1}), group(G::Active(-1))),
+            (
+                "group.move_window",
+                json!({}),
+                group(G::MoveWindow { forward: true }),
+            ),
+            (
+                "group.move_window",
+                json!({"forward": false}),
+                group(G::MoveWindow { forward: false }),
+            ),
+            (
+                "group.lock",
+                json!({}),
+                group(G::Lock {
+                    all: false,
+                    toggle: Toggle::Toggle,
+                }),
+            ),
+            (
+                "group.lock",
+                json!({"all": true, "action": "lock"}),
+                group(G::Lock {
+                    all: true,
+                    toggle: Toggle::On,
+                }),
+            ),
+            (
+                "group.lock",
+                json!({"action": "unlock"}),
+                group(G::Lock {
+                    all: false,
+                    toggle: Toggle::Off,
+                }),
+            ),
+            (
+                "group.lock_active",
+                json!({"action": "on"}),
+                group(G::Lock {
+                    all: false,
+                    toggle: Toggle::On,
+                }),
+            ),
+            (
+                "window.deny_from_group",
+                json!({"action": "set"}),
+                group(G::DenyFromGroup(Toggle::On)),
+            ),
+            (
+                "window.deny_from_group",
+                json!({"action": "unset"}),
+                group(G::DenyFromGroup(Toggle::Off)),
+            ),
+            (
+                "window.deny_from_group",
+                json!({"action": "toggle"}),
+                group(G::DenyFromGroup(Toggle::Toggle)),
+            ),
+            (
+                "window.move",
+                json!({"direction": "l", "group_aware": true}),
+                group(G::MoveOrGroup(Direction::Left)),
+            ),
+            (
+                "window.move",
+                json!({"direction": "l", "group_aware": false}),
+                Command::Move(Direction::Left),
+            ),
+            (
+                "window.move",
+                json!({"into_group": "up"}),
+                group(G::MoveInto(Direction::Up)),
+            ),
+            (
+                "window.move",
+                json!({"into_or_create_group": "r"}),
+                group(G::MoveIntoOrCreate(Direction::Right)),
+            ),
+            (
+                "window.move",
+                json!({"out_of_group": true}),
+                group(G::MoveOut(None)),
+            ),
+            (
+                "window.move",
+                json!({"out_of_group": "down"}),
+                group(G::MoveOut(Some(Direction::Down))),
+            ),
+        ] {
+            assert_eq!(command(name, args.clone()), expected, "{name} {args}");
+        }
+        assert_eq!(
+            run("group.next", json!({"id": 9})),
+            Ok(Action::Core {
+                command: group(G::Next),
+                subject: Some(WindowId(9)),
+            })
+        );
+        assert_eq!(
+            run("window.move", json!({"into_group": "l", "id": 3})),
+            Ok(Action::Core {
+                command: group(G::MoveInto(Direction::Left)),
+                subject: Some(WindowId(3)),
+            })
+        );
+        for (name, args) in [
+            ("group.active", json!({})),
+            ("group.active", json!({"index": "2"})),
+            ("group.active", json!({"index": 1.5})),
+            ("group.move_window", json!({"forward": "no"})),
+            ("group.lock", json!({"all": 1})),
+            ("group.lock", json!({"action": "maybe"})),
+            ("window.deny_from_group", json!({"action": 1})),
+            ("group.toggle", json!({"id": "x"})),
+            ("window.move", json!({"into_group": "top"})),
+            ("window.move", json!({"out_of_group": false})),
+            ("window.move", json!({"out_of_group": "nowhere"})),
+            ("window.move", json!({"into_group": "l", "direction": "l"})),
+            (
+                "window.move",
+                json!({"direction": "l", "group_aware": "yes"}),
+            ),
+        ] {
+            assert_eq!(
+                code(name, args.clone()),
+                ErrorCode::InvalidArgs,
+                "{name} {args}"
+            );
+        }
     }
 }
