@@ -151,7 +151,6 @@ pub enum Line {
     Drag(Drag),
 }
 
-/// The commands of groups, whose window may come first.
 const GROUP_VERBS: [&str; 9] = [
     "togglegroup",
     "changegroupactive",
@@ -269,9 +268,6 @@ pub fn parse(line: &str) -> Result<Line, String> {
         word.and_then(|w| w.parse::<i32>().ok())
             .ok_or_else(|| format!("expected a number of points, got {word:?}"))
     };
-    // The group commands take their window first too, as `layoutmsg` does, or last as
-    // the others: a number first is the window, unless it is the index of
-    // `changegroupactive` alone.
     let window_first = GROUP_VERBS.contains(&verb)
         && words.peek().is_some_and(|w| w.parse::<u32>().is_ok())
         && (verb != "changegroupactive" || words.clone().nth(1).is_some());
@@ -400,8 +396,6 @@ pub fn parse(line: &str) -> Result<Line, String> {
     Ok(Line::Command(command, subject))
 }
 
-/// `on`, `off` or `toggle` (and `lock` / `set`, `unlock` / `unset`) when it is next;
-/// `toggle` without.
 fn group_toggle(words: &mut std::iter::Peekable<std::str::SplitWhitespace<'_>>) -> Toggle {
     let toggle = match words.peek() {
         Some(&("on" | "lock" | "set")) => Toggle::On,

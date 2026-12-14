@@ -141,7 +141,6 @@ pub struct Subject<'a> {
     pub floating: bool,
     pub pinned: bool,
     pub focused: bool,
-    /// In a group.
     pub grouped: bool,
     /// The workspace it is in, or would join without a `workspace` effect.
     pub workspace: Option<Facts<'a>>,
@@ -214,12 +213,10 @@ impl GroupRule {
         rule
     }
 
-    /// Says nothing.
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
     }
 
-    /// `later`, of a rule after this one, merged in.
     fn merge(&mut self, later: &GroupRule) {
         if later.override_rules {
             *self = *later;

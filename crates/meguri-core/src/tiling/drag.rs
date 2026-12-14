@@ -298,10 +298,8 @@ impl Tiling {
                     y: m.at.y - f.origin.y,
                 }
             });
-            // Out of a group of more, the next member taking its place; a group of
-            // one is carried along.
-            if m.tile && self.groups.group_of(id).is_some_and(|g| g.len() > 1) {
-                self.leave_group(world, id);
+            if m.tile {
+                self.detach_if_multi_member(world, id);
             }
             if m.tile
                 && let Some(ws) = self.placed.remove(&id)

@@ -1022,7 +1022,6 @@ pub struct WindowDto {
     pub focused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<WindowLayoutDto>,
-    /// The group it is in; none for a window in no group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<GroupDto>,
 }

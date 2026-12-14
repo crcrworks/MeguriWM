@@ -413,8 +413,6 @@ impl Args<'_> {
         direction_of(self.get("direction"), "direction")
     }
 
-    /// As [`Args::toggle`], with the words of `lockgroups` and
-    /// `denywindowfromgroup`: `lock` / `set` and `unlock` / `unset`.
     fn group_toggle(&self) -> Result<Toggle, Failure> {
         match self.get("action") {
             Value::String(s) if matches!(s.as_str(), "lock" | "set") => Ok(Toggle::On),

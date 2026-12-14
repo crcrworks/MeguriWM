@@ -589,7 +589,6 @@ mod tests {
 
     #[test]
     fn groups_count_by_where_the_member_showing_is() {
-        // Two groups: one of 3 tiles, one of 2 floating windows; and a tile alone.
         let ws = Facts {
             tiled: 4,
             floating: 2,
@@ -604,7 +603,6 @@ mod tests {
         assert!(matches("w[tg1]", ws));
         assert!(matches("w[fg1]", ws));
         assert!(!matches("w[pg1]", ws));
-        // Members that do not show are not visible.
         assert!(matches("w[t4]", ws));
         assert!(matches("w[tv2]", ws));
         assert!(matches("w[fv1]", ws));

@@ -66,9 +66,7 @@ const HUD_RADIUS: f64 = 9.0;
 const MAX_DELAY: Duration = Duration::from_secs(86_400);
 /// How soon what found the overlay lock held is tried again.
 const RETRY: Duration = Duration::from_millis(1);
-/// How many windows of bars gone are kept, ordered out, for the groups to come.
 const BAR_POOL: usize = 8;
-/// The blur under the tabs with `group.groupbar.blur`.
 const BAR_BLUR: f64 = 20.0;
 
 #[link(name = "SkyLight", kind = "framework")]
@@ -120,10 +118,8 @@ pub(super) struct Host {
     slots: HashMap<u32, Slot>,
     notes: Option<Plate>,
     bars: HashMap<GroupId, BarPlate>,
-    /// Windows of bars gone, ordered out, oldest first.
     bar_pool: Vec<BarPlate>,
     bar_config: GroupBarConfig,
-    /// A bar's window could not be made: not tried again until the config changes.
     bars_failed: bool,
     place: Option<Place>,
     fade_in: Duration,
@@ -492,8 +488,6 @@ impl Host {
         }
     }
 
-    /// Shows `bars`, each in its group's window: one gone goes back to the pool,
-    /// one new takes a window from it.
     fn show_bars(&mut self, bars: &[GroupBarSpec], cfg: &GroupBarConfig, restacked: bool) {
         if *cfg != self.bar_config {
             self.bar_config = cfg.clone();
@@ -684,17 +678,19 @@ fn order_out_after(delay: Duration, display: u32, kind: Kind, hides: u64) {
     });
 }
 
-/// A group's bar: its window, where it was ordered (its level, sublevel and the
-/// window it is in front of; none while ordered out) and what its layers show.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BarOrder {
+    level: i32,
+    sublevel: i32,
+    anchor: WindowId,
+}
+
 struct BarPlate {
     plate: Plate,
-    ordered: Option<(i32, i32, WindowId)>,
-    /// None to draw again.
+    ordered: Option<BarOrder>,
     drawn: Option<GroupBarSpec>,
 }
 
-/// Whether `a` and `b` draw alike: a bar moved, or ordered elsewhere, is not drawn
-/// again.
 fn same_look(a: &GroupBarSpec, b: &GroupBarSpec) -> bool {
     a.frame.size.approx_eq(&b.frame.size, 0.01)
         && a.scale == b.scale
@@ -718,8 +714,6 @@ impl BarPlate {
         })
     }
 
-    /// Reshaped only when moved or resized, drawn again only when it looks
-    /// otherwise, and ordered again when its window may have gone in front of it.
     fn show(
         &mut self,
         spec: &GroupBarSpec,
@@ -737,9 +731,13 @@ impl BarPlate {
             self.draw(spec, cfg);
             self.drawn = Some(spec.clone());
         }
-        let at = (spec.level, spec.sublevel, spec.anchor);
+        let at = BarOrder {
+            level: spec.level,
+            sublevel: spec.sublevel,
+            anchor: spec.anchor,
+        };
         let was = self.ordered.replace(at);
-        if was.is_none_or(|(level, sublevel, _)| (level, sublevel) != (at.0, at.1)) {
+        if was.is_none_or(|o| (o.level, o.sublevel) != (at.level, at.sublevel)) {
             self.plate.window.set_level(spec.level)?;
             self.plate.window.set_sublevel(spec.sublevel)?;
         }
@@ -836,8 +834,6 @@ fn corner_mask(c: Corners) -> CACornerMask {
     )
 }
 
-/// `fill` at `rect`, rounded at `corners` (at most half its height or width), over
-/// a blur of `blur`.
 fn tile(
     rect: CGRect,
     fill: Retained<CALayer>,
@@ -955,7 +951,6 @@ fn system_weight(weight: u16) -> NSFontWeight {
     }
 }
 
-/// A title centred in its tab, cut short with an ellipsis.
 fn title_layer(s: &str, font: &NSFont, rgba: [f64; 4], scale: f64) -> Retained<CATextLayer> {
     let layer = CATextLayer::layer();
     let string = NSString::from_str(s);

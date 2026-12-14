@@ -1173,7 +1173,6 @@ impl Scrolling {
         };
         let tile = &mut self.cols[c].tiles[t];
         tile.id = new;
-        // The narrowest its app lets it be is of the window, not of its place.
         tile.observed_min_width = None;
         for slot in self.away_slots.values_mut() {
             for s in &mut slot.col_siblings {

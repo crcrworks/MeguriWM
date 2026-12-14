@@ -112,13 +112,8 @@ pub struct Tiling {
     /// Every tile of a tape shown, where it is on the display.
     scroll_hints: BTreeMap<WindowId, ScrollHint>,
     groups: Groups,
-    /// Members of groups that do not show, parked in a corner: still of their
-    /// workspace (tiles in `placed`, though not in its tree or tape).
     group_hidden: BTreeSet<WindowId>,
-    /// The bars of the groups shown, as laid out at the last update.
     group_bars: Vec<GroupBarRect>,
-    /// The `group` rules of windows that still matter after they opened (`set
-    /// always`, `lock always`, `barred`, `invade`).
     group_rules: BTreeMap<WindowId, GroupRule>,
     cameras: Vec<ScrollingCamera>,
     /// Off while the displays are still being rearranged: a tape keeps its camera
@@ -249,9 +244,9 @@ impl Tiling {
                 continue;
             };
             let floats = self.wants_float(world, id);
-            // A group of one floats with its window; a window floated out of a larger
-            // one, or gone, leaves it, the next member taking its place.
-            if !(floats && self.groups.group_of(id).is_some_and(|g| g.len() == 1)) {
+            if floats {
+                self.detach_if_multi_member(world, id);
+            } else {
                 self.leave_group(world, id);
             }
             self.placed.remove(&id);
@@ -308,12 +303,8 @@ impl Tiling {
             self.pinned.remove(&id);
             let fresh =
                 self.updated && !self.away.contains_key(&id) && !self.floating.contains_key(&id);
-            // A floating window tiled out of a larger group leaves it; a group of one
-            // tiles with it.
-            if self.floating.contains_key(&id)
-                && self.groups.group_of(id).is_some_and(|g| g.len() > 1)
-            {
-                self.leave_group(world, id);
+            if self.floating.contains_key(&id) {
+                self.detach_if_multi_member(world, id);
             }
             let ws = match self.floating.remove(&id) {
                 Some(ws) => ws,
@@ -547,7 +538,6 @@ impl Tiling {
                     }
                 }
             }
-            // Members of groups that do not show, tiles and floating windows alike.
             for (&id, &ws) in self.placed.iter().chain(&self.floating) {
                 if self.homes.get(&ws) != Some(&m) || !self.groups.is_hidden_member(id) {
                     continue;
@@ -824,8 +814,7 @@ impl Tiling {
         let Some(window) = world.window(subject) else {
             return Effect::None;
         };
-        // A tile of a tape out of view takes commands, which bring it into view. A
-        // member of a group that does not show takes none.
+        // A tile of a tape out of view takes commands, which bring it into view.
         if !self.in_scope(world, window.pid)
             || self.is_workspace_hidden(subject)
             || self.groups.is_hidden_member(subject)

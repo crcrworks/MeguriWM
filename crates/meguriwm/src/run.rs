@@ -306,8 +306,6 @@ pub fn run(options: Options) -> Result<()> {
     workspace::run(mtm, cid, inbox)
 }
 
-/// What the group bar tap shares with the core: where the bars are, and the flag of
-/// a left press taken ([`Handles::left_ours`]).
 struct GroupBarTap {
     bars: Arc<Mutex<GroupBarHitMap>>,
     left: Arc<std::sync::atomic::AtomicBool>,
@@ -337,11 +335,14 @@ fn on_groupbar(
                 return false;
             }
             let at = point(at);
-            let Some((group, index, _)) = bars.hit_tab(at).or_else(|| bars.hit_current(at)) else {
+            let Some(hit) = bars.hit_tab(at).or_else(|| bars.hit_current(at)) else {
                 return false;
             };
             drop(bars);
-            let focus = GroupCommand::FocusMember { group, index };
+            let focus = GroupCommand::FocusMember {
+                group: hit.group,
+                index: hit.index,
+            };
             inbox.command(Command::Group(focus), None);
             true
         }
@@ -352,8 +353,8 @@ fn on_groupbar(
             }
             let close = bars.hit_tab(at).filter(|_| bars.middle_click_close());
             drop(bars);
-            if let Some((_, _, window)) = close {
-                inbox.close_window(window);
+            if let Some(hit) = close {
+                inbox.close_window(hit.window);
             }
             true
         }
@@ -365,7 +366,6 @@ fn on_groupbar(
                 return false;
             };
             drop(bars);
-            // Of the group scrolled, focused or not.
             if let Some(index) = stepper.step(bar, &scroll) {
                 let focus = GroupCommand::FocusMember {
                     group: bar.group,

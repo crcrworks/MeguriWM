@@ -282,7 +282,6 @@ impl Tiling {
             let Some(w) = world.window(p.id) else {
                 continue;
             };
-            // A group's bar takes the top of its place, shown only while it is.
             let place = match super::group::bar_of(
                 &self.groups,
                 &self.config.group.groupbar,
@@ -383,7 +382,7 @@ impl Tiling {
             })
     }
 
-    /// The tape `id` is a tile of: not a member of a group that does not show.
+    /// The tape `id` is a tile of.
     pub(super) fn tape_of(&self, id: WindowId) -> Option<Workspace> {
         self.placed
             .get(&id)

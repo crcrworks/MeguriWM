@@ -5,8 +5,6 @@ use crate::session::SavedGroup;
 use crate::window_rule::{BorderColor, Dynamic, GroupRule, Static};
 use crate::{Color, Gradient, LayoutKind};
 
-/// What a group's bar takes off the top of its place by default: a row of 19 and
-/// the upper gap of 2.
 const BAR: f64 = 21.0;
 const W1: Option<WindowId> = Some(WindowId(1));
 const W2: Option<WindowId> = Some(WindowId(2));
@@ -42,7 +40,6 @@ fn gid(t: &Tiling, id: u32) -> GroupId {
     t.group_of(WindowId(id)).expect("in a group").id()
 }
 
-/// Laid out again: the windows not parked.
 fn visible(t: &mut Tiling, world: &World) -> Vec<(u32, Rect)> {
     let all = frames(t, world);
     sorted(
@@ -61,14 +58,12 @@ fn tree(t: &Tiling, n: u8) -> Vec<u32> {
     ids
 }
 
-/// Opened and focused, as macOS focuses a window as it opens.
 fn open_focused(t: &mut Tiling, world: &mut World, id: u32) {
     open(world, id, 10, STANDARD);
     focus(world, id);
     t.update(world);
 }
 
-/// Window 1 made a group, then 2 opened into it: 2 shows, focused.
 fn grouped_pair(world: &mut World) -> Tiling {
     let mut t = started(world);
     group(&mut t, world, GroupCommand::Toggle, 1);
@@ -118,11 +113,9 @@ fn a_window_opened_next_to_a_group_joins_it_and_shows_in_its_place() {
     assert_eq!(current(&t, 1), Some(2));
     assert_eq!(visible(&mut t, &world), [(2, below_bar(VISIBLE))]);
     assert!(t.is_group_hidden(WindowId(1)) && t.is_parked(WindowId(1)));
-    // Still a tile of the workspace, though not in its tree.
     assert_eq!(tree(&t, 1), [2]);
     assert!(t.is_tiled(WindowId(1)));
     assert_eq!(on(&t, 1), Some(1));
-    // Without auto_group, a new window splits as any other.
     reconfigure(&mut t, |c| c.group.auto_group = false);
     open_focused(&mut t, &mut world, 3);
     assert_eq!(members(&t, 1), [1, 2]);
@@ -164,7 +157,6 @@ fn switching_goes_round_the_members_and_by_index() {
         Effect::FocusAndRelayout(WindowId(3)),
         "0 is the last"
     );
-    // A member not showing takes no command.
     assert_eq!(group(&mut t, &world, GroupCommand::Next, 1), Effect::None);
 }
 
@@ -213,13 +205,11 @@ fn a_locked_group_takes_no_window_unless_the_lock_is_ignored_or_invaded() {
     open_focused(&mut t, &mut world, 3);
     assert_eq!(members(&t, 1), [1, 2]);
     assert_eq!(tree(&t, 1), [2, 3]);
-    // `invade` opens into it.
     reconfigure(&mut t, |c| c.window_rules = vec![group_rule("invade")]);
     focus(&mut world, 2);
     t.update(&world);
     open_focused(&mut t, &mut world, 4);
     assert_eq!(members(&t, 1), [1, 2, 4]);
-    // And with the lock ignored, any window.
     reconfigure(&mut t, |c| {
         c.window_rules.clear();
         c.group.ignore_group_lock = true;
@@ -268,9 +258,7 @@ fn a_window_denied_from_groups_joins_none() {
         group(&mut t, &world, GroupCommand::Toggle, 1),
         Effect::Relayout
     );
-    // Not one in a group, as Hyprland's.
     assert_eq!(group(&mut t, &world, deny, 1), Effect::None);
-    // A rule's `deny`: it does not join the group it opens next to.
     reconfigure(&mut t, |c| c.window_rules = vec![group_rule("deny")]);
     open_focused(&mut t, &mut world, 2);
     assert_eq!(members(&t, 1), [1]);
@@ -350,7 +338,6 @@ fn moving_out_puts_the_window_next_to_its_group() {
     assert_eq!(members(&t, 1), [1]);
     assert!(t.group_of(WindowId(2)).is_none());
     assert_eq!(visible(&mut t, &world), [(1, below_bar(LEFT)), (2, RIGHT)]);
-    // Back in, then out to the left; the focus staying with the group.
     reconfigure(&mut t, |c| c.group.focus_removed_window = false);
     group(&mut t, &world, GroupCommand::MoveInto(Direction::Left), 2);
     assert_eq!(members(&t, 1), [1, 2]);
@@ -364,7 +351,6 @@ fn moving_out_puts_the_window_next_to_its_group() {
         Effect::FocusAndRelayout(WindowId(1))
     );
     assert_eq!(visible(&mut t, &world), [(1, below_bar(RIGHT)), (2, LEFT)]);
-    // Alone in its group, the group is taken away.
     assert_eq!(
         group(&mut t, &world, GroupCommand::MoveOut(None), 1),
         Effect::Relayout
@@ -391,7 +377,6 @@ fn moving_or_grouping_goes_into_a_group_that_way_or_out_of_its_own() {
     let mut world = world();
     let mut t = tiling();
     tiles(&mut t, &mut world, &[1, 2]);
-    // Neither in a group: a move.
     assert_eq!(
         group(
             &mut t,
@@ -402,7 +387,6 @@ fn moving_or_grouping_goes_into_a_group_that_way_or_out_of_its_own() {
         Effect::Relayout
     );
     assert_eq!(visible(&mut t, &world), [(1, RIGHT), (2, LEFT)]);
-    // Into the group that way.
     group(&mut t, &world, GroupCommand::Toggle, 2);
     assert_eq!(
         group(
@@ -414,7 +398,6 @@ fn moving_or_grouping_goes_into_a_group_that_way_or_out_of_its_own() {
         Effect::FocusAndRelayout(WindowId(1))
     );
     assert_eq!(members(&t, 2), [2, 1]);
-    // Nothing that way: out of its group.
     assert_eq!(
         group(
             &mut t,
@@ -473,16 +456,13 @@ fn group_rules_open_windows_as_groups_and_keep_them_out_of_others() {
     reconfigure(&mut t, |c| c.window_rules = vec![group_rule("set")]);
     open_focused(&mut t, &mut world, 2);
     assert_eq!(members(&t, 2), [2], "a group of its own");
-    // Opened next to it, it joins rather than make its own.
     open_focused(&mut t, &mut world, 3);
     assert_eq!(members(&t, 2), [2, 3]);
-    // `new`: a group of its own, never into the one focused.
     reconfigure(&mut t, |c| c.window_rules = vec![group_rule("new lock")]);
     open_focused(&mut t, &mut world, 4);
     assert_eq!(members(&t, 2), [2, 3]);
     assert_eq!(members(&t, 4), [4]);
     assert_eq!(t.border_kind(WindowId(4)), BorderKind::GroupLocked);
-    // `barred`: into none.
     reconfigure(&mut t, |c| c.window_rules = vec![group_rule("barred")]);
     open_focused(&mut t, &mut world, 5);
     assert!(t.group_of(WindowId(5)).is_none());
@@ -530,7 +510,6 @@ fn workspace_rules_count_groups_and_only_the_members_showing() {
     group(&mut t, &world, GroupCommand::Toggle, 1);
     let narrow = Rect::new(300.0, 30.0, 400.0, 600.0);
     assert_eq!(frames(&mut t, &world), [(1, below_bar(narrow))]);
-    // Two tiles, one showing: one visible, as smart gaps count.
     open_focused(&mut t, &mut world, 2);
     reconfigure(&mut t, |c| c.gap_rules = vec![wide_rule("w[tv1]")]);
     assert_eq!(visible(&mut t, &world), [(2, below_bar(narrow))]);
@@ -557,11 +536,9 @@ fn closing_the_member_showing_shows_the_next_in_its_place() {
     let mut t = grouped_pair(&mut world);
     open_focused(&mut t, &mut world, 3);
     group(&mut t, &world, GroupCommand::Active(2), 3);
-    // 1, 2 (showing), 3: the one after it shows.
     close(&mut world, 2);
     assert_eq!(visible(&mut t, &world), [(3, below_bar(VISIBLE))]);
     assert_eq!(members(&t, 1), [1, 3]);
-    // One not showing goes without a trace.
     close(&mut world, 1);
     assert_eq!(visible(&mut t, &world), [(3, below_bar(VISIBLE))]);
     assert_eq!(members(&t, 3), [3]);
@@ -600,7 +577,6 @@ fn floating_the_member_showing_takes_it_out_and_a_group_of_one_floats_whole() {
     assert_eq!(tree(&t, 1), [1]);
     assert_eq!(members(&t, 1), [1]);
     assert!(!t.is_parked(WindowId(1)));
-    // A group of one floats with its window, and tiles back.
     settle(&mut t, &mut world);
     t.command(&world, Command::Float(Toggle::Toggle), W1);
     settle(&mut t, &mut world);
@@ -654,13 +630,11 @@ fn a_floating_group_shows_each_member_where_the_last_one_was() {
 fn focusing_a_member_not_showing_shows_it() {
     let mut world = world();
     let mut t = grouped_pair(&mut world);
-    // Cmd-Tab to the window parked.
     focus(&mut world, 1);
     t.update(&world);
     assert_eq!(current(&t, 1), Some(1));
     assert_eq!(visible(&mut t, &world), [(1, below_bar(VISIBLE))]);
     assert!(t.is_group_hidden(WindowId(2)));
-    // `focuswindow`.
     assert_eq!(
         t.command(&world, Command::FocusWindow(WindowId(2)), None),
         Effect::FocusAndRelayout(WindowId(2))
@@ -710,7 +684,6 @@ fn no_bar_takes_no_room() {
     assert_eq!(visible(&mut t, &world), [(2, below_bar(VISIBLE))]);
 }
 
-/// 1 dragged by its middle and let go at `to`, over 2 (a group) filling the area.
 fn drag_onto_group(t: &mut Tiling, world: &mut World, to: Point) {
     assert!(t.begin_drag(world, Grab::Move, WindowId(1), at(200.0, 300.0)));
     t.drag_to(world, at(250.0, 300.0));
@@ -836,7 +809,6 @@ fn a_member_of_a_session_not_back_yet_shows_another() {
     let mut world = world();
     let t = grouped_pair(&mut world);
     let mut session = saved(&t, &world);
-    // 2 (showing) closed while MeguriWM was not running.
     session.windows.retain(|w| w.id != WindowId(2));
     close(&mut world, 2);
     let mut again = tiling();
@@ -883,7 +855,6 @@ fn focus_cycles_the_group_first_when_asked() {
     open_focused(&mut t, &mut world, 3);
     reconfigure(&mut t, |c| c.group.auto_group = false);
     open_focused(&mut t, &mut world, 4);
-    // 1, 2, 3 (showing) on the left, 4 on the right.
     group(&mut t, &world, GroupCommand::Active(1), 3);
     let right = Command::Focus(Direction::Right);
     assert_eq!(
@@ -960,7 +931,6 @@ fn groups_take_windows_and_show_members_by_id() {
         ),
         Effect::None
     );
-    // A locked group takes none.
     group(
         &mut t,
         &world,

@@ -322,11 +322,9 @@ pub struct Style {
 pub enum BorderKind {
     #[default]
     Normal,
-    /// In a group.
     Group,
     /// In a group that takes no windows in (locked, or every group locked).
     GroupLocked,
-    /// Denied from groups.
     NoGroup,
 }
 

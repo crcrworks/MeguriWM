@@ -157,8 +157,6 @@ pub trait Placement {
     fn peeks(&self, _id: WindowId) -> bool {
         false
     }
-    /// Which of the style's colours it takes: those of a group, a group locked, or a
-    /// window denied from groups.
     fn border_kind(&self, _id: WindowId) -> meguri_core::BorderKind {
         meguri_core::BorderKind::Normal
     }
@@ -1109,7 +1107,6 @@ mod tests {
             ..SHOWN
         };
         assert_eq!(made(ruled), red, "a rule's colours win, as in Hyprland");
-        // A window going into a group is recoloured.
         let mut rig = Rig::new();
         rig.pass(SHOWN);
         rig.made(0, 100);

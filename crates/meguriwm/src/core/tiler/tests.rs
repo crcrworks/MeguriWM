@@ -2366,8 +2366,6 @@ fn borders_take_the_colours_of_groups_locked_groups_and_windows_denied() {
     assert_eq!(colour(&mut rig, &mut borders), Some(style.inactive));
 }
 
-/// Window 1 made a group and 2 opened into it, as the observer, the snapshot and the
-/// IPC state see them.
 #[test]
 fn groups_are_observed_snapshotted_and_fed_as_the_core_has_them() {
     use meguri_core::{GroupCommand as G, Workspace};
@@ -2388,7 +2386,6 @@ fn groups_are_observed_snapshotted_and_fed_as_the_core_has_them() {
         .group_of(WindowId(1))
         .expect("grouped")
         .clone();
-    // The events fed say so too.
     let fed = batch_of(&feed);
     let wired: Vec<&meguri_ipc::Event> = fed
         .iter()
@@ -2468,7 +2465,6 @@ fn groups_are_observed_snapshotted_and_fed_as_the_core_has_them() {
         1
     );
 
-    // Every group locked is told as each one's lock.
     group_command(
         &mut rig,
         G::Lock {
@@ -2483,7 +2479,6 @@ fn groups_are_observed_snapshotted_and_fed_as_the_core_has_them() {
     let snapshot = crate::query::Snapshot::new(&rig.world, &rig.tiler.tiling, &rig.tiler.history);
     assert!(!snapshot.groups[0].locked, "not locked itself");
 
-    // Dissolved, the workspace changes and the windows are in none.
     group_command(&mut rig, G::Toggle, 2);
     let seen = observed_all(&mut rig, &events);
     assert!(seen.contains(&CoreEvent::WorkspaceChanged), "{seen:?}");
@@ -2493,7 +2488,6 @@ fn groups_are_observed_snapshotted_and_fed_as_the_core_has_them() {
     assert_eq!(ws(&state), 0);
 }
 
-/// Window 1 made a group and 2 opened into it, focused: the bar shows above them.
 #[test]
 fn the_scene_shows_the_bars_of_the_groups_shown_with_their_tabs() {
     use crate::decor::groupbar::GroupBarTab;
@@ -2543,16 +2537,21 @@ fn the_scene_shows_the_bars_of_the_groups_shown_with_their_tabs() {
     );
     assert!(scene.has_overlays() && !scene.dims());
 
-    // The input tap finds its tabs.
     let hits = rig.tiler.groupbar_hits(&rig.world, &scene);
     let first = Point {
         x: rect.origin.x + 1.0,
         y: rect.origin.y + rect.size.height / 2.0,
     };
-    assert_eq!(hits.hit_tab(first), Some((g.id(), 0, WindowId(1))));
+    assert_eq!(
+        hits.hit_tab(first),
+        Some(crate::decor::groupbar::TabHit {
+            group: g.id(),
+            index: 0,
+            window: WindowId(1),
+        })
+    );
     rig.tiler.publish_groupbar_hits(hits.clone());
     assert_eq!(*rig.tiler.handles.groupbars.lock().unwrap(), hits);
-    // A window of a higher level over the bar takes the clicks there.
     rig.add([window(3, 3, None, Rect::new(0.0, 0.0, 300.0, 300.0))]);
     let scene = rig.tiler.scene(&rig.world, 0);
     let covered = rig.tiler.groupbar_hits(&rig.world, &scene);
@@ -2582,7 +2581,6 @@ fn the_scene_shows_the_bars_of_the_groups_shown_with_their_tabs() {
     let scene = rig.tiler.scene(&rig.world, 0);
     assert!(!scene.groupbars[0].focused, "the focus elsewhere");
 
-    // Turned off, and dissolved, no bar shows.
     rig.reconfigure(|c| c.group.groupbar.enabled = false);
     rig.tiler.tiling.update(&rig.world);
     let scene = rig.tiler.scene(&rig.world, 0);
@@ -2594,7 +2592,6 @@ fn the_scene_shows_the_bars_of_the_groups_shown_with_their_tabs() {
     rig.reconfigure(|c| c.group.groupbar.enabled = true);
     rig.tiler.tiling.update(&rig.world);
     assert_eq!(rig.tiler.scene(&rig.world, 0).groupbars.len(), 1);
-    // Of the member shown: one hidden takes no command.
     group_command(&mut rig, G::Toggle, 2);
     assert!(
         rig.tiler.scene(&rig.world, 0).groupbars.is_empty(),

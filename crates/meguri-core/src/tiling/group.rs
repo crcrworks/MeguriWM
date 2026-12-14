@@ -1,10 +1,3 @@
-//! Groups laid out. A group's current member stands for it: a tile of its tree or
-//! tape, or a floating window. Its other members are of the same workspace (tiles
-//! in `placed`, though in no tree or tape) and parked in a corner. Whatever takes the
-//! current member out of its place first puts the next member there
-//! ([`Tiling::leave_group`]); [`Tiling::sync_groups`] keeps the rest true at every
-//! update, as windows come back from a session or a group's members drift apart.
-
 use super::Tiling;
 use super::types::{Effect, Target, Toggle, Workspace};
 use crate::border::BorderKind;
@@ -18,8 +11,6 @@ use crate::layout::{Direction, InsertOptions, neighbor};
 use crate::workspace::{display_at, hidden};
 use crate::world::{Manage, World};
 
-/// The top `bar` of `place` for the bar, the rest (at least a point high) for the
-/// window.
 fn split_bar(place: Rect, bar: f64) -> (Rect, Rect) {
     let bar = bar.min((place.size.height - 1.0).max(0.0));
     (
@@ -33,8 +24,6 @@ fn split_bar(place: Rect, bar: f64) -> (Rect, Rect) {
     )
 }
 
-/// Takes the bar of each group shown off the top of its tile, `frames` being
-/// places of the layout (border not taken off yet), and notes where it is.
 pub(super) fn reserve_bars(
     groups: &Groups,
     bar: &GroupBarConfig,
@@ -52,8 +41,6 @@ pub(super) fn reserve_bars(
     }
 }
 
-/// The place of a tile `id` with its group's bar taken off, and the bar; none for a
-/// tile that shows no bar.
 pub(super) fn bar_of(
     groups: &Groups,
     bar: &GroupBarConfig,
@@ -78,8 +65,6 @@ pub(super) fn bar_of(
 }
 
 impl Tiling {
-    // ---- Queries ---------------------------------------------------------------
-
     pub fn groups(&self) -> &Groups {
         &self.groups
     }
@@ -133,9 +118,6 @@ impl Tiling {
         Some(self.logical_frame_of(world, current))
     }
 
-    // ---- Where groups are --------------------------------------------------------
-
-    /// The workspace of the group's current member, and whether it is a tile.
     fn group_place(&self, gid: GroupId) -> Option<(Workspace, bool)> {
         let c = self.groups.group(gid)?.current();
         match self.placed.get(&c) {
@@ -144,7 +126,6 @@ impl Tiling {
         }
     }
 
-    /// Whether `gid` takes windows in: unlocked, or the lock ignored, or the window
     /// opened to `invade`.
     fn accepts(&self, gid: GroupId, invade: bool) -> bool {
         invade
@@ -160,7 +141,6 @@ impl Tiling {
             .is_some_and(|t| t.contains(id))
     }
 
-    /// Makes `tiled` (or floating) what the window wants, so that the next update
     /// keeps it there.
     fn choose_kind(&mut self, world: &World, id: WindowId, tiled: bool) {
         match (world.manage(id), tiled) {
@@ -180,7 +160,6 @@ impl Tiling {
         }
     }
 
-    /// Where a floating window is going: its target, else where it is.
     fn floating_frame(&self, world: &World, id: WindowId) -> Option<Rect> {
         self.floats
             .resized
@@ -189,7 +168,6 @@ impl Tiling {
             .or_else(|| world.window(id).map(|w| w.frame))
     }
 
-    /// `new` shows in the place of `old`: their tile in its tree or tape, or the
     /// floating window's frame (where it goes back to, of a workspace not shown).
     fn show_in_place(&mut self, world: &World, old: WindowId, new: WindowId) {
         if let Some(&ws) = self.placed.get(&old) {
@@ -221,7 +199,6 @@ impl Tiling {
         }
     }
 
-    /// `old` showed, `new` shows now: it takes the focus.
     fn showing(&mut self, world: &World, old: WindowId, new: WindowId) -> Effect {
         self.show_in_place(world, old, new);
         if let Some(ws) = self.workspace_of(new) {
@@ -230,7 +207,6 @@ impl Tiling {
         Effect::FocusAndRelayout(new)
     }
 
-    /// `id`, a member of a group, shows in it. True when it did not already.
     pub(super) fn activate_member(&mut self, world: &World, id: WindowId) -> bool {
         match self.groups.activate(id) {
             Some((old, new)) => {
@@ -241,10 +217,6 @@ impl Tiling {
         }
     }
 
-    /// Takes `id` out of its group. Shown, the next member takes its place, and `id`
-    /// is left out of its tree or tape (still in `placed`, for the caller to put
-    /// back or take away). A floating one that did not show comes out where its
-    /// group shows.
     pub(super) fn leave_group(&mut self, world: &World, id: WindowId) -> Option<RemoveOutcome> {
         let out = self.groups.remove(id)?;
         if let Some(next) = out.next_current {
@@ -259,6 +231,12 @@ impl Tiling {
             self.resize_floating(id, frame);
         }
         Some(out)
+    }
+
+    pub(super) fn detach_if_multi_member(&mut self, world: &World, id: WindowId) {
+        if self.groups.group_of(id).is_some_and(|g| g.len() > 1) {
+            self.leave_group(world, id);
+        }
     }
 
     /// `id` goes into `gid` and shows there, out of its own group and its place:
@@ -378,8 +356,6 @@ impl Tiling {
         Effect::FocusAndRelayout(src_current)
     }
 
-    /// The group is taken apart: its members not showing go into its tree or tape
-    /// next to the one that did, or float where it does.
     fn dissolve_group(&mut self, world: &World, gid: GroupId) -> Effect {
         let Some((ws, tiled)) = self.group_place(gid) else {
             return Effect::None;
@@ -443,8 +419,6 @@ impl Tiling {
         Effect::FocusAndRelayout(focus)
     }
 
-    /// The window `dir` of `subject` that a window could be moved into: tiles for a
-    /// tile, floating windows for a floating one.
     fn window_toward(&self, world: &World, subject: WindowId, dir: Direction) -> Option<WindowId> {
         let from = self.logical_frame_of(world, subject);
         let tiled = self.is_tiled(subject);
@@ -554,8 +528,6 @@ impl Tiling {
         Some(self.showing(world, old, new))
     }
 
-    // ---- Commands ----------------------------------------------------------------
-
     pub(super) fn group_command(
         &mut self,
         world: &World,
@@ -627,7 +599,6 @@ impl Tiling {
         }
     }
 
-    /// The commands that name their group and window, and `lockgroups`.
     pub(super) fn group_by_id(&mut self, world: &World, cmd: GroupCommand) -> Effect {
         let managed = |t: &Self, id: WindowId| {
             t.workspace_of(id).is_some()
@@ -698,12 +669,6 @@ impl Tiling {
         }
     }
 
-    // ---- Windows coming and going --------------------------------------------------
-
-    /// A tile arriving in `ws` that goes into a group rather than a place of its
-    /// own: a member of a group taken up from the session (in the place of the one
-    /// standing for its group, when it is the one to show), or a new window opened
-    /// next to a group (`group.auto_group`). True when it is placed.
     pub(super) fn group_on_arrival(
         &mut self,
         ws: Workspace,
@@ -771,8 +736,6 @@ impl Tiling {
         true
     }
 
-    /// What a window's `group` rule does as it arrives: `deny`, then a group of its
-    /// own with `set` (unless it joined one), locked with `lock`.
     pub(super) fn apply_group_rule(&mut self, id: WindowId) {
         let Some(rule) = self
             .rules
@@ -798,9 +761,6 @@ impl Tiling {
         }
     }
 
-    /// At every update, after windows came and went: members gone (or away) leave
-    /// their groups; each group shows a member laid out, standing for it in its
-    /// tree or tape; the others are where it is, as what it is.
     pub(super) fn sync_groups(&mut self, world: &World) {
         let pending = |t: &Self, id: WindowId| {
             t.saved
@@ -896,10 +856,6 @@ impl Tiling {
         }
     }
 
-    // ---- Laying out ------------------------------------------------------------------
-
-    /// The bars of floating groups shown: right above the window and its border,
-    /// kept below the top of the visible frame of its display.
     pub(super) fn floating_group_bars(&mut self, world: &World) {
         if self.groups.is_empty() {
             return;
@@ -948,7 +904,6 @@ impl Tiling {
         self.group_bars.extend(bars);
     }
 
-    /// As MeguriWM stops: the members of groups not showing where their group shows.
     pub(super) fn unpark_groups(&self, world: &World, out: &mut Vec<Target>) {
         for g in self.groups.groups() {
             let c = g.current();
@@ -981,8 +936,6 @@ impl Tiling {
         }
     }
 
-    // ---- Dragging into groups ---------------------------------------------------------
-
     /// The group a window let go of at `at` goes into, as `group.drag_into_group`
     /// has it: onto a bar, or (a tile, unless only into bars) onto a tile of a
     /// group.
@@ -992,7 +945,6 @@ impl Tiling {
             return None;
         }
         let own = self.groups.group_of(id);
-        // A group carried whole would leave its other members behind.
         if own.is_some_and(|g| g.len() > 1) {
             return None;
         }
@@ -1025,7 +977,6 @@ impl Tiling {
         self.accepts(gid, false).then_some(gid)
     }
 
-    /// A window let go of over a group joins it.
     pub(super) fn drop_into_group(&mut self, world: &World, id: WindowId, gid: GroupId) {
         self.join_group(world, id, gid, None);
     }

@@ -139,8 +139,6 @@ impl Tiling {
         self.homes.extend(session.homes);
         self.returns.extend(session.returns);
         self.recent.extend(session.recent);
-        // Members not seen yet stay in their groups while their apps run
-        // ([`Tiling::sync_groups`]).
         let lock = if session.lock_groups {
             Toggle::On
         } else {

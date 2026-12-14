@@ -367,7 +367,6 @@ fn group_field(lua: &Lua, g: &GroupInfo, key: &str) -> mlua::Result<Value> {
     })
 }
 
-/// The group of `self` and the snapshot it is in, or an error said for `what`.
 fn group_self(lua: &Lua, this: &AnyUserData, what: &str) -> mlua::Result<Option<GroupInfo>> {
     let id = this.borrow::<GroupUd>()?.0;
     let found = view(lua).group(id).cloned();
@@ -377,7 +376,6 @@ fn group_self(lua: &Lua, this: &AnyUserData, what: &str) -> mlua::Result<Option<
     Ok(found)
 }
 
-/// A live window of the snapshot, or an error said for `what`.
 fn window_object(lua: &Lua, v: &Snapshot, arg: &Value, what: &str) -> Option<WindowId> {
     let id = match arg {
         Value::UserData(u) => u.borrow::<WindowUd>().ok().map(|w| w.0),
@@ -394,7 +392,6 @@ fn window_object(lua: &Lua, v: &Snapshot, arg: &Value, what: &str) -> Option<Win
     Some(id)
 }
 
-/// An index from 1 to `max`, as Hyprland's `indexFromArg`: `Err` once said.
 fn index_arg(lua: &Lua, arg: &Value, max: usize, what: &str) -> Result<usize, ()> {
     let Value::Integer(i) = *arg else {
         error(lua, format!("{what}: index must be an integer"));
@@ -412,7 +409,6 @@ fn index_arg(lua: &Lua, arg: &Value, max: usize, what: &str) -> Result<usize, ()
 fn group_command(lua: &Lua, cmd: GroupCommand) {
     let host = st(lua).host.clone();
     host.command(Command::Group(cmd));
-    // The next query sees what it did.
     forget(lua);
 }
 

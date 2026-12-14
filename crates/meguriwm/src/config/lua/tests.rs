@@ -2035,7 +2035,6 @@ fn group_dispatchers_become_group_commands() {
         assert_errors(&config, &[error, "hl.bind: expected a dispatcher"]);
         assert!(actions(&config).is_empty(), "{dsp}");
     }
-    // A window selector is left out, as of the other dispatchers; `all` needs none.
     let (config, _) = load(
         r#"
         hl.bind("SUPER + a", hl.dsp.group.toggle({ window = "class:x" }))
@@ -2098,7 +2097,6 @@ fn window_rules_match_groups_and_take_the_group_effect() {
     });
 }
 
-/// [`state`] with windows 1 and 4 (on workspace 1) in group 7, 1 showing, locked.
 fn grouped_state() -> Snapshot {
     use meguri_core::{WindowId, Workspace};
     let mut s = state();
@@ -2188,7 +2186,6 @@ fn groups_are_read_as_hl_group_and_changed_through_it() {
             }),
         ]
     );
-    // Gone from the core, the group reads as expired and changes nothing.
     *host.snapshot.borrow_mut() = Some(Arc::new(state()));
     host.commands.borrow_mut().clear();
     config

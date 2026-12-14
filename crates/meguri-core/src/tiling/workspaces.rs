@@ -435,7 +435,6 @@ impl Tiling {
         }
     }
 
-    /// A member of a group stands for the one showing.
     pub(super) fn preferred(&self, world: &World, ws: Workspace) -> Option<WindowId> {
         self.recent
             .get(&ws)
@@ -489,11 +488,7 @@ impl Tiling {
             return Effect::None;
         }
         let home = self.move_home(world, to, monitor, follow);
-        // Out of a group of more, the next member showing in its place; a group of
-        // one goes along with it.
-        if self.groups.group_of(subject).is_some_and(|g| g.len() > 1) {
-            self.leave_group(world, subject);
-        }
+        self.detach_if_multi_member(world, subject);
         if let Some(gid) = self.group_to_join(to, subject) {
             self.join_group(world, subject, gid, None);
         } else if self.placed.contains_key(&subject) {
@@ -618,7 +613,6 @@ impl Tiling {
         }
         let across = self.focused != Some(m);
         self.focused = Some(m);
-        // A member of a group that does not show shows in its group's place.
         let shown_in_group = self.activate_member(world, id);
         self.recent.insert(ws, id);
         // Its tape shows it before its workspace slides in.

@@ -45,15 +45,12 @@ impl Tiler {
         self.decorated = Some(scene);
     }
 
-    /// Where the input tap finds the bars of `scene`, and the windows in front of
-    /// each.
     pub(super) fn groupbar_hits(&self, world: &World, scene: &Scene) -> GroupBarHitMap {
         GroupBarHitMap::new(&scene.groupbars, &scene.groupbar_config, |bar| {
             self.covering(world, bar)
         })
     }
 
-    /// Hands the input tap what it finds bars by, when that changed.
     pub(super) fn publish_groupbar_hits(&mut self, hits: GroupBarHitMap) {
         if hits == self.groupbar_hits {
             return;
@@ -214,9 +211,6 @@ impl Tiler {
         }
     }
 
-    /// The bars of the groups shown, but of those whose window moves or is dragged:
-    /// a bar would stay where the window goes meanwhile, so it shows once the window
-    /// is there.
     fn groupbars(&self, world: &World, focused: Option<WindowId>) -> Vec<GroupBarSpec> {
         let tiling = &self.tiling;
         tiling
@@ -255,7 +249,6 @@ impl Tiler {
     }
 }
 
-/// Its title, or its app's name while it has none.
 fn title(world: &World, id: WindowId) -> String {
     let Some(w) = world.window(id) else {
         return String::new();

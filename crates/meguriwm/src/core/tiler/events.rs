@@ -133,9 +133,7 @@ pub(super) struct Observer {
     workspaces: Vec<WorkspaceSeen>,
     workspaces_before: Vec<WorkspaceSeen>,
     frontmost_app: Option<FrontmostAppInfo>,
-    /// The groups as last seen: copied only when they change.
     groups: Groups,
-    /// The members of groups not showing, with the member that shows for them.
     hidden_members: Vec<(WindowId, WindowId)>,
     pub(super) events: Vec<CoreEvent>,
 }

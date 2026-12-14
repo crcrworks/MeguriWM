@@ -100,7 +100,6 @@ pub struct Scene {
     pub fade_in: Duration,
     pub fade_out: Duration,
     pub groupbars: Vec<GroupBarSpec>,
-    /// What the bars are drawn with; the default while there is none.
     pub groupbar_config: GroupBarConfig,
 }
 
@@ -111,8 +110,6 @@ impl Scene {
             .any(|d| d.special.is_some() || d.around.is_some())
     }
 
-    /// Whether anything shown goes among the windows: dims or bars, ordered again
-    /// after a restack.
     pub fn has_overlays(&self) -> bool {
         self.dims() || !self.groupbars.is_empty()
     }

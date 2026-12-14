@@ -308,7 +308,6 @@ impl Session {
                         locked,
                         members,
                     });
-                    // The members take the rest of the line.
                     continue;
                 }
                 "tree" => {

@@ -2,10 +2,6 @@
 //! above the window a group shows, one per member (a row per member when
 //! `group.groupbar.stacked`), each an indicator with its title (or a gradient)
 //! above it.
-//!
-//! What goes where, and which tab a point is on, is worked out here without macOS
-//! ([`layout_tabs`], [`GroupBarHitMap`]); the windows that show the bars are the main
-//! thread's ([`super::host`]), and the clicks and scrolls on them the input tap's.
 
 use meguri_core::{Color, Gradient, GroupBarConfig, GroupId, Point, Rect, Size, WindowId};
 use meguri_sys::input::{MomentumPhase, ScrollEvent, ScrollPhase};
@@ -15,15 +11,12 @@ use std::time::{Duration, Instant};
 pub struct GroupBarTab {
     pub window: WindowId,
     pub title: String,
-    /// The member the group shows.
     pub active: bool,
 }
 
-/// A bar to show, as the core has it after a batch.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GroupBarSpec {
     pub group_id: GroupId,
-    /// The member the group shows: the bar goes right in front of it.
     pub anchor: WindowId,
     /// Global top-left points.
     pub frame: Rect,
@@ -31,11 +24,8 @@ pub struct GroupBarSpec {
     pub space: Option<u64>,
     pub level: i32,
     pub sublevel: i32,
-    /// The group's own lock or the global one.
     pub locked: bool,
-    /// The member shown has the focus.
     pub focused: bool,
-    /// In the order of the members.
     pub tabs: Vec<GroupBarTab>,
 }
 
@@ -48,15 +38,9 @@ impl GroupBarSpec {
 /// Where one tab goes, in points from the bar's top-left corner, y down.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TabLayout {
-    /// What a click on it takes: the tab's column (its row's indicator and strip
-    /// when stacked).
     pub hit_rect: Rect,
     pub indicator_rect: Rect,
-    /// Above the indicator: the gradient, when drawn, and the title on it. None
-    /// when neither is drawn (or it is 0 high).
     pub strip_rect: Option<Rect>,
-    /// Where the title is centred: the strip less `text_padding` at each side,
-    /// raised by `text_offset`. None without `render_titles`.
     pub title_rect: Option<Rect>,
 }
 
@@ -163,12 +147,10 @@ pub fn corners(index: usize, count: usize, only_edges: bool, stacked: bool) -> C
     }
 }
 
-/// The colours and weight a tab is drawn with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TabStyle<'a> {
     /// `col.*`'s first colour, as Hyprland fills the indicator.
     pub indicator: Color,
-    /// The whole `col.*`, for the gradient.
     pub gradient: &'a Gradient,
     pub text: Color,
     pub weight: u16,
@@ -217,11 +199,9 @@ struct HitBar {
     current: usize,
     /// Global.
     tabs: Vec<(Rect, WindowId)>,
-    /// Windows in front of the bar: a click there is theirs.
     covered: Vec<Rect>,
 }
 
-/// Where the bars shown are, for the input tap to tell a click or a scroll on one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GroupBarHitMap {
     bars: Vec<HitBar>,
@@ -229,11 +209,14 @@ pub struct GroupBarHitMap {
     middle_click_close: bool,
 }
 
-/// A tab clicked: its group, its index among the members, and its window.
-pub type TabHit = (GroupId, usize, WindowId);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabHit {
+    pub group: GroupId,
+    pub index: usize,
+    pub window: WindowId,
+}
 
 impl GroupBarHitMap {
-    /// `covering`: the frames of the windows in front of a bar.
     pub fn new(
         specs: &[GroupBarSpec],
         cfg: &GroupBarConfig,
@@ -273,7 +256,6 @@ impl GroupBarHitMap {
         self.middle_click_close
     }
 
-    /// The frontmost bar at `at` that no window covers there.
     fn bar_at(&self, at: Point) -> Option<&HitBar> {
         self.bars
             .iter()
@@ -281,7 +263,6 @@ impl GroupBarHitMap {
             .max_by_key(|b| (b.level, b.sublevel))
     }
 
-    /// Whether `at` is on a bar, tab or not: a click there is the bar's.
     pub fn on_bar(&self, at: Point) -> bool {
         self.bar_at(at).is_some()
     }
@@ -293,7 +274,11 @@ impl GroupBarHitMap {
             .iter()
             .enumerate()
             .find(|(_, (r, _))| r.contains(at))?;
-        Some((bar.group, index, window))
+        Some(TabHit {
+            group: bar.group,
+            index,
+            window,
+        })
     }
 
     /// The tab the group shows, for a click between tabs: as Hyprland, it focuses
@@ -301,10 +286,13 @@ impl GroupBarHitMap {
     pub fn hit_current(&self, at: Point) -> Option<TabHit> {
         let bar = self.bar_at(at)?;
         let &(_, window) = bar.tabs.get(bar.current)?;
-        Some((bar.group, bar.current, window))
+        Some(TabHit {
+            group: bar.group,
+            index: bar.current,
+            window,
+        })
     }
 
-    /// The bar at `at`, when `group.groupbar.scrolling` turns scrolling its tabs on.
     pub fn hit_scroll(&self, at: Point) -> Option<ScrollHit> {
         if !self.scrolling {
             return None;
@@ -317,13 +305,9 @@ impl GroupBarHitMap {
     }
 }
 
-/// How far a trackpad scrolls (points) for one tab.
 pub const SCROLL_STEP: f64 = 15.0;
-/// How long the tab a scroll went to counts as the one shown, until the bars say
-/// so: steps quicker than a batch go on from it.
-const STEPPED: Duration = Duration::from_millis(500);
+const PENDING_STEP_TTL: Duration = Duration::from_millis(500);
 
-/// A bar scrolled: its group, the tab it shows and how many it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollHit {
     pub group: GroupId,
@@ -341,12 +325,10 @@ pub struct ScrollHit {
 pub struct ScrollStepper {
     group: Option<GroupId>,
     sum: f64,
-    /// The tab last stepped to, and when.
     stepped: Option<(GroupId, usize, Instant)>,
 }
 
 impl ScrollStepper {
-    /// The tab to show, if the scroll steps.
     pub fn step(&mut self, bar: ScrollHit, e: &ScrollEvent) -> Option<usize> {
         let forward = self.direction(bar.group, e)?;
         let n = bar.count;
@@ -355,7 +337,9 @@ impl ScrollStepper {
         }
         let from = match self.stepped {
             Some((g, i, at))
-                if g == bar.group && i < n && e.at.saturating_duration_since(at) < STEPPED =>
+                if g == bar.group
+                    && i < n
+                    && e.at.saturating_duration_since(at) < PENDING_STEP_TTL =>
             {
                 i
             }
@@ -370,7 +354,6 @@ impl ScrollStepper {
         Some(to)
     }
 
-    /// `Some(true)` for the next tab, `Some(false)` for the one before.
     fn direction(&mut self, group: GroupId, e: &ScrollEvent) -> Option<bool> {
         let delta = if e.delta_y.abs() >= e.delta_x.abs() {
             e.delta_y
@@ -419,7 +402,6 @@ mod tests {
         }
     }
 
-    /// Default bar: one row 19 high (2 + 3 + 0 + 14) and 2 above it.
     fn spec(group: u64, frame: Rect, ids: &[u32], current: usize) -> GroupBarSpec {
         GroupBarSpec {
             group_id: GroupId(group),
@@ -451,7 +433,6 @@ mod tests {
             &c,
         );
         assert_eq!(tabs.len(), 3);
-        // (302 - 2 × 2) / 3 = 99.33.
         let w = 298.0 / 3.0;
         for (i, t) in tabs.iter().enumerate() {
             let x = i as f64 * (w + 2.0);
@@ -646,15 +627,27 @@ mod tests {
         let at = |x, y| Point { x, y };
         assert_eq!(
             map.hit_tab(at(100.0, 50.0)),
-            Some((GroupId(4), 0, WindowId(10)))
+            Some(TabHit {
+                group: GroupId(4),
+                index: 0,
+                window: WindowId(10),
+            })
         );
         assert_eq!(
             map.hit_tab(at(250.0, 60.0)),
-            Some((GroupId(4), 1, WindowId(11)))
+            Some(TabHit {
+                group: GroupId(4),
+                index: 1,
+                window: WindowId(11),
+            })
         );
         assert_eq!(
             map.hit_tab(at(401.9, 70.9)),
-            Some((GroupId(4), 2, WindowId(12)))
+            Some(TabHit {
+                group: GroupId(4),
+                index: 2,
+                window: WindowId(12),
+            })
         );
         assert_eq!(map.hit_tab(at(402.0, 60.0)), None, "past its right edge");
         assert_eq!(
@@ -663,12 +656,15 @@ mod tests {
             "below it, on the window"
         );
         assert_eq!(map.hit_tab(at(200.0, 49.9)), None, "above it");
-        // Between the first and second tab: 199.33 to 201.33.
         assert_eq!(map.hit_tab(at(200.0, 60.0)), None);
         assert!(map.on_bar(at(200.0, 60.0)));
         assert_eq!(
             map.hit_current(at(200.0, 60.0)),
-            Some((GroupId(4), 1, WindowId(11))),
+            Some(TabHit {
+                group: GroupId(4),
+                index: 1,
+                window: WindowId(11),
+            }),
             "a click between tabs focuses the one shown"
         );
         assert!(map.middle_click_close());
@@ -691,9 +687,12 @@ mod tests {
         let at = |x, y| Point { x, y };
         assert_eq!(map.hit_tab(at(60.0, 5.0)), None, "a window covers it");
         assert!(!map.on_bar(at(60.0, 5.0)));
-        assert_eq!(map.hit_tab(at(10.0, 5.0)).map(|h| h.0), Some(GroupId(1)));
         assert_eq!(
-            map.hit_tab(at(250.0, 15.0)).map(|h| h.0),
+            map.hit_tab(at(10.0, 5.0)).map(|h| h.group),
+            Some(GroupId(1))
+        );
+        assert_eq!(
+            map.hit_tab(at(250.0, 15.0)).map(|h| h.group),
             Some(GroupId(2)),
             "the bar of the higher sublevel where they overlap"
         );

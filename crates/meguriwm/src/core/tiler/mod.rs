@@ -103,7 +103,6 @@ pub struct Tiler {
     dim: decor::Dim,
     /// The scene last shown, and the window focused then.
     decorated: Option<decor::Scene>,
-    /// What [`Handles::groupbars`] was last given.
     groupbar_hits: decor::GroupBarHitMap,
     decorated_focus: Option<WindowId>,
     /// `meguriwm.super`: what a swipe or a wheel notch of the scroll tap begins with.
@@ -145,8 +144,6 @@ pub struct Handles {
     /// `meguriwm.super` ([`Modifiers`]): a left press with it held is a drag's, not
     /// a click.
     pub click_super: Arc<AtomicU8>,
-    /// Where the group bars shown are, for the input tap to take clicks and scrolls
-    /// on them. Locked only to be replaced, after a batch that changed it.
     pub groupbars: Arc<Mutex<decor::GroupBarHitMap>>,
 }
 

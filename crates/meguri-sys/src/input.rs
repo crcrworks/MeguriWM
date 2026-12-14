@@ -1305,14 +1305,8 @@ unsafe extern "C-unwind" fn on_scroll(
 /// A press or a scroll the group bar tap hands on. Points are global top-left.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GroupBarEvent {
-    LeftClick {
-        at: CGPoint,
-        modifiers: Modifiers,
-    },
-    /// The middle button (button number 2).
-    MiddleClick {
-        at: CGPoint,
-    },
+    LeftClick { at: CGPoint, modifiers: Modifiers },
+    MiddleClick { at: CGPoint },
     Scroll(ScrollEvent),
 }
 
@@ -1322,26 +1316,21 @@ pub type GroupBarHandler = Box<dyn FnMut(GroupBarEvent) -> bool + Send>;
 
 struct GroupBarState {
     handler: GroupBarHandler,
-    /// Set from a left press taken until that button comes up ([`install_drag_tap`]'s
-    /// `left`).
     left: Arc<AtomicBool>,
     port: Option<CFRetained<CFMachPort>>,
-    /// The left and the middle button: a press taken is down, and its drags and
-    /// release are taken too.
-    taken: [bool; 2],
+    left_taken: bool,
+    middle_taken: bool,
 }
 
 const MIDDLE_BUTTON: i64 = 2;
 
 impl GroupBarState {
     fn take_left(&mut self, taken: bool) {
-        if std::mem::replace(&mut self.taken[0], taken) != taken {
+        if std::mem::replace(&mut self.left_taken, taken) != taken {
             self.left.store(taken, Ordering::Release);
         }
     }
 
-    /// Whether to swallow the event. `button`: its button number; `scroll`: read
-    /// for a scroll only.
     fn decide(
         &mut self,
         kind: CGEventType,
@@ -1359,19 +1348,19 @@ impl GroupBarState {
                 self.take_left(take);
                 take
             }
-            CGEventType::LeftMouseDragged => self.taken[0],
+            CGEventType::LeftMouseDragged => self.left_taken,
             CGEventType::LeftMouseUp => {
-                let taken = self.taken[0];
+                let taken = self.left_taken;
                 self.take_left(false);
                 taken
             }
             CGEventType::OtherMouseDown => {
-                self.taken[1] =
+                self.middle_taken =
                     button == MIDDLE_BUTTON && (self.handler)(GroupBarEvent::MiddleClick { at });
-                self.taken[1]
+                self.middle_taken
             }
-            CGEventType::OtherMouseDragged => self.taken[1],
-            CGEventType::OtherMouseUp => std::mem::take(&mut self.taken[1]),
+            CGEventType::OtherMouseDragged => self.middle_taken,
+            CGEventType::OtherMouseUp => std::mem::take(&mut self.middle_taken),
             CGEventType::ScrollWheel => (self.handler)(GroupBarEvent::Scroll(scroll())),
             _ => false,
         }
@@ -1380,15 +1369,15 @@ impl GroupBarState {
     /// After the tap was off: a release may have gone by meanwhile.
     fn recheck(&mut self) {
         use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGMouseButton};
-        if self.taken[0] && !Button::Left.is_down() {
+        if self.left_taken && !Button::Left.is_down() {
             self.take_left(false);
         }
         let middle = CGEventSource::button_state(
             CGEventSourceStateID::CombinedSessionState,
             CGMouseButton::Center,
         );
-        if self.taken[1] && !middle {
-            self.taken[1] = false;
+        if self.middle_taken && !middle {
+            self.middle_taken = false;
         }
     }
 }
@@ -1401,7 +1390,8 @@ pub fn install_groupbar_tap(left: Arc<AtomicBool>, handler: GroupBarHandler) -> 
         handler,
         left,
         port: None,
-        taken: [false; 2],
+        left_taken: false,
+        middle_taken: false,
     }));
     let mask = [
         CGEventType::LeftMouseDown,
@@ -1529,7 +1519,8 @@ mod tests {
             }),
             left: Arc::new(AtomicBool::new(false)),
             port: None,
-            taken: [false; 2],
+            left_taken: false,
+            middle_taken: false,
         };
         (state, seen)
     }

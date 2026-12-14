@@ -95,7 +95,7 @@ end)
 
 ---
 
-## 3. All 16 Active Dispatchers (21 Usage Forms)
+## 3. All 24 Active Dispatchers (29 Usage Forms)
 
 Always **call** the factory (`hl.dsp.focus({...})`, not `hl.dsp.focus`). Actions target the focused window. Directions: `"left"`/`"l"`, `"right"`/`"r"`, `"up"`/`"u"`/`"t"`, `"down"`/`"d"`/`"b"`.
 

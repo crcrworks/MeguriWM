@@ -34,11 +34,8 @@ pub struct WindowInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupInfo {
     pub id: GroupId,
-    /// That of its member showing.
     pub workspace: Option<Workspace>,
-    /// Locked itself; `lockgroups` aside.
     pub locked: bool,
-    /// Its member showing is denied from groups.
     pub denied: bool,
     pub current_index: usize,
     pub members: Vec<WindowId>,
@@ -60,7 +57,6 @@ pub struct WorkspaceInfo {
     /// shown, 0 for one with no columns; `None` for a workspace that is no tape, or a
     /// tape with columns not shown.
     pub scrolling_offset: Option<f64>,
-    /// The groups whose member showing is here.
     pub group_count: u32,
 }
 
@@ -233,7 +229,6 @@ impl Snapshot {
             let Some(app) = world.app(w.pid) else {
                 continue;
             };
-            // A member of a group not showing is where the member that shows is.
             let shows = tiling.group_of(w.id).map_or(w.id, Group::current);
             let frame = frame_of(shows).unwrap_or(w.frame);
             let monitor = workspace

@@ -66,16 +66,13 @@ impl Group {
     }
 }
 
-/// What [`Groups::remove`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemoveOutcome {
     pub group: GroupId,
-    /// The window removed was the one showing.
     pub was_current: bool,
     /// The member showing now, when the window removed was the one showing and
     /// others are left.
     pub next_current: Option<WindowId>,
-    /// It was the last member: the group is gone.
     pub dissolved: bool,
 }
 
@@ -86,7 +83,6 @@ pub struct Groups {
     groups: BTreeMap<GroupId, Group>,
     by_window: BTreeMap<WindowId, GroupId>,
     denied: BTreeSet<WindowId>,
-    /// `lockgroups`: no group takes windows in.
     global_lock: bool,
     next_id: u64,
 }
@@ -120,12 +116,10 @@ impl Groups {
         self.by_window.contains_key(&id)
     }
 
-    /// The member of its group that shows.
     pub fn is_current(&self, id: WindowId) -> bool {
         self.group_of(id).is_some_and(|g| g.current() == id)
     }
 
-    /// A member of a group that does not show: the layout parks it.
     pub fn is_hidden_member(&self, id: WindowId) -> bool {
         self.group_of(id).is_some_and(|g| g.current() != id)
     }
@@ -385,7 +379,6 @@ pub enum DragIntoGroup {
     Disabled = 0,
     #[default]
     Enabled = 1,
-    /// Only dropped on the bar of a group.
     OnlyIntoGroupbar = 2,
 }
 
@@ -505,7 +498,7 @@ impl GroupBarConfig {
 
     /// How much of the top of its place a group of `member_count` gives its bar, as
     /// Hyprland's `CHyprGroupBarDecoration` reserves: one row (a row per member when
-    /// `stacked`), and `gaps_out` above with `keep_upper_gap`. None for no bar.
+    /// `stacked`), and `gaps_out` above with `keep_upper_gap`. 0 for no bar.
     pub fn reserved_height(&self, member_count: usize) -> f64 {
         if !self.enabled || member_count == 0 || (self.disable_when_only && member_count == 1) {
             return 0.0;
@@ -629,7 +622,6 @@ mod tests {
         WindowId(n)
     }
 
-    /// A group of `ids`, the first showing.
     fn of(groups: &mut Groups, ids: &[u32]) -> GroupId {
         let gid = groups.create(w(ids[0])).unwrap();
         for &id in &ids[1..] {
@@ -665,7 +657,6 @@ mod tests {
         assert!(!g.set_denied(w(2), Toggle::Off));
         assert!(g.add(a, w(2), true, None));
         assert!(!g.add(a, w(2), true, None));
-        // Into another group, it leaves the first.
         let b = g.create(w(3)).unwrap();
         assert!(g.add(b, w(2), true, None));
         assert_eq!(members(&g, a), [1]);
@@ -681,7 +672,6 @@ mod tests {
         assert_eq!(members(&g, gid), [1, 4, 2, 3]);
         assert!(g.add(gid, w(5), false, None));
         assert_eq!(members(&g, gid), [1, 4, 2, 3, 5]);
-        // Before the one showing, which stays the same window.
         assert!(g.add(gid, w(6), true, Some(0)));
         assert_eq!(members(&g, gid), [6, 1, 4, 2, 3, 5]);
         assert_eq!(current(&g, gid), 1);
@@ -705,7 +695,6 @@ mod tests {
                 dissolved: false,
             }
         );
-        // The last showing: the one before it shows.
         let out = g.remove(w(3)).unwrap();
         assert_eq!(out.next_current, Some(w(1)));
         let out = g.remove(w(1)).unwrap();
@@ -816,10 +805,8 @@ mod tests {
         assert_eq!(current(&g, gid), 3);
         assert!(g.group(gid).unwrap().is_locked());
         assert_eq!(g.restore_group(vec![w(2)], 0, false), None);
-        // The one showing left out: the first shows.
         let other = g.restore_group(vec![w(4), w(2)], 1, false).unwrap();
         assert_eq!(current(&g, other), 4);
-        // New ids never take an old one's.
         assert!(other > gid);
     }
 
@@ -835,7 +822,6 @@ mod tests {
     #[test]
     fn the_bar_reserves_a_row_and_the_upper_gap() {
         let bar = GroupBarConfig::default();
-        // 2 + 3 + 0 + 14, and 2 above.
         assert_eq!(bar.row_height(), 19.0);
         assert_eq!(bar.reserved_height(1), 21.0);
         assert_eq!(bar.reserved_height(3), 21.0);
