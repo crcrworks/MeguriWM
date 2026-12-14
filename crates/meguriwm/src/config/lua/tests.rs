@@ -2219,8 +2219,6 @@ fn a_group_denied_takes_no_window_through_hl_group() {
     assert!(host.commands.borrow().is_empty());
 }
 
-/// [`grouped_state`] with window 3 brought to workspace 1 in a group of its own,
-/// both mapped and showing.
 fn two_groups_state() -> Snapshot {
     use meguri_core::{GroupId, WindowId, Workspace};
     let mut s = grouped_state();

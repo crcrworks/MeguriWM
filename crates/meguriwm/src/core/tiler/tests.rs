@@ -2619,7 +2619,6 @@ fn a_group_of_one_shows_its_bar_unless_disable_when_only() {
     assert!(rig.tiler.scene(&rig.world, 0).groupbars.is_empty());
 }
 
-/// Group 1, 2, 3 with 3 showing and focused.
 fn group_of_three() -> (Rig, meguri_core::GroupId) {
     use meguri_core::GroupCommand as G;
     let mut rig = Rig::new();
@@ -2706,7 +2705,6 @@ fn a_child_popup_over_a_bar_covers_its_tabs() {
     group_command(&mut rig, G::Toggle, 3);
 }
 
-/// A window that floats by itself, where it is.
 fn floater(id: u32, frame: Rect) -> ServerWindow {
     ServerWindow {
         tags: WindowTags(WindowTags::DOCUMENT),
@@ -2714,8 +2712,6 @@ fn floater(id: u32, frame: Rect) -> ServerWindow {
     }
 }
 
-/// Window 2 floating at `frame` in a group of its own, window 3 floating away from
-/// it.
 fn floating_group(frame: Rect) -> (Rig, Rect) {
     use meguri_core::GroupCommand as G;
     let mut rig = Rig::new();
@@ -2746,7 +2742,6 @@ fn a_floating_window_in_front_of_a_floating_groupbar_covers_it() {
             .groupbar_hits(&rig.world, &rig.tiler.scene(&rig.world, 0), 0)
             .on_bar(mid)
     );
-    // Window 3 moved over the bar, of the same level and sublevel.
     rig.add([floater(3, Rect::new(50.0, 100.0, 300.0, 200.0))]);
     let scene = rig.tiler.scene(&rig.world, 0);
     assert_eq!(
@@ -2779,7 +2774,6 @@ fn a_floating_window_focused_last_covers_a_floating_groupbar() {
         floater(3, Rect::new(50.0, 100.0, 300.0, 200.0)),
         floater(4, Rect::new(600.0, 400.0, 300.0, 200.0)),
     ]);
-    // The focus ends on 4, clear of the bar.
     for id in [2, 3, 4] {
         rig.key(id);
         rig.tiler.history.observe(&rig.world, &rig.tiler.tiling);

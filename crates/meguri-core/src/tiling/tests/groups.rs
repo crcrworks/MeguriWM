@@ -1095,12 +1095,8 @@ fn members_not_showing_come_out_where_their_group_shows_as_meguriwm_stops() {
     assert_eq!(out, [(1, below_bar(VISIBLE))]);
 }
 
-// ---- Regressions: floating groups ---------------------------------------------
-
 const A: Rect = Rect::new(100.0, 100.0, 300.0, 200.0);
 
-/// Floating windows 1 (at [`A`]) and 2 (at [`FLOAT`]) grouped, 2 showing at [`A`],
-/// the platform caught up.
 fn floating_pair(world: &mut World) -> Tiling {
     let mut t = tiling();
     put(world, 1, FIXED, A);
@@ -1271,8 +1267,6 @@ fn a_window_opening_behind_joins_the_group_without_showing() {
     assert_eq!(visible(&mut t, &world), [(1, below_bar(VISIBLE))]);
     assert!(t.is_group_hidden(WindowId(2)));
 }
-
-// ---- Regressions: locks, denial, focus ------------------------------------------
 
 #[test]
 fn a_window_of_a_locked_group_goes_into_no_other_but_is_taken_out_by_id() {
@@ -1456,8 +1450,6 @@ fn a_window_always_a_group_is_one_again_back_from_minimized() {
     assert!(t.group_of(WindowId(2)).unwrap().is_locked());
 }
 
-// ---- Regressions: moving and dragging --------------------------------------------
-
 #[test]
 fn moving_a_denied_window_or_grouping_toward_a_group_only_moves_it() {
     let mut world = world();
@@ -1582,7 +1574,6 @@ fn a_group_peeking_in_from_out_of_view_shows_its_bar_cut_at_the_display() {
     assert!(bar.rect.max_x() <= bounds.max_x() && bar.rect.size.width > 0.0);
 }
 
-/// Groups 1 (window 3 showing, left) and 2 (right).
 fn two_groups() -> (Tiling, World) {
     let mut world = world();
     let mut t = tiling();
@@ -1668,8 +1659,6 @@ fn a_window_let_go_over_a_special_workspace_goes_into_its_group_not_the_one_unde
     assert_eq!(members(&t, 2), [2]);
 }
 
-// ---- Regressions: the session ------------------------------------------------------
-
 #[test]
 fn a_window_of_the_session_now_another_process_s_joins_no_group_and_is_not_denied() {
     let mut world = world();
@@ -1687,9 +1676,7 @@ fn a_window_of_the_session_now_another_process_s_joins_no_group_and_is_not_denie
     assert!(!again.is_denied_from_group(WindowId(2)));
 }
 
-/// Group [1, 2, 3] showing 3 next to window 4, saved, 3 then closed: the session
-/// taken up again before it comes back.
-fn resumed_without_3() -> (Tiling, World, Vec<(u32, Rect)>) {
+fn resumed_group_awaiting_window_3() -> (Tiling, World, Vec<(u32, Rect)>) {
     let mut world = world();
     let mut t = grouped_pair(&mut world);
     open_focused(&mut t, &mut world, 3);
@@ -1708,7 +1695,7 @@ fn resumed_without_3() -> (Tiling, World, Vec<(u32, Rect)>) {
 
 #[test]
 fn a_member_of_the_session_back_late_shows_again_in_its_place() {
-    let (mut t, mut world, before) = resumed_without_3();
+    let (mut t, mut world, before) = resumed_group_awaiting_window_3();
     assert_eq!(
         saved(&t, &world).groups,
         [SavedGroup {
@@ -1728,7 +1715,7 @@ fn a_member_of_the_session_back_late_shows_again_in_its_place() {
 
 #[test]
 fn a_member_of_the_session_back_late_waits_through_tabs_switched_and_shows_not() {
-    let (mut t, mut world, _) = resumed_without_3();
+    let (mut t, mut world, _) = resumed_group_awaiting_window_3();
     let shown = current(&t, 1).unwrap();
     group(&mut t, &world, GroupCommand::Next, shown);
     let chosen = current(&t, 1);

@@ -889,7 +889,6 @@ fn gradient_layer(g: &Gradient) -> Retained<CALayer> {
     Retained::into_super(layer)
 }
 
-/// The colours of a gradient layer and where they are, from 0 to 1.
 fn gradient_stops(g: &Gradient) -> (Vec<[f64; 4]>, Vec<f64>) {
     let stops = g.colors();
     if stops.len() <= 1 {

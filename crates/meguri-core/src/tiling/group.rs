@@ -138,7 +138,6 @@ impl Tiling {
                     .is_locked(gid, self.config.group.ignore_group_lock))
     }
 
-    /// Whether `id` may leave its group for another one ([`Groups::may_leave`]).
     pub(super) fn may_leave(&self, id: WindowId) -> bool {
         self.groups.may_leave(
             self.groups.group_of(id).map(Group::id),
@@ -424,7 +423,6 @@ impl Tiling {
         self.focus_joined(ws, src_current, focus)
     }
 
-    /// `id` into `gid`: with the whole of its own group, if it is in one.
     pub(super) fn join_or_merge(
         &mut self,
         world: &World,

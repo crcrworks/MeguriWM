@@ -318,7 +318,6 @@ struct GroupBarTap {
     left: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// What the group bar tap does with an event it takes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum BarTake {
     Swallow,
@@ -681,7 +680,6 @@ mod tests {
     use objc2_core_foundation::CGPoint;
     use std::time::Instant;
 
-    /// One bar of tabs 1, 2, 3 at the top of a window, 2 showing.
     fn bars() -> GroupBarHitMap {
         let spec = GroupBarSpec {
             group_id: GroupId(4),

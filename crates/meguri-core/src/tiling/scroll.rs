@@ -314,8 +314,6 @@ impl Tiling {
                 p.id,
                 p.logical,
             ) {
-                // A column peeking in from out of view shows the part of its bar on
-                // the display.
                 Some((window, mut bar)) => {
                     if p.visibility != TileVisibility::Offscreen || p.peek_transform {
                         bar.rect = bar.rect.intersection(&d.bounds);

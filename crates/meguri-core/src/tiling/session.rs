@@ -25,7 +25,6 @@ pub(super) struct Saved {
     /// The camera of each tape of `restored` as last taken up: one that differs
     /// before more windows come was changed since, and is kept as it is then.
     pub(super) shaped: BTreeMap<Workspace, CameraState>,
-    /// Groups of the session whose members have not all come back yet.
     pub(super) groups: Vec<PendingGroup>,
 }
 
