@@ -43,7 +43,7 @@ hl.config({ ["general.gaps_in"] = 5, general = { ["col.active_border"] = "#33ccf
 | `general.border_size` | Int | `1` | `0..20` | Border width in pt; `0` disables borders. **Restart required** to change |
 | `general.col.active_border` | Gradient | `"0xffffffff"` | color, or `{ colors = {...}, angle = n }` | Focused window border. Supports up to **10 colors** and `angle` (degrees: `0` = left→right, `90` = top→bottom), blended in OkLab via Core Animation (CPU fallback uses first color only) |
 | `general.col.inactive_border` | Gradient | `"0xff444444"` | same as above | Unfocused window border |
-| `general.col.nogroup_border_active`, `general.col.nogroup_border` | Gradient | `"0xffff00ff"`, `"0xffffaaff"` | same as above | Border of a window denied from groups (`hl.dsp.window.deny_from_group`), focused and not |
+| `general.col.nogroup_border_active`, `general.col.nogroup_border` | Gradient | `"0xffff00ff"`, `"0xffffaaff"` | same as above | Border of a window denied from groups (`group = "deny"` window rule), focused and not |
 | `general.layout` | String | `"dwindle"` | `"dwindle"` or `"scrolling"` | Default layout for workspaces without a `layout` workspace rule. Any other string emits a notice and falls back to `"dwindle"` |
 | `general.no_focus_fallback` | Bool | `false` | | `true`: directional focus with no neighbor (and no display to cross to) does nothing instead of wrapping around from the display's opposite edge |
 

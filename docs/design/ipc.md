@@ -276,7 +276,7 @@ launchd サービスとログインシェル（fish / zsh / ssh 等）で環境�
 | `focus` | `{ direction }` / `{ workspace, on_current_monitor? }` / `{ monitor }` | Core (`Inbox`) | フォーカス移動・ワークスペース切替（`COUNT` 超過など未対応セレクタは `unavailable`） |
 | `window.focus_id` | `{ id }` | Core (`Inbox`) | 指定 `WindowId` へ直接フォーカス（§7.2 の `Command::FocusWindow`） |
 | `window.move` | `{ direction, group_aware?, id? }` / `{ workspace, follow?, id? }` / `{ monitor, follow?, id? }` / `{ into_group, id? }` / `{ into_or_create_group, id? }` / `{ out_of_group: true\|direction, id? }` | Core (`Inbox`) | ウィンドウ移動。`group_aware: true` は Hyprland の `movewindoworgroup`、`into_group` / `into_or_create_group` / `out_of_group` はグループへの出し入れ（向きは `direction` と同じ語） |
-| `window.deny_from_group` | `{ action?: "toggle"\|"on"\|"off"\|"set"\|"unset", id? }` | Core (`Inbox`) | グループに入れないウィンドウにする（`denywindowfromgroup`） |
+| `window.deny_from_group` | `{ action?: "toggle"\|"on"\|"off"\|"set"\|"unset", id? }` | Core (`Inbox`) | フォーカス中ウィンドウが属するグループを拒否状態にし、新規参加を防ぐ（`denywindowfromgroup`） |
 | `group.toggle` / `group.next` / `group.prev` | `{ id? }` | Core (`Inbox`) | グループ化・解除（`togglegroup`）と表示メンバーの切替（`changegroupactive f` / `b`） |
 | `group.active` | `{ index, id? }` | Core (`Inbox`) | `index` 番目（1 から。0 以下は最後）を表示。`index` は整数で必須 |
 | `group.move_window` | `{ forward?: bool, id? }` | Core (`Inbox`) | 表示中のメンバーをタブ 1 つ前後へ（既定 `forward: true`） |

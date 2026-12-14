@@ -124,7 +124,7 @@ Always **call** the factory (`hl.dsp.focus({...})`, not `hl.dsp.focus`). Actions
 | 21 | `hl.dsp.no_op()` | Do nothing (useful with `catchall`) |
 | 22 | `hl.dsp.window.move({ into_group = dir })`, `({ into_or_create_group = dir })` | Move the focused window into the group in `dir` (`into_or_create_group` makes a group of the window there when it is in none) |
 | 23 | `hl.dsp.window.move({ out_of_group = true \| dir })` | Take the focused window out of its group (toward `dir` if given) |
-| 24 | `hl.dsp.window.deny_from_group({ action = act })` | Keep the focused window out of groups (`"on"`/`"enable"`/`"set"`, `"off"`/`"disable"`/`"unset"`, default toggle) |
+| 24 | `hl.dsp.window.deny_from_group({ action = act })` | Deny the focused window's group from accepting new windows (`"on"`/`"enable"`/`"set"`, `"off"`/`"disable"`/`"unset"`, default toggle) |
 | 25 | `hl.dsp.group.toggle()` | Make the focused window a group, or dissolve its group |
 | 26 | `hl.dsp.group.next()`, `hl.dsp.group.prev()` | Show the next / previous member of the focused group |
 | 27 | `hl.dsp.group.active({ index = n })` | Show member `n` (from 1; `0` or less for the last). `index` required |
