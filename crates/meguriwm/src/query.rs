@@ -287,7 +287,7 @@ impl Snapshot {
                 id: g.id(),
                 workspace: tiling.workspace_of(g.current()),
                 locked: g.is_locked(),
-                denied: tiling.is_denied_from_group(g.current()),
+                denied: g.is_denied(),
                 current_index: g.current_index(),
                 members: g.members().to_vec(),
             })

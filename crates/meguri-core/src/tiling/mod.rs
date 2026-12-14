@@ -228,7 +228,7 @@ impl Tiling {
         // A reload since the last update: windows arriving or moving now go into the
         // layout it gives.
         self.migrate_layouts(world);
-        if !self.saved.windows.is_empty() {
+        if !self.saved.windows.is_empty() || !self.saved.groups.is_empty() {
             self.take_up_saved(world);
         }
         self.map_new(world);
@@ -243,10 +243,9 @@ impl Tiling {
             let Some(&ws) = self.placed.get(&id) else {
                 continue;
             };
+            // A group floats whole ([`Tiling::set_float`]): its members stay in it.
             let floats = self.wants_float(world, id);
-            if floats {
-                self.detach_if_multi_member(world, id);
-            } else {
+            if !floats {
                 self.leave_group(world, id);
             }
             self.placed.remove(&id);
@@ -303,9 +302,6 @@ impl Tiling {
             self.pinned.remove(&id);
             let fresh =
                 self.updated && !self.away.contains_key(&id) && !self.floating.contains_key(&id);
-            if self.floating.contains_key(&id) {
-                self.detach_if_multi_member(world, id);
-            }
             let ws = match self.floating.remove(&id) {
                 Some(ws) => ws,
                 None => {
@@ -318,7 +314,7 @@ impl Tiling {
                     ws
                 }
             };
-            if self.group_on_arrival(ws, id, active, fresh) {
+            if self.group_on_arrival(world, ws, id, active, fresh) {
                 self.arrived(world, id);
                 continue;
             }
@@ -346,11 +342,18 @@ impl Tiling {
             })
             .map(|w| (w.id, w.frame))
             .collect();
+        let active = match focused {
+            Some(f) if new.iter().any(|&(id, _)| id == f) => self.focus.seen,
+            f => f,
+        };
         let mut fresh = Vec::new();
         for (id, frame) in new {
             let away = self.away.contains_key(&id);
             if let Some(ws) = self.arriving(world, id, frame) {
                 self.floating.insert(id, ws);
+                if self.updated && !away && !self.groups.is_grouped(id) {
+                    self.auto_group(world, ws, id, active);
+                }
                 self.arrived(world, id);
                 if !away {
                     fresh.push(id);
@@ -739,6 +742,7 @@ impl Tiling {
                 cmd @ (GroupCommand::AddToGroup { .. }
                 | GroupCommand::RemoveFromGroup { .. }
                 | GroupCommand::FocusMember { .. }
+                | GroupCommand::SwitchMember { .. }
                 | GroupCommand::Lock { all: true, .. }),
             ) => return self.group_by_id(world, cmd),
             Command::Layout(LayoutCommand::Scrolling(cmd)) => {

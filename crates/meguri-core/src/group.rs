@@ -23,6 +23,7 @@ pub struct Group {
     members: Vec<WindowId>,
     current: usize,
     locked: bool,
+    denied: bool,
 }
 
 impl Group {
@@ -57,6 +58,11 @@ impl Group {
         self.locked
     }
 
+    /// Refuses every window (`denywindowfromgroup`), whatever the locks say.
+    pub fn is_denied(&self) -> bool {
+        self.denied
+    }
+
     pub fn contains(&self, id: WindowId) -> bool {
         self.members.contains(&id)
     }
@@ -76,7 +82,7 @@ pub struct RemoveOutcome {
     pub dissolved: bool,
 }
 
-/// Every group, and the windows denied from groups (`denywindowfromgroup`). Each
+/// Every group, and the windows a rule keeps out of groups (`group = "deny"`). Each
 /// window is in at most one group.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Groups {
@@ -124,12 +130,13 @@ impl Groups {
         self.group_of(id).is_some_and(|g| g.current() != id)
     }
 
-    pub fn is_denied(&self, id: WindowId) -> bool {
+    /// Kept out of groups by a rule (`group = "deny"`).
+    pub fn is_window_denied(&self, id: WindowId) -> bool {
         self.denied.contains(&id)
     }
 
     /// Returns whether it changed.
-    pub fn set_denied(&mut self, id: WindowId, toggle: Toggle) -> bool {
+    pub fn set_window_denied(&mut self, id: WindowId, toggle: Toggle) -> bool {
         let now = self.denied.contains(&id);
         let deny = toggled(now, toggle);
         if deny == now {
@@ -169,15 +176,37 @@ impl Groups {
         std::mem::replace(&mut g.locked, lock) != lock
     }
 
-    /// A group of `id` alone. None when it is in a group already, or denied.
-    pub fn create(&mut self, id: WindowId) -> Option<GroupId> {
-        if self.is_grouped(id) || self.is_denied(id) {
-            return None;
-        }
-        Some(self.insert_group(vec![id], 0, false))
+    /// `denywindowfromgroup`. Returns whether it changed.
+    pub fn set_group_denied(&mut self, gid: GroupId, toggle: Toggle) -> bool {
+        let Some(g) = self.groups.get_mut(&gid) else {
+            return false;
+        };
+        let deny = toggled(g.denied, toggle);
+        std::mem::replace(&mut g.denied, deny) != deny
     }
 
-    fn insert_group(&mut self, members: Vec<WindowId>, current: usize, locked: bool) -> GroupId {
+    /// Whether a window of the group `source` (None for one in no group) may leave
+    /// it for another, as Hyprland's `canBeGroupedInto` asks of the source: not out
+    /// of a locked group, or with every group locked, unless `ignore_lock`.
+    pub fn may_leave(&self, source: Option<GroupId>, ignore_lock: bool) -> bool {
+        source.is_none_or(|gid| !self.is_locked(gid, ignore_lock))
+    }
+
+    /// A group of `id` alone. None when it is in a group already, or denied.
+    pub fn create(&mut self, id: WindowId) -> Option<GroupId> {
+        if self.is_grouped(id) || self.is_window_denied(id) {
+            return None;
+        }
+        Some(self.insert_group(vec![id], 0, false, false))
+    }
+
+    fn insert_group(
+        &mut self,
+        members: Vec<WindowId>,
+        current: usize,
+        locked: bool,
+        denied: bool,
+    ) -> GroupId {
         let id = GroupId(self.next_id);
         self.next_id += 1;
         for &m in &members {
@@ -190,6 +219,7 @@ impl Groups {
                 members,
                 current,
                 locked,
+                denied,
             },
         );
         id
@@ -207,8 +237,8 @@ impl Groups {
 
     /// Puts `id` into `target` at `at` (0 to its length), else right after the member
     /// showing with `insert_after_current`, else last. It does not show yet
-    /// ([`Groups::activate`]). False for a denied window, one already in `target` or
-    /// a target that does not exist; one in another group leaves it.
+    /// ([`Groups::activate`]). False for a window denied, one already in `target`, a
+    /// target denied or one that does not exist; one in another group leaves it.
     pub fn add(
         &mut self,
         target: GroupId,
@@ -216,10 +246,20 @@ impl Groups {
         insert_after_current: bool,
         at: Option<usize>,
     ) -> bool {
-        if self.is_denied(id) || self.by_window.get(&id) == Some(&target) {
+        if self.is_window_denied(id) || self.groups.get(&target).is_none_or(|g| g.denied) {
             return false;
         }
-        if !self.groups.contains_key(&target) {
+        self.put(target, id, insert_after_current, at)
+    }
+
+    fn put(
+        &mut self,
+        target: GroupId,
+        id: WindowId,
+        insert_after_current: bool,
+        at: Option<usize>,
+    ) -> bool {
+        if self.by_window.get(&id) == Some(&target) || !self.groups.contains_key(&target) {
             return false;
         }
         self.remove(id);
@@ -239,8 +279,8 @@ impl Groups {
         true
     }
 
-    /// Takes `id` out of its group. The member after it shows in its place (the one
-    /// before it when it was last), as Hyprland's `removeFromGroup`.
+    /// Takes `id` out of its group. The member before it shows in its place (the
+    /// new first one when it was first), as Hyprland's `CGroup::remove`.
     pub fn remove(&mut self, id: WindowId) -> Option<RemoveOutcome> {
         let gid = self.by_window.remove(&id)?;
         let g = self.groups.get_mut(&gid)?;
@@ -256,7 +296,7 @@ impl Groups {
                 dissolved: true,
             });
         }
-        if i < g.current || g.current >= g.members.len() {
+        if i < g.current || (i == g.current && i > 0) {
             g.current -= 1;
         }
         Some(RemoveOutcome {
@@ -318,8 +358,8 @@ impl Groups {
     }
 
     /// `movegroupwindow`: `id` changes places with the member after it (before it
-    /// without `forward`). Off an end it goes round to the other, the rest keeping
-    /// their order, as Hyprland's head moves. The member showing stays the same window.
+    /// without `forward`), round the ends, as Hyprland's `swapWithNext`. The member
+    /// showing stays the same window.
     pub fn move_member(&mut self, id: WindowId, forward: bool) -> bool {
         let Some(&gid) = self.by_window.get(&id) else {
             return false;
@@ -332,12 +372,12 @@ impl Groups {
             return false;
         };
         let showing = g.current();
-        match (forward, i) {
-            (true, i) if i + 1 == n => g.members.rotate_right(1),
-            (false, 0) => g.members.rotate_left(1),
-            (true, i) => g.members.swap(i, i + 1),
-            (false, i) => g.members.swap(i, i - 1),
-        }
+        let j = if forward {
+            (i + 1) % n
+        } else {
+            (i + n - 1) % n
+        };
+        g.members.swap(i, j);
         g.current = g.index_of(showing).unwrap_or(0);
         true
     }
@@ -355,6 +395,7 @@ impl Groups {
         members: Vec<WindowId>,
         current: usize,
         locked: bool,
+        denied: bool,
     ) -> Option<GroupId> {
         let showing = members.get(current).copied();
         let mut kept: Vec<WindowId> = Vec::with_capacity(members.len());
@@ -369,7 +410,13 @@ impl Groups {
         let current = showing
             .and_then(|s| kept.iter().position(|&m| m == s))
             .unwrap_or(0);
-        Some(self.insert_group(kept, current, locked))
+        Some(self.insert_group(kept, current, locked, denied))
+    }
+
+    /// A member of a group taken up from the session that comes after the group,
+    /// at `at`: in spite of the group's lock or denial, which were its own.
+    pub fn restore_member(&mut self, gid: GroupId, id: WindowId, at: usize) -> bool {
+        !self.is_grouped(id) && self.put(gid, id, false, Some(at))
     }
 }
 
@@ -596,8 +643,14 @@ pub enum GroupCommand {
         group: GroupId,
         window: WindowId,
     },
-    /// `index` from 0.
+    /// `index` from 0: it shows and is focused.
     FocusMember {
+        group: GroupId,
+        index: usize,
+    },
+    /// `index` from 0: it shows, focused only if the member showing was (the wheel
+    /// over a bar).
+    SwitchMember {
         group: GroupId,
         index: usize,
     },
@@ -650,11 +703,11 @@ mod tests {
         let a = g.create(w(1)).unwrap();
         assert_eq!(g.create(w(1)), None);
         assert!(g.is_grouped(w(1)) && g.is_current(w(1)));
-        assert!(g.set_denied(w(2), Toggle::Toggle));
+        assert!(g.set_window_denied(w(2), Toggle::Toggle));
         assert_eq!(g.create(w(2)), None);
         assert!(!g.add(a, w(2), true, None));
-        assert!(g.set_denied(w(2), Toggle::Off));
-        assert!(!g.set_denied(w(2), Toggle::Off));
+        assert!(g.set_window_denied(w(2), Toggle::Off));
+        assert!(!g.set_window_denied(w(2), Toggle::Off));
         assert!(g.add(a, w(2), true, None));
         assert!(!g.add(a, w(2), true, None));
         let b = g.create(w(3)).unwrap();
@@ -681,7 +734,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_one_showing_shows_the_next_and_the_last_takes_the_group_away() {
+    fn removing_the_one_showing_shows_the_one_before_and_the_last_takes_the_group_away() {
         let mut g = Groups::default();
         let gid = of(&mut g, &[1, 2, 3]);
         g.activate(w(2));
@@ -691,17 +744,21 @@ mod tests {
             RemoveOutcome {
                 group: gid,
                 was_current: true,
-                next_current: Some(w(3)),
+                next_current: Some(w(1)),
                 dissolved: false,
             }
         );
-        let out = g.remove(w(3)).unwrap();
-        assert_eq!(out.next_current, Some(w(1)));
         let out = g.remove(w(1)).unwrap();
+        assert_eq!(
+            out.next_current,
+            Some(w(3)),
+            "the first shows the new first"
+        );
+        let out = g.remove(w(3)).unwrap();
         assert!(out.dissolved && out.was_current && out.next_current.is_none());
         assert!(g.is_empty());
-        assert!(!g.is_grouped(w(1)));
-        assert_eq!(g.remove(w(1)), None);
+        assert!(!g.is_grouped(w(3)));
+        assert_eq!(g.remove(w(3)), None);
     }
 
     #[test]
@@ -751,17 +808,17 @@ mod tests {
     }
 
     #[test]
-    fn moving_a_member_swaps_it_or_goes_round_the_ends_and_the_same_one_shows() {
+    fn moving_a_member_swaps_it_round_the_ends_and_the_same_one_shows() {
         let mut g = Groups::default();
         let gid = of(&mut g, &[1, 2, 3]);
         assert!(g.move_member(w(1), true));
         assert_eq!(members(&g, gid), [2, 1, 3]);
         assert_eq!(current(&g, gid), 1);
         assert!(g.move_member(w(2), false));
-        assert_eq!(members(&g, gid), [1, 3, 2], "the rest keep their order");
+        assert_eq!(members(&g, gid), [3, 1, 2], "swapped with the last");
         assert_eq!(current(&g, gid), 1);
         assert!(g.move_member(w(2), true));
-        assert_eq!(members(&g, gid), [2, 1, 3]);
+        assert_eq!(members(&g, gid), [2, 1, 3], "swapped with the first");
         assert_eq!(current(&g, gid), 1);
         let one = g.create(w(9)).unwrap();
         assert!(!g.move_member(w(9), true));
@@ -785,6 +842,32 @@ mod tests {
     }
 
     #[test]
+    fn a_group_denied_takes_no_window_whatever_the_locks() {
+        let mut g = Groups::default();
+        let gid = of(&mut g, &[1, 2]);
+        assert!(g.set_group_denied(gid, Toggle::Toggle));
+        assert!(g.group(gid).unwrap().is_denied());
+        assert!(!g.set_group_denied(gid, Toggle::On));
+        assert!(!g.add(gid, w(3), true, None));
+        assert!(!g.is_grouped(w(3)));
+        assert!(g.set_group_denied(gid, Toggle::Off));
+        assert!(g.add(gid, w(3), true, None));
+    }
+
+    #[test]
+    fn a_window_leaves_a_locked_group_only_with_the_lock_ignored() {
+        let mut g = Groups::default();
+        let gid = of(&mut g, &[1, 2]);
+        assert!(g.may_leave(Some(gid), false) && g.may_leave(None, false));
+        g.set_lock(gid, Toggle::On);
+        assert!(!g.may_leave(Some(gid), false));
+        assert!(g.may_leave(Some(gid), true));
+        g.set_lock(gid, Toggle::Off);
+        g.set_global_lock(Toggle::On);
+        assert!(!g.may_leave(Some(gid), false));
+    }
+
+    #[test]
     fn dissolving_gives_the_members_back() {
         let mut g = Groups::default();
         let gid = of(&mut g, &[1, 2, 3]);
@@ -799,13 +882,20 @@ mod tests {
         let mut g = Groups::default();
         g.create(w(2));
         let gid = g
-            .restore_group(vec![w(1), w(2), w(3), w(1)], 2, true)
+            .restore_group(vec![w(1), w(2), w(3), w(1)], 2, true, true)
             .unwrap();
         assert_eq!(members(&g, gid), [1, 3]);
         assert_eq!(current(&g, gid), 3);
         assert!(g.group(gid).unwrap().is_locked());
-        assert_eq!(g.restore_group(vec![w(2)], 0, false), None);
-        let other = g.restore_group(vec![w(4), w(2)], 1, false).unwrap();
+        assert!(g.group(gid).unwrap().is_denied());
+        assert!(
+            g.restore_member(gid, w(5), 1),
+            "a denied group takes its own back"
+        );
+        assert_eq!(members(&g, gid), [1, 5, 3]);
+        assert!(!g.add(gid, w(6), false, None));
+        assert_eq!(g.restore_group(vec![w(2)], 0, false, false), None);
+        let other = g.restore_group(vec![w(4), w(2)], 1, false, false).unwrap();
         assert_eq!(current(&g, other), 4);
         assert!(other > gid);
     }
@@ -813,10 +903,10 @@ mod tests {
     #[test]
     fn denied_windows_gone_are_forgotten() {
         let mut g = Groups::default();
-        g.set_denied(w(1), Toggle::On);
-        g.set_denied(w(2), Toggle::On);
+        g.set_window_denied(w(1), Toggle::On);
+        g.set_window_denied(w(2), Toggle::On);
         g.retain_windows(|id| id == w(2));
-        assert!(!g.is_denied(w(1)) && g.is_denied(w(2)));
+        assert!(!g.is_window_denied(w(1)) && g.is_window_denied(w(2)));
     }
 
     #[test]

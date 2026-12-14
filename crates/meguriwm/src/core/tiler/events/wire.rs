@@ -81,7 +81,7 @@ impl Observer {
                 .map(|g| GroupDto {
                     id: g.id().0,
                     locked: self.groups.is_locked(g.id(), false),
-                    denied: self.groups.is_denied(info.id),
+                    denied: g.is_denied(),
                     current: g.current().0,
                     members: g.members().iter().map(|w| w.0).collect(),
                 }),

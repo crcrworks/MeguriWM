@@ -54,6 +54,20 @@ impl SavedLayout {
                 .any(|c| c.tiles.iter().any(|t| t.0 == id)),
         }
     }
+
+    /// `new` in the place of `old`. Returns whether `old` was there.
+    pub fn replace(&mut self, old: WindowId, new: WindowId) -> bool {
+        match self {
+            Self::Dwindle(shape) => shape.replace(old, new),
+            Self::Scrolling(tape) => tape
+                .columns
+                .iter_mut()
+                .flat_map(|c| c.tiles.iter_mut())
+                .find(|t| t.0 == old)
+                .map(|t| t.0 = new)
+                .is_some(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -83,6 +97,8 @@ pub struct Session {
 pub struct SavedGroup {
     pub current: usize,
     pub locked: bool,
+    /// `denywindowfromgroup`: written as `denied` before the members.
+    pub denied: bool,
     pub members: Vec<WindowId>,
 }
 
@@ -174,6 +190,9 @@ impl Session {
         }
         for g in &self.groups {
             let _ = write!(out, "group {} {}", g.current, u8::from(g.locked));
+            if g.denied {
+                out.push_str(" denied");
+            }
             for m in &g.members {
                 let _ = write!(out, " {}", m.0);
             }
@@ -294,6 +313,8 @@ impl Session {
                 "group" if version >= 5 => {
                     let current: usize = parse(words.next()).ok_or_else(bad)?;
                     let locked = flag(words.next()).ok_or_else(bad)?;
+                    let mut words = words.peekable();
+                    let denied = words.next_if_eq(&"denied").is_some();
                     let members = words
                         .map(|w| parse(Some(w)).map(WindowId))
                         .collect::<Option<Vec<WindowId>>>()
@@ -306,6 +327,7 @@ impl Session {
                     session.groups.push(SavedGroup {
                         current,
                         locked,
+                        denied,
                         members,
                     });
                     continue;
@@ -679,11 +701,13 @@ mod tests {
                 SavedGroup {
                     current: 1,
                     locked: true,
+                    denied: false,
                     members: vec![WindowId(11), WindowId(14)],
                 },
                 SavedGroup {
                     current: 0,
                     locked: false,
+                    denied: true,
                     members: vec![WindowId(23)],
                 },
             ],
@@ -697,7 +721,7 @@ mod tests {
         let text = session.write();
         assert!(text.starts_with("meguriwm-session 5\n"));
         assert!(text.contains("tree 2 sh0.3333333333333333 w11 sv0.5 w13 w14\n"));
-        assert!(text.contains("lockgroups 1\ngroup 1 1 11 14\ngroup 0 0 23\n"));
+        assert!(text.contains("lockgroups 1\ngroup 1 1 11 14\ngroup 0 0 denied 23\n"));
         assert!(
             text.contains("tape 3 1 -147.5 1 col p0.5 - 1 21:1 22:0.25 col f800 p0.333 0 23:1\n")
         );
@@ -755,6 +779,8 @@ mod tests {
             format!("{good}group 0 0 1 1\n"),
             format!("{good}group 0 0 x\n"),
             format!("{good}group x 0 1\n"),
+            format!("{good}group 0 0 denied\n"),
+            format!("{good}group 0 0 1 denied\n"),
             format!("{good}lockgroups\n"),
             format!("{good}lockgroups yes\n"),
             format!("{good}lockgroups 1 1\n"),

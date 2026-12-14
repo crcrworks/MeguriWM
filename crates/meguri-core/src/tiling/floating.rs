@@ -333,6 +333,9 @@ impl Tiling {
         if !tiled {
             self.pinned.remove(&subject);
         }
+        // Its group with it: the next update moves every member, the one showing
+        // where it floats or into the layout, the rest parked.
+        self.choose_group_kind(world, subject, !tiled);
         Effect::Relayout
     }
 

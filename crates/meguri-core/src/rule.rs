@@ -87,13 +87,11 @@ pub struct Count {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Facts<'a> {
     pub id: WorkspaceId,
+    /// A group counts once, by its member showing, as Hyprland counts its targets.
     pub tiled: usize,
     pub floating: usize,
     /// Of the floating ones, the pinned ones.
     pub pinned: usize,
-    /// Of the tiled and the floating ones, the members of groups that do not show.
-    pub hidden_tiled: usize,
-    pub hidden_floating: usize,
     /// Groups, by where the member showing is.
     pub groups: usize,
     pub tiled_groups: usize,
@@ -139,8 +137,6 @@ impl Facts<'static> {
             tiled: 0,
             floating: 0,
             pinned: 0,
-            hidden_tiled: 0,
-            hidden_floating: 0,
             groups: 0,
             tiled_groups: 0,
             floating_groups: 0,
@@ -154,9 +150,10 @@ impl Facts<'static> {
 }
 
 impl Facts<'_> {
-    /// A window parked because its workspace is not shown counts as visible; one of a
-    /// group that does not show does not. Only floating windows are pinned, so no
-    /// tile counts with `p`, and grouped windows are never pinned.
+    /// A window parked because its workspace is not shown counts as visible, and the
+    /// members of a group that do not show are not counted at all (`v` changes
+    /// nothing). Only floating windows are pinned, so no tile counts with `p`, and
+    /// grouped windows are never pinned.
     fn count(&self, count: Count) -> usize {
         if count.groups {
             return match (count.pinned, count.tiled) {
@@ -172,18 +169,10 @@ impl Facts<'_> {
                 _ => self.pinned,
             };
         }
-        let (tiled, floating) = if count.visible {
-            (
-                self.tiled.saturating_sub(self.hidden_tiled),
-                self.floating.saturating_sub(self.hidden_floating),
-            )
-        } else {
-            (self.tiled, self.floating)
-        };
         match count.tiled {
-            Some(true) => tiled,
-            Some(false) => floating,
-            None => tiled + floating,
+            Some(true) => self.tiled,
+            Some(false) => self.floating,
+            None => self.tiled + self.floating,
         }
     }
 }
@@ -590,10 +579,8 @@ mod tests {
     #[test]
     fn groups_count_by_where_the_member_showing_is() {
         let ws = Facts {
-            tiled: 4,
-            floating: 2,
-            hidden_tiled: 2,
-            hidden_floating: 1,
+            tiled: 2,
+            floating: 1,
             groups: 2,
             tiled_groups: 1,
             floating_groups: 1,
@@ -603,11 +590,11 @@ mod tests {
         assert!(matches("w[tg1]", ws));
         assert!(matches("w[fg1]", ws));
         assert!(!matches("w[pg1]", ws));
-        assert!(matches("w[t4]", ws));
+        assert!(matches("w[t2]", ws));
         assert!(matches("w[tv2]", ws));
         assert!(matches("w[fv1]", ws));
         assert!(matches("w[v3]", ws));
-        assert!(matches("w[6]", ws));
+        assert!(matches("w[3]", ws));
     }
 
     #[test]

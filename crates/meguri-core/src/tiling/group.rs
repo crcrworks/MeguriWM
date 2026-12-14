@@ -1,4 +1,5 @@
 use super::Tiling;
+use super::floating::Restore;
 use super::types::{Effect, Target, Toggle, Workspace};
 use crate::border::BorderKind;
 use crate::event::WindowId;
@@ -7,7 +8,7 @@ use crate::group::{
     DragIntoGroup, Group, GroupBarConfig, GroupBarRect, GroupCommand, GroupId, Groups,
     RemoveOutcome,
 };
-use crate::layout::{Direction, InsertOptions, neighbor};
+use crate::layout::{Direction, InsertOptions, LayoutKind, neighbor};
 use crate::workspace::{display_at, hidden};
 use crate::world::{Manage, World};
 
@@ -87,8 +88,9 @@ impl Tiling {
         self.group_hidden.contains(&id)
     }
 
+    /// Kept out of groups by a rule (`group = "deny"`).
     pub fn is_denied_from_group(&self, id: WindowId) -> bool {
-        self.groups.is_denied(id)
+        self.groups.is_window_denied(id)
     }
 
     /// Which colours its border takes, as Hyprland's `getBorderColor`: a group
@@ -97,7 +99,7 @@ impl Tiling {
         match self.groups.group_of(id) {
             Some(g) if self.groups.is_locked(g.id(), false) => BorderKind::GroupLocked,
             Some(_) => BorderKind::Group,
-            None if self.groups.is_denied(id) => BorderKind::NoGroup,
+            None if self.groups.is_window_denied(id) => BorderKind::NoGroup,
             None => BorderKind::Normal,
         }
     }
@@ -118,7 +120,7 @@ impl Tiling {
         Some(self.logical_frame_of(world, current))
     }
 
-    fn group_place(&self, gid: GroupId) -> Option<(Workspace, bool)> {
+    pub(super) fn group_place(&self, gid: GroupId) -> Option<(Workspace, bool)> {
         let c = self.groups.group(gid)?.current();
         match self.placed.get(&c) {
             Some(&ws) => Some((ws, true)),
@@ -126,12 +128,22 @@ impl Tiling {
         }
     }
 
-    /// opened to `invade`.
-    fn accepts(&self, gid: GroupId, invade: bool) -> bool {
-        invade
-            || !self
-                .groups
-                .is_locked(gid, self.config.group.ignore_group_lock)
+    /// Whether `gid` takes a window: not denied, and not locked unless the lock is
+    /// ignored or the window opens to `invade`.
+    pub(super) fn accepts(&self, gid: GroupId, invade: bool) -> bool {
+        self.groups.group(gid).is_some_and(|g| !g.is_denied())
+            && (invade
+                || !self
+                    .groups
+                    .is_locked(gid, self.config.group.ignore_group_lock))
+    }
+
+    /// Whether `id` may leave its group for another one ([`Groups::may_leave`]).
+    pub(super) fn may_leave(&self, id: WindowId) -> bool {
+        self.groups.may_leave(
+            self.groups.group_of(id).map(Group::id),
+            self.config.group.ignore_group_lock,
+        )
     }
 
     fn in_layout(&self, id: WindowId) -> bool {
@@ -141,7 +153,8 @@ impl Tiling {
             .is_some_and(|t| t.contains(id))
     }
 
-    /// keeps it there.
+    /// Floats `id` (`tiled` false) or tiles it, over what it would be, or what the
+    /// user chose.
     fn choose_kind(&mut self, world: &World, id: WindowId, tiled: bool) {
         match (world.manage(id), tiled) {
             (Some(Manage::Tile), true) => {
@@ -160,6 +173,19 @@ impl Tiling {
         }
     }
 
+    /// The other members of the group of `id` float (`tiled` false) or tile as it
+    /// does, none of them pinned: a group floats or tiles whole, as Hyprland's
+    /// `togglefloating` does its target.
+    pub(super) fn choose_group_kind(&mut self, world: &World, id: WindowId, tiled: bool) {
+        let Some(members) = self.groups.group_of(id).map(|g| g.members().to_vec()) else {
+            return;
+        };
+        for m in members.into_iter().filter(|&m| m != id) {
+            self.choose_kind(world, m, tiled);
+            self.pinned.remove(&m);
+        }
+    }
+
     fn floating_frame(&self, world: &World, id: WindowId) -> Option<Rect> {
         self.floats
             .resized
@@ -168,6 +194,19 @@ impl Tiling {
             .or_else(|| world.window(id).map(|w| w.frame))
     }
 
+    /// Where a floating window shows: where it is going or is, else (closed, or
+    /// parked already) where it was at the last layout.
+    fn last_floating_frame(&self, world: &World, id: WindowId) -> Option<Rect> {
+        self.floating_frame(world, id)
+            .filter(|f| !hidden(*f, world.displays()))
+            .or_else(|| {
+                let r = self.floats.anchors.get(&id)?;
+                let o = Self::origin(world, self.monitor_of(*self.floating.get(&id)?)?)?;
+                Some(r.offset(o.x, o.y))
+            })
+    }
+
+    /// `new` takes the place of `old` in the layout: its tile, or (floating) the
     /// floating window's frame (where it goes back to, of a workspace not shown).
     fn show_in_place(&mut self, world: &World, old: WindowId, new: WindowId) {
         if let Some(&ws) = self.placed.get(&old) {
@@ -186,10 +225,7 @@ impl Tiling {
             self.floats.resized.remove(&new);
             if let Some(r) = self.floats.restore.remove(&old) {
                 self.floats.restore.insert(new, r);
-            } else if let Some(frame) = self
-                .floating_frame(world, old)
-                .filter(|f| !hidden(*f, world.displays()))
-            {
+            } else if let Some(frame) = self.last_floating_frame(world, old) {
                 self.resize_floating(new, frame);
             }
             self.floats.resized.remove(&old);
@@ -217,39 +253,58 @@ impl Tiling {
         }
     }
 
+    /// A member that did not show and floats goes back to where its group shows,
+    /// out of the corner it was parked in: at once on a workspace shown, else as its
+    /// workspace shows again or as it comes back (minimized, it went away).
     pub(super) fn leave_group(&mut self, world: &World, id: WindowId) -> Option<RemoveOutcome> {
         let out = self.groups.remove(id)?;
         if let Some(next) = out.next_current {
             self.show_in_place(world, id, next);
         } else if !out.was_current
-            && self.floating.contains_key(&id)
-            && let Some(frame) = self
-                .groups
-                .group(out.group)
-                .and_then(|g| self.floating_frame(world, g.current()))
+            && let Some(&ws) = self.floating.get(&id)
+            && let Some(current) = self.groups.group(out.group).map(Group::current)
         {
-            self.resize_floating(id, frame);
+            let parked = world
+                .window(id)
+                .is_none_or(|w| hidden(w.frame, world.displays()));
+            let shown = self.is_shown(ws);
+            if let Some(r) = self.floats.restore.get(&current).copied() {
+                self.floats.restore.insert(id, r);
+            } else if let Some(frame) = self.last_floating_frame(world, current) {
+                if shown && !parked {
+                    self.resize_floating(id, frame);
+                } else if let Some(o) = self.monitor_of(ws).and_then(|m| Self::origin(world, m)) {
+                    self.floats.restore.insert(
+                        id,
+                        Restore {
+                            frame: frame.offset(-o.x, -o.y),
+                            seen_parked: false,
+                            given: !shown,
+                        },
+                    );
+                }
+            }
         }
         Some(out)
     }
 
-    pub(super) fn detach_if_multi_member(&mut self, world: &World, id: WindowId) {
-        if self.groups.group_of(id).is_some_and(|g| g.len() > 1) {
-            self.leave_group(world, id);
-        }
-    }
-
     /// `id` goes into `gid` and shows there, out of its own group and its place:
     /// as Hyprland's `moveWindowIntoGroup`, it becomes a tile or floats as the
-    /// group does.
+    /// group does. Not out of a locked group, unless the lock is ignored. Focused
+    /// with `focus`, if the group shows.
     pub(super) fn join_group(
         &mut self,
         world: &World,
         id: WindowId,
         gid: GroupId,
         at: Option<usize>,
+        focus: bool,
     ) -> Effect {
-        if self.groups.is_denied(id) || self.groups.group_of(id).map(Group::id) == Some(gid) {
+        if self.groups.is_window_denied(id)
+            || self.groups.group_of(id).map(Group::id) == Some(gid)
+            || self.groups.group(gid).is_none_or(Group::is_denied)
+            || !self.may_leave(id)
+        {
             return Effect::None;
         }
         let (Some((ws, tiled)), Some(old)) = (
@@ -280,6 +335,15 @@ impl Tiling {
         self.recent.insert(ws, id);
         self.settle(from);
         self.settle(Some(ws));
+        self.focus_joined(ws, id, focus)
+    }
+
+    /// Never a window of a workspace not shown, which is parked: macOS would bring
+    /// it out of its corner.
+    fn focus_joined(&mut self, ws: Workspace, id: WindowId, focus: bool) -> Effect {
+        if !focus || !self.is_shown(ws) {
+            return Effect::Relayout;
+        }
         if let Some(m) = self.monitor_of(ws) {
             self.focused = Some(m);
         }
@@ -289,14 +353,21 @@ impl Tiling {
     /// Moves every member of `source` into `target` in order starting at `at` (or
     /// the default insertion position), dissolving `source` and showing its active
     /// member in `target` (Hyprland's `g:add(win, index?)` when `win` is grouped).
-    fn merge_group_into(
+    /// Not out of a locked group, unless the lock is ignored.
+    pub(super) fn merge_group_into(
         &mut self,
         world: &World,
         source: GroupId,
         target: GroupId,
         at: Option<usize>,
+        focus: bool,
     ) -> Effect {
-        if source == target {
+        if source == target
+            || self
+                .groups
+                .is_locked(source, self.config.group.ignore_group_lock)
+            || self.groups.group(target).is_none_or(Group::is_denied)
+        {
             return Effect::None;
         }
         let (Some((ws, tiled)), Some(old_target)) = (
@@ -310,7 +381,7 @@ impl Tiling {
         };
         let members = src_group.members().to_vec();
         let src_current = src_group.current();
-        if members.iter().any(|&m| self.groups.is_denied(m)) {
+        if members.iter().any(|&m| self.groups.is_window_denied(m)) {
             return Effect::None;
         }
         let from = self.workspace_of(src_current);
@@ -350,10 +421,22 @@ impl Tiling {
         self.recent.insert(ws, src_current);
         self.settle(from);
         self.settle(Some(ws));
-        if let Some(m) = self.monitor_of(ws) {
-            self.focused = Some(m);
+        self.focus_joined(ws, src_current, focus)
+    }
+
+    /// `id` into `gid`: with the whole of its own group, if it is in one.
+    pub(super) fn join_or_merge(
+        &mut self,
+        world: &World,
+        id: WindowId,
+        gid: GroupId,
+        at: Option<usize>,
+        focus: bool,
+    ) -> Effect {
+        match self.groups.group_of(id).map(Group::id) {
+            Some(src) if src != gid => self.merge_group_into(world, src, gid, at, focus),
+            _ => self.join_group(world, id, gid, at, focus),
         }
-        Effect::FocusAndRelayout(src_current)
     }
 
     fn dissolve_group(&mut self, world: &World, gid: GroupId) -> Effect {
@@ -380,8 +463,9 @@ impl Tiling {
     }
 
     /// `moveoutofgroup`: `id` leaves its group and goes into the tree or tape next
-    /// to the member showing now (`dir` of it), or floats where it was. Alone in its
-    /// group, the group is taken away.
+    /// to the member showing now (`dir` of it: on a tape, a column of its own left
+    /// or right of the group's), or floats where it was. Alone in its group, the
+    /// group is taken away.
     fn move_out_of_group(&mut self, world: &World, id: WindowId, dir: Option<Direction>) -> Effect {
         let Some(g) = self.groups.group_of(id) else {
             return Effect::None;
@@ -402,12 +486,17 @@ impl Tiling {
         };
         if tiled {
             self.placed.remove(&id);
-            let opts = InsertOptions {
-                near: Some(next),
-                override_dir: dir,
-                ..InsertOptions::default()
-            };
-            self.insert_with(world, ws, id, opts);
+            let left = dir == Some(Direction::Left)
+                && self.workspace_layout_kind(ws) == LayoutKind::Scrolling
+                && self.insert_scrolling_left_of(world, ws, id, next);
+            if !left {
+                let opts = InsertOptions {
+                    near: Some(next),
+                    override_dir: dir,
+                    ..InsertOptions::default()
+                };
+                self.insert_with(world, ws, id, opts);
+            }
         }
         self.settle(Some(ws));
         let focus = if self.config.group.focus_removed_window {
@@ -416,6 +505,9 @@ impl Tiling {
             next
         };
         self.recent.insert(ws, focus);
+        if !self.is_shown(ws) {
+            return Effect::Relayout;
+        }
         Effect::FocusAndRelayout(focus)
     }
 
@@ -438,18 +530,17 @@ impl Tiling {
         create: bool,
     ) -> Effect {
         let ignore = self.config.group.ignore_group_lock;
-        if (!ignore && self.groups.global_lock()) || self.groups.is_denied(subject) {
+        if (!ignore && self.groups.global_lock()) || self.groups.is_window_denied(subject) {
             return Effect::None;
         }
         let Some(target) = self.window_toward(world, subject, dir) else {
             return Effect::None;
         };
-        let own_locked = self.groups.group_of(subject).is_some_and(|g| g.is_locked());
-        if !ignore && own_locked {
+        if !self.may_leave(subject) {
             return Effect::None;
         }
         let gid = match self.groups.group_of(target) {
-            Some(g) if !ignore && g.is_locked() => return Effect::None,
+            Some(g) if g.is_denied() || (!ignore && g.is_locked()) => return Effect::None,
             Some(g) => g.id(),
             None if create => match self.groups.create(target) {
                 Some(gid) => gid,
@@ -457,11 +548,13 @@ impl Tiling {
             },
             None => return Effect::None,
         };
-        self.join_group(world, subject, gid, None)
+        self.join_group(world, subject, gid, None, true)
     }
 
     /// `movewindoworgroup`, as Hyprland's: into the group that way, out of its own
-    /// toward a window that way or toward nothing, else moved as `movewindow`.
+    /// toward a window that way or toward nothing, else moved as `movewindow`. A
+    /// window denied, or toward a group denied, is only moved; so is the last
+    /// member of a group a rule keeps (`set always`).
     fn move_or_group(&mut self, world: &World, subject: WindowId, dir: Direction) -> Effect {
         let ignore = self.config.group.ignore_group_lock;
         if !ignore && self.groups.global_lock() {
@@ -471,27 +564,35 @@ impl Tiling {
         let own = self
             .groups
             .group_of(subject)
-            .map(|g| (g.len(), g.is_locked()));
-        let own_locked = own.is_some_and(|(_, locked)| locked);
+            .map(|g| (g.len(), g.is_locked(), g.is_denied()));
+        let own_locked = own.is_some_and(|(_, locked, _)| locked);
+        let own_denied = own.is_some_and(|(_, _, denied)| denied);
+        let alone = own.is_some_and(|(len, _, _)| len == 1);
         let set_always = self.group_rules.get(&subject).is_some_and(|r| r.set_always);
-        let target_group =
-            target.and_then(|t| self.groups.group_of(t).map(|g| (g.id(), g.is_locked())));
+        let target_group = target.and_then(|t| {
+            self.groups
+                .group_of(t)
+                .map(|g| (g.id(), g.is_locked(), g.is_denied()))
+        });
         match (target, target_group, own) {
-            (Some(_), Some((gid, locked)), _) => {
-                if !ignore && (locked || own_locked || self.groups.is_denied(subject)) {
+            (Some(_), Some((gid, locked, denied)), _) => {
+                if denied
+                    || self.groups.is_window_denied(subject)
+                    || (!ignore && (locked || own_locked || own_denied))
+                {
                     self.move_toward(world, subject, dir)
                 } else {
-                    self.join_group(world, subject, gid, None)
+                    self.join_group(world, subject, gid, None, true)
                 }
             }
             (Some(_), None, own) => {
-                let alone = own.is_some_and(|(len, _)| len == 1);
                 if (!ignore && own_locked) || own.is_none() || (alone && set_always) {
                     self.move_toward(world, subject, dir)
                 } else {
                     self.move_out_of_group(world, subject, Some(dir))
                 }
             }
+            (None, _, Some(_)) if alone && set_always => self.move_toward(world, subject, dir),
             (None, _, Some(_)) if ignore || !own_locked => {
                 self.move_out_of_group(world, subject, Some(dir))
             }
@@ -500,9 +601,10 @@ impl Tiling {
         }
     }
 
-    /// `binds.movefocus_cycles_groupfirst`: along the group's tabs (down its rows
-    /// when stacked) until the last one that way. None past it, for the focus to go
-    /// on to the window that way.
+    /// `binds.movefocus_cycles_groupfirst`: left and right along the group's tabs,
+    /// as Hyprland's, stacked or not, until the last one that way. Past it, round to
+    /// the other end when nothing is that way and there is one display; else None,
+    /// for the focus to go on that way.
     pub(super) fn cycle_in_group(
         &mut self,
         world: &World,
@@ -513,17 +615,24 @@ impl Tiling {
             return None;
         }
         let g = self.groups.group_of(subject)?;
-        let stacked = self.config.group.groupbar.stacked;
-        let forward = match (dir, stacked) {
-            (Direction::Right, false) | (Direction::Down, true) => true,
-            (Direction::Left, false) | (Direction::Up, true) => false,
-            _ => return None,
+        let forward = match dir {
+            Direction::Right => true,
+            Direction::Left => false,
+            Direction::Up | Direction::Down => return None,
         };
-        let i = g.current_index();
-        if g.len() <= 1 || (forward && i + 1 == g.len()) || (!forward && i == 0) {
+        if g.len() <= 1 {
             return None;
         }
+        let i = g.current_index();
         let gid = g.id();
+        let at_end = (forward && i + 1 == g.len()) || (!forward && i == 0);
+        if at_end {
+            let from = self.logical_frame_of(world, subject);
+            let candidates = self.direction_candidates(world, Some(subject));
+            if neighbor(from, dir, candidates).is_some() || world.displays().len() != 1 {
+                return None;
+            }
+        }
         let (old, new) = self.groups.switch_relative(gid, forward)?;
         Some(self.showing(world, old, new))
     }
@@ -540,6 +649,8 @@ impl Tiling {
                 Some(gid) => self.dissolve_group(world, gid),
                 None => match self.groups.create(subject) {
                     Some(gid) => {
+                        // Never pinned and grouped at once.
+                        self.pinned.remove(&subject);
                         if self
                             .group_rules
                             .get(&subject)
@@ -577,9 +688,9 @@ impl Tiling {
                     Effect::None
                 }
             }
-            // Only a window in no group, as Hyprland's `denywindowfromgroup`.
+            // Of the window's group, as Hyprland's `denywindowfromgroup`.
             GroupCommand::DenyFromGroup(toggle) => {
-                if gid.is_none() && self.groups.set_denied(subject, toggle) {
+                if gid.is_some_and(|g| self.groups.set_group_denied(g, toggle)) {
                     Effect::Relayout
                 } else {
                     Effect::None
@@ -587,23 +698,25 @@ impl Tiling {
             }
             GroupCommand::MoveInto(dir) => self.move_into_group(world, subject, dir, false),
             GroupCommand::MoveIntoOrCreate(dir) => self.move_into_group(world, subject, dir, true),
-            GroupCommand::MoveOut(dir) => match gid {
-                Some(g) if self.accepts(g, false) => self.move_out_of_group(world, subject, dir),
-                _ => Effect::None,
-            },
+            // Only every group locked holds a window in, as Hyprland's.
+            GroupCommand::MoveOut(dir) => {
+                let ignore = self.config.group.ignore_group_lock;
+                if gid.is_some() && (ignore || !self.groups.global_lock()) {
+                    self.move_out_of_group(world, subject, dir)
+                } else {
+                    Effect::None
+                }
+            }
             GroupCommand::MoveOrGroup(dir) => self.move_or_group(world, subject, dir),
             GroupCommand::Lock { all: true, .. }
             | GroupCommand::AddToGroup { .. }
             | GroupCommand::RemoveFromGroup { .. }
-            | GroupCommand::FocusMember { .. } => self.group_by_id(world, cmd),
+            | GroupCommand::FocusMember { .. }
+            | GroupCommand::SwitchMember { .. } => self.group_by_id(world, cmd),
         }
     }
 
     pub(super) fn group_by_id(&mut self, world: &World, cmd: GroupCommand) -> Effect {
-        let managed = |t: &Self, id: WindowId| {
-            t.workspace_of(id).is_some()
-                && world.window(id).is_some_and(|w| t.in_scope(world, w.pid))
-        };
         match cmd {
             GroupCommand::Lock { all: true, toggle } => {
                 if self.groups.set_global_lock(toggle) {
@@ -617,19 +730,10 @@ impl Tiling {
                 window,
                 index,
             } => {
-                if !managed(self, window)
-                    || self.groups.group(group).is_none()
-                    || !self.accepts(group, false)
-                {
+                if !self.managed(world, window) || !self.accepts(group, false) {
                     return Effect::None;
                 }
-                if let Some(src) = self.groups.group_of(window)
-                    && src.id() != group
-                    && src.len() > 1
-                {
-                    return self.merge_group_into(world, src.id(), group, index);
-                }
-                self.join_group(world, window, group, index)
+                self.join_or_merge(world, window, group, index, true)
             }
             GroupCommand::RemoveFromGroup { group, window } => {
                 if self.groups.group_of(window).map(Group::id) != Some(group) {
@@ -638,22 +742,34 @@ impl Tiling {
                 self.move_out_of_group(world, window, None)
             }
             GroupCommand::FocusMember { group, index } => {
-                let Some(&member) = self
-                    .groups
-                    .group(group)
-                    .and_then(|g| g.members().get(index))
-                else {
+                let Some(member) = self.member_at(world, group, index) else {
                     return Effect::None;
                 };
-                if !managed(self, member) {
-                    return Effect::None;
-                }
                 let shown = self.activate_member(world, member);
                 match self.focus_window(world, member) {
                     Effect::Focus(id) if shown => Effect::FocusAndRelayout(id),
                     Effect::None if shown => Effect::Relayout,
                     effect => effect,
                 }
+            }
+            GroupCommand::SwitchMember { group, index } => {
+                let (Some(member), Some(old)) = (
+                    self.member_at(world, group, index),
+                    self.groups.group(group).map(Group::current),
+                ) else {
+                    return Effect::None;
+                };
+                let focused = self.focused_window(world) == Some(old);
+                if !self.activate_member(world, member) {
+                    return Effect::None;
+                }
+                if !focused {
+                    return Effect::Relayout;
+                }
+                if let Some(ws) = self.workspace_of(member) {
+                    self.recent.insert(ws, member);
+                }
+                Effect::FocusAndRelayout(member)
             }
             GroupCommand::Toggle
             | GroupCommand::Next
@@ -669,8 +785,24 @@ impl Tiling {
         }
     }
 
+    fn managed(&self, world: &World, id: WindowId) -> bool {
+        self.workspace_of(id).is_some()
+            && world
+                .window(id)
+                .is_some_and(|w| self.in_scope(world, w.pid))
+    }
+
+    fn member_at(&self, world: &World, group: GroupId, index: usize) -> Option<WindowId> {
+        let member = *self.groups.group(group)?.members().get(index)?;
+        self.managed(world, member).then_some(member)
+    }
+
+    /// A tile arriving: back into the group it is in (in the place of the member
+    /// standing for it), or into the group focused there ([`Tiling::auto_group`]).
+    /// True when it takes no place of its own in the layout.
     pub(super) fn group_on_arrival(
         &mut self,
+        world: &World,
         ws: Workspace,
         id: WindowId,
         active: Option<WindowId>,
@@ -699,7 +831,22 @@ impl Tiling {
             }
             return false;
         }
-        if !fresh || !self.config.group.auto_group || self.groups.is_denied(id) {
+        fresh && self.auto_group(world, ws, id, active)
+    }
+
+    /// `group.auto_group`: a window opening joins the group focused in `ws`, as a
+    /// tile or floating as that group is; as Hyprland, never one that would float
+    /// by itself, nor one floated into a group tiled. It shows unless it opens
+    /// behind (neither focused nor of the app in front), when the member showing
+    /// stays. True when it joined.
+    pub(super) fn auto_group(
+        &mut self,
+        world: &World,
+        ws: Workspace,
+        id: WindowId,
+        active: Option<WindowId>,
+    ) -> bool {
+        if !self.config.group.auto_group || self.groups.is_window_denied(id) {
             return false;
         }
         let rule = self
@@ -711,24 +858,46 @@ impl Tiling {
         if rule.barred || rule.deny {
             return false;
         }
-        let Some(a) = active.filter(|a| self.placed.get(a) == Some(&ws) && self.in_layout(*a))
-        else {
+        let Some(g) = active.and_then(|a| self.groups.group_of(a)) else {
             return false;
         };
-        let Some(gid) = self.groups.group_of(a).map(Group::id) else {
+        let (gid, old) = (g.id(), g.current());
+        let Some((gws, tiled)) = self.group_place(gid) else {
             return false;
         };
-        if !self.accepts(gid, rule.invade)
-            || !self
-                .groups
-                .add(gid, id, self.config.group.insert_after_current, None)
+        let standing = !tiled || self.in_layout(old);
+        let floats_by_itself = matches!(world.manage(id), Some(Manage::Float(_)));
+        let floated_into_tiles = tiled && self.floating.contains_key(&id);
+        if gws != ws
+            || !standing
+            || floats_by_itself
+            || floated_into_tiles
+            || !self.accepts(gid, rule.invade)
         {
             return false;
         }
-        self.groups.activate(id);
-        self.placed.insert(id, ws);
-        if let Some(tree) = self.trees.get_mut(&ws) {
-            tree.replace(a, id);
+        if !self
+            .groups
+            .add(gid, id, self.config.group.insert_after_current, None)
+        {
+            return false;
+        }
+        self.pinned.remove(&id);
+        self.choose_kind(world, id, tiled);
+        if tiled {
+            self.floating.remove(&id);
+            self.placed.insert(id, ws);
+        } else {
+            self.placed.remove(&id);
+            self.floating.insert(id, ws);
+        }
+        let behind = world.focused_window() != Some(id)
+            && world
+                .window(id)
+                .is_none_or(|w| world.frontmost() != Some(w.pid));
+        if !behind {
+            self.groups.activate(id);
+            self.show_in_place(world, old, id);
         }
         if rule.lock || rule.lock_always {
             self.groups.set_lock(gid, Toggle::On);
@@ -745,11 +914,15 @@ impl Tiling {
         else {
             return;
         };
-        if rule.deny {
-            self.groups.set_denied(id, Toggle::On);
+        if rule.set && self.groups.create(id).is_some() {
+            self.pinned.remove(&id);
         }
-        if rule.set {
-            self.groups.create(id);
+        if rule.deny {
+            self.groups.set_window_denied(id, Toggle::On);
+            // As Hyprland's group takes on the rules of its windows.
+            if let Some(gid) = self.groups.group_of(id).map(Group::id) {
+                self.groups.set_group_denied(gid, Toggle::On);
+            }
         }
         if (rule.lock || rule.lock_always)
             && let Some(gid) = self.groups.group_of(id).map(Group::id)
@@ -761,13 +934,23 @@ impl Tiling {
         }
     }
 
-    pub(super) fn sync_groups(&mut self, world: &World) {
-        let pending = |t: &Self, id: WindowId| {
-            t.saved
-                .windows
-                .get(&id)
-                .is_some_and(|w| world.app(w.pid).is_some())
+    /// `set always` and `lock always` hold for as long as the window lives: back
+    /// from away (minimized, hidden) out of its group, it is a group again.
+    pub(super) fn apply_always(&mut self, id: WindowId) {
+        let Some(rule) = self.group_rules.get(&id).copied() else {
+            return;
         };
+        if rule.set_always && self.groups.create(id).is_some() {
+            self.pinned.remove(&id);
+        }
+        if rule.lock_always
+            && let Some(gid) = self.groups.group_of(id).map(Group::id)
+        {
+            self.groups.set_lock(gid, Toggle::On);
+        }
+    }
+
+    pub(super) fn sync_groups(&mut self, world: &World) {
         let saved = &self.saved.windows;
         self.groups
             .retain_windows(|id| world.window(id).is_some() || saved.contains_key(&id));
@@ -781,9 +964,7 @@ impl Tiling {
                 None => continue,
             };
             for m in members {
-                let here = self.placed.contains_key(&m) || self.floating.contains_key(&m);
-                let waiting = !here && world.window(m).is_none() && pending(self, m);
-                if !here && !waiting {
+                if !self.placed.contains_key(&m) && !self.floating.contains_key(&m) {
                     self.leave_group(world, m);
                 }
             }
@@ -791,17 +972,23 @@ impl Tiling {
         }
     }
 
+    /// Every member where the one showing is, of its kind, and the one showing in
+    /// the layout. Not a group whose member showing a move carries: it goes back
+    /// into the layout, its members with it, as it is let go of.
     fn settle_group(&mut self, world: &World, gid: GroupId) {
         let Some(g) = self.groups.group(gid) else {
             return;
         };
+        let current = g.current();
+        if self.carried_tile() == Some(current) {
+            return;
+        }
         let laid: Vec<WindowId> = g
             .members()
             .iter()
             .copied()
             .filter(|m| self.placed.contains_key(m) || self.floating.contains_key(m))
             .collect();
-        let current = g.current();
         let Some(&first) = laid.first() else {
             return;
         };
@@ -856,6 +1043,8 @@ impl Tiling {
         }
     }
 
+    /// Right above the window and its border, never over it: cut at the top of the
+    /// visible frame of its display, none when nothing of it is left there.
     pub(super) fn floating_group_bars(&mut self, world: &World) {
         if self.groups.is_empty() {
             return;
@@ -890,8 +1079,15 @@ impl Tiling {
                     frame.size.width + 2.0 * border,
                     height,
                 );
-                if let Some(d) = display_at(displays, frame) {
-                    rect.origin.y = rect.origin.y.max(d.visible.origin.y);
+                if let Some(d) = display_at(displays, frame)
+                    && rect.origin.y < d.visible.origin.y
+                {
+                    let bottom = rect.max_y();
+                    rect.origin.y = d.visible.origin.y;
+                    rect.size.height = bottom - rect.origin.y;
+                }
+                if rect.size.height <= 0.0 {
+                    return None;
                 }
                 Some(GroupBarRect {
                     group_id: g.id(),
@@ -920,6 +1116,7 @@ impl Tiling {
                 .or_else(restore)
                 .or_else(|| self.scroll_hints.get(&c).map(|h| h.logical))
                 .or_else(|| self.targets.iter().find(|t| t.id == c).map(|t| t.frame))
+                .or_else(|| world.window(c).map(|w| w.frame))
                 .filter(|f| !hidden(*f, world.displays()));
             let Some(frame) = frame else {
                 continue;
@@ -938,22 +1135,24 @@ impl Tiling {
 
     /// The group a window let go of at `at` goes into, as `group.drag_into_group`
     /// has it: onto a bar, or (a tile, unless only into bars) onto a tile of a
-    /// group.
+    /// group. Its own group goes whole, unless that is locked. What is in front
+    /// takes it: a special workspace open over the numbered one under it (whose
+    /// windows take none), a floating bar over a tiled one.
     pub(super) fn drop_group(&self, id: WindowId, at: Point, tile: bool) -> Option<GroupId> {
         let cfg = &self.config.group;
-        if cfg.drag_into_group == DragIntoGroup::Disabled || self.groups.is_denied(id) {
+        if cfg.drag_into_group == DragIntoGroup::Disabled
+            || self.groups.is_window_denied(id)
+            || !self.may_leave(id)
+        {
             return None;
         }
-        let own = self.groups.group_of(id);
-        if own.is_some_and(|g| g.len() > 1) {
-            return None;
-        }
-        let grouped = own.is_some();
-        let gid = if let Some(bar) = self
+        let grouped = self.groups.is_grouped(id);
+        let bar = self
             .group_bars
             .iter()
-            .find(|b| b.current != id && b.rect.contains(at))
-        {
+            .filter(|b| b.current != id && b.rect.contains(at) && !self.under_special(b.current))
+            .max_by_key(|b| (self.in_special(b.current), b.floating));
+        let gid = if let Some(bar) = bar {
             if (grouped && !cfg.merge_groups_on_groupbar)
                 || (!tile && !bar.floating && !cfg.merge_floated_into_tiled_on_groupbar)
             {
@@ -964,12 +1163,17 @@ impl Tiling {
             if grouped && !cfg.merge_groups_on_drag {
                 return None;
             }
-            let hit = self.targets.iter().find(|t| {
-                t.id != id
-                    && self.is_tiled(t.id)
-                    && !self.is_physically_parked(t.id)
-                    && t.frame.contains(at)
-            })?;
+            let hit = self
+                .targets
+                .iter()
+                .filter(|t| {
+                    t.id != id
+                        && self.is_tiled(t.id)
+                        && !self.is_physically_parked(t.id)
+                        && !self.under_special(t.id)
+                        && t.frame.contains(at)
+                })
+                .max_by_key(|t| self.in_special(t.id))?;
             self.groups.group_of(hit.id)?.id()
         } else {
             return None;
@@ -978,6 +1182,6 @@ impl Tiling {
     }
 
     pub(super) fn drop_into_group(&mut self, world: &World, id: WindowId, gid: GroupId) {
-        self.join_group(world, id, gid, None);
+        self.join_or_merge(world, id, gid, None, true);
     }
 }

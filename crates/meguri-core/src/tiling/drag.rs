@@ -298,9 +298,8 @@ impl Tiling {
                     y: m.at.y - f.origin.y,
                 }
             });
-            if m.tile {
-                self.detach_if_multi_member(world, id);
-            }
+            // A member showing takes its group along: its members wait where they
+            // are until it is let go of.
             if m.tile
                 && let Some(ws) = self.placed.remove(&id)
             {

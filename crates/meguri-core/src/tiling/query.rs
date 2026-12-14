@@ -204,12 +204,13 @@ impl Tiling {
                     (None, Some(&w)) if w == ws => false,
                     _ => continue,
                 };
+                let count = if tiled {
+                    &mut facts.tiled
+                } else {
+                    &mut facts.floating
+                };
                 if m != g.current() {
-                    if tiled {
-                        facts.hidden_tiled += 1;
-                    } else {
-                        facts.hidden_floating += 1;
-                    }
+                    *count -= 1;
                     continue;
                 }
                 facts.groups += 1;

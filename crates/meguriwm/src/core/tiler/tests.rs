@@ -2292,7 +2292,7 @@ fn group_command(rig: &mut Rig, cmd: meguri_core::GroupCommand, subject: u32) {
 }
 
 #[test]
-fn borders_take_the_colours_of_groups_locked_groups_and_windows_denied() {
+fn borders_take_the_colours_of_groups_and_locked_groups_not_of_groups_denied() {
     use meguri_core::GroupCommand as G;
     let mut rig = Rig::new();
     rig.world.take_listing();
@@ -2324,10 +2324,16 @@ fn borders_take_the_colours_of_groups_locked_groups_and_windows_denied() {
         radius: 9.0,
     });
     group_command(&mut rig, G::DenyFromGroup(Toggle::On), 1);
-    assert_eq!(colour(&mut rig, &mut borders), Some(style.nogroup_inactive));
-    group_command(&mut rig, G::DenyFromGroup(Toggle::Off), 1);
+    assert_eq!(
+        colour(&mut rig, &mut borders),
+        None,
+        "denying denies a group, and there is none"
+    );
     group_command(&mut rig, G::Toggle, 1);
     assert_eq!(colour(&mut rig, &mut borders), Some(style.group_inactive));
+    group_command(&mut rig, G::DenyFromGroup(Toggle::On), 1);
+    assert_eq!(colour(&mut rig, &mut borders), None, "a group denied still");
+    group_command(&mut rig, G::DenyFromGroup(Toggle::Off), 1);
     group_command(
         &mut rig,
         G::Lock {

@@ -552,6 +552,9 @@ fn group_label(cmd: GroupCommand) -> String {
         GroupCommand::FocusMember { group, index } => {
             format!("focusgroupmember-{}-{index}", group.0)
         }
+        GroupCommand::SwitchMember { group, index } => {
+            format!("switchgroupmember-{}-{index}", group.0)
+        }
     }
 }
 

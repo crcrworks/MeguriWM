@@ -1032,6 +1032,18 @@ impl Shape {
         }
     }
 
+    /// `new` in the place of `old`. Returns whether `old` was there.
+    pub fn replace(&mut self, old: WindowId, new: WindowId) -> bool {
+        match self {
+            Shape::Window(w) if *w == old => {
+                *w = new;
+                true
+            }
+            Shape::Window(_) => false,
+            Shape::Split { parts, .. } => parts.iter_mut().any(|p| p.replace(old, new)),
+        }
+    }
+
     fn pruned(&self, keep: &impl Fn(WindowId) -> bool) -> Option<Node> {
         match self {
             Shape::Window(w) => keep(*w).then_some(Node::Leaf(*w)),

@@ -171,9 +171,10 @@ pub enum Static {
 /// its own), `new` (`set` and `barred`), `lock` (locks the group it opens in),
 /// `always` after `set` or `lock` (as long as the window lives), `barred` (does not
 /// join the group focused), `deny` (never joins one), `invade` (joins a locked one),
-/// `override` (this rule's words replace those of rules before, and later rules
-/// without it add nothing) and `unset` (takes back those of rules before). Other
-/// words, the rule's own name among them, say nothing.
+/// `override` (takes back the words before it) and `unset` (takes back every word,
+/// those after it too), as Hyprland's `parseGroupRules`. Other words, the rule's own
+/// name among them, say nothing. Of the rules matching a window, the last one with a
+/// `group` is the one it has.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GroupRule {
     pub set: bool,
@@ -183,8 +184,6 @@ pub struct GroupRule {
     pub barred: bool,
     pub deny: bool,
     pub invade: bool,
-    pub override_rules: bool,
-    pub unset: bool,
 }
 
 impl GroupRule {
@@ -204,8 +203,8 @@ impl GroupRule {
                 "barred" => rule.barred = true,
                 "deny" => rule.deny = true,
                 "invade" => rule.invade = true,
-                "override" => rule.override_rules = true,
-                "unset" => rule.unset = true,
+                "override" => rule = Self::default(),
+                "unset" => return Self::default(),
                 _ => {}
             }
             last = word;
@@ -215,26 +214,6 @@ impl GroupRule {
 
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
-    }
-
-    fn merge(&mut self, later: &GroupRule) {
-        if later.override_rules {
-            *self = *later;
-            return;
-        }
-        if self.override_rules {
-            return;
-        }
-        if later.unset {
-            *self = Self::default();
-        }
-        self.set |= later.set;
-        self.set_always |= later.set_always;
-        self.lock |= later.lock;
-        self.lock_always |= later.lock_always;
-        self.barred |= later.barred;
-        self.deny |= later.deny;
-        self.invade |= later.invade;
     }
 }
 
@@ -370,7 +349,7 @@ pub struct Statics {
     pub size: Option<Vec2>,
     pub position: Position,
     pub scrolling_width: Option<ColumnWidth>,
-    /// Of every rule matching, merged in order ([`GroupRule`]); none when they say
+    /// Of the last rule matching with one ([`GroupRule`]); none when it says
     /// nothing.
     pub group: Option<GroupRule>,
 }
@@ -396,7 +375,7 @@ pub fn statics(rules: &[WindowRule], w: &Subject) -> Statics {
                 Static::Center(true) => out.position = Position::Center,
                 Static::Center(false) => out.position = Position::Kept,
                 Static::ScrollingWidth(w) => out.scrolling_width = w.map(ColumnWidth::clamped),
-                Static::Group(g) => out.group.get_or_insert_default().merge(g),
+                Static::Group(g) => out.group = Some(*g),
             }
         }
     }
@@ -1029,26 +1008,30 @@ mod tests {
         let r = GroupRule::parse("new");
         assert!(r.set && r.barred);
         assert!(!GroupRule::parse("always set").set_always, "always follows");
-        assert!(GroupRule::parse("override barred").override_rules);
-        assert!(GroupRule::parse("unset").unset);
+        let r = GroupRule::parse("set override barred");
+        assert!(
+            r.barred && !r.set,
+            "override takes back the words before it"
+        );
+        assert!(GroupRule::parse("unset").is_empty());
+        assert!(
+            GroupRule::parse("set unset deny").is_empty(),
+            "unset takes back every word, those after it too"
+        );
     }
 
     #[test]
-    fn group_rules_merge_unless_one_overrides_or_unsets() {
+    fn the_last_group_rule_matching_is_the_one() {
         let g = |text: &str| Static::Group(GroupRule::parse(text));
         let merged = |rules: &[WindowRule]| statics(rules, &subject("a", "")).group;
         let r = merged(&[rule("a", vec![g("set")]), rule("a", vec![g("lock")])]).unwrap();
-        assert!(r.set && r.lock);
-        let r = merged(&[
-            rule("a", vec![g("set lock")]),
-            rule("a", vec![g("unset deny")]),
-        ]);
+        assert!(!r.set && r.lock, "not merged");
         assert_eq!(
-            r,
-            Some(GroupRule {
-                deny: true,
-                ..GroupRule::default()
-            })
+            merged(&[
+                rule("a", vec![g("set lock")]),
+                rule("a", vec![g("unset deny")]),
+            ]),
+            None
         );
         let r = merged(&[
             rule("a", vec![g("set")]),
@@ -1056,7 +1039,7 @@ mod tests {
             rule("a", vec![g("lock")]),
         ])
         .unwrap();
-        assert!(r.barred && !r.set && !r.lock);
+        assert!(!r.barred && !r.set && r.lock);
         assert_eq!(
             merged(&[rule("a", vec![g("set")]), rule("a", vec![g("unset")])]),
             None
