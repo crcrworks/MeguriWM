@@ -256,7 +256,7 @@ impl Painter {
         // shape must not show before it is placed. Holding waits for a refresh (8 ms
         // at 144 Hz, against 1.2 to 1.6 ms without, `examples/border.rs`), hence once
         // per batch. Core Animation overlays keep it: 20 settles in 20 showed no bad
-        // frame with it (`docs/design/gpu-decorations.md` §5 #5).
+        // frame with it.
         let reshapes_shown = ops.iter().any(|op| match op {
             Op::Place { id, frame, .. } => self
                 .painted

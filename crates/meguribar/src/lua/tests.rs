@@ -390,7 +390,7 @@ fn glob_patterns_and_providers() {
 // 2. default.lua and the design doc example
 // ---------------------------------------------------------------------------
 
-/// `docs/design/bar.md` §6.4, verbatim.
+/// `docs/bar.md` §6.4, verbatim.
 const DOC_EXAMPLE: &str = r##"
 bar.config({
   position = "top",

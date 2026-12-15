@@ -2,7 +2,7 @@
 """End-to-end check of taking windows' shadows away, once with shadows disabled and
 once with `no_shadow` rules.
 
-A window without its shadow has tag bit 3 (docs/research/poc-results.md, 1-6), read
+A window without its shadow has tag bit 3 (`MG_TAG_NO_SHADOW`), read
 with `SLSGetWindowTags`. Focusing activates the fixture, which takes focus from the app
 you are using.
 

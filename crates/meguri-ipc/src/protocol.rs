@@ -1,4 +1,4 @@
-//! Wire types for protocol v1 (`docs/design/ipc.md` §4–§7).
+//! Wire types for protocol v1 (`docs/ipc.md` §4–§7).
 //!
 //! Every message is one JSON object per line. Clients send a
 //! [`RequestEnvelope`]; the server answers each one with a

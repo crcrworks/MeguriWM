@@ -1,5 +1,5 @@
 // Screen capture helper for tools/fixture/capture_e2e.py: it only reads the screen.
-// Taken from the resize-clip probe's tool.m (docs/research/probes/resize-clip/), which
+// Taken from the resize-clip probe's tool.m, which
 // stored every frame raw; this one stores each frame as a map of colour classes.
 //
 //   capture info ID

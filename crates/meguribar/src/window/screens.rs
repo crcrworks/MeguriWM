@@ -1,5 +1,4 @@
-//! `NSScreen` enumeration and AppKit ↔ CG coordinate conversion
-//! (`docs/research/bar-appkit-probe.md` §5).
+//! `NSScreen` enumeration and AppKit ↔ CG coordinate conversion.
 
 use std::ptr::NonNull;
 

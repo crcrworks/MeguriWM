@@ -1,6 +1,6 @@
 //! Overlays whose content is a Core Animation layer tree, bound to the window as a
 //! surface on the overlays' own connection, as the `cgs` crate 0.5.3 does on the main
-//! connection (`docs/research/calayer-overlays.md`). WindowServer's render server
+//! connection. WindowServer's render server
 //! draws the layers: a colour change is a layer property, not a redraw of a backing
 //! store, and goes through no `SLSDeviceLock`.
 //!

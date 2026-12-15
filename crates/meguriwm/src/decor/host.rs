@@ -10,8 +10,7 @@
 //! windows let events through (`cgs` tags them so), have no shadow, and are made once
 //! per display (the dims), per group shown (the bars, whose windows are kept for the
 //! next groups once theirs go) or once (the notifications), then only reshaped,
-//! ordered in and out: making Core Animation windows is slow
-//! (`docs/research/calayer-overlays.md`).
+//! ordered in and out: making Core Animation windows is slow.
 //!
 //! Anything WindowServer refuses is warned of once and leaves that decoration out.
 //!

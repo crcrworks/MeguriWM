@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end check of meguribar against a real `meguriwm run` (docs/design/bar.md §9.3).
+"""End-to-end check of meguribar against a real `meguriwm run` (docs/bar.md §9.3).
 
 meguriwm runs on the test display's own visible frame (no --area) with --socket in a
 short private directory under /tmp, and manages the fixture's windows only. meguribar

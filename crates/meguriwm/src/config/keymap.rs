@@ -1,6 +1,5 @@
 //! Whether a key is swallowed is decided here, from the bindings and their flags alone:
-//! the key tap calls this and never waits for a binding to run
-//! (`docs/research/hyprland-lua-config.md` §6.1).
+//! the key tap calls this and never waits for a binding to run.
 
 use super::keys::Trigger;
 use meguri_core::{Command, Grab};

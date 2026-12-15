@@ -90,12 +90,9 @@ meguriwm service start
 
 ## ドキュメント
 
-- [サービス（launchd エージェント）](docs/development/service.md)
-- [Lua の設定](docs/development/config.md)
-- [タイル配置](docs/development/tiling.md)
-- [仮想ワークスペース](docs/development/workspace.md)
-- [アニメーション](docs/development/animation.md)
-- [ボーダー](docs/development/border.md)
-- [Dock 注入の構成・復旧手順](docs/development/dock-injection.md)
-- [観測パイプライン](docs/development/observation.md)
+- [アーキテクチャ](docs/architecture.md)
+- [Dock 注入の構成・復旧手順](docs/dock-injection.md)
+- [外部 IPC](docs/ipc.md)
+- [ステータスバー（meguribar）](docs/bar.md)
+- [Lua 設定リファレンス](skills/meguriwm/SKILL.md)
 - [yabai 由来部分のライセンスと出典](third_party/yabai/README.md)

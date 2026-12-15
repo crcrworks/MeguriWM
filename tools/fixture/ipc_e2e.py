@@ -3,7 +3,7 @@
 
 meguriwm runs on the test display's own visible frame (no --area) with --socket in a
 short private directory under /tmp, and manages the fixture's windows only. Over the
-socket, NDJSON as docs/design/ipc.md has it, the test checks:
+socket, NDJSON as docs/ipc.md has it, the test checks:
 
   - hello: protocol 1, ready, an instance id, and the v1 capabilities;
   - subscribe("*", initial_state): the state holds the test display, and every event

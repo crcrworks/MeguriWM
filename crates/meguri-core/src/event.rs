@@ -82,8 +82,7 @@ pub struct AppInfo {
 }
 
 /// WindowServer tag bits of a window (`SLSWindowIteratorGetTags`). Names follow rift;
-/// what each bit means for MeguriWM was checked with the fixture on macOS 26.2
-/// (docs/research/skylight-observation.md).
+/// what each bit means for MeguriWM was checked with the fixture on macOS 26.2.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowTags(pub u64);
 

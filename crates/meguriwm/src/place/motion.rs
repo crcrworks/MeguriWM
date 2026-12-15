@@ -1024,7 +1024,7 @@ impl Placer {
     }
 
     /// A window that slides from `from` to `to` (of one size) shown clipped at its own
-    /// size, if that is another (`docs/design/non-stretch-resize.md`, 3.1): coming in
+    /// size, if that is another: coming in
     /// to a tile of another size, or going out while its size changes. Its stand-in,
     /// plate and resize go as on its way. `None` if it is shown scaled, which is then
     /// at its own size, or without clips or room for them.

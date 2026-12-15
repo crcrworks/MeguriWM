@@ -341,8 +341,8 @@ static NSArray<void (^)(void)> *basic_script(CGFloat x, CGFloat y) {
     ];
 }
 
-// Window kinds and visibility changes, one per step, for the SkyLight probe
-// (docs/research/probes/m15). Nothing here changes Spaces or goes fullscreen.
+// Window kinds and visibility changes, one per step, for the SkyLight probe.
+// Nothing here changes Spaces or goes fullscreen.
 static NSArray<void (^)(void)> *kinds_script(CGFloat x, CGFloat y) {
     return @[
         ^{

@@ -51,7 +51,7 @@ const HOLD: Duration = schedule::SETTLE;
 const SLOW: Duration = Duration::from_millis(10);
 const SLOW_RESIZE: Duration = Duration::from_millis(50);
 /// A drag whose windows stayed where it holds them this long has their apps resized
-/// there, once (`docs/design/non-stretch-resize.md`, 3.2): a drag sends nothing to
+/// there, once: a drag sends nothing to
 /// the apps while it moves, which would make it heavy.
 pub(super) const DRAG_IDLE: Duration = Duration::from_millis(150);
 

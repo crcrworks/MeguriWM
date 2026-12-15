@@ -1,5 +1,5 @@
 //! Signatures were cross-checked on macOS 26.2 against public counterparts
-//! (`CGWindowListCopyWindowInfo`): see `docs/research/probes`.
+//! (`CGWindowListCopyWindowInfo`).
 
 use objc2_core_foundation::{
     CFArray, CFNumber, CFRetained, CFString, CFType, CGAffineTransform, CGPoint, CGRect,
@@ -18,7 +18,7 @@ pub type NotifyProc = unsafe extern "C" fn(
     cid: ConnectionId,
 );
 
-/// As observed on macOS 26.2 with the fixture (docs/research/skylight-observation.md).
+/// As observed on macOS 26.2 with the fixture.
 pub mod notice {
     // Payload: `u32` window id. Delivered only for windows passed to
     // `request_window_notifications`.

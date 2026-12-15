@@ -1,5 +1,4 @@
-//! As Hyprland's `src/config/lua/types/` (`docs/research/hyprland-lua-config/options.md`
-//! §2).
+//! As Hyprland's `src/config/lua/types/`.
 
 use super::options::OPTIONS;
 use mlua::{Lua, Table, Value as LuaValue};

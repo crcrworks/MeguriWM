@@ -1,4 +1,4 @@
-//! Icon images by [`IconSource`] (`docs/design/bar.md` §5.2).
+//! Icon images by [`IconSource`] (`docs/bar.md` §5.2).
 //!
 //! `sf:` symbols come from the system catalog in memory and are drawn at once
 //! into an A8 mask (tinted by the layer, so `icon_color` changes are free) at
