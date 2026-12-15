@@ -11,9 +11,9 @@ press or point at tiles are skipped; move those windows off the bottom-right cor
 of the test display to run them.
 
 Needs the Dock bridge of this build: `meguriwm dock inject`.
-Usage: tools/fixture/tile_e2e.py [--step-ms N] [--no-animations | --animations-off]
-                                 [--no-borders] [--no-clip] [--focus] [--spring] [--log PATH]
-Build first: cargo build && tools/fixture/build.sh
+Usage: tools/tile_e2e.py [--step-ms N] [--no-animations | --animations-off]
+                         [--no-borders] [--no-clip] [--focus] [--spring] [--log PATH]
+Build first: cargo build && tools/build.sh
 
 The steps are in tiling/scenarios.py, the checks they make in tiling/session.py.
 """
@@ -71,7 +71,7 @@ def main():
     args = parse_args()
     for path in (MEGURIWM, FIXTURE):
         if not path.exists():
-            sys.exit(f"missing {path}; run `cargo build` and tools/fixture/build.sh")
+            sys.exit(f"missing {path}; run `cargo build` and tools/build.sh")
     session = Session(args, config_for(args))
     try:
         scenarios.run(session)

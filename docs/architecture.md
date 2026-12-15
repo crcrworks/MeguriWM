@@ -193,16 +193,15 @@ Dock は `MANAGE` で登録された PID（最大 64 件）のウィンドウし
 | `meguriwm config check` | Lua 設定のエラーと無効な項目を表示する |
 | `meguriwm service …` | launchd エージェントを管理する |
 
-E2E テストはユーザーのウィンドウを操作しない。`tools/fixture/` の fixture アプリ（`fixture.m`、`build.sh` で `target/fixture/MeguriFixture.app` を生成）が自身のウィンドウだけを所定の手順で変更し、Python スクリプトが `meguriwm` の出力と照合する。
+E2E テストはユーザーのウィンドウを操作しない。`tools/` の fixture アプリ（`fixture.m`、`build.sh` で `target/fixture/MeguriFixture.app` を生成）が自身のウィンドウだけを所定の手順で変更し、Python スクリプトが `meguriwm` の出力と照合する。
 
 - `e2e.py`: 観測パイプライン（`debug watch` との照合）
 - `tile_e2e.py`: タイル配置、アニメーション、ボーダー、ドラッグ、ワークスペース
-- `close_e2e.py`、`opacity_e2e.py`、`shadow_e2e.py`、`capture_e2e.py`、`ipc_e2e.py`、`bar_e2e.py`: 個別機能の検証
 - `with_virtual_display.py`、`virtual_display.m`: 仮想ディスプレイによるマルチディスプレイ試験
 - `tiling/`: 共通ハーネス、シナリオ、ジオメトリ、レポート
 
 ```sh
-cargo build && tools/fixture/build.sh
+cargo build && tools/build.sh
 cargo run -- dock inject
-tools/fixture/e2e.py && tools/fixture/tile_e2e.py
+tools/e2e.py && tools/tile_e2e.py
 ```

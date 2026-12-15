@@ -25,7 +25,7 @@
 //! fixture's window (unless `--no-click`), which takes focus from the app you are
 //! using. `--sigterm-dock` sends SIGTERM to the current Dock (its pid alone); launchd
 //! starts a new one without the bridge, so inject it again afterwards (`meguriwm dock
-//! inject`). Run it on a test display (`tools/fixture/with_virtual_display.py`), once
+//! inject`). Run it on a test display (`tools/with_virtual_display.py`), once
 //! at scale 1 and once at scale 2 for item 9. Needs the Dock bridge of this build and
 //! the screen recording permission for the pixels.
 //!

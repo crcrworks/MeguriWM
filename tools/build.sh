@@ -1,12 +1,12 @@
 #!/bin/sh
 # Builds the E2E fixture as an unsigned-identity (ad hoc) app bundle.
-# Usage: tools/fixture/build.sh [output-dir]   (default: target/fixture)
+# Usage: tools/build.sh [output-dir]   (default: target/fixture)
 set -eu
-root=$(cd "$(dirname "$0")/../.." && pwd)
+root=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-"$root/target/fixture"}
 app="$out/MeguriFixture.app"
 mkdir -p "$app/Contents/MacOS"
-xcrun clang -O2 -fobjc-arc -Wall -Wextra -Werror "$root/tools/fixture/fixture.m" -framework Cocoa \
+xcrun clang -O2 -fobjc-arc -Wall -Wextra -Werror "$root/tools/fixture.m" -framework Cocoa \
     -o "$app/Contents/MacOS/MeguriFixture"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

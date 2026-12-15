@@ -3,36 +3,14 @@
 // It never activates itself or takes focus.
 //
 // Usage: MeguriFixture.app/Contents/MacOS/MeguriFixture
-//            [--scenario basic|kinds|tile|probe|commands] [--step-ms N] [--hold]
-//            [--paint stripes|kitty|chromium] [--paint-delay-ms N]
+//            [--scenario basic|kinds|tile] [--step-ms N] [--hold]
 //   --scenario  basic (default) or kinds (window kinds and visibility changes) are
-//               checked by tools/fixture/e2e.py against `meguriwm debug watch`; kinds
-//               also drives the SkyLight observation probe. tile opens and closes
-//               windows for `meguriwm run` to lay out; probe opens one window for
-//               the move-and-resize probe. commands runs no script and stays: it
-//               takes one command per line on stdin, `open <name>` (a resizable
-//               window), `destroy <name>` (as the tile script destroys one) and
-//               `quit` (the app quits as Command-Q has it, its windows still open).
-//               tile takes the same commands on stdin while its script runs and
-//               after, and also `open-fixed <name> <x> <y> <w> <h>` (a fixed-size
-//               window, which meguriwm floats, at that frame, top-left origin like
-//               `frame` lines) and `open-at <name> <x> <y> <w> <h>` (a resizable one
-//               there, on any display)
+//               checked by tools/e2e.py against `meguriwm debug watch`. tile opens
+//               and closes windows for `meguriwm run` to lay out, and takes commands
+//               on stdin while its script runs and after: `open <name>`,
+//               `destroy <name>`, `quit`, `open-fixed <name> <x> <y> <w> <h>`, and
+//               `open-at <name> <x> <y> <w> <h>`.
 //   --hold      stay running after the script (for SIGSTOP / termination tests)
-//   --paint     draw a pattern measured from each window's top-left (tools/fixture/
-//               capture_e2e.py counts it on screen) in its resizable windows, which
-//               then take the whole frame (full-size content, transparent title bar):
-//               per window (A, B, C, D) two colours split at x = 256, white vertical
-//               stripes at x % 32 in [8,12), black horizontal ones at y % 32 in
-//               [8,12), a yellow 4 pt edge and magenta 12 pt corner squares. Without
-//               it windows keep AppKit's own drawing. After a size change, for
-//               --paint-delay-ms (default 100, as kitty's resize_debounce_time):
-//                 stripes   draws the new size at once (the delay is ignored)
-//                 kitty     fills the window with its blank colour only
-//                 chromium  keeps the pattern of the size drawn last at the top-left,
-//                           the rest in its empty colour
-//               and then the pattern at the new size. Each draw prints
-//               `paint <name> new|blank|old WxH`.
 //
 // Signals: SIGUSR1 prints every window's frame as AppKit knows it
 // (`frame <name> wid=<n> x,y wxh`, top-left origin like WindowServer); SIGUSR2 blocks
@@ -54,9 +32,6 @@ static NSDate *started;
 static NSMutableDictionary<NSString *, NSWindow *> *windows;
 static NSScreen *test_screen;
 
-typedef NS_ENUM(int, Paint) { PaintNone, PaintStripes, PaintKitty, PaintChromium };
-static Paint paint_mode = PaintNone;
-static double paint_delay = 0.1;
 // Set while a multi-frame step runs; the script waits for it.
 static BOOL busy;
 
@@ -75,130 +50,6 @@ static const NSWindowStyleMask STANDARD = NSWindowStyleMaskTitled | NSWindowStyl
                                           NSWindowStyleMaskResizable |
                                           NSWindowStyleMaskMiniaturizable;
 
-// The --paint colours, in sRGB (capture_e2e.py has the same table): per window the
-// left and right fill, the blank fill (kitty) and the empty fill (chromium).
-static const unsigned char PAINT_FILLS[4][4][3] = {
-    {{220, 40, 40}, {140, 20, 60}, {60, 20, 20}, {255, 200, 200}},
-    {{40, 90, 230}, {20, 40, 140}, {20, 20, 70}, {200, 215, 255}},
-    {{40, 180, 70}, {20, 100, 40}, {20, 60, 25}, {200, 255, 210}},
-    {{230, 130, 20}, {150, 80, 10}, {70, 45, 10}, {255, 230, 190}},
-};
-#define PAINT_SPLIT 256
-
-static NSColor *srgb(const unsigned char c[3]) {
-    return [NSColor colorWithSRGBRed:c[0] / 255.0 green:c[1] / 255.0 blue:c[2] / 255.0 alpha:1];
-}
-
-static double uptime_s(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
-
-@interface PatternView : NSView
-@property(copy) NSString *name;
-@property int index;
-// The size the pattern was drawn for last, and when the size last changed.
-@property NSSize drawn;
-@property double changed;
-@end
-
-@implementation PatternView
-- (BOOL)isFlipped {
-    return YES;
-}
-
-- (void)setFrameSize:(NSSize)size {
-    BOOL changed = !NSEqualSizes(size, self.frame.size);
-    [super setFrameSize:size];
-    if (!changed) {
-        return;
-    }
-    self.changed = uptime_s();
-    if (paint_mode == PaintKitty || paint_mode == PaintChromium) {
-        // Once the delay is over; a later change pushes the redraw back (drawRect
-        // looks at the time), as kitty's debounce does.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((paint_delay + 0.001) * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-                           [self setNeedsDisplay:YES];
-                       });
-    }
-    [self setNeedsDisplay:YES];
-}
-
-- (void)pattern:(NSSize)size {
-    const unsigned char(*fill)[3] = PAINT_FILLS[self.index % 4];
-    CGFloat w = size.width, h = size.height, half = MIN(PAINT_SPLIT, w);
-    [srgb(fill[0]) setFill];
-    NSRectFill(NSMakeRect(0, 0, half, h));
-    [srgb(fill[1]) setFill];
-    NSRectFill(NSMakeRect(half, 0, w - half, h));
-    [[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:1] setFill];
-    for (CGFloat x = 8; x < w; x += 32) {
-        NSRectFill(NSMakeRect(x, 0, 4, h));
-    }
-    [[NSColor colorWithSRGBRed:0 green:0 blue:0 alpha:1] setFill];
-    for (CGFloat y = 8; y < h; y += 32) {
-        NSRectFill(NSMakeRect(0, y, w, 4));
-    }
-    [[NSColor colorWithSRGBRed:1 green:235 / 255.0 blue:0 alpha:1] setFill];
-    NSRectFill(NSMakeRect(0, 0, w, 4));
-    NSRectFill(NSMakeRect(0, h - 4, w, 4));
-    NSRectFill(NSMakeRect(0, 0, 4, h));
-    NSRectFill(NSMakeRect(w - 4, 0, 4, h));
-    [[NSColor colorWithSRGBRed:1 green:0 blue:1 alpha:1] setFill];
-    NSRectFill(NSMakeRect(4, 4, 12, 12));
-    NSRectFill(NSMakeRect(w - 16, 4, 12, 12));
-    NSRectFill(NSMakeRect(4, h - 16, 12, 12));
-    NSRectFill(NSMakeRect(w - 16, h - 16, 12, 12));
-}
-
-- (void)drawRect:(NSRect)dirty {
-    (void)dirty;
-    NSSize size = self.bounds.size;
-    BOOL waiting = uptime_s() - self.changed < paint_delay;
-    const unsigned char(*fill)[3] = PAINT_FILLS[self.index % 4];
-    if (waiting && paint_mode == PaintKitty) {
-        [srgb(fill[2]) setFill];
-        NSRectFill(self.bounds);
-        say(@"paint %@ blank %gx%g", self.name, size.width, size.height);
-        return;
-    }
-    if (waiting && paint_mode == PaintChromium) {
-        [srgb(fill[3]) setFill];
-        NSRectFill(self.bounds);
-        [NSGraphicsContext saveGraphicsState];
-        NSRectClip(NSMakeRect(0, 0, self.drawn.width, self.drawn.height));
-        [self pattern:self.drawn];
-        [NSGraphicsContext restoreGraphicsState];
-        say(@"paint %@ old %gx%g", self.name, self.drawn.width, self.drawn.height);
-        return;
-    }
-    [self pattern:size];
-    self.drawn = size;
-    say(@"paint %@ new %gx%g", self.name, size.width, size.height);
-}
-@end
-
-// Gives a resizable window of `name` the --paint pattern over its whole frame.
-static void decorate(NSString *name, NSWindow *w) {
-    if (paint_mode == PaintNone || ![w isMemberOfClass:NSWindow.class] ||
-        !(w.styleMask & NSWindowStyleMaskResizable)) {
-        return;
-    }
-    w.styleMask |= NSWindowStyleMaskFullSizeContentView;
-    w.titlebarAppearsTransparent = YES;
-    w.titleVisibility = NSWindowTitleHidden;
-    NSSize size = w.frame.size;
-    PatternView *v = [[PatternView alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height)];
-    v.name = name;
-    unichar letter = name.length ? [name characterAtIndex:0] : 'A';
-    v.index = letter >= 'A' && letter <= 'Z' ? (letter - 'A') : 0;
-    v.drawn = size;
-    v.wantsLayer = YES;
-    // Until it draws again, the layer keeps its picture at the top-left, unscaled.
-    v.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
-    v.layerContentsPlacement = NSViewLayerContentsPlacementTopLeft;
-    v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    w.contentView = v;
-}
-
 static NSWindow *record(NSString *name, NSWindow *w) {
     w.title = [NSString stringWithFormat:@"Meguri Fixture %@", name];
     w.releasedWhenClosed = NO;
@@ -216,7 +67,6 @@ static NSWindow *record(NSString *name, NSWindow *w) {
 
 // Shows `w` without activating the app and records it under `name`.
 static NSWindow *show(NSString *name, NSWindow *w) {
-    decorate(name, w);
     record(name, w);
     [w orderFrontRegardless];
     return w;
@@ -500,14 +350,6 @@ static NSArray<void (^)(void)> *tile_script(CGFloat x, CGFloat y) {
     ];
 }
 
-static NSArray<void (^)(void)> *probe_script(CGFloat x, CGFloat y) {
-    return @[
-        ^{
-            make_window(@"A", NSMakeRect(x, y, 300, 200));
-        },
-    ];
-}
-
 static void run_command(NSString *line, CGFloat x, CGFloat y) {
     NSArray<NSString *> *words = [line componentsSeparatedByString:@" "];
     NSString *name = words.count == 2 ? words[1] : nil;
@@ -612,22 +454,8 @@ int main(int argc, char **argv) {
                 step = atof(argv[++i]) / 1000.0;
             } else if (!strcmp(argv[i], "--scenario") && i + 1 < argc) {
                 scenario = @(argv[++i]);
-            } else if (!strcmp(argv[i], "--paint") && i + 1 < argc) {
-                const char *mode = argv[++i];
-                paint_mode = !strcmp(mode, "stripes")    ? PaintStripes
-                             : !strcmp(mode, "kitty")    ? PaintKitty
-                             : !strcmp(mode, "chromium") ? PaintChromium
-                                                         : PaintNone;
-                if (paint_mode == PaintNone) {
-                    fprintf(stderr, "unknown --paint %s\n", mode);
-                    return 2;
-                }
-            } else if (!strcmp(argv[i], "--paint-delay-ms") && i + 1 < argc) {
-                paint_delay = atof(argv[++i]) / 1000.0;
             } else {
-                fprintf(stderr,
-                        "usage: %s [--scenario basic|kinds|tile|probe|commands] [--step-ms N] "
-                        "[--hold] [--paint stripes|kitty|chromium] [--paint-delay-ms N]\n",
+                fprintf(stderr, "usage: %s [--scenario basic|kinds|tile] [--step-ms N] [--hold]\n",
                         argv[0]);
                 return 2;
             }
@@ -656,8 +484,6 @@ int main(int argc, char **argv) {
             @"basic" : basic_script(x, y),
             @"kinds" : kinds_script(x, y),
             @"tile" : tile_script(x, y),
-            @"probe" : probe_script(x, y),
-            @"commands" : @[],
         };
         NSArray<void (^)(void)> *script = scripts[scenario];
         if (!script) {
@@ -673,8 +499,7 @@ int main(int argc, char **argv) {
             say(@"stall end");
         });
         dispatch_source_t commands = nil;
-        if ([scenario isEqualToString:@"commands"] || [scenario isEqualToString:@"tile"]) {
-            hold = hold || [scenario isEqualToString:@"commands"];
+        if ([scenario isEqualToString:@"tile"]) {
             commands = on_lines(^(NSString *line) {
                 run_command(line, x, y);
             });

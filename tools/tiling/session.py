@@ -5,13 +5,11 @@ import subprocess
 import sys
 import time
 
-from display import displays, test_display
-
 from .geometry import (BORDER, LIFT, Tiles, at_point_in, contains, natural, overlap, park,
                        same, shrink)
 from .harness import (BUNDLE, LOOK_S, MEGURIWM, SETTLE_S, STATE, Fixture, Lines, alpha,
-                      bounds, debug_windows, look, on_screen, owner, shown_elsewhere,
-                      transform, window_frames)
+                      bounds, debug_windows, displays, look, on_screen, owner, shown_elsewhere,
+                      test_display, transform, window_frames)
 
 PLACE = re.compile(r"^\s+place ")
 

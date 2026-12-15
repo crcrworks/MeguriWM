@@ -5,11 +5,11 @@ Watch lines are matched to the fixture step they fall in by the uptime clock bot
 print. Titles are redacted, and the watch log is kept only in memory unless --log
 is given.
 
-Usage: tools/fixture/e2e.py [--scenario basic|kinds] [--step-ms N] [--log PATH]
+Usage: tools/e2e.py [--scenario basic|kinds] [--step-ms N] [--log PATH]
   basic  one of each change the pipeline reports (default)
   kinds  window kinds and visibility: panels, a child window, a sheet, levels,
          ordering out, minimizing, hiding the app, native tabs
-Build first: cargo build && tools/fixture/build.sh
+Build first: cargo build && tools/build.sh
 """
 
 import argparse
@@ -18,45 +18,17 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
 
-from display import test_display
+from tiling.harness import FIXTURE, FRAME_BUDGET_MS, MEGURIWM, Lines, test_display
 
-ROOT = Path(__file__).resolve().parents[2]
-MEGURIWM = ROOT / "target/debug/meguriwm"
-FIXTURE = ROOT / "target/fixture/MeguriFixture.app/Contents/MacOS/MeguriFixture"
-FRAME_BUDGET_MS = 1000 / 144
 # Median batch processing time above which the run fails (measured: about 0.06 ms).
 PROCESSING_P50_LIMIT_MS = 1.0
 RENAMED_TITLE_CHARS = len("Meguri Fixture A (renamed)")
 # A step's window starts this much before its line: the fixture prints a step right
 # after acting, and a notification can in principle overtake the print.
 STEP_LEAD_S = 0.05
-
-
-class Lines:
-    def __init__(self, pipe):
-        self.lines = []
-        self._cond = threading.Condition()
-        threading.Thread(target=self._read, args=(pipe,), daemon=True).start()
-
-    def _read(self, pipe):
-        for line in pipe:
-            with self._cond:
-                self.lines.append(line.rstrip("\n"))
-                self._cond.notify_all()
-
-    def wait_for(self, pattern, timeout):
-        deadline = time.monotonic() + timeout
-        with self._cond:
-            while not any(re.search(pattern, l) for l in self.lines):
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    return False
-                self._cond.wait(left)
-            return True
 
 
 class Steps:
@@ -232,7 +204,7 @@ def main():
     args = parser.parse_args()
     for path in (MEGURIWM, FIXTURE):
         if not path.exists():
-            sys.exit(f"missing {path}; run `cargo build` and tools/fixture/build.sh")
+            sys.exit(f"missing {path}; run `cargo build` and tools/build.sh")
 
     watch = subprocess.Popen(
         [MEGURIWM, "debug", "watch", "--redact"],
