@@ -393,17 +393,19 @@ pub enum PlainKind {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlainTargets {
     pub mouse: MouseSettings,
-    /// The tiles shown, border not taken off, and which of their edges a drag can
-    /// move.
+    /// The tiles shown, border not taken off, which of their edges a drag can move,
+    /// and the app of each: the tap asks what is under the press by app.
     pub tiles: Vec<PlainTile>,
     /// The frames of the floating windows shown: a plain press inside one is the
     /// app's, whatever tile it covers.
     pub floating: Vec<Rect>,
 }
 
-/// A tile a plain left press may take hold of.
+/// A tile a plain left press may take hold of, and the app it belongs to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlainTile {
+    pub id: WindowId,
+    pub pid: Pid,
     /// Where it is shown, border not taken off.
     pub frame: Rect,
     /// The sides of it a plain edge drag moves a split of, in the order of
@@ -420,23 +422,80 @@ pub const PLAIN_SIDES: [Direction; 4] = [
     Direction::Down,
 ];
 
+/// What a plain left press takes hold of: the sides of a tile, or its title bar. The
+/// tap may still leave the press to the app (a window above the tile, a title bar the
+/// app draws itself: see `meguriwm`'s input thread), which is not the core's to see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlainHit {
+    /// Within the edge band: a drag resizes along the sides
+    /// [`plain_edge_of`] finds.
+    Edge,
+    /// In the title bar: a drag moves the tile.
+    TitleBar,
+}
+
 impl PlainTargets {
+    /// What a plain left press at `at` takes hold of, as
+    /// [`super::Tiling::plain_grabs`] would find it: an edge (nearer tiles winning over
+    /// farther ones) before a title bar. A press over a floating window takes nothing.
+    pub fn hit(&self, at: Point) -> Option<(PlainHit, Pid)> {
+        if self.floating.iter().any(|frame| frame.contains(at)) {
+            return None;
+        }
+        // Edges win over a title bar in their band, as [`super::Tiling::plain_grabs`]
+        // decides: the top of every window is both.
+        if self.mouse.resize_on_border {
+            let grab = self.mouse.border_grab_area.max(0.0);
+            let nearest = self
+                .tiles
+                .iter()
+                .filter_map(|tile| {
+                    let frame = tile.frame;
+                    let sides = movable_sides(plain_edge_of(frame, at, grab)?, tile.moves);
+                    if sides == [None, None] {
+                        return None;
+                    }
+                    let dx = (frame.origin.x - at.x).max(at.x - frame.max_x()).max(0.0);
+                    let dy = (frame.origin.y - at.y).max(at.y - frame.max_y()).max(0.0);
+                    Some((dx.hypot(dy), tile))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, tile)) = nearest {
+                return Some((PlainHit::Edge, tile.pid));
+            }
+        }
+        if self.mouse.drag_title_bar {
+            let bar = self.mouse.title_bar_height.max(0.0);
+            if let Some(tile) = self
+                .tiles
+                .iter()
+                .find(|tile| tile.frame.contains(at) && at.y < tile.frame.origin.y + bar)
+            {
+                return Some((PlainHit::TitleBar, tile.pid));
+            }
+        }
+        None
+    }
+
     /// Whether a plain left press at `at` may take hold of a tile, as
     /// [`super::Tiling::plain_grabs`] would find: in a title bar, or within the grab
-    /// area of an edge the drag can move. Conservative: a press it takes may still
-    /// be nothing.
+    /// area of an edge the drag can move. Conservative: a press it takes may still be
+    /// left to the app (the tap checks what is under it).
     pub fn takes(&self, at: Point) -> bool {
-        if self.floating.iter().any(|frame| frame.contains(at)) {
-            return false;
+        self.hit(at).is_some()
+    }
+
+    /// A point in each shown tile and its app: where the tap has the app's title bar
+    /// classified, before a press needs the answer. Nothing when a title bar is not
+    /// grabbed at all.
+    pub fn apps(&self) -> Vec<(Pid, Point)> {
+        if !self.mouse.drag_title_bar || self.mouse.title_bar_height <= 0.0 {
+            return Vec::new();
         }
-        self.tiles.iter().any(|tile| {
-            (self.mouse.drag_title_bar
-                && tile.frame.contains(at)
-                && at.y < tile.frame.origin.y + self.mouse.title_bar_height)
-                || (self.mouse.resize_on_border
-                    && plain_edge_of(tile.frame, at, self.mouse.border_grab_area)
-                        .is_some_and(|sides| movable_sides(sides, tile.moves) != [None, None]))
-        })
+        self.tiles
+            .iter()
+            .map(|tile| (tile.pid, tile.frame.center()))
+            .collect()
     }
 }
 

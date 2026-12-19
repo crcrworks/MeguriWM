@@ -58,6 +58,8 @@ pub mod attr {
         minimum_size = "AXMinimumSize";
         enhanced_user_interface = "AXEnhancedUserInterface";
         main = "AXMain";
+        window = "AXWindow";
+        children = "AXChildren";
     }
 }
 
@@ -212,6 +214,33 @@ impl Element {
         Ok(self.copy(name)?.and_then(value_bool))
     }
 
+    /// The process the element belongs to.
+    pub fn pid(&self) -> Option<i32> {
+        let mut pid: i32 = 0;
+        // SAFETY: `pid` is a valid out-pointer.
+        AxError::check(unsafe { self.0.pid(NonNull::from(&mut pid)) }).ok()?;
+        Some(pid)
+    }
+
+    pub fn role(&self) -> Option<String> {
+        self.string(attr::role()).ok().flatten()
+    }
+
+    /// The window `self` is in, or `self` when it is one.
+    pub fn window(&self) -> Option<Element> {
+        if self.role().as_deref() == Some("AXWindow") {
+            return Some(self.clone());
+        }
+        self.element(attr::window()).ok().flatten()
+    }
+
+    /// Its position and size, in global top-left points.
+    pub fn frame(&self) -> Option<(CGPoint, CGSize)> {
+        let position = self.copy(attr::position()).ok().flatten()?;
+        let size = self.copy(attr::size()).ok().flatten()?;
+        Some((value_point(position)?, value_size(size)?))
+    }
+
     pub fn element(&self, name: &CFString) -> Result<Option<Element>> {
         Ok(self.copy(name)?.and_then(value_element))
     }
@@ -319,6 +348,52 @@ impl Element {
         let e = unsafe { _AXUIElementGetWindow(&self.0, &mut id) };
         (e.0 == 0 && id != 0).then_some(id)
     }
+}
+
+/// How long a query at a press waits for a busy app before giving up. It runs off the
+/// input thread (`meguriwm`'s input), so this only bounds how late a classification
+/// can arrive, not a press.
+const HIT_TIMEOUT: f32 = 0.25;
+
+/// The element at `at` (global top-left points), or `None` if accessibility cannot
+/// tell within [`HIT_TIMEOUT`].
+pub fn element_at(at: CGPoint) -> Option<Element> {
+    // SAFETY: creating the system-wide element is always valid.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    // SAFETY: plain call on a live element.
+    let _ = unsafe { system.set_messaging_timeout(HIT_TIMEOUT) };
+    let mut found: *const AXUIElement = std::ptr::null();
+    // SAFETY: `found` is a valid out-pointer for a +1 element.
+    let e = unsafe {
+        system.copy_element_at_position(at.x as f32, at.y as f32, NonNull::from(&mut found))
+    };
+    AxError::check(e).ok()?;
+    let element = NonNull::new(found.cast_mut())?;
+    // SAFETY: the call returned a +1 element.
+    let element = unsafe { Element::retain(element) };
+    let _ = element.set_messaging_timeout(HIT_TIMEOUT);
+    Some(element)
+}
+
+/// The app at `at` and whether it draws the window's title bar itself: a child element
+/// covering the whole window means a full-size content view, where the strip a native
+/// title bar would take is the app's own (browsers, Electron apps, Music). `None` when
+/// accessibility cannot tell.
+pub fn self_drawn_title_bar(at: CGPoint) -> Option<(i32, bool)> {
+    let element = element_at(at)?;
+    let pid = element.pid()?;
+    let window = element.window()?;
+    let (origin, size) = window.frame()?;
+    let children = window.elements(attr::children()).ok()?;
+    let full = children.iter().any(|child| {
+        child.frame().is_some_and(|(at, extent)| {
+            (at.x - origin.x).abs() < 1.0
+                && (at.y - origin.y).abs() < 1.0
+                && (extent.width - size.width).abs() < 1.0
+                && (extent.height - size.height).abs() < 1.0
+        })
+    });
+    Some((pid, full))
 }
 
 pub fn value_string(v: CFRetained<CFType>) -> Option<String> {
