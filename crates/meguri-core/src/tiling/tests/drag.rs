@@ -144,18 +144,60 @@ fn moving_a_tile_lifts_it_out_until_it_is_let_go_by_the_pointer() {
     assert!(!t.is_tiled(WindowId(2)));
     assert_eq!(
         sorted(frames(&mut t, &world)),
-        [(1, VISIBLE), (2, Rect::new(53.0, 30.0, 495.0, 600.0))]
+        [(1, VISIBLE), (2, Rect::new(105.0, 60.0, 495.0, 600.0))]
     );
     assert_eq!(t.drag_to(&world, at(310.0, 340.0)), Effect::Relayout);
     assert_eq!(t.take_picked_up(), None);
     assert_eq!(
         frames(&mut t, &world)[1],
-        (2, Rect::new(63.0, 40.0, 495.0, 600.0))
+        (2, Rect::new(115.0, 70.0, 495.0, 600.0))
     );
     assert_eq!(t.end_drag(&world), Some((WindowId(2), Grab::Move)));
     assert_eq!(t.dragging(), None);
     assert!(t.is_tiled(WindowId(2)));
     assert_eq!(sorted(frames(&mut t, &world)), [(1, RIGHT), (2, LEFT)]);
+}
+
+/// Picking a tile up keeps the grabbed point under the pointer: the offset from
+/// that point to the window's top-left corner is saved at the start and stays the
+/// same as the pointer moves, instead of centring the window on the pointer.
+#[test]
+fn moving_a_tile_keeps_the_grabbed_point_under_the_pointer() {
+    let mut world = world();
+    let mut t = tiling();
+    tiles(&mut t, &mut world, &[1, 2]);
+    settle(&mut t, &mut world);
+    let press = at(700.0, 40.0);
+    let frame = frames(&mut t, &world)[1].1;
+    assert_eq!(frame, RIGHT);
+    let offset = Point {
+        x: press.x - frame.origin.x,
+        y: press.y - frame.origin.y,
+    };
+    assert!(t.begin_drag(&world, Grab::Move, WindowId(2), press));
+    assert_eq!(t.drag_to(&world, at(300.0, 330.0)), Effect::Relayout);
+    let carried = frames(&mut t, &world)[1].1;
+    assert_eq!(carried, Rect::new(105.0, 320.0, 495.0, 600.0));
+    assert_eq!(
+        Point {
+            x: 300.0 - carried.origin.x,
+            y: 330.0 - carried.origin.y,
+        },
+        offset,
+        "the grabbed point stays under the pointer"
+    );
+    assert_eq!(t.drag_to(&world, at(600.0, 200.0)), Effect::Relayout);
+    let moved = frames(&mut t, &world)[1].1;
+    assert_eq!(moved, Rect::new(405.0, 190.0, 495.0, 600.0));
+    assert_eq!(
+        Point {
+            x: 600.0 - moved.origin.x,
+            y: 200.0 - moved.origin.y,
+        },
+        offset,
+        "the offset is kept through the drag"
+    );
+    assert_eq!(t.end_drag(&world), Some((WindowId(2), Grab::Move)));
 }
 
 #[test]
@@ -240,7 +282,7 @@ fn a_carried_window_goes_along_to_the_workspace_shown_and_keeps_the_focus() {
     t.drag_to(&world, at(500.0, 330.0));
     assert_eq!(t.command(&world, go(2), None), Effect::Switched(None));
     let parked = Rect::new(999.0, 629.0, 495.0, 600.0);
-    let carried = Rect::new(253.0, 30.0, 495.0, 600.0);
+    let carried = Rect::new(305.0, 60.0, 495.0, 600.0);
     assert_eq!(sorted(frames(&mut t, &world)), [(1, parked), (2, carried)]);
     assert!(!t.is_parked(WindowId(2)));
     t.end_drag(&world);

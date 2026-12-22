@@ -102,12 +102,11 @@ def drag(s, name, n, corner, by, expected):
         s.check(f"{name}: places nothing", s.placed_nothing(mark))
 
 
-def carry(s, name, n, to, tile, others, expected):
+def carry(s, name, n, to, others, expected):
     """Option + left drag: presses fixture window `n`, moves the pointer to `to` in
     three moves and lets it go there. While `n` is carried, the windows in `others` are
     shown at their frames there (without transforms, they get there), and `n` is held
-    where the pointer has it: at its centre if it is a `tile`, else where it was
-    pressed."""
+    where the pointer has it: at the point it was pressed, tile or floating."""
     s.dragged.add(name)
     wid = s.wid(n)
     pressed = s.exposed(n)
@@ -117,7 +116,7 @@ def carry(s, name, n, to, tile, others, expected):
     px, py = pressed
     before = bounds(wid)
     x, y, w, h = before
-    grab = (w / 2, h / 2) if tile else (px - x, py - y)
+    grab = (px - x, py - y)
     held = (to[0] - grab[0], to[1] - grab[1], w, h)
     mark = s.mark()
     s.command(f"drag left press {px} {py}")

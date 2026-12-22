@@ -116,9 +116,9 @@ def clicks(s):
 
 def move_drags(s):
     """With --focus: picking a window up focuses it, as Hyprland does, which activates
-    the fixture. A tile picked up floats, held at its centre at its own size, and the
-    others close up; let go, it splits the tile under the pointer and takes the half on
-    the pointer's side. A floating window is held where it was pressed. With
+    the fixture. A tile picked up floats, held where it was pressed at its own size, and
+    the others close up; let go, it splits the tile under the pointer and takes the half
+    on the pointer's side. A floating window is held where it was pressed too. With
     animations, only the carried window's look follows the pointer; let go, it moves
     from there to its place."""
     if not s.args.focus:
@@ -131,7 +131,7 @@ def move_drags(s):
     for name, by, want in (("a floating window goes where it is let go", (-40, -30), shifted),
                            ("a floating window let go where it was goes back", (40, 30), f)):
         at = s.exposed("F") or (0, 0)
-        gestures.carry(s, name, "F", (at[0] + by[0], at[1] + by[1]), False,
+        gestures.carry(s, name, "F", (at[0] + by[0], at[1] + by[1]),
                        {"B": t.left, "A": t.right}, {"F": want, "B": t.left, "A": t.right})
 
     on_left = (t.left[0] + t.left[2] / 4, t.left[1] + t.left[3] / 2)
@@ -140,9 +140,9 @@ def move_drags(s):
     carries = ["a tile let go over the left of the other takes the left",
                "the other tile let go there takes the left back"]
     if not s.skipping(carries, "AB"):
-        gestures.carry(s, carries[0], "A", on_left, True, {"B": t.inset},
+        gestures.carry(s, carries[0], "A", on_left, {"B": t.inset},
                        {"A": t.left, "B": t.right})
-        gestures.carry(s, carries[1], "B", on_left, True, {"A": t.inset},
+        gestures.carry(s, carries[1], "B", on_left, {"A": t.inset},
                        {"B": t.left, "A": t.right})
 
 
