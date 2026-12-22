@@ -1,6 +1,6 @@
 //! Hyprland matches a rule every time it reads one, so a filter on a workspace's state
-//! (`w[tv1]`) follows it. What MeguriWM lacks (named workspaces, groups, fullscreen) is
-//! still parsed, and matches as Hyprland's would with none of it.
+//! (`w[tv1]`) follows it. What MeguriWM lacks (named workspaces, fullscreen) is still
+//! parsed, and matches as Hyprland's would with none of it.
 
 use crate::event::{Display, Monitor};
 use crate::layout::{Gaps, LayoutKind, Sides};
@@ -87,10 +87,15 @@ pub struct Count {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Facts<'a> {
     pub id: WorkspaceId,
+    /// A group counts once, by its member showing, as Hyprland counts its targets.
     pub tiled: usize,
     pub floating: usize,
     /// Of the floating ones, the pinned ones.
     pub pinned: usize,
+    /// Groups, by where the member showing is.
+    pub groups: usize,
+    pub tiled_groups: usize,
+    pub floating_groups: usize,
     pub monitor: Option<Monitor>,
     pub screens: Screens<'a>,
 }
@@ -124,12 +129,39 @@ impl Borrow<Display> for Screen {
     }
 }
 
+impl Facts<'static> {
+    /// A workspace with no window, on no display.
+    pub fn empty(id: WorkspaceId) -> Self {
+        Self {
+            id,
+            tiled: 0,
+            floating: 0,
+            pinned: 0,
+            groups: 0,
+            tiled_groups: 0,
+            floating_groups: 0,
+            monitor: None,
+            screens: Screens {
+                displays: &[],
+                focused: None,
+            },
+        }
+    }
+}
+
 impl Facts<'_> {
-    /// Every window counts as visible (a parked one is just on a workspace not shown) and none
-    /// as a group; only floating windows are pinned, so no tile counts with `p`.
+    /// A window parked because its workspace is not shown counts as visible, and the
+    /// members of a group that do not show are not counted at all (`v` changes
+    /// nothing). Only floating windows are pinned, so no tile counts with `p`, and
+    /// grouped windows are never pinned.
     fn count(&self, count: Count) -> usize {
         if count.groups {
-            return 0;
+            return match (count.pinned, count.tiled) {
+                (true, _) => 0,
+                (false, Some(true)) => self.tiled_groups,
+                (false, Some(false)) => self.floating_groups,
+                (false, None) => self.groups,
+            };
         }
         if count.pinned {
             return match count.tiled {
@@ -479,14 +511,7 @@ pub fn layout(rules: &[LayoutRule], base: LayoutKind, ws: WorkspaceId) -> Layout
     if rules.is_empty() {
         return base;
     }
-    let facts = Facts {
-        id: ws,
-        tiled: 0,
-        floating: 0,
-        pinned: 0,
-        monitor: None,
-        screens: Screens::default(),
-    };
+    let facts = Facts::empty(ws);
     rules
         .iter()
         .rev()
@@ -514,12 +539,9 @@ mod tests {
 
     fn facts(number: u8, tiled: usize, floating: usize) -> Facts<'static> {
         Facts {
-            id: WorkspaceId::Number(number),
             tiled,
             floating,
-            pinned: 0,
-            monitor: None,
-            screens: Screens::default(),
+            ..Facts::empty(WorkspaceId::Number(number))
         }
     }
 
@@ -552,6 +574,27 @@ mod tests {
         assert!(matches("w[p0]", ws));
         assert!(!matches("w[g1]", ws));
         assert!(matches("w[0]", facts(1, 0, 0)));
+    }
+
+    #[test]
+    fn groups_count_by_where_the_member_showing_is() {
+        let ws = Facts {
+            tiled: 2,
+            floating: 1,
+            groups: 2,
+            tiled_groups: 1,
+            floating_groups: 1,
+            ..facts(1, 0, 0)
+        };
+        assert!(matches("w[g2]", ws));
+        assert!(matches("w[tg1]", ws));
+        assert!(matches("w[fg1]", ws));
+        assert!(!matches("w[pg1]", ws));
+        assert!(matches("w[t2]", ws));
+        assert!(matches("w[tv2]", ws));
+        assert!(matches("w[fv1]", ws));
+        assert!(matches("w[v3]", ws));
+        assert!(matches("w[3]", ws));
     }
 
     #[test]

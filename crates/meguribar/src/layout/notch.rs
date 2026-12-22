@@ -1,4 +1,4 @@
-//! Panel placement, notch span, and reserve math (`docs/design/bar.md` §3.2, §3.3).
+//! Panel placement, notch span, and reserve math (`docs/bar.md` §3.2, §3.3).
 //!
 //! Pure functions over [`MonitorInfo`] so every case is testable with
 //! synthetic geometry (virtual displays have no notch).

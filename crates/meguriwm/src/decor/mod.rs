@@ -1,14 +1,16 @@
 //! What MeguriWM draws over the windows besides their borders: Hyprland's dims
-//! (`decoration.dim_special`, `decoration.dim_around`, [`dim`]) and the notifications
-//! of `hl.notification.create` ([`hud`]). The core says what to show after each
-//! batch, the config thread changes the notifications; the main thread shows both
-//! ([`host`]).
+//! (`decoration.dim_special`, `decoration.dim_around`, [`dim`]), the bars of window
+//! groups ([`groupbar`]) and the notifications of `hl.notification.create` ([`hud`]).
+//! The core says what to show after each batch, the config thread changes the
+//! notifications; the main thread shows them all ([`host`]).
 
 pub mod dim;
+pub mod groupbar;
 mod host;
 pub mod hud;
 
 pub use dim::{Dim, Scene};
+pub use groupbar::GroupBarHitMap;
 pub use hud::Hud;
 
 use objc2::MainThreadMarker;
@@ -33,8 +35,8 @@ impl Decorations {
         }
     }
 
-    /// `restacked`: windows were ordered since the last scene, so the dims are
-    /// ordered again where they go.
+    /// `restacked`: windows were ordered since the last scene, so the dims and bars
+    /// are ordered again where they go.
     pub fn show(&self, scene: Scene, restacked: bool) {
         let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
         let idle = latest.is_none();

@@ -1,4 +1,4 @@
-//! Shared pieces of MeguriWM's external IPC (`docs/design/ipc.md`): the wire
+//! Shared pieces of MeguriWM's external IPC (`docs/ipc.md`): the wire
 //! types, socket path resolution, NDJSON framing, and a blocking client.
 //!
 //! Both the server inside `meguriwm` and clients such as `meguribar` or a CLI

@@ -1,5 +1,5 @@
 //! Scrolling workspaces: windows cut to their display's bounds at rest, and the
-//! cameras that move whole tapes (`docs/design/scrolling-layout.md`, 3.4 and 3.5).
+//! cameras that move whole tapes.
 
 use super::*;
 use meguri_dock::Corners;

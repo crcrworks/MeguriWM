@@ -73,6 +73,15 @@ impl WorkspaceLayout {
         }
     }
 
+    /// `new` takes the place of `old`, all else kept. False when `old` is not in
+    /// the layout or `new` is.
+    pub fn replace(&mut self, old: WindowId, new: WindowId) -> bool {
+        match self {
+            Self::Dwindle(d) => d.replace(old, new),
+            Self::Scrolling(s) => s.replace(old, new),
+        }
+    }
+
     pub fn dwindle(&self) -> Option<&Dwindle> {
         match self {
             Self::Dwindle(d) => Some(d),

@@ -41,7 +41,7 @@ pub(super) fn ca_enabled() -> bool {
 const GRADIENT_SAMPLES: usize = 24;
 
 /// The painter's WindowServer calls block while it is busy (in
-/// `tools/fixture/tile_e2e.py` making an overlay took up to 13 ms, reading a corner
+/// `tools/tile_e2e.py` making an overlay took up to 13 ms, reading a corner
 /// radius 7.5 ms, drawing 6.7 ms), so it runs apart from the core's frames.
 pub(super) fn spawn(style: Style, inbox: Arc<Inbox>) -> std::io::Result<mpsc::Sender<Vec<Op>>> {
     let (tx, rx) = mpsc::channel();
@@ -144,7 +144,7 @@ struct Reads {
 /// `SLSConnectionSynchronizeSLSCATransaction`) until WindowServer applied this
 /// connection's earlier commits: 500 ms right after one while apps resized, stalling
 /// their resizes and the core's reads too. With a commit per overlay, the second of two
-/// reshaped waited so in 12 of 40 batches (`tools/fixture/tile_e2e.py`), hence draw
+/// reshaped waited so in 12 of 40 batches (`tools/tile_e2e.py`), hence draw
 /// all, commit once; a draw right after the previous batch's commit can still wait
 /// (1 run of 39). Synchronous commits (`SLSTransactionCommit` with 1) took up to 50 ms
 /// and did not stop the waits. Core Animation overlays draw through none of that.
@@ -256,7 +256,7 @@ impl Painter {
         // shape must not show before it is placed. Holding waits for a refresh (8 ms
         // at 144 Hz, against 1.2 to 1.6 ms without, `examples/border.rs`), hence once
         // per batch. Core Animation overlays keep it: 20 settles in 20 showed no bad
-        // frame with it (`docs/design/gpu-decorations.md` §5 #5).
+        // frame with it.
         let reshapes_shown = ops.iter().any(|op| match op {
             Op::Place { id, frame, .. } => self
                 .painted

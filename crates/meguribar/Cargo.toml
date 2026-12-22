@@ -1,6 +1,6 @@
 [package]
 name = "meguribar"
-description = "Programmable native status bar for macOS 26 integrated with MeguriWM"
+description = "Programmable native status bar for macOS 26 and 27 integrated with MeguriWM"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

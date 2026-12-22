@@ -1,5 +1,5 @@
 //! Without motions, a pass that grows a window waits for that window's background
-//! plate (`docs/design/non-stretch-resize.md`, 3.3): shown at its target before its
+//! plate: shown at its target before its
 //! app resizes it, the window is smaller than the target, and stretching it there
 //! until its plate is seen (30 to 50 ms, more frames at 120 Hz and up) is seen as
 //! the content widening. Meanwhile nothing on screen changes, the windows of the pass

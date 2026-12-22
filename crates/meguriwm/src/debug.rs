@@ -7,8 +7,8 @@ use crate::{
 };
 use meguri_core::{
     App, Change, ColResizeArg, Command, Direction, Display, DwindleCommand, Effect, FloatReason,
-    Grab, IgnoreReason, LayoutCommand, Manage, MonitorRef, Observation, Pid, Rect, ScrollMoveArg,
-    ScrollingCommand, Switch, Toggle, Window, WindowId, WorkspaceRef, World,
+    Grab, GroupCommand, IgnoreReason, LayoutCommand, Manage, MonitorRef, Observation, Pid, Rect,
+    ScrollMoveArg, ScrollingCommand, Switch, Toggle, Window, WindowId, WorkspaceRef, World,
     layout::{FitMode, MoveColTarget, ScrollFocusArg},
 };
 use meguri_dock::MoveStatus;
@@ -274,6 +274,7 @@ impl Printer {
                 world.window(*id).is_some_and(|w| w.minimized()),
                 manage_label(world.manage(*id))
             ),
+            Change::WindowClosing(id) => write!(out, "closing {}", self.window_label(world, *id)),
             Change::WindowState(id) => match world.window(*id) {
                 Some(w) => write!(
                     out,
@@ -498,6 +499,62 @@ pub fn command_label(command: Command) -> String {
         Command::FocusWindow(id) => format!("focuswindow-{id}"),
         Command::Layout(cmd) => layout_label(cmd),
         Command::SetScrollingOffset(offset) => format!("setscrollingoffset-{}", offset.get()),
+        Command::Group(cmd) => group_label(cmd),
+    }
+}
+
+fn group_label(cmd: GroupCommand) -> String {
+    let toggle = |t: Toggle| match t {
+        Toggle::Toggle => "toggle",
+        Toggle::On => "lock",
+        Toggle::Off => "unlock",
+    };
+    match cmd {
+        GroupCommand::Toggle => "togglegroup".to_owned(),
+        GroupCommand::Next => "changegroupactive-f".to_owned(),
+        GroupCommand::Prev => "changegroupactive-b".to_owned(),
+        GroupCommand::Active(i) => format!("changegroupactive-{i}"),
+        GroupCommand::MoveWindow { forward: true } => "movegroupwindow-f".to_owned(),
+        GroupCommand::MoveWindow { forward: false } => "movegroupwindow-b".to_owned(),
+        GroupCommand::Lock {
+            all: true,
+            toggle: t,
+        } => format!("lockgroups-{}", toggle(t)),
+        GroupCommand::Lock {
+            all: false,
+            toggle: t,
+        } => format!("lockactivegroup-{}", toggle(t)),
+        GroupCommand::DenyFromGroup(t) => format!(
+            "denywindowfromgroup-{}",
+            match t {
+                Toggle::Toggle => "toggle",
+                Toggle::On => "on",
+                Toggle::Off => "off",
+            }
+        ),
+        GroupCommand::MoveInto(d) => format!("moveintogroup-{}", side_label(d)),
+        GroupCommand::MoveIntoOrCreate(d) => format!("moveintoorcreategroup-{}", side_label(d)),
+        GroupCommand::MoveOut(None) => "moveoutofgroup".to_owned(),
+        GroupCommand::MoveOut(Some(d)) => format!("moveoutofgroup-{}", side_label(d)),
+        GroupCommand::MoveOrGroup(d) => format!("movewindoworgroup-{}", side_label(d)),
+        GroupCommand::AddToGroup {
+            group,
+            window,
+            index,
+        } => format!(
+            "addtogroup-{}-{window}{}",
+            group.0,
+            index.map(|i| format!("-{i}")).unwrap_or_default()
+        ),
+        GroupCommand::RemoveFromGroup { group, window } => {
+            format!("removefromgroup-{}-{window}", group.0)
+        }
+        GroupCommand::FocusMember { group, index } => {
+            format!("focusgroupmember-{}-{index}", group.0)
+        }
+        GroupCommand::SwitchMember { group, index } => {
+            format!("switchgroupmember-{}-{index}", group.0)
+        }
     }
 }
 

@@ -152,6 +152,7 @@ fn workspace(id: &str, monitor: &str, shown: bool) -> WorkspaceDto {
         window_count: 1,
         last_window: None,
         tiled_layout: "dwindle".into(),
+        group_count: 0,
     }
 }
 
@@ -185,6 +186,7 @@ fn wm_state(active_on_a: &str) -> StateDto {
             fullscreen: false,
             focused: true,
             layout: None,
+            group: None,
         }],
         focused_window: Some(7),
         focused_monitor: Some("A".into()),
@@ -388,7 +390,7 @@ fn glob_patterns_and_providers() {
 // 2. default.lua and the design doc example
 // ---------------------------------------------------------------------------
 
-/// `docs/design/bar.md` §6.4, verbatim.
+/// `docs/bar.md` §6.4, verbatim.
 const DOC_EXAMPLE: &str = r##"
 bar.config({
   position = "top",

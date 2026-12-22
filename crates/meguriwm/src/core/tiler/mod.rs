@@ -103,6 +103,7 @@ pub struct Tiler {
     dim: decor::Dim,
     /// The scene last shown, and the window focused then.
     decorated: Option<decor::Scene>,
+    groupbar_hits: decor::GroupBarHitMap,
     decorated_focus: Option<WindowId>,
     /// `meguriwm.super`: what a swipe or a wheel notch of the scroll tap begins with.
     sup: Modifiers,
@@ -150,6 +151,7 @@ pub struct Handles {
     /// The tiles a plain left press may take hold of, and `meguriwm.mouse.*`: the
     /// drag tap reads it to decide whether a plain press is its own.
     pub plain: PlainHandle,
+    pub groupbars: Arc<Mutex<decor::GroupBarHitMap>>,
 }
 
 /// Shared with the drag tap, which reads it without asking the core (the core does
@@ -259,6 +261,7 @@ impl Tiler {
             decorations: None,
             dim: decor::Dim::default(),
             decorated: None,
+            groupbar_hits: decor::GroupBarHitMap::default(),
             decorated_focus: None,
             sup: Modifiers::default(),
             wheels: Wheels::default(),
@@ -308,6 +311,7 @@ impl Tiler {
             layout_rules: settings.layout_rules,
             can_clip: self.placer.caps().can_clip,
             can_transform: self.placer.caps().can_transform,
+            group: settings.group,
         });
         self.sup = settings.sup;
         self.handles
@@ -642,6 +646,9 @@ impl Tiler {
         pass: &mut Pass,
         actions: &mut Vec<Action>,
     ) {
+        // The window a command of this batch focused: the world hears of it only
+        // after the batch, and a command after it acts on it.
+        let mut pending_focus: Option<WindowId> = None;
         for (command, subject) in commands {
             self.catch_up(world, pass);
             // Floating or tiling a window ends its drag first, as in Hyprland.
@@ -651,15 +658,25 @@ impl Tiler {
                 pass.released = Some(ended);
                 self.tiling.update(world);
             }
-            let effect = self.tiling.command(world, command, subject);
+            let target = subject.or_else(|| {
+                pending_focus
+                    .filter(|_| acts_on_focused(command))
+                    .filter(|&id| !self.tiling.focus_elsewhere(world, id))
+            });
+            let effect = self.tiling.command(world, command, target);
             actions.push(Action::Command {
                 command,
                 subject,
                 effect,
             });
             let to_focus = match effect {
-                Effect::Relayout | Effect::Switched(None) => {
+                Effect::Relayout => {
                     pass.moved();
+                    None
+                }
+                Effect::Switched(None) => {
+                    pass.moved();
+                    pending_focus = None;
                     None
                 }
                 Effect::Switched(Some(id)) => {
@@ -676,6 +693,7 @@ impl Tiler {
             if let Some(id) = to_focus {
                 self.focus(world, id, actions);
                 pass.commanded_focus = true;
+                pending_focus = Some(id);
             }
         }
     }
@@ -1133,4 +1151,18 @@ fn follow(
     };
     let dropped = released.and_then(|(id, grab)| (grab == Grab::Move).then_some(id));
     (follow, dropped)
+}
+
+/// Whether a command with no subject acts on the focused window. The ones of a
+/// workspace or a display go by the focused display instead.
+fn acts_on_focused(command: Command) -> bool {
+    !matches!(
+        command,
+        Command::Workspace(_)
+            | Command::WorkspaceHere(_)
+            | Command::ToggleSpecial(_)
+            | Command::FocusMonitor(_)
+            | Command::MoveWorkspace { .. }
+            | Command::SwapMonitors(..)
+    )
 }

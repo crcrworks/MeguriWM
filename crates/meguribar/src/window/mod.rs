@@ -1,7 +1,6 @@
-//! Bar windows, screens, and AppKit observers (`docs/design/bar.md` §3, §5.4).
+//! Bar windows, screens, and AppKit observers (`docs/bar.md` §3, §5.4).
 //!
-//! Everything here is main-thread only. Findings this module follows are in
-//! `docs/research/bar-appkit-probe.md`.
+//! Everything here is main-thread only.
 
 mod input;
 mod panel;

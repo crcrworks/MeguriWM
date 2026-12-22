@@ -1,4 +1,4 @@
-//! The Lua 5.5 config runtime (`docs/design/bar.md` §2.2, §6).
+//! The Lua 5.5 config runtime (`docs/bar.md` §2.2, §6).
 //!
 //! One `meguribar-lua` thread owns the Lua state. Everything reaches it as a
 //! [`LuaMsg`] on one channel; between messages it sleeps until the next

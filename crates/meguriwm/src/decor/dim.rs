@@ -6,7 +6,8 @@
 //! What to show where is worked out here without macOS ([`plan`], [`Shown`]); the
 //! windows that show it are the main thread's ([`super::host`]).
 
-use meguri_core::{Layer, Rect};
+use super::groupbar::GroupBarSpec;
+use meguri_core::{GroupBarConfig, Layer, Rect};
 use std::{collections::BTreeMap, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -98,6 +99,8 @@ pub struct Scene {
     pub hud: Option<Place>,
     pub fade_in: Duration,
     pub fade_out: Duration,
+    pub groupbars: Vec<GroupBarSpec>,
+    pub groupbar_config: GroupBarConfig,
 }
 
 impl Scene {
@@ -105,6 +108,10 @@ impl Scene {
         self.displays
             .iter()
             .any(|d| d.special.is_some() || d.around.is_some())
+    }
+
+    pub fn has_overlays(&self) -> bool {
+        self.dims() || !self.groupbars.is_empty()
     }
 }
 

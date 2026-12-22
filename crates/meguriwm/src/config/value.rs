@@ -1,5 +1,4 @@
-//! As Hyprland's `src/config/lua/types/` (`docs/research/hyprland-lua-config/options.md`
-//! §2).
+//! As Hyprland's `src/config/lua/types/`.
 
 use super::options::OPTIONS;
 use mlua::{Lua, Table, Value as LuaValue};
@@ -67,7 +66,7 @@ pub static MEGURIWM: &[Opt] = &[
     // no transform, clip, stand-in or outline shows it elsewhere meanwhile.
     opt("meguriwm.resize.live", Kind::Bool, "false"),
     // A window whose size changes is shown scaled while its app resizes it
-    // (`docs/design/non-stretch-resize.md`): the way without clips, as `--no-clip`.
+    // (`docs/architecture.md`): the way without clips, as `--no-clip`.
     opt("meguriwm.resize.scale", Kind::Bool, "false"),
     opt(
         "meguriwm.scrolling.focus_fit",
@@ -277,6 +276,22 @@ impl Store {
         match self.get(key) {
             Some(Value::Gap(v)) => *v,
             other => panic!("{key} is not a gap: {other:?}"),
+        }
+    }
+
+    /// ARGB, or `None` for -1: Hyprland's colour left unset, which falls back to
+    /// another.
+    pub fn color(&self, key: &str) -> Option<u32> {
+        match self.get(key) {
+            Some(Value::Color(v)) => u32::try_from(*v).ok(),
+            other => panic!("{key} is not a colour: {other:?}"),
+        }
+    }
+
+    pub fn font_weight(&self, key: &str) -> i64 {
+        match self.get(key) {
+            Some(Value::FontWeight(v)) => *v,
+            other => panic!("{key} is not a font weight: {other:?}"),
         }
     }
 

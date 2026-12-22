@@ -1,5 +1,5 @@
 //! `BackdropHostView`: the back sibling holding glass and blur views
-//! (`docs/design/bar.md` §5.1, `docs/research/bar-appkit-probe.md` §4, §6).
+//! (`docs/bar.md` §5.1).
 //!
 //! - `NSGlassEffectView`s go inside the `NSGlassEffectContainerView`'s
 //!   `contentView` (the container only merges descendants of its

@@ -2564,3 +2564,558 @@ fn a_press_window_server_passes_over_is_taken_for_the_tile_below_it() {
         Some((_, Grab::Resize))
     ));
 }
+
+fn group_command(rig: &mut Rig, cmd: meguri_core::GroupCommand, subject: u32) {
+    rig.tiler
+        .tiling
+        .command(&rig.world, Command::Group(cmd), Some(WindowId(subject)));
+    rig.tiler.tiling.update(&rig.world);
+}
+
+#[test]
+fn borders_take_the_colours_of_groups_and_locked_groups_not_of_groups_denied() {
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    rig.world.take_listing();
+    rig.world.take_reads();
+    rig.world.apply(Event::ActiveSpaceChanged);
+    let (mut borders, painter) = Borders::detached();
+    let style = Style::default();
+    let colour = |rig: &mut Rig, borders: &mut Borders| {
+        rig.tiler
+            .update_borders(borders, &rig.world, &[], Instant::now());
+        painter
+            .try_iter()
+            .flatten()
+            .filter_map(|op| match op {
+                border::Op::Make { id, color, .. } | border::Op::Recolor { id, color }
+                    if id == WindowId(1) =>
+                {
+                    Some(color.border)
+                }
+                _ => None,
+            })
+            .last()
+    };
+    assert_eq!(colour(&mut rig, &mut borders), Some(style.inactive));
+    borders.answer(border::Reply::Made {
+        id: WindowId(1),
+        make: 0,
+        window: 100,
+        radius: 9.0,
+    });
+    group_command(&mut rig, G::DenyFromGroup(Toggle::On), 1);
+    assert_eq!(
+        colour(&mut rig, &mut borders),
+        None,
+        "denying denies a group, and there is none"
+    );
+    group_command(&mut rig, G::Toggle, 1);
+    assert_eq!(colour(&mut rig, &mut borders), Some(style.group_inactive));
+    group_command(&mut rig, G::DenyFromGroup(Toggle::On), 1);
+    assert_eq!(colour(&mut rig, &mut borders), None, "a group denied still");
+    group_command(&mut rig, G::DenyFromGroup(Toggle::Off), 1);
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: false,
+            toggle: Toggle::On,
+        },
+        1,
+    );
+    assert_eq!(
+        colour(&mut rig, &mut borders),
+        Some(style.group_locked_inactive)
+    );
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: false,
+            toggle: Toggle::Off,
+        },
+        1,
+    );
+    assert_eq!(colour(&mut rig, &mut borders), Some(style.group_inactive));
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: true,
+            toggle: Toggle::On,
+        },
+        1,
+    );
+    assert_eq!(
+        colour(&mut rig, &mut borders),
+        Some(style.group_locked_inactive),
+        "every group locked"
+    );
+    group_command(&mut rig, G::Toggle, 1);
+    assert_eq!(colour(&mut rig, &mut borders), Some(style.inactive));
+}
+
+#[test]
+fn groups_are_observed_snapshotted_and_fed_as_the_core_has_them() {
+    use meguri_core::{GroupCommand as G, Workspace};
+    use meguri_ipc::GroupDto;
+    let (mut rig, events, feed, _) = feeding();
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    observed_all(&mut rig, &events);
+    batch_of(&feed);
+    group_command(&mut rig, G::Toggle, 1);
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    rig.key(2);
+    let seen = observed_all(&mut rig, &events);
+    assert!(seen.contains(&CoreEvent::WorkspaceChanged), "{seen:?}");
+    let g = rig
+        .tiler
+        .tiling
+        .group_of(WindowId(1))
+        .expect("grouped")
+        .clone();
+    let fed = batch_of(&feed);
+    let wired: Vec<&meguri_ipc::Event> = fed
+        .iter()
+        .flat_map(|f| match f {
+            IpcFeed::Batch { events, .. } => events.iter().map(|i| &i.1).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    let opened = wired.iter().find_map(|e| match e {
+        meguri_ipc::Event::WindowOpen(open) => Some(&open.window),
+        _ => None,
+    });
+    assert_eq!(
+        opened
+            .and_then(|w| w.group.as_ref())
+            .map(|g| g.members.clone()),
+        Some(vec![1, 2]),
+        "{wired:?}"
+    );
+    let counted = wired.iter().find_map(|e| match e {
+        meguri_ipc::Event::WorkspaceChanged(c) => c.workspaces.iter().find(|w| w.id == "1"),
+        _ => None,
+    });
+    assert_eq!(counted.map(|w| w.group_count), Some(1), "{wired:?}");
+    assert_eq!(g.members(), [WindowId(1), WindowId(2)]);
+    assert_eq!(g.current(), WindowId(2));
+    assert!(rig.tiler.tiling.is_group_hidden(WindowId(1)));
+
+    let (one, two) = (info(&rig, 1), info(&rig, 2));
+    assert_eq!((one.group, two.group), (Some(g.id()), Some(g.id())));
+    assert_eq!(
+        one.frame, two.frame,
+        "where its group shows, not its corner"
+    );
+
+    let dto = |locked| GroupDto {
+        id: g.id().0,
+        locked,
+        denied: false,
+        current: 2,
+        members: vec![1, 2],
+    };
+    let state = rig.tiler.ipc_state(&rig.world);
+    assert_eq!(state.windows[0].group, Some(dto(false)));
+    assert_eq!(state.windows[1].group, Some(dto(false)));
+    assert_eq!(state.windows[0].frame, state.windows[1].frame);
+    let ws = |state: &meguri_ipc::StateDto| {
+        state
+            .workspaces
+            .iter()
+            .find(|w| w.id == "1")
+            .unwrap()
+            .group_count
+    };
+    assert_eq!(ws(&state), 1);
+
+    let snapshot = crate::query::Snapshot::new(&rig.world, &rig.tiler.tiling, &rig.tiler.history);
+    let shown = |id| snapshot.window(WindowId(id)).unwrap();
+    assert_eq!(shown(1).group, Some(g.id()));
+    assert_eq!(shown(1).frame, shown(2).frame);
+    assert_eq!(
+        snapshot.groups,
+        [crate::query::GroupInfo {
+            id: g.id(),
+            workspace: Some(Workspace::numbered(1)),
+            locked: false,
+            denied: false,
+            current_index: 1,
+            members: vec![WindowId(1), WindowId(2)],
+        }]
+    );
+    assert_eq!(
+        snapshot
+            .workspace(Workspace::numbered(1))
+            .unwrap()
+            .group_count,
+        1
+    );
+
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: true,
+            toggle: Toggle::On,
+        },
+        2,
+    );
+    observed_all(&mut rig, &events);
+    let state = rig.tiler.ipc_state(&rig.world);
+    assert_eq!(state.windows[1].group, Some(dto(true)));
+    let snapshot = crate::query::Snapshot::new(&rig.world, &rig.tiler.tiling, &rig.tiler.history);
+    assert!(!snapshot.groups[0].locked, "not locked itself");
+
+    group_command(&mut rig, G::Toggle, 2);
+    let seen = observed_all(&mut rig, &events);
+    assert!(seen.contains(&CoreEvent::WorkspaceChanged), "{seen:?}");
+    assert_eq!((info(&rig, 1).group, info(&rig, 2).group), (None, None));
+    let state = rig.tiler.ipc_state(&rig.world);
+    assert!(state.windows.iter().all(|w| w.group.is_none()));
+    assert_eq!(ws(&state), 0);
+}
+
+#[test]
+fn the_scene_shows_the_bars_of_the_groups_shown_with_their_tabs() {
+    use crate::decor::groupbar::GroupBarTab;
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    group_command(&mut rig, G::Toggle, 1);
+    let mut two = window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0));
+    two.title = Some("Two".into());
+    rig.add([two]);
+    rig.key(2);
+    let g = rig.tiler.tiling.group_of(WindowId(1)).unwrap().clone();
+    assert_eq!(g.members(), [WindowId(1), WindowId(2)]);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    let rect = rig.tiler.tiling.group_bars()[0].rect;
+    assert_eq!(scene.groupbars.len(), 1);
+    let bar = &scene.groupbars[0];
+    assert_eq!(
+        (bar.group_id, bar.anchor, bar.frame, bar.scale, bar.space),
+        (g.id(), WindowId(2), rect, 1.0, Some(7))
+    );
+    assert_eq!(
+        (bar.level, bar.sublevel),
+        (0, rig.tiler.placer.sublevel(WindowId(2)))
+    );
+    assert!(bar.focused && !bar.locked);
+    assert_eq!(
+        bar.tabs,
+        [
+            GroupBarTab {
+                window: WindowId(1),
+                title: "Fixture".into(),
+                active: false,
+            },
+            GroupBarTab {
+                window: WindowId(2),
+                title: "Two".into(),
+                active: true,
+            },
+        ],
+        "a window without a title shows its app's name"
+    );
+    assert_eq!(
+        scene.groupbar_config,
+        rig.tiler.tiling.config().group.groupbar
+    );
+    assert!(scene.has_overlays() && !scene.dims());
+
+    let hits = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
+    let first = Point {
+        x: rect.origin.x + 1.0,
+        y: rect.origin.y + rect.size.height / 2.0,
+    };
+    assert_eq!(
+        hits.hit_tab(first),
+        Some(crate::decor::groupbar::TabHit {
+            group: g.id(),
+            index: 0,
+            window: WindowId(1),
+        })
+    );
+    rig.tiler.publish_groupbar_hits(hits.clone());
+    assert_eq!(*rig.tiler.handles.groupbars.lock().unwrap(), hits);
+    rig.add([window(3, 3, None, Rect::new(0.0, 0.0, 300.0, 300.0))]);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    let covered = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
+    assert_eq!(covered.hit_tab(first), None);
+    assert!(
+        covered
+            .hit_tab(Point {
+                x: rect.max_x() - 1.0,
+                ..first
+            })
+            .is_some()
+    );
+
+    group_command(
+        &mut rig,
+        G::Lock {
+            all: true,
+            toggle: Toggle::On,
+        },
+        2,
+    );
+    assert!(
+        rig.tiler.scene(&rig.world, 0).groupbars[0].locked,
+        "every group locked"
+    );
+    rig.key(3);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert!(!scene.groupbars[0].focused, "the focus elsewhere");
+
+    rig.reconfigure(|c| c.group.groupbar.enabled = false);
+    rig.tiler.tiling.update(&rig.world);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert!(scene.groupbars.is_empty());
+    assert_eq!(
+        scene.groupbar_config,
+        meguri_core::GroupBarConfig::default()
+    );
+    rig.reconfigure(|c| c.group.groupbar.enabled = true);
+    rig.tiler.tiling.update(&rig.world);
+    assert_eq!(rig.tiler.scene(&rig.world, 0).groupbars.len(), 1);
+    group_command(&mut rig, G::Toggle, 2);
+    assert!(
+        rig.tiler.scene(&rig.world, 0).groupbars.is_empty(),
+        "dissolved"
+    );
+}
+
+#[test]
+fn a_group_of_one_shows_its_bar_unless_disable_when_only() {
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    group_command(&mut rig, G::Toggle, 1);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert_eq!(scene.groupbars.len(), 1);
+    assert_eq!(scene.groupbars[0].tabs.len(), 1);
+    assert!(scene.groupbars[0].tabs[0].active);
+    rig.reconfigure(|c| c.group.groupbar.disable_when_only = true);
+    rig.tiler.tiling.update(&rig.world);
+    assert!(rig.tiler.scene(&rig.world, 0).groupbars.is_empty());
+}
+
+fn group_of_three() -> (Rig, meguri_core::GroupId) {
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    rig.apply(Event::AppActivated(PID));
+    rig.key(1);
+    group_command(&mut rig, G::Toggle, 1);
+    rig.add([window(2, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    rig.key(2);
+    rig.tiler.tiling.update(&rig.world);
+    rig.add([window(3, 0, None, Rect::new(500.0, 30.0, 500.0, 600.0))]);
+    rig.key(3);
+    rig.tiler.tiling.update(&rig.world);
+    let g = rig.tiler.tiling.group_of(WindowId(1)).unwrap().clone();
+    assert_eq!(g.members(), [WindowId(1), WindowId(2), WindowId(3)]);
+    assert_eq!(g.current(), WindowId(3));
+    (rig, g.id())
+}
+
+#[test]
+fn group_next_twice_in_one_batch_steps_twice() {
+    use meguri_core::GroupCommand as G;
+    let (mut rig, _) = group_of_three();
+    let mut pass = Pass::default();
+    let mut actions = Vec::new();
+    rig.tiler.run_commands(
+        &rig.world,
+        vec![
+            (Command::Group(G::Next), None),
+            (Command::Group(G::Next), None),
+        ],
+        &mut pass,
+        &mut actions,
+    );
+    rig.tiler.tiling.update(&rig.world);
+    let g = rig.tiler.tiling.group_of(WindowId(1)).unwrap();
+    assert_eq!(g.current(), WindowId(2), "3 → 1 → 2, {actions:?}");
+    let focused: Vec<u32> = rig.focus_requests().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(focused, [1, 2]);
+}
+
+#[test]
+fn a_child_popup_over_a_bar_covers_its_tabs() {
+    use meguri_core::GroupCommand as G;
+    let (mut rig, _) = group_of_three();
+    let scene = rig.tiler.scene(&rig.world, 0);
+    let rect = scene.groupbars[0].frame;
+    let first = Point {
+        x: rect.origin.x + 1.0,
+        y: rect.origin.y + rect.size.height / 2.0,
+    };
+    assert!(
+        rig.tiler
+            .groupbar_hits(&rig.world, &scene, 0)
+            .hit_tab(first)
+            .is_some()
+    );
+    rig.add([window(9, 101, Some(3), Rect::new(0.0, 0.0, 200.0, 200.0))]);
+    assert!(
+        rig.world.window(WindowId(9)).is_none(),
+        "a child, not tracked"
+    );
+    let hits = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
+    assert_eq!(hits.hit_tab(first), None);
+    assert!(!hits.on_bar(first));
+    assert!(
+        hits.hit_tab(Point {
+            x: rect.max_x() - 1.0,
+            ..first
+        })
+        .is_some(),
+        "clear of the popup"
+    );
+    rig.apply(Event::Server {
+        notice: meguri_core::ServerNotice::RemovedFromSpace,
+        id: WindowId(9),
+    });
+    assert!(
+        rig.tiler
+            .groupbar_hits(&rig.world, &scene, 0)
+            .hit_tab(first)
+            .is_some(),
+        "closed"
+    );
+    group_command(&mut rig, G::Toggle, 3);
+}
+
+fn floater(id: u32, frame: Rect) -> ServerWindow {
+    ServerWindow {
+        tags: WindowTags(WindowTags::DOCUMENT),
+        ..window(id, 0, None, frame)
+    }
+}
+
+fn floating_group(frame: Rect) -> (Rig, Rect) {
+    use meguri_core::GroupCommand as G;
+    let mut rig = Rig::new();
+    rig.apply(Event::AppActivated(PID));
+    rig.add([
+        floater(2, frame),
+        floater(3, Rect::new(600.0, 400.0, 300.0, 200.0)),
+    ]);
+    group_command(&mut rig, G::Toggle, 2);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert_eq!(
+        scene.groupbars.len(),
+        1,
+        "{:?}",
+        rig.tiler.tiling.group_bars()
+    );
+    let bar = scene.groupbars[0].frame;
+    (rig, bar)
+}
+
+#[test]
+fn a_floating_window_in_front_of_a_floating_groupbar_covers_it() {
+    let (mut rig, bar) = floating_group(Rect::new(100.0, 200.0, 400.0, 300.0));
+    let mid = bar.center();
+    rig.key(2);
+    assert!(
+        rig.tiler
+            .groupbar_hits(&rig.world, &rig.tiler.scene(&rig.world, 0), 0)
+            .on_bar(mid)
+    );
+    rig.add([floater(3, Rect::new(50.0, 100.0, 300.0, 200.0))]);
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert_eq!(
+        (scene.groupbars[0].level, scene.groupbars[0].sublevel),
+        (0, rig.tiler.placer.sublevel(WindowId(3)))
+    );
+    let hits = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
+    assert!(
+        hits.on_bar(mid),
+        "behind the group's window, which is focused"
+    );
+    rig.key(3);
+    let hits = rig.tiler.groupbar_hits(&rig.world, &scene, 0);
+    assert_eq!(hits.hit_tab(mid), None, "the window focused is in front");
+    assert!(!hits.on_bar(mid));
+    assert!(
+        hits.on_bar(Point {
+            x: bar.max_x() - 1.0,
+            ..mid
+        }),
+        "clear of it"
+    );
+}
+
+#[test]
+fn a_floating_window_focused_last_covers_a_floating_groupbar() {
+    let (mut rig, bar) = floating_group(Rect::new(100.0, 200.0, 400.0, 300.0));
+    let mid = bar.center();
+    rig.add([
+        floater(3, Rect::new(50.0, 100.0, 300.0, 200.0)),
+        floater(4, Rect::new(600.0, 400.0, 300.0, 200.0)),
+    ]);
+    for id in [2, 3, 4] {
+        rig.key(id);
+        rig.tiler.history.observe(&rig.world, &rig.tiler.tiling);
+    }
+    let scene = rig.tiler.scene(&rig.world, 0);
+    assert!(
+        !rig.tiler.groupbar_hits(&rig.world, &scene, 0).on_bar(mid),
+        "3 focused after the group's window"
+    );
+    for id in [3, 2, 4] {
+        rig.key(id);
+        rig.tiler.history.observe(&rig.world, &rig.tiler.tiling);
+    }
+    assert!(rig.tiler.groupbar_hits(&rig.world, &scene, 0).on_bar(mid));
+}
+
+#[test]
+fn a_floating_groupbar_at_the_top_of_a_display_is_clear_of_its_window() {
+    let (mut rig, bar) = floating_group(Rect::new(100.0, 35.0, 400.0, 300.0));
+    rig.key(2);
+    assert_eq!(bar.origin.y, 30.0, "clipped to what the display shows");
+    assert!(bar.max_y() <= 35.0, "above its window: {bar:?}");
+    let hits = rig
+        .tiler
+        .groupbar_hits(&rig.world, &rig.tiler.scene(&rig.world, 0), 0);
+    assert!(hits.hit_tab(bar.center()).is_some());
+    assert!(!hits.on_bar(Point { x: 300.0, y: 40.0 }), "on the window");
+}
+
+#[test]
+fn a_scroll_on_the_bar_of_a_group_unfocused_takes_no_focus() {
+    use meguri_core::GroupCommand as G;
+    let (mut rig, gid) = group_of_three();
+    rig.add([floater(5, Rect::new(600.0, 400.0, 300.0, 200.0))]);
+    rig.key(5);
+    rig.tiler.tiling.update(&rig.world);
+    rig.focus_requests();
+    let mut actions = Vec::new();
+    rig.tiler.run_commands(
+        &rig.world,
+        vec![(
+            Command::Group(G::SwitchMember {
+                group: gid,
+                index: 0,
+            }),
+            None,
+        )],
+        &mut Pass::default(),
+        &mut actions,
+    );
+    assert!(
+        matches!(
+            actions[..],
+            [Action::Command {
+                effect: Effect::Relayout,
+                ..
+            }]
+        ),
+        "{actions:?}"
+    );
+    rig.tiler.tiling.update(&rig.world);
+    assert_eq!(rig.tiler.tiling.group(gid).unwrap().current(), WindowId(1));
+    assert_eq!(rig.focus_requests(), [], "the focus stays on 5");
+}

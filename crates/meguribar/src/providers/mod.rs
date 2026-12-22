@@ -1,5 +1,5 @@
 //! Native providers (`sys.*`) and the `bar.exec` runner
-//! (`docs/design/bar.md` §7).
+//! (`docs/bar.md` §7).
 //!
 //! Event-driven where the OS notifies changes; `stats` polls the rest.
 //! Every provider is started lazily by [`ProviderManager::set_active`] and

@@ -1,5 +1,5 @@
 //! `meguribar run`: the AppKit process that ties every subsystem together
-//! (`docs/design/bar.md` §2.2, §3, §5, §6, §7).
+//! (`docs/bar.md` §2.2, §3, §5, §6, §7).
 //!
 //! The main thread only lays out and draws. Lua, IPC, providers, `bar.exec`
 //! and icon loading run on their own threads and reach the main thread

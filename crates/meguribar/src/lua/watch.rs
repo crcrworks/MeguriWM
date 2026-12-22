@@ -1,4 +1,4 @@
-//! Config discovery (`docs/design/bar.md` §6.1) and the kqueue watch that turns a
+//! Config discovery (`docs/bar.md` §6.1) and the kqueue watch that turns a
 //! save of the config, or of anything it `require`s, into a reload.
 
 use std::{

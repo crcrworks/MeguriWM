@@ -1,4 +1,4 @@
-//! Resizes shown clipped at the windows' own sizes (`docs/design/non-stretch-resize.md`):
+//! Resizes shown clipped at the windows' own sizes:
 //! resized as soon as pictured, never hidden at a point nor scaled, and shown again in
 //! the frame their stand-ins go with once drawn.
 

@@ -131,7 +131,7 @@
 // Steps per rounded corner: a clip region has at most 2 * MG_CLIP_MAX_ROWS + 1 rects.
 #define MG_CLIP_MAX_ROWS 64u
 #define MG_CLIP_MAX_RECTS (2u * MG_CLIP_MAX_ROWS + 1u)
-// docs/research/poc-results.md, 1-6.
+// Tag bit 3: the window has no shadow.
 #define MG_TAG_NO_SHADOW (1ull << 3)
 // SLSWindowIteratorGetAttributes: set while the window is on screen.
 #define MG_ATTRIBUTE_ON_SCREEN 2u

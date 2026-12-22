@@ -1,7 +1,8 @@
 //! What reaches the core thread, and what it reports back of each batch.
 
 use crate::{
-    border, bridge, config, cover, observe::runloop::Mailbox, place::Placed, query::Snapshot,
+    border, bridge, clock::Screen, config, cover, observe::runloop::Mailbox, place::Placed,
+    query::Snapshot,
 };
 use meguri_core::{
     Change, Command, Effect, Event, Grab, Pid, Point, Rect, ReservedMap, Switch, WindowId, World,
@@ -45,8 +46,10 @@ pub(super) enum Input {
     },
     /// A scroll the scroll tap took: a trackpad swipe of a tape, or a wheel notch.
     Scroll(ScrollEvent),
+    CloseWindow(WindowId),
     /// The left button, for telling a click from a drag.
     Click(Click),
+    CheckMinimized,
     Bridge(bridge::Reply),
     Border(border::Reply),
     Cover(cover::Reply),
@@ -58,6 +61,8 @@ pub(super) enum Input {
         id: WindowId,
     },
     DisplaysChanging,
+    /// A screen's display link stops calling once it goes away or sleeps.
+    RefreshClock(Option<Screen>),
     Quit {
         code: i32,
     },
@@ -112,6 +117,10 @@ impl Inbox {
         self.platform(Input::DisplaysChanging);
     }
 
+    pub fn refresh_clock(&self, screen: Option<Screen>) {
+        self.platform(Input::RefreshClock(screen));
+    }
+
     pub fn app_event(&self, pid: Pid, generation: u64, event: Event) {
         self.send(Source::App { pid, generation }, Input::Event(event));
     }
@@ -149,6 +158,14 @@ impl Inbox {
 
     pub fn click(&self, click: Click) {
         self.platform(Input::Click(click));
+    }
+
+    pub fn close_window(&self, id: WindowId) {
+        self.platform(Input::CloseWindow(id));
+    }
+
+    pub fn check_minimized(&self) {
+        self.platform(Input::CheckMinimized);
     }
 
     pub fn bridge(&self, reply: bridge::Reply) {

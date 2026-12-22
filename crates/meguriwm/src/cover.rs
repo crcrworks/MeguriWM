@@ -2,8 +2,8 @@
 //! of a resize drag.
 //!
 //! The app's resize and the placer's transform reset come from two processes, so no
-//! transaction holds them together, and nothing holds back another app's window
-//! (`docs/development/animation.md`); yabai likewise animates proxies (b2dc8b4).
+//! transaction holds them together, and nothing holds back another app's window;
+//! yabai likewise animates proxies (b2dc8b4).
 //!
 //! The app may draw its new size frames late and WindowServer tells nothing of it,
 //! hence the picture comparison ([`Op::Check`], [`Paint`]). A picture shows a window as
@@ -36,7 +36,7 @@ use std::{
 };
 
 /// A stand-in destroyed before WindowServer took it off screen stayed until something
-/// drew over it (`docs/development/animation.md`); order-outs showed 10 to 17 ms late.
+/// drew over it; order-outs showed 10 to 17 ms late.
 const LINGER: Duration = Duration::from_millis(100);
 const BLOCK: usize = 32;
 const SPACING: usize = 8;
@@ -91,7 +91,7 @@ pub enum Op {
     },
     /// Only a background plate for `id`: a 1 x 1 pt window of one colour (the last its
     /// window had, or the window background of the current appearance), which the
-    /// bridge scales under the window where it grows (`docs/design/non-stretch-resize.md`).
+    /// bridge scales under the window where it grows.
     Plate {
         id: WindowId,
         ask: u64,
@@ -278,7 +278,7 @@ struct ActivePlate {
 
 /// Idle plates by display scale (hundredths), the last given back first: a CA overlay
 /// costs 10 to 100 times a CPU one to make and destroy, and WindowServer grew slower
-/// after many (`docs/research/calayer-overlays.md`), so they are made once and kept.
+/// after many, so they are made once and kept.
 /// Generic so that its rules are tested without WindowServer.
 struct PlatePool<T> {
     idle: HashMap<u32, Vec<(Instant, T)>>,

@@ -691,6 +691,8 @@ mod tests {
             offscreen: false,
             fullscreen: false,
             layout: None,
+            group: None,
+            group_denied: false,
         }
     }
 

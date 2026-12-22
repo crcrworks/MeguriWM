@@ -8,6 +8,7 @@
 mod drag;
 mod floating;
 mod focus;
+mod group;
 mod layouts;
 mod monitor;
 mod navigate;
@@ -44,10 +45,12 @@ use self::session::Saved;
 use crate::border::outset;
 use crate::event::{Monitor, SpaceId, WindowId};
 use crate::geometry::{Point, Rect};
+use crate::group::{GroupBarRect, GroupCommand, Groups};
 use crate::layout::{Direction, DwindleCommand, Gaps, InsertOptions, LayoutCommand, LayoutKind};
 use crate::monitor::MonitorRef;
 use crate::rule::Screen;
 use crate::scrolling::ScrollingPlacement;
+use crate::window_rule::GroupRule;
 use crate::workspace::{Special, Workspace, hidden};
 use crate::world::World;
 use std::collections::{BTreeMap, BTreeSet};
@@ -109,6 +112,10 @@ pub struct Tiling {
     viewport_offscreen: BTreeSet<WindowId>,
     /// Every tile of a tape shown, where it is on the display.
     scroll_hints: BTreeMap<WindowId, ScrollHint>,
+    groups: Groups,
+    group_hidden: BTreeSet<WindowId>,
+    group_bars: Vec<GroupBarRect>,
+    group_rules: BTreeMap<WindowId, GroupRule>,
     cameras: Vec<ScrollingCamera>,
     /// Off while the displays are still being rearranged: a tape keeps its camera
     /// until they settle, then follows the new width once.
@@ -176,6 +183,10 @@ impl Tiling {
             workspace_hidden: BTreeSet::new(),
             viewport_offscreen: BTreeSet::new(),
             scroll_hints: BTreeMap::new(),
+            groups: Groups::default(),
+            group_hidden: BTreeSet::new(),
+            group_bars: Vec::new(),
+            group_rules: BTreeMap::new(),
             cameras: Vec::new(),
             displays_settled: true,
             pointer_held: false,
@@ -213,11 +224,12 @@ impl Tiling {
         self.floated.retain(|id| world.window(*id).is_some());
         self.tiled.retain(|id| world.window(*id).is_some());
         self.away.retain(|id, _| world.window(*id).is_some());
+        self.group_rules.retain(|id, _| world.window(*id).is_some());
         self.sync_monitors(world);
         // A reload since the last update: windows arriving or moving now go into the
         // layout it gives.
         self.migrate_layouts(world);
-        if !self.saved.windows.is_empty() {
+        if !self.saved.windows.is_empty() || !self.saved.groups.is_empty() {
             self.take_up_saved(world);
         }
         self.map_new(world);
@@ -229,10 +241,16 @@ impl Tiling {
             .filter(|&id| !self.wants_tile(world, id))
             .collect();
         for id in gone {
-            let Some(ws) = self.placed.remove(&id) else {
+            let Some(&ws) = self.placed.get(&id) else {
                 continue;
             };
-            if self.wants_float(world, id) {
+            // A group floats whole ([`Tiling::set_float`]): its members stay in it.
+            let floats = self.wants_float(world, id);
+            if !floats {
+                self.leave_group(world, id);
+            }
+            self.placed.remove(&id);
+            if floats {
                 self.float_from_tape(world, id);
                 self.remove_tile(world, ws, id);
                 self.floating.insert(id, ws);
@@ -257,6 +275,7 @@ impl Tiling {
             .filter(|&id| !self.wants_float(world, id) && !self.wants_tile(world, id))
             .collect();
         for id in stale {
+            self.leave_group(world, id);
             if let Some(ws) = self.floating.remove(&id)
                 && world.window(id).is_some()
             {
@@ -282,6 +301,8 @@ impl Tiling {
         let mut strangers = Vec::new();
         for id in new {
             self.pinned.remove(&id);
+            let fresh =
+                self.updated && !self.away.contains_key(&id) && !self.floating.contains_key(&id);
             let ws = match self.floating.remove(&id) {
                 Some(ws) => ws,
                 None => {
@@ -294,6 +315,10 @@ impl Tiling {
                     ws
                 }
             };
+            if self.group_on_arrival(world, ws, id, active, fresh) {
+                self.arrived(world, id);
+                continue;
+            }
             if self.saved.layouts.get(&ws).is_some_and(|s| !s.contains(id)) {
                 strangers.push((ws, id));
                 continue;
@@ -318,11 +343,18 @@ impl Tiling {
             })
             .map(|w| (w.id, w.frame))
             .collect();
+        let active = match focused {
+            Some(f) if new.iter().any(|&(id, _)| id == f) => self.focus.seen,
+            f => f,
+        };
         let mut fresh = Vec::new();
         for (id, frame) in new {
             let away = self.away.contains_key(&id);
             if let Some(ws) = self.arriving(world, id, frame) {
                 self.floating.insert(id, ws);
+                if self.updated && !away && !self.groups.is_grouped(id) {
+                    self.auto_group(world, ws, id, active);
+                }
                 self.arrived(world, id);
                 if !away {
                     fresh.push(id);
@@ -351,6 +383,7 @@ impl Tiling {
             .resized
             .retain(|id, _| floating.contains_key(id));
         self.drop_lost_carry();
+        self.sync_groups(world);
         self.follow_focus(world, focused);
         self.updated = true;
         self.focus.seen = focused;
@@ -421,6 +454,8 @@ impl Tiling {
         self.workspace_hidden.clear();
         self.viewport_offscreen.clear();
         self.scroll_hints.clear();
+        self.group_hidden.clear();
+        self.group_bars.clear();
         self.cameras.clear();
         self.lifts.retain(|id, _| world.window(*id).is_some());
         let displays = world.displays();
@@ -450,6 +485,12 @@ impl Tiling {
                         dwindle.sync_splits(area, gaps, &self.config.dwindle);
                         self.scratch.frames.clear();
                         dwindle.layout(area, gaps, &self.config.dwindle, &mut self.scratch.frames);
+                        group::reserve_bars(
+                            &self.groups,
+                            &self.config.group.groupbar,
+                            &mut self.scratch.frames,
+                            &mut self.group_bars,
+                        );
                         push_tiles(
                             world,
                             &self.scratch.frames,
@@ -501,8 +542,31 @@ impl Tiling {
                     }
                 }
             }
+            for (&id, &ws) in self.placed.iter().chain(&self.floating) {
+                if self.homes.get(&ws) != Some(&m) || !self.groups.is_hidden_member(id) {
+                    continue;
+                }
+                if let Some(w) = world.window(id) {
+                    self.targets.push(Target {
+                        id,
+                        pid: w.pid,
+                        frame: parked(
+                            id,
+                            w.frame,
+                            d,
+                            displays,
+                            &self.scratch.others,
+                            &mut self.lifts,
+                        ),
+                    });
+                    self.group_hidden.insert(id);
+                }
+            }
             for (&id, &ws) in &self.floating {
-                if self.homes.get(&ws) != Some(&m) || carried.is_some_and(|(c, _)| c == id) {
+                if self.homes.get(&ws) != Some(&m)
+                    || carried.is_some_and(|(c, _)| c == id)
+                    || self.groups.is_hidden_member(id)
+                {
                     continue;
                 }
                 let Some(w) = world.window(id) else {
@@ -585,6 +649,7 @@ impl Tiling {
                 frame,
             });
         }
+        self.floating_group_bars(world);
     }
 
     /// Where the parked windows go when MeguriWM stops: every hidden workspace laid
@@ -635,6 +700,7 @@ impl Tiling {
                 });
             }
         }
+        self.unpark_groups(world, &mut out);
         out.retain(|t| self.is_physically_parked(t.id));
         out
     }
@@ -673,6 +739,13 @@ impl Tiling {
             }
             Command::SwapMonitors(a, b) => return self.swap_monitors(world, a, b, subject),
             Command::FocusWindow(id) => return self.focus_window(world, id),
+            Command::Group(
+                cmd @ (GroupCommand::AddToGroup { .. }
+                | GroupCommand::RemoveFromGroup { .. }
+                | GroupCommand::FocusMember { .. }
+                | GroupCommand::SwitchMember { .. }
+                | GroupCommand::Lock { all: true, .. }),
+            ) => return self.group_by_id(world, cmd),
             Command::Layout(LayoutCommand::Scrolling(cmd)) => {
                 return self.scrolling_command(world, cmd, subject);
             }
@@ -747,7 +820,10 @@ impl Tiling {
             return Effect::None;
         };
         // A tile of a tape out of view takes commands, which bring it into view.
-        if !self.in_scope(world, window.pid) || self.is_workspace_hidden(subject) {
+        if !self.in_scope(world, window.pid)
+            || self.is_workspace_hidden(subject)
+            || self.groups.is_hidden_member(subject)
+        {
             return Effect::None;
         }
         match command {
@@ -780,6 +856,7 @@ impl Tiling {
             Command::Layout(LayoutCommand::Dwindle(cmd)) => {
                 self.layout_command(world, subject, cmd)
             }
+            Command::Group(cmd) => self.group_command(world, subject, cmd),
             Command::Workspace(_)
             | Command::WorkspaceHere(_)
             | Command::ToggleSpecial(_)

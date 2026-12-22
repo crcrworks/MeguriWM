@@ -1,4 +1,4 @@
-//! MeguriWM IPC client for the bar (`docs/design/bar.md` §2.2, §3.2, §7).
+//! MeguriWM IPC client for the bar (`docs/bar.md` §2.2, §3.2, §7).
 //!
 //! One thread (`meguribar-ipc`) owns the socket and waits on a `kqueue` for
 //! the socket, a wakeup pipe the bar writes to after queueing a

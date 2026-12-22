@@ -1,4 +1,4 @@
-//! Drawing a [`ComputedLayout`] into a bar panel (`docs/design/bar.md` §5).
+//! Drawing a [`ComputedLayout`] into a bar panel (`docs/bar.md` §5).
 //!
 //! [`PanelRenderer::attach`] adds two siblings to the panel's root view:
 //!

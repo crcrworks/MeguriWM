@@ -10,7 +10,9 @@ use crate::workspace::Workspace;
 use crate::workspace::{COUNT, Special};
 use std::fmt::Write as _;
 
-const HEADER: &str = "meguriwm-session 4";
+const HEADER: &str = "meguriwm-session 5";
+/// Still read: it has no groups.
+const HEADER_V4: &str = "meguriwm-session 4";
 /// Still read: it has no tapes.
 const HEADER_V3: &str = "meguriwm-session 3";
 /// Still read: its splits have no orientation, which the first layout decides.
@@ -52,6 +54,20 @@ impl SavedLayout {
                 .any(|c| c.tiles.iter().any(|t| t.0 == id)),
         }
     }
+
+    /// `new` in the place of `old`. Returns whether `old` was there.
+    pub fn replace(&mut self, old: WindowId, new: WindowId) -> bool {
+        match self {
+            Self::Dwindle(shape) => shape.replace(old, new),
+            Self::Scrolling(tape) => tape
+                .columns
+                .iter_mut()
+                .flat_map(|c| c.tiles.iter_mut())
+                .find(|t| t.0 == old)
+                .map(|t| t.0 = new)
+                .is_some(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -70,6 +86,20 @@ pub struct Session {
     pub recent: Vec<(Workspace, WindowId)>,
     /// Per workspace with tiles, its tree (`tree` lines) or tape (`tape` lines).
     pub layouts: Vec<(Workspace, SavedLayout)>,
+    /// `group` lines: in the order of their tabs.
+    pub groups: Vec<SavedGroup>,
+    /// `lockgroups 1`: every group locked.
+    pub lock_groups: bool,
+}
+
+/// A group: its members in the order of their tabs, and which of them shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedGroup {
+    pub current: usize,
+    pub locked: bool,
+    /// `denywindowfromgroup`: written as `denied` before the members.
+    pub denied: bool,
+    pub members: Vec<WindowId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,6 +114,8 @@ pub struct SavedWindow {
     pub restore: Option<Rect>,
     pub pinned: bool,
     pub float: Option<Size>,
+    /// Denied from groups (`denywindowfromgroup`).
+    pub denied: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +167,9 @@ impl Session {
             if w.pinned {
                 out.push_str(" pinned");
             }
+            if w.denied {
+                out.push_str(" denied");
+            }
             if let Some(r) = w.restore {
                 let _ = write!(
                     out,
@@ -149,6 +184,19 @@ impl Session {
         }
         for (ws, id) in &self.recent {
             let _ = writeln!(out, "recent {} {}", written(*ws), id.0);
+        }
+        if self.lock_groups {
+            out.push_str("lockgroups 1\n");
+        }
+        for g in &self.groups {
+            let _ = write!(out, "group {} {}", g.current, u8::from(g.locked));
+            if g.denied {
+                out.push_str(" denied");
+            }
+            for m in &g.members {
+                let _ = write!(out, " {}", m.0);
+            }
+            out.push('\n');
         }
         for (ws, layout) in &self.layouts {
             match layout {
@@ -171,7 +219,8 @@ impl Session {
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut lines = text.lines().enumerate();
         let version = match lines.next() {
-            Some((_, HEADER)) => 4,
+            Some((_, HEADER)) => 5,
+            Some((_, HEADER_V4)) => 4,
             Some((_, HEADER_V3)) => 3,
             Some((_, HEADER_V2)) => 2,
             Some((_, other)) => return Err(format!("unknown header {other:?}")),
@@ -221,12 +270,14 @@ impl Session {
                         restore: None,
                         pinned: false,
                         float: None,
+                        denied: false,
                     };
                     while let Some(word) = words.next() {
                         match word {
                             "floated" => window.choice = Some(Choice::Floated),
                             "tiled" => window.choice = Some(Choice::Tiled),
                             "pinned" => window.pinned = true,
+                            "denied" if version >= 5 => window.denied = true,
                             "restore" => {
                                 let mut n = || {
                                     parse::<f64>(words.next())
@@ -255,6 +306,31 @@ impl Session {
                     let ws = workspace(&mut words).ok_or_else(bad)?;
                     let id = WindowId(parse(words.next()).ok_or_else(bad)?);
                     session.recent.push((ws, id));
+                }
+                "lockgroups" if version >= 5 => {
+                    session.lock_groups = flag(words.next()).ok_or_else(bad)?;
+                }
+                "group" if version >= 5 => {
+                    let current: usize = parse(words.next()).ok_or_else(bad)?;
+                    let locked = flag(words.next()).ok_or_else(bad)?;
+                    let mut words = words.peekable();
+                    let denied = words.next_if_eq(&"denied").is_some();
+                    let members = words
+                        .map(|w| parse(Some(w)).map(WindowId))
+                        .collect::<Option<Vec<WindowId>>>()
+                        .ok_or_else(bad)?;
+                    let mut ids = members.clone();
+                    ids.sort_unstable();
+                    if current >= members.len() || ids.windows(2).any(|p| p[0] == p[1]) {
+                        return Err(bad());
+                    }
+                    session.groups.push(SavedGroup {
+                        current,
+                        locked,
+                        denied,
+                        members,
+                    });
+                    continue;
                 }
                 "tree" => {
                     let ws = workspace(&mut words).ok_or_else(bad)?;
@@ -290,6 +366,14 @@ impl Session {
 
 fn parse<T: std::str::FromStr>(word: Option<&str>) -> Option<T> {
     word?.parse().ok()
+}
+
+fn flag(word: Option<&str>) -> Option<bool> {
+    match word? {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
 }
 
 fn number(word: Option<&str>) -> Option<u8> {
@@ -520,6 +604,7 @@ mod tests {
                     restore: None,
                     pinned: false,
                     float: None,
+                    denied: false,
                 },
                 SavedWindow {
                     id: WindowId(12),
@@ -532,6 +617,7 @@ mod tests {
                         width: 640.0,
                         height: 480.5,
                     }),
+                    denied: true,
                 },
                 SavedWindow {
                     id: WindowId(13),
@@ -541,6 +627,7 @@ mod tests {
                     restore: None,
                     pinned: false,
                     float: None,
+                    denied: false,
                 },
                 SavedWindow {
                     id: WindowId(15),
@@ -550,6 +637,7 @@ mod tests {
                     restore: None,
                     pinned: false,
                     float: None,
+                    denied: false,
                 },
                 SavedWindow {
                     id: WindowId(16),
@@ -559,6 +647,7 @@ mod tests {
                     restore: Some(Rect::new(10.0, 40.0, 300.0, 200.0)),
                     pinned: false,
                     float: None,
+                    denied: false,
                 },
             ],
             recent: vec![(ws(2), WindowId(13)), (special("magic"), WindowId(15))],
@@ -608,6 +697,21 @@ mod tests {
                     }),
                 ),
             ],
+            groups: vec![
+                SavedGroup {
+                    current: 1,
+                    locked: true,
+                    denied: false,
+                    members: vec![WindowId(11), WindowId(14)],
+                },
+                SavedGroup {
+                    current: 0,
+                    locked: false,
+                    denied: true,
+                    members: vec![WindowId(23)],
+                },
+            ],
+            lock_groups: true,
         }
     }
 
@@ -615,13 +719,14 @@ mod tests {
     fn a_session_reads_back_as_written() {
         let session = sample();
         let text = session.write();
-        assert!(text.starts_with("meguriwm-session 4\n"));
+        assert!(text.starts_with("meguriwm-session 5\n"));
         assert!(text.contains("tree 2 sh0.3333333333333333 w11 sv0.5 w13 w14\n"));
+        assert!(text.contains("lockgroups 1\ngroup 1 1 11 14\ngroup 0 0 denied 23\n"));
         assert!(
             text.contains("tape 3 1 -147.5 1 col p0.5 - 1 21:1 22:0.25 col f800 p0.333 0 23:1\n")
         );
         assert!(text.contains(
-            "window 12 10 1 floated pinned restore -3.5 40 300 200.25 float 640 480.5\n"
+            "window 12 10 1 floated pinned denied restore -3.5 40 300 200.25 float 640 480.5\n"
         ));
         assert!(text.contains("shown AAAA-1 2\n"));
         assert!(text.contains("special AAAA-1 magic\n"));
@@ -640,7 +745,7 @@ mod tests {
         for bad in [
             String::new(),
             "meguriwm-session 1\n".into(),
-            "meguriwm-session 5\n".into(),
+            "meguriwm-session 6\n".into(),
             "meguriwm-session\n".into(),
             format!("{good}shown A 11\n"),
             format!("{good}shown A 0\n"),
@@ -668,6 +773,20 @@ mod tests {
             format!("{good}tree 1 s0.5 w1 w2\n"),
             format!("{good}tree 1 sx0.5 w1 w2\n"),
             format!("{good}what 1\n"),
+            format!("{good}group 0 0\n"),
+            format!("{good}group 2 0 1 2\n"),
+            format!("{good}group 0 2 1\n"),
+            format!("{good}group 0 0 1 1\n"),
+            format!("{good}group 0 0 x\n"),
+            format!("{good}group x 0 1\n"),
+            format!("{good}group 0 0 denied\n"),
+            format!("{good}group 0 0 1 denied\n"),
+            format!("{good}lockgroups\n"),
+            format!("{good}lockgroups yes\n"),
+            format!("{good}lockgroups 1 1\n"),
+            format!("{HEADER_V4}\ngroup 0 0 1\n"),
+            format!("{HEADER_V4}\nlockgroups 1\n"),
+            format!("{HEADER_V4}\nwindow 1 2 1 denied\n"),
             format!("{good}tree 1 sv0.5 w1 w1\n"),
             format!("{good}boot x\n"),
             format!("{good}tape 1\n"),
@@ -733,7 +852,7 @@ mod tests {
         );
         // Written again, as version 3: an orientation not known yet is side by side.
         let again = session.write();
-        assert!(again.starts_with("meguriwm-session 4\n"));
+        assert!(again.starts_with("meguriwm-session 5\n"));
         assert!(again.contains("tree 2 sh0.25 w1 sh0.5 w2 w3\n"));
     }
 
@@ -765,7 +884,16 @@ mod tests {
         assert_eq!(session.layouts.len(), 1);
         assert_eq!(session.layouts[0].1.kind(), LayoutKind::Dwindle);
         assert_eq!(session.layouts[0].1.windows(), [WindowId(1), WindowId(2)]);
-        assert!(session.write().starts_with("meguriwm-session 4\n"));
+        assert!(session.write().starts_with("meguriwm-session 5\n"));
+    }
+
+    #[test]
+    fn a_session_of_version_4_reads_with_no_groups() {
+        let text = "meguriwm-session 4\nhome 2 A\nwindow 1 10 2\ntape 2 0 0 0 col p1 - 0 1:1\n";
+        let session = Session::parse(text).expect("version 4 still reads");
+        assert_eq!(session.layouts.len(), 1);
+        assert!(session.groups.is_empty() && !session.lock_groups);
+        assert!(!session.windows[0].denied);
     }
 
     #[test]

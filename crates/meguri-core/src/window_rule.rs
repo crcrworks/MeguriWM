@@ -1,5 +1,5 @@
 //! What MeguriWM lacks still parses and matches as Hyprland's would with none of it: no
-//! groups, tags or X11 clients, and a window in native full screen is not managed.
+//! tags or X11 clients, and a window in native full screen is not managed.
 
 use crate::border::Gradient;
 use crate::geometry::{Point, Rect, Size};
@@ -93,7 +93,8 @@ impl Prop {
                 (Ok(f), Some(ws)) => f.matches(ws),
                 _ => false,
             },
-            Self::Fullscreen(b) | Self::Group(b) | Self::Modal(b) | Self::Xwayland(b) => !*b,
+            Self::Group(b) => w.grouped == *b,
+            Self::Fullscreen(b) | Self::Modal(b) | Self::Xwayland(b) => !*b,
             Self::Tag(t) => t.starts_with("negative"),
             Self::FullscreenStateInternal(n) | Self::FullscreenStateClient(n) => *n == 0,
             // The content type of every window is none.
@@ -140,6 +141,7 @@ pub struct Subject<'a> {
     pub floating: bool,
     pub pinned: bool,
     pub focused: bool,
+    pub grouped: bool,
     /// The workspace it is in, or would join without a `workspace` effect.
     pub workspace: Option<Facts<'a>>,
 }
@@ -161,6 +163,58 @@ pub enum Static {
     /// workspace, kept within `MIN_COL_RATIO..=1` as a share; `None` takes back that
     /// of rules before.
     ScrollingWidth(Option<ColumnWidth>),
+    /// `group`: how the window goes into groups as it opens, and after.
+    Group(GroupRule),
+}
+
+/// Hyprland's `group` rule, its words read in any order: `set` (opens as a group of
+/// its own), `new` (`set` and `barred`), `lock` (locks the group it opens in),
+/// `always` after `set` or `lock` (as long as the window lives), `barred` (does not
+/// join the group focused), `deny` (never joins one), `invade` (joins a locked one),
+/// `override` (takes back the words before it) and `unset` (takes back every word,
+/// those after it too), as Hyprland's `parseGroupRules`. Other words, the rule's own
+/// name among them, say nothing. Of the rules matching a window, the last one with a
+/// `group` is the one it has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroupRule {
+    pub set: bool,
+    pub set_always: bool,
+    pub lock: bool,
+    pub lock_always: bool,
+    pub barred: bool,
+    pub deny: bool,
+    pub invade: bool,
+}
+
+impl GroupRule {
+    pub fn parse(text: &str) -> Self {
+        let mut rule = Self::default();
+        let mut last = "";
+        for word in text.split_ascii_whitespace() {
+            match word {
+                "set" => rule.set = true,
+                "new" => {
+                    rule.set = true;
+                    rule.barred = true;
+                }
+                "lock" => rule.lock = true,
+                "always" if last == "set" => rule.set_always = true,
+                "always" if last == "lock" => rule.lock_always = true,
+                "barred" => rule.barred = true,
+                "deny" => rule.deny = true,
+                "invade" => rule.invade = true,
+                "override" => rule = Self::default(),
+                "unset" => return Self::default(),
+                _ => {}
+            }
+            last = word;
+        }
+        rule
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A dynamic effect of a rule, as written: one matched again whenever what its
@@ -295,6 +349,9 @@ pub struct Statics {
     pub size: Option<Vec2>,
     pub position: Position,
     pub scrolling_width: Option<ColumnWidth>,
+    /// Of the last rule matching with one ([`GroupRule`]); none when it says
+    /// nothing.
+    pub group: Option<GroupRule>,
 }
 
 impl Statics {
@@ -318,8 +375,12 @@ pub fn statics(rules: &[WindowRule], w: &Subject) -> Statics {
                 Static::Center(true) => out.position = Position::Center,
                 Static::Center(false) => out.position = Position::Kept,
                 Static::ScrollingWidth(w) => out.scrolling_width = w.map(ColumnWidth::clamped),
+                Static::Group(g) => out.group = Some(*g),
             }
         }
+    }
+    if out.group.is_some_and(|g| g.is_empty()) {
+        out.group = None;
     }
     out
 }
@@ -885,14 +946,7 @@ mod tests {
             class,
             title,
             initial_title: title,
-            workspace: Some(Facts {
-                id: WorkspaceId::Number(1),
-                tiled: 0,
-                floating: 0,
-                pinned: 0,
-                monitor: None,
-                screens: crate::rule::Screens::default(),
-            }),
+            workspace: Some(Facts::empty(WorkspaceId::Number(1))),
             ..Subject::default()
         }
     }
@@ -924,6 +978,73 @@ mod tests {
         assert!(linux.matches(&subject("a", "b")));
         linux.set(Prop::XdgTag(Pattern::new("negative:x")));
         assert!(!linux.matches(&subject("a", "b")));
+    }
+
+    #[test]
+    fn a_group_match_follows_whether_the_window_is_in_a_group() {
+        let mut m = Match::default();
+        m.set(Prop::Group(true));
+        assert!(!m.matches(&subject("a", "")));
+        let grouped = Subject {
+            grouped: true,
+            ..subject("a", "")
+        };
+        assert!(m.matches(&grouped));
+        m.set(Prop::Group(false));
+        assert!(m.matches(&subject("a", "")) && !m.matches(&grouped));
+    }
+
+    #[test]
+    fn a_group_rule_reads_its_words_in_any_order() {
+        assert!(GroupRule::parse("").is_empty());
+        assert!(
+            GroupRule::parse("group").is_empty(),
+            "the bare name says nothing"
+        );
+        let r = GroupRule::parse("set always lock barred");
+        assert!(r.set && r.set_always && r.lock && !r.lock_always && r.barred);
+        let r = GroupRule::parse("lock always invade deny");
+        assert!(r.lock && r.lock_always && r.invade && r.deny && !r.set);
+        let r = GroupRule::parse("new");
+        assert!(r.set && r.barred);
+        assert!(!GroupRule::parse("always set").set_always, "always follows");
+        let r = GroupRule::parse("set override barred");
+        assert!(
+            r.barred && !r.set,
+            "override takes back the words before it"
+        );
+        assert!(GroupRule::parse("unset").is_empty());
+        assert!(
+            GroupRule::parse("set unset deny").is_empty(),
+            "unset takes back every word, those after it too"
+        );
+    }
+
+    #[test]
+    fn the_last_group_rule_matching_is_the_one() {
+        let g = |text: &str| Static::Group(GroupRule::parse(text));
+        let merged = |rules: &[WindowRule]| statics(rules, &subject("a", "")).group;
+        let r = merged(&[rule("a", vec![g("set")]), rule("a", vec![g("lock")])]).unwrap();
+        assert!(!r.set && r.lock, "not merged");
+        assert_eq!(
+            merged(&[
+                rule("a", vec![g("set lock")]),
+                rule("a", vec![g("unset deny")]),
+            ]),
+            None
+        );
+        let r = merged(&[
+            rule("a", vec![g("set")]),
+            rule("a", vec![g("override barred")]),
+            rule("a", vec![g("lock")]),
+        ])
+        .unwrap();
+        assert!(!r.barred && !r.set && r.lock);
+        assert_eq!(
+            merged(&[rule("a", vec![g("set")]), rule("a", vec![g("unset")])]),
+            None
+        );
+        assert_eq!(merged(&[rule("b", vec![g("set")])]), None);
     }
 
     fn rule(class: &str, statics: Vec<Static>) -> WindowRule {

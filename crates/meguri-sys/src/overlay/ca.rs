@@ -1,6 +1,6 @@
 //! Overlays whose content is a Core Animation layer tree, bound to the window as a
 //! surface on the overlays' own connection, as the `cgs` crate 0.5.3 does on the main
-//! connection (`docs/research/calayer-overlays.md`). WindowServer's render server
+//! connection. WindowServer's render server
 //! draws the layers: a colour change is a layer property, not a redraw of a backing
 //! store, and goes through no `SLSDeviceLock`.
 //!
@@ -151,9 +151,10 @@ pub struct CaOverlay {
     scale: f64,
 }
 
-/// Clears WindowServer's freshly allocated backing store before a CA surface is bound.
-/// Otherwise macOS 26 composites the uninitialized store as an opaque white rectangle
-/// behind transparent layers (as `cgs::compositor::CgsWindow::clear_backing` does).
+/// Clears WindowServer's freshly allocated backing store before a CA surface is bound
+/// and after a size change reallocates it. Otherwise macOS composites the uninitialized
+/// store as an opaque white rectangle behind transparent layers (as
+/// `cgs::compositor::CgsWindow::clear_backing` does).
 fn clear_backing(cid: ConnectionId, wid: u32, size: CGSize) -> bool {
     // SAFETY: our own window; the context is owned (+1) and released right below.
     let Some(context) = (unsafe { SLWindowContextCreate(cid, wid, std::ptr::null()) }) else {
@@ -307,6 +308,9 @@ impl CaOverlay {
                 && (api.bounds)(self.cid, self.wid, self.sid, bounds) == 0
         };
         if ok {
+            if bounds.size != self.frame.size && !clear_backing(self.cid, self.wid, bounds.size) {
+                return false;
+            }
             ca_transaction(|| {
                 self.root.setFrame(bounds);
                 f(&self.root, bounds);

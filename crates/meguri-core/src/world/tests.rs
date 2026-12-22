@@ -362,6 +362,85 @@ fn minimizing_and_ordering_out_come_from_tags_and_attributes() {
     assert_eq!(w.manage(WindowId(10)), Some(Manage::Tile));
 }
 
+fn closing(w: &World, id: u32) -> bool {
+    w.window(WindowId(id)).unwrap().closing
+}
+
+#[test]
+fn a_destroyed_element_marks_the_window_closing_without_a_layout() {
+    let mut w = tracking(&[10]);
+    assert!(
+        w.apply(Event::WindowElementDestroyed(WindowId(99)))
+            .is_empty()
+    );
+    let changes = w.apply(Event::WindowElementDestroyed(WindowId(10)));
+    assert_eq!(changes, vec![Change::WindowClosing(WindowId(10))]);
+    assert!(!changes[0].lays_out());
+    assert!(closing(&w, 10));
+    assert!(
+        w.apply(Event::WindowElementDestroyed(WindowId(10)))
+            .is_empty(),
+        "once"
+    );
+    assert!(!w.has_pending_reads(), "WindowServer says when it goes");
+}
+
+#[test]
+fn a_closing_window_shown_or_focused_again_is_no_longer_closing() {
+    let mut w = tracking(&[10]);
+    w.apply(Event::WindowElementDestroyed(WindowId(10)));
+    w.apply(notice(ServerNotice::AddedToSpace, 10));
+    assert!(!closing(&w, 10), "added to space");
+
+    let mut w = tracking(&[10]);
+    w.apply(Event::WindowElementDestroyed(WindowId(10)));
+    w.apply(Event::WindowElementCreated(WindowId(10)));
+    assert!(!closing(&w, 10), "element created");
+
+    // Restacking sibling windows delivers OrderedIn to the fading window too;
+    // it must stay closing until it actually leaves and returns or is recreated.
+    for notice_ in [ServerNotice::OrderedIn, ServerNotice::OrderedOut] {
+        let mut w = tracking(&[10]);
+        w.apply(Event::WindowElementDestroyed(WindowId(10)));
+        w.apply(notice(notice_, 10));
+        assert!(closing(&w, 10), "{notice_:?}");
+    }
+
+    let mut w = two_apps();
+    w.apply(Event::WindowElementDestroyed(WindowId(10)));
+    focus(&mut w, 1, 10);
+    assert!(!closing(&w, 10), "focused");
+
+    let mut w = tracking(&[10]);
+    w.apply(Event::WindowElementDestroyed(WindowId(10)));
+    let off = ServerWindow {
+        on_screen: false,
+        ..server(10, 1)
+    };
+    w.apply(reread(vec![off]));
+    assert!(closing(&w, 10), "still off screen");
+    w.apply(reread(vec![server(10, 1)]));
+    assert!(!closing(&w, 10), "back on screen");
+}
+
+#[test]
+fn refresh_visible_rereads_only_windows_on_screen_and_not_minimized() {
+    let mut w = tracking(&[10, 11, 12]);
+    w.apply(reread(vec![
+        ServerWindow {
+            on_screen: false,
+            ..server(11, 1)
+        },
+        ServerWindow {
+            on_screen: true,
+            ..tagged(12, STANDARD | WindowTags::MINIATURIZED)
+        },
+    ]));
+    w.take_reads();
+    w.refresh_visible();
+    assert_eq!(w.take_reads(), reads(&[10], false));
+}
+
 #[test]
 fn a_window_becoming_one_on_all_spaces_is_no_longer_managed() {
     let mut w = tracking(&[10]);

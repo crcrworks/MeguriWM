@@ -5,6 +5,7 @@ pub mod animation;
 pub mod border;
 pub mod event;
 pub mod geometry;
+pub mod group;
 pub mod hover;
 pub mod layout;
 pub mod monitor;
@@ -19,12 +20,16 @@ pub mod workspace;
 pub mod world;
 
 pub use animation::{Animation, Bezier, Motion, Spring};
-pub use border::{BorderAngle, Color, Fade, Glow, Gradient, Look, Style};
+pub use border::{BorderAngle, BorderKind, Color, Fade, Glow, Gradient, Look, Style};
 pub use event::{
     ActivationPolicy, AppInfo, Display, DisplayId, Event, Monitor, Pid, ServerNotice, ServerWindow,
     SpaceId, WindowId, WindowTags,
 };
 pub use geometry::{Point, Rect, Size};
+pub use group::{
+    DragIntoGroup, Group, GroupBarConfig, GroupBarRect, GroupCommand, GroupConfig, GroupId, Groups,
+    RemoveOutcome,
+};
 pub use hover::{FollowMouse, FollowSettings, Hover, Hovered};
 pub use layout::{
     ColResizeArg, Direction, Dwindle, DwindleCommand, DwindleConfig, FiniteF64, ForceSplit, Gaps,
@@ -34,7 +39,7 @@ pub use layout::{
 pub use monitor::{MonitorRef, monitor_near, resolve_monitor};
 pub use rule::{Facts, Filter, GapRule, LayoutRule, ShadowRule, StyleRule};
 pub use scrolling::{ColumnWidth, FocusTrigger, Scrolling, ScrollingConfig, WindowLayoutInfo};
-pub use session::SavedLayout;
+pub use session::{SavedGroup, SavedLayout};
 pub use stacking::{Layer, Stacked, floats_to_raise, in_front_at};
 pub use switch::Slide;
 pub use tiling::{

@@ -1,5 +1,5 @@
 //! `meguriwm msg`: talks to a running `meguriwm run` over its IPC socket
-//! (`docs/design/ipc.md`) and prints what it answers as JSON.
+//! (`docs/ipc.md`) and prints what it answers as JSON.
 
 use std::error::Error;
 use std::io::{self, Write};

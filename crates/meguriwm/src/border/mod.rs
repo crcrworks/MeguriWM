@@ -157,6 +157,9 @@ pub trait Placement {
     fn peeks(&self, _id: WindowId) -> bool {
         false
     }
+    fn border_kind(&self, _id: WindowId) -> meguri_core::BorderKind {
+        meguri_core::BorderKind::Normal
+    }
 }
 
 pub struct Borders {
@@ -288,7 +291,8 @@ impl Borders {
         let layered = placement.dock_layered();
         for w in world.windows() {
             let id = w.id;
-            let managed = placement.in_scope(w.pid)
+            let managed = !w.closing
+                && placement.in_scope(w.pid)
                 && matches!(world.manage(id), Some(Manage::Tile | Manage::Float(_)));
             let parked = managed && placement.parked(id);
             // Parked, but shown elsewhere cut to its display (a tile peeking in from
@@ -309,7 +313,7 @@ impl Borders {
                 continue;
             };
             let active = focused == Some(id);
-            let mut goal = self.style.look(active);
+            let mut goal = self.style.look_for(placement.border_kind(id), active);
             if let Some(g) = if active { rule.active } else { rule.inactive } {
                 goal.border = g;
             }
@@ -774,6 +778,7 @@ mod tests {
         viewport: Option<Rect>,
         companion_clipped: bool,
         peeks: bool,
+        kind: meguri_core::BorderKind,
     }
 
     impl Placement for View {
@@ -804,6 +809,9 @@ mod tests {
         fn peeks(&self, _: WindowId) -> bool {
             self.peeks
         }
+        fn border_kind(&self, _: WindowId) -> meguri_core::BorderKind {
+            self.kind
+        }
     }
 
     const SHOWN: View = View {
@@ -818,6 +826,7 @@ mod tests {
         viewport: None,
         companion_clipped: false,
         peeks: false,
+        kind: meguri_core::BorderKind::Normal,
     };
     const AWAY: View = View {
         away: true,
@@ -1019,6 +1028,23 @@ mod tests {
     }
 
     #[test]
+    fn a_closing_window_has_its_border_ordered_out_until_it_is_shown_again() {
+        let mut rig = Rig::new();
+        rig.pass(SHOWN);
+        rig.made(0, 100);
+        rig.world.apply(Event::WindowElementDestroyed(ID));
+        assert_eq!(rig.pass(SHOWN), [Op::Hide { id: ID }]);
+        assert_eq!(rig.pass(SHOWN), []);
+        rig.world.apply(Event::Server {
+            notice: ServerNotice::OrderedIn,
+            id: ID,
+        });
+        assert_eq!(rig.pass(SHOWN), []);
+        rig.world.apply(Event::WindowElementCreated(ID));
+        assert_eq!(raises(&rig.pass(SHOWN)), [(0, true, true)]);
+    }
+
+    #[test]
     fn a_window_rule_takes_the_border_away_or_gives_it_its_colours() {
         let red = meguri_core::Gradient::solid(meguri_core::Color::argb(0xffff0000));
         let none = View {
@@ -1048,6 +1074,52 @@ mod tests {
                 .iter()
                 .any(|op| matches!(op, Op::Recolor { color, .. } if color.border == red)),
             "{recolored:?}"
+        );
+    }
+
+    #[test]
+    fn a_border_takes_the_colours_of_its_kind_under_those_of_a_rule() {
+        use meguri_core::BorderKind;
+        let style = Style::default();
+        let made = |view: View| {
+            let mut rig = Rig::new();
+            let ops = rig.pass(view);
+            let Op::Make { color, .. } = ops[0] else {
+                panic!("{ops:?}");
+            };
+            color.border
+        };
+        for (kind, expected) in [
+            (BorderKind::Normal, style.inactive),
+            (BorderKind::Group, style.group_inactive),
+            (BorderKind::GroupLocked, style.group_locked_inactive),
+            (BorderKind::NoGroup, style.nogroup_inactive),
+        ] {
+            assert_eq!(made(View { kind, ..SHOWN }), expected, "{kind:?}");
+        }
+        let red = meguri_core::Gradient::solid(meguri_core::Color::argb(0xffff0000));
+        let ruled = View {
+            kind: BorderKind::GroupLocked,
+            rule: Some(BorderColor {
+                active: None,
+                inactive: Some(red),
+            }),
+            ..SHOWN
+        };
+        assert_eq!(made(ruled), red, "a rule's colours win, as in Hyprland");
+        let mut rig = Rig::new();
+        rig.pass(SHOWN);
+        rig.made(0, 100);
+        let grouped = View {
+            kind: BorderKind::Group,
+            ..SHOWN
+        };
+        let ops = rig.pass(grouped);
+        assert!(
+            ops.iter().any(
+                |op| matches!(op, Op::Recolor { color, .. } if color.border == style.group_inactive)
+            ),
+            "{ops:?}"
         );
     }
 
