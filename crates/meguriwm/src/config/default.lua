@@ -1,5 +1,5 @@
 -- MeguriWM's built-in config, used when there is no config file. It is written as
--- a Hyprland config is (docs/development/config.md); copy it to
+-- a Hyprland config is (skills/meguriwm/SKILL.md); copy it to
 -- ~/.config/meguriwm/meguriwm.lua to change it.
 
 hl.config({
@@ -29,7 +29,7 @@ hl.animation({ leaf = "global", enabled = true, speed = 8, bezier = "default" })
 
 -- Workspace rules change the gaps of the workspaces they match, as the windows come
 -- and go: here, 300 points on the left and right with one tile, 150 with two.
--- w[tv1] is one visible tile (docs/development/config.md, "ワークスペースルール").
+-- w[tv1] is one visible tile (skills/meguriwm/SKILL.md).
 -- hl.workspace_rule({ workspace = "w[tv1]", gaps_out = { top = 20, right = 300, bottom = 20, left = 300 } })
 -- hl.workspace_rule({ workspace = "w[tv2]", gaps_out = { top = 20, right = 150, bottom = 20, left = 150 } })
 
@@ -37,8 +37,7 @@ hl.animation({ leaf = "global", enabled = true, speed = 8, bezier = "default" })
 -- clipped, at its own size, as the drag has it. `scale = true` shows it scaled
 -- instead, as `--no-clip` does; `drag_outline = true` shows only the borders while a
 -- resize drag goes on. `live = true` instead resizes the actual window through AX
--- on every pointer update without a transform, clip or outline proxy
--- (docs/development/config.md, "設定値").
+-- on every pointer update without a transform, clip or outline proxy.
 -- hl.config({ meguriwm = { resize = { scale = false, drag_outline = false, live = false } } })
 
 local mod = "SUPER" -- Option unless meguriwm.super is "command"

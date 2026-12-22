@@ -442,6 +442,7 @@ impl Tiling {
             .iter()
             .filter(|&(id, _)| {
                 self.carrying() != Some(*id)
+                    && !self.groups.is_hidden_member(*id)
                     && !self.floats.resized.contains_key(id)
                     && !self.floats.restore.contains_key(id)
             })

@@ -316,12 +316,8 @@ mod tests {
             ..Settings::default()
         };
         let facts = Facts {
-            id: WorkspaceId::Number(2),
             tiled: 1,
-            floating: 0,
-            pinned: 0,
-            monitor: None,
-            screens: rule::Screens::default(),
+            ..Facts::empty(WorkspaceId::Number(2))
         };
         let (incoming, outgoing) = settings.slides(1, 2, SIZE, &facts, [1, 2]);
         let (incoming, outgoing) = (incoming.unwrap(), outgoing.unwrap());
@@ -365,12 +361,10 @@ mod tests {
             ..Settings::default()
         };
         let facts = Facts {
-            id: WorkspaceId::Special(crate::workspace::Special::named("term")),
             tiled: 1,
-            floating: 0,
-            pinned: 0,
-            monitor: None,
-            screens: rule::Screens::default(),
+            ..Facts::empty(WorkspaceId::Special(crate::workspace::Special::named(
+                "term",
+            )))
         };
         let opens = settings.special(true, SIZE, &facts).unwrap();
         let closes = settings.special(false, SIZE, &facts).unwrap();

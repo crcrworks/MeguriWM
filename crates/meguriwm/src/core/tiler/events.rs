@@ -6,8 +6,8 @@ mod wire;
 
 use crate::query::{FrontmostAppInfo, MonitorInfo, WindowInfo};
 use meguri_core::{
-    LayoutKind, Monitor, Rect, Special, Target, Tiling, WindowId, Workspace, World, class_of,
-    workspace::display_at,
+    Group, Groups, LayoutKind, Monitor, Rect, Special, Target, Tiling, WindowId, Workspace, World,
+    class_of, workspace::display_at,
 };
 use meguri_ipc::protocol::{WindowLayoutColumnDto, WindowLayoutDto};
 use std::collections::HashMap;
@@ -83,12 +83,13 @@ struct Seen {
     mark: bool,
 }
 
-/// A workspace as last seen, and how many windows it has.
+/// A workspace as last seen, and how many windows and groups it has.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct WorkspaceSeen {
     workspace: Workspace,
     monitor: Monitor,
     windows: u32,
+    groups: u32,
     last_window: Option<WindowId>,
     tiled_layout: LayoutKind,
 }
@@ -99,6 +100,7 @@ impl WorkspaceSeen {
         self.workspace == other.workspace
             && self.monitor == other.monitor
             && self.windows == other.windows
+            && self.groups == other.groups
             && self.tiled_layout == other.tiled_layout
     }
 }
@@ -131,6 +133,8 @@ pub(super) struct Observer {
     workspaces: Vec<WorkspaceSeen>,
     workspaces_before: Vec<WorkspaceSeen>,
     frontmost_app: Option<FrontmostAppInfo>,
+    groups: Groups,
+    hidden_members: Vec<(WindowId, WindowId)>,
     pub(super) events: Vec<CoreEvent>,
 }
 
@@ -224,6 +228,7 @@ impl Observer {
             self.shown.clear();
             self.workspaces.clear();
             self.frontmost_app = None;
+            self.groups = Groups::default();
         }
     }
 
@@ -345,6 +350,7 @@ impl Observer {
                     workspace,
                     monitor,
                     windows: 0,
+                    groups: 0,
                     last_window: tiling
                         .recent(workspace)
                         .filter(|id| self.windows.contains_key(id)),
@@ -356,6 +362,13 @@ impl Observer {
                 && let Some(entry) = self.workspaces.iter_mut().find(|e| e.workspace == ws)
             {
                 entry.windows += 1;
+            }
+        }
+        for g in self.groups.groups() {
+            if let Some(ws) = tiling.workspace_of(g.current())
+                && let Some(entry) = self.workspaces.iter_mut().find(|e| e.workspace == ws)
+            {
+                entry.groups += 1;
             }
         }
         let same = self.workspaces.len() == self.workspaces_before.len()
@@ -373,8 +386,13 @@ impl Observer {
     /// would show (its tile in the hidden workspace), as the snapshot gives it: laid
     /// out once as it is first seen parked, then kept while it stays parked. A column
     /// of a tape shown but out of view has where it is on the tape now, which moves
-    /// with the camera, so it is never kept.
+    /// with the camera, so it is never kept. A member of a group not showing has the
+    /// frame of the member that shows.
     fn windows(&mut self, world: &World, tiling: &Tiling, report: bool) {
+        if self.groups != *tiling.groups() {
+            self.groups.clone_from(tiling.groups());
+        }
+        self.hidden_members.clear();
         self.mark = !self.mark;
         let mark = self.mark;
         let displays = world.displays();
@@ -417,6 +435,11 @@ impl Observer {
                     .monitor_of(workspace)
                     .or_else(|| display_at(displays, frame).map(|d| d.monitor))
             };
+            let group = tiling.group_of(w.id);
+            if let Some(g) = group.filter(|g| g.current() != w.id) {
+                self.hidden_members.push((w.id, g.current()));
+            }
+            let group = group.map(Group::id);
             let Some(seen) = self.windows.get_mut(&w.id) else {
                 let layout = layout_of(tiling, world, w.id);
                 let frame = if let Some(logical) = on_tape {
@@ -443,6 +466,8 @@ impl Observer {
                             fullscreen: w.fullscreen(),
                             offscreen,
                             layout,
+                            group,
+                            group_denied: tiling.is_denied_from_group(w.id),
                         },
                         parked,
                         mark,
@@ -505,7 +530,15 @@ impl Observer {
             info.mapped = mapped;
             info.fullscreen = fullscreen;
             info.offscreen = offscreen;
+            info.group = group;
             refresh_layout(&mut info.layout, tiling, world, w.id);
+        }
+        for &(id, current) in &self.hidden_members {
+            if let Some(frame) = self.windows.get(&current).map(|s| s.info.frame)
+                && let Some(seen) = self.windows.get_mut(&id)
+            {
+                seen.info.frame = frame;
+            }
         }
         let first = self.events.len();
         for (_, seen) in self.windows.extract_if(|_, seen| seen.mark != mark) {

@@ -5,7 +5,7 @@
 //! at once, the transforms Dock commits came 0.2 ms after the blank: past
 //! WindowServer's decision at each blank whether the display changed, and before its
 //! update about 0.6 ms later, so every other frame was never shown (30 fps on a 60 Hz
-//! display, 72 on a 144 Hz one; `docs/development/animation.md`). A screen recording
+//! display, 72 on a 144 Hz one). A screen recording
 //! hid this: WindowServer then updates the display at every blank.
 //!
 //! A run loop timer fires too late for this (2.5 to 3.3 ms on average, up to 4.2:

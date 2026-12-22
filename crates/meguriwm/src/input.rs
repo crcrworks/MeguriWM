@@ -10,8 +10,8 @@ use crate::{
     core::{Drag, Inbox, PlainHandle},
 };
 use meguri_core::{
-    Command, Direction, Grab, LayoutCommand, LayoutMsgError, MonitorRef, Pid, PlainHit, Point,
-    Special, Toggle, UnsupportedLayoutMsg, WindowId, WorkspaceRef,
+    Command, Direction, Grab, GroupCommand, LayoutCommand, LayoutMsgError, MonitorRef, Pid,
+    PlainHit, Point, Special, Toggle, UnsupportedLayoutMsg, WindowId, WorkspaceRef,
 };
 use meguri_sys::{
     ax,
@@ -351,6 +351,13 @@ pub fn spawn_keys(
                 if !decision.fire.is_empty() {
                     run(&mut tap, &decision.fire, &keys, &to_config);
                 }
+                if !decision.swallow
+                    && !press.up
+                    && !press.repeat
+                    && press.modifiers.contains(Modifiers::COMMAND)
+                {
+                    keys.check_minimized();
+                }
                 decision.swallow
             });
             let overlay = PlainOverlay::spawn(plain.clone());
@@ -441,6 +448,18 @@ pub enum Line {
     Command(Command, Option<WindowId>),
     Drag(Drag),
 }
+
+const GROUP_VERBS: [&str; 9] = [
+    "togglegroup",
+    "changegroupactive",
+    "movegroupwindow",
+    "lockactivegroup",
+    "denywindowfromgroup",
+    "moveintogroup",
+    "moveintoorcreategroup",
+    "moveoutofgroup",
+    "movewindoworgroup",
+];
 
 /// Commands are named as Hyprland's dispatchers; without a window id one acts on the
 /// focused window. `resize <x> <y>` is Hyprland's `resize({ x, y, relative = true })`:
@@ -547,7 +566,50 @@ pub fn parse(line: &str) -> Result<Line, String> {
         word.and_then(|w| w.parse::<i32>().ok())
             .ok_or_else(|| format!("expected a number of points, got {word:?}"))
     };
+    let window_first = GROUP_VERBS.contains(&verb)
+        && words.peek().is_some_and(|w| w.parse::<u32>().is_ok())
+        && (verb != "changegroupactive" || words.clone().nth(1).is_some());
+    let first = if window_first {
+        words.next().and_then(|w| w.parse().ok()).map(WindowId)
+    } else {
+        None
+    };
     let command = match verb {
+        "togglegroup" => Command::Group(GroupCommand::Toggle),
+        "changegroupactive" => Command::Group(match words.next() {
+            Some("f") => GroupCommand::Next,
+            Some("b") => GroupCommand::Prev,
+            w => GroupCommand::Active(
+                w.and_then(|w| w.parse().ok())
+                    .ok_or_else(|| format!("expected f, b or an index, got {w:?}"))?,
+            ),
+        }),
+        "movegroupwindow" => {
+            let back = words.next_if_eq(&"b").is_some();
+            if !back {
+                words.next_if_eq(&"f");
+            }
+            Command::Group(GroupCommand::MoveWindow { forward: !back })
+        }
+        "lockgroups" | "lockactivegroup" => Command::Group(GroupCommand::Lock {
+            all: verb == "lockgroups",
+            toggle: group_toggle(&mut words),
+        }),
+        "denywindowfromgroup" => {
+            Command::Group(GroupCommand::DenyFromGroup(group_toggle(&mut words)))
+        }
+        "moveintogroup" => Command::Group(GroupCommand::MoveInto(direction(words.next())?)),
+        "moveintoorcreategroup" => {
+            Command::Group(GroupCommand::MoveIntoOrCreate(direction(words.next())?))
+        }
+        "moveoutofgroup" => {
+            let dir = match words.peek() {
+                Some(w) if w.parse::<u32>().is_err() => Some(direction(words.next())?),
+                _ => None,
+            };
+            Command::Group(GroupCommand::MoveOut(dir))
+        }
+        "movewindoworgroup" => Command::Group(GroupCommand::MoveOrGroup(direction(words.next())?)),
         "focus" => Command::Focus(direction(words.next())?),
         "swap" => Command::Swap(direction(words.next())?),
         "float" | "pin" => {
@@ -607,22 +669,40 @@ pub fn parse(line: &str) -> Result<Line, String> {
                  togglespecialworkspace, movetoworkspace, movetoworkspacesilent, resize, \
                  focusmonitor, movewindow, movewindowsilent, focusworkspaceoncurrentmonitor, \
                  moveworkspacetomonitor, movecurrentworkspacetomonitor, swapactiveworkspaces, \
-                 layoutmsg or drag"
+                 togglegroup, changegroupactive, movegroupwindow, lockgroups, lockactivegroup, \
+                 denywindowfromgroup, moveintogroup, moveintoorcreategroup, moveoutofgroup, \
+                 movewindoworgroup, layoutmsg or drag"
             ));
         }
     };
-    let subject = words
-        .next()
-        .map(|w| {
-            w.parse()
-                .map(WindowId)
-                .map_err(|_| format!("bad window id {w:?}"))
-        })
-        .transpose()?;
+    let last = if first.is_some() {
+        None
+    } else {
+        words
+            .next()
+            .map(|w| {
+                w.parse()
+                    .map(WindowId)
+                    .map_err(|_| format!("bad window id {w:?}"))
+            })
+            .transpose()?
+    };
+    let subject = first.or(last);
     if let Some(extra) = words.next() {
         return Err(format!("unexpected {extra:?}"));
     }
     Ok(Line::Command(command, subject))
+}
+
+fn group_toggle(words: &mut std::iter::Peekable<std::str::SplitWhitespace<'_>>) -> Toggle {
+    let toggle = match words.peek() {
+        Some(&("on" | "lock" | "set")) => Toggle::On,
+        Some(&("off" | "unlock" | "unset")) => Toggle::Off,
+        Some(&"toggle") => Toggle::Toggle,
+        _ => return Toggle::Toggle,
+    };
+    words.next();
+    toggle
 }
 
 pub fn spawn_stdin(inbox: Arc<Inbox>) -> std::io::Result<()> {
@@ -1071,6 +1151,124 @@ mod tests {
             "drag left press nan 2",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn group_commands_take_their_window_first_or_last() {
+        use GroupCommand as G;
+        let line = |g, w: Option<u32>| Ok(Line::Command(Command::Group(g), w.map(WindowId)));
+        for (text, expected) in [
+            ("togglegroup", line(G::Toggle, None)),
+            ("togglegroup 42", line(G::Toggle, Some(42))),
+            ("changegroupactive f", line(G::Next, None)),
+            ("changegroupactive 42 b", line(G::Prev, Some(42))),
+            ("changegroupactive b 42", line(G::Prev, Some(42))),
+            ("changegroupactive 3", line(G::Active(3), None)),
+            ("changegroupactive 42 3", line(G::Active(3), Some(42))),
+            (
+                "movegroupwindow",
+                line(G::MoveWindow { forward: true }, None),
+            ),
+            (
+                "movegroupwindow b",
+                line(G::MoveWindow { forward: false }, None),
+            ),
+            (
+                "movegroupwindow 42 f",
+                line(G::MoveWindow { forward: true }, Some(42)),
+            ),
+            (
+                "movegroupwindow 42",
+                line(G::MoveWindow { forward: true }, Some(42)),
+            ),
+            (
+                "lockgroups",
+                line(
+                    G::Lock {
+                        all: true,
+                        toggle: Toggle::Toggle,
+                    },
+                    None,
+                ),
+            ),
+            (
+                "lockgroups on",
+                line(
+                    G::Lock {
+                        all: true,
+                        toggle: Toggle::On,
+                    },
+                    None,
+                ),
+            ),
+            (
+                "lockactivegroup 42 off",
+                line(
+                    G::Lock {
+                        all: false,
+                        toggle: Toggle::Off,
+                    },
+                    Some(42),
+                ),
+            ),
+            (
+                "lockactivegroup toggle",
+                line(
+                    G::Lock {
+                        all: false,
+                        toggle: Toggle::Toggle,
+                    },
+                    None,
+                ),
+            ),
+            (
+                "denywindowfromgroup on",
+                line(G::DenyFromGroup(Toggle::On), None),
+            ),
+            (
+                "denywindowfromgroup 42",
+                line(G::DenyFromGroup(Toggle::Toggle), Some(42)),
+            ),
+            (
+                "moveintogroup left",
+                line(G::MoveInto(Direction::Left), None),
+            ),
+            (
+                "moveintogroup 42 up",
+                line(G::MoveInto(Direction::Up), Some(42)),
+            ),
+            (
+                "moveintoorcreategroup right 42",
+                line(G::MoveIntoOrCreate(Direction::Right), Some(42)),
+            ),
+            ("moveoutofgroup", line(G::MoveOut(None), None)),
+            ("moveoutofgroup 42", line(G::MoveOut(None), Some(42))),
+            (
+                "moveoutofgroup 42 down",
+                line(G::MoveOut(Some(Direction::Down)), Some(42)),
+            ),
+            (
+                "moveoutofgroup down",
+                line(G::MoveOut(Some(Direction::Down)), None),
+            ),
+            (
+                "movewindoworgroup down",
+                line(G::MoveOrGroup(Direction::Down), None),
+            ),
+        ] {
+            assert_eq!(parse(text), expected, "{text}");
+        }
+        for text in [
+            "changegroupactive",
+            "changegroupactive x",
+            "moveintogroup",
+            "moveintogroup 42",
+            "moveoutofgroup sideways",
+            "movewindoworgroup up down",
+            "togglegroup 42 43",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
         }
     }
 }

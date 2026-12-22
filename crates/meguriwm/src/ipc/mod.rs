@@ -1,4 +1,4 @@
-//! The external IPC server (`docs/design/ipc.md`): a Unix socket speaking
+//! The external IPC server (`docs/ipc.md`): a Unix socket speaking
 //! NDJSON, served by one `kqueue` loop on its own `meguri-ipc` thread.
 //!
 //! The server knows nothing of the core, the configuration or the HUD: it

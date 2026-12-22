@@ -1,4 +1,4 @@
-//! CoreText measurement and text rasterization (`docs/design/bar.md` §4.2,
+//! CoreText measurement and text rasterization (`docs/bar.md` §4.2,
 //! §5.2).
 //!
 //! [`CoreTextMeasurer`] and [`TextBitmapCache`] build the same `CTLine` for

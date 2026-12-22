@@ -1,6 +1,6 @@
 //! Border overlays kept for the next window once theirs closes: a Core Animation
 //! overlay costs 10 to 100 times a CPU one to make and destroy, and making many slowed
-//! all of WindowServer down (`docs/design/gpu-decorations.md` §1.2).
+//! all of WindowServer down.
 
 use std::{
     collections::{HashMap, VecDeque},

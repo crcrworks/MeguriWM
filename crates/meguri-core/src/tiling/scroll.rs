@@ -14,8 +14,8 @@ use crate::layout::{
 };
 use crate::rule;
 use crate::scrolling::{
-    DisplayContext, FocusTrigger, FollowFocusMode, Nav, ScrollFocusArg, Scrolling, ScrollingConfig,
-    TileVisibility, WindowLayoutInfo, work_rect,
+    DisplayContext, DropTarget, FocusTrigger, FollowFocusMode, Nav, ScrollFocusArg, Scrolling,
+    ScrollingConfig, TileVisibility, WindowLayoutInfo, work_rect,
 };
 use crate::workspace::{hidden, park};
 
@@ -56,7 +56,7 @@ impl Tiling {
 
     /// In a corner off the displays, whichever the reason.
     pub fn is_physically_parked(&self, id: WindowId) -> bool {
-        self.is_workspace_hidden(id) || self.is_viewport_offscreen(id)
+        self.is_workspace_hidden(id) || self.is_viewport_offscreen(id) || self.is_group_hidden(id)
     }
 
     /// Every tile of a tape shown at the last update, out of view ones too.
@@ -177,6 +177,32 @@ impl Tiling {
         self.placed.insert(id, ws);
     }
 
+    /// `id` in a column of its own just left of the column of `of` on the tape of
+    /// `ws`, made active. False when `of` is on no tape there.
+    pub(super) fn insert_scrolling_left_of(
+        &mut self,
+        world: &World,
+        ws: Workspace,
+        id: WindowId,
+        of: WindowId,
+    ) -> bool {
+        let area = self.area_of_ws(world, ws).unwrap_or_default();
+        let gaps = self.gaps_of(ws);
+        let width = self.scrolling_width_of(world, id, ws);
+        let cfg = &self.config.scrolling;
+        let Some(s) = self.trees.get_mut(&ws).and_then(|t| t.scrolling_mut()) else {
+            return false;
+        };
+        let Some((col, _)) = s.column_of(of) else {
+            return false;
+        };
+        if !s.insert_at(id, DropTarget::NewColumn(col), width, area, gaps, cfg) {
+            return false;
+        }
+        self.placed.insert(id, ws);
+        true
+    }
+
     /// Workspaces the configuration now lays out otherwise take that layout, with
     /// their windows.
     pub(super) fn migrate_layouts(&mut self, world: &World) {
@@ -282,7 +308,24 @@ impl Tiling {
             let Some(w) = world.window(p.id) else {
                 continue;
             };
-            let logical = outset(p.logical, -border);
+            let place = match super::group::bar_of(
+                &self.groups,
+                &self.config.group.groupbar,
+                p.id,
+                p.logical,
+            ) {
+                Some((window, mut bar)) => {
+                    if p.visibility != TileVisibility::Offscreen || p.peek_transform {
+                        bar.rect = bar.rect.intersection(&d.bounds);
+                        if bar.rect.size.width > 0.0 && bar.rect.size.height > 0.0 {
+                            self.group_bars.push(bar);
+                        }
+                    }
+                    window
+                }
+                None => p.logical,
+            };
+            let logical = outset(place, -border);
             self.scroll_hints.insert(
                 p.id,
                 ScrollHint {
@@ -374,6 +417,7 @@ impl Tiling {
             .get(&id)
             .copied()
             .filter(|ws| matches!(self.trees.get(ws), Some(WorkspaceLayout::Scrolling(_))))
+            .filter(|_| !self.groups.is_hidden_member(id))
     }
 
     /// Focus moved to `window` on tape `ws`: as a command does it.

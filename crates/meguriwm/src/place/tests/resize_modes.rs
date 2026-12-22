@@ -1,8 +1,7 @@
 //! `meguriwm.resize.scale`, `meguriwm.resize.drag_outline` and
 //! `meguriwm.resize.live`: a resize shown scaled as without clips, or by its border
 //! alone, or resized in place at every step of its drag, and a live change between
-//! them, while the bridge keeps the clips its viewports and cameras want
-//! (`docs/design/non-stretch-resize.md`).
+//! them, while the bridge keeps the clips its viewports and cameras want.
 
 use super::clip::{frame_at, on_way, still};
 use super::*;

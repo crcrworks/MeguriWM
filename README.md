@@ -5,22 +5,61 @@ macOS（Apple Silicon）向けの Rust 製タイリングウィンドウマネ�
 ## 概要
 
 - **パフォーマンス重視**: SkyLight などの macOS 非公開 API や Dock への注入を活用し、低遅延なウィンドウ操作・アニメーション・ボーダー描画・仮想ワークスペースなどを実現しています。
-- **SIP 要件**: 現状は **SIP の完全無効化** が必須です。今後は SIP 有効な環境にも対応予定です。
-- **対応バージョン**: **macOS 26.2** で開発しています。非公開 API を多数利用しているため、他の macOS バージョンでは機能しない可能性があります。
+- **SIP 要件**: **SIP の無効化**（`csrutil status` が `disabled`、または Custom Configuration で Debugging / NVRAM / Boot-arg Restrictions を無効化）が必須です。
+- **対応バージョン**: **macOS 26.2 / 27.2.1** で開発・確認しています。非公開 API を多数利用しているため、他の macOS バージョンでは機能しない可能性があります。
 
 ## 前提条件
 
-- Apple Silicon Mac / macOS 26.2
-- SIP 完全無効化（`csrutil status` が `disabled`）およびカーネル引数 `-arm64e_preview_abi` の設定（設定後の再起動が必要）
-- Rust（edition 2024 対応）と Xcode Command Line Tools
+- Apple Silicon Mac / macOS 26.2 または 27.2.1
+- SIP の無効化（`csrutil status` が `disabled`、または Custom Configuration で Debugging / NVRAM / Boot-arg Restrictions を無効化）およびカーネル引数 `-arm64e_preview_abi` の設定（設定後の再起動が必要）
+- Xcode Command Line Tools（Cargo でインストールする場合は edition 2024 対応の Rust も必要）
 - yabai / skhd などの他のウィンドウマネージャが稼働していないこと
 
 `meguriwm doctor` で前提条件を満たしているか確認できます。
 
 ## インストール
 
+### Nix Flakes
+
+Apple Silicon Mac（`aarch64-darwin`）で利用できます。既定のパッケージは `meguriwm` です。
+
+```sh
+nix run github:heisannn/MeguriWM -- --help
+nix profile add github:heisannn/MeguriWM
+```
+
+nix-darwin や Home Manager で管理する場合は、利用側の `flake.nix` に入力を追加します。
+
+```nix
+inputs.meguriwm.url = "github:heisannn/MeguriWM";
+```
+
+`outputs` で受け取った `inputs` を参照できるモジュールで、次のように指定します。Home Manager では `environment.systemPackages` を `home.packages` に置き換えてください。
+
+```nix
+{ pkgs, ... }:
+{
+  environment.systemPackages = [
+    inputs.meguriwm.packages.${pkgs.stdenv.hostPlatform.system}.default
+    # ステータスバーも使う場合
+    # inputs.meguriwm.packages.${pkgs.stdenv.hostPlatform.system}.meguribar
+  ];
+}
+```
+
+Dock 用のネイティブコードはビルドする Mac の `/usr/bin/xcrun` と `/usr/bin/codesign` を使います。Nix のサンドボックスでこれらのツールへのアクセスが制限されている場合はビルドできません。
+
+### Cargo
+
 ```sh
 cargo install --path crates/meguriwm
+```
+
+### サービスの登録と起動
+
+どちらの方法でも、インストール後にターミナルで実行します。
+
+```sh
 meguriwm service install
 meguriwm service start
 ```
@@ -51,12 +90,9 @@ meguriwm service start
 
 ## ドキュメント
 
-- [サービス（launchd エージェント）](docs/development/service.md)
-- [Lua の設定](docs/development/config.md)
-- [タイル配置](docs/development/tiling.md)
-- [仮想ワークスペース](docs/development/workspace.md)
-- [アニメーション](docs/development/animation.md)
-- [ボーダー](docs/development/border.md)
-- [Dock 注入の構成・復旧手順](docs/development/dock-injection.md)
-- [観測パイプライン](docs/development/observation.md)
+- [アーキテクチャ](docs/architecture.md)
+- [Dock 注入の構成・復旧手順](docs/dock-injection.md)
+- [外部 IPC](docs/ipc.md)
+- [ステータスバー（meguribar）](docs/bar.md)
+- [Lua 設定リファレンス](skills/meguriwm/SKILL.md)
 - [yabai 由来部分のライセンスと出典](third_party/yabai/README.md)

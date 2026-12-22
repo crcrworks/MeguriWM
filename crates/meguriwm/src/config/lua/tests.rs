@@ -951,6 +951,8 @@ fn state() -> Snapshot {
             column: None,
             index_in_column: None,
         }),
+        group: None,
+        group_denied: false,
     };
     Snapshot {
         windows: vec![
@@ -966,6 +968,7 @@ fn state() -> Snapshot {
                 last_window: Some(WindowId(2)),
                 tiled_layout: meguri_core::LayoutKind::Dwindle,
                 scrolling_offset: None,
+                group_count: 0,
             },
             WorkspaceInfo {
                 workspace: two,
@@ -973,6 +976,7 @@ fn state() -> Snapshot {
                 last_window: None,
                 tiled_layout: meguri_core::LayoutKind::Dwindle,
                 scrolling_offset: None,
+                group_count: 0,
             },
             WorkspaceInfo {
                 workspace: scratch,
@@ -980,6 +984,7 @@ fn state() -> Snapshot {
                 last_window: None,
                 tiled_layout: meguri_core::LayoutKind::Dwindle,
                 scrolling_offset: None,
+                group_count: 0,
             },
         ],
         monitors: vec![
@@ -1000,6 +1005,9 @@ fn state() -> Snapshot {
         focused_monitor: Some(a),
         focus_order: [2, 1, 3, 4].map(WindowId).to_vec(),
         workspace_history: vec![(two, b), (one, a)],
+        groups: Vec::new(),
+        global_group_lock: false,
+        ignore_group_lock: false,
     }
 }
 
@@ -1898,4 +1906,403 @@ fn a_window_rule_s_scrolling_width_is_a_share_kept_within_bounds() {
             .is_some_and(|n| n.iter().any(|n| n.starts_with("scrolling_width"))),
         "{notices:?}"
     );
+}
+
+#[test]
+fn group_dispatchers_become_group_commands() {
+    use meguri_core::GroupCommand as G;
+    let group = |g| command(Command::Group(g));
+    let cases = [
+        ("hl.dsp.group.toggle()", group(G::Toggle)),
+        ("hl.dsp.group.next()", group(G::Next)),
+        ("hl.dsp.group.prev({})", group(G::Prev)),
+        ("hl.dsp.group.active({ index = 3 })", group(G::Active(3))),
+        ("hl.dsp.group.active({ index = 0 })", group(G::Active(0))),
+        (
+            "hl.dsp.group.move_window()",
+            group(G::MoveWindow { forward: true }),
+        ),
+        (
+            "hl.dsp.group.move_window({ forward = false })",
+            group(G::MoveWindow { forward: false }),
+        ),
+        (
+            "hl.dsp.group.lock()",
+            group(G::Lock {
+                all: false,
+                toggle: Toggle::Toggle,
+            }),
+        ),
+        (
+            r#"hl.dsp.group.lock({ all = true, action = "lock" })"#,
+            group(G::Lock {
+                all: true,
+                toggle: Toggle::On,
+            }),
+        ),
+        (
+            r#"hl.dsp.group.lock({ action = "unset" })"#,
+            group(G::Lock {
+                all: false,
+                toggle: Toggle::Off,
+            }),
+        ),
+        (
+            r#"hl.dsp.group.lock_active({ action = "on" })"#,
+            group(G::Lock {
+                all: false,
+                toggle: Toggle::On,
+            }),
+        ),
+        (
+            "hl.dsp.window.deny_from_group()",
+            group(G::DenyFromGroup(Toggle::Toggle)),
+        ),
+        (
+            r#"hl.dsp.window.deny_from_group({ action = "set" })"#,
+            group(G::DenyFromGroup(Toggle::On)),
+        ),
+        (
+            r#"hl.dsp.window.deny_from_group({ action = "disable" })"#,
+            group(G::DenyFromGroup(Toggle::Off)),
+        ),
+        (
+            r#"hl.dsp.window.move({ direction = "l", group_aware = true })"#,
+            group(G::MoveOrGroup(Direction::Left)),
+        ),
+        (
+            r#"hl.dsp.window.move({ direction = "l", group_aware = false })"#,
+            command(Command::Move(Direction::Left)),
+        ),
+        (
+            r#"hl.dsp.window.move({ into_group = "u" })"#,
+            group(G::MoveInto(Direction::Up)),
+        ),
+        (
+            r#"hl.dsp.window.move({ into_or_create_group = "right" })"#,
+            group(G::MoveIntoOrCreate(Direction::Right)),
+        ),
+        (
+            r#"hl.dsp.window.move({ out_of_group = "d" })"#,
+            group(G::MoveOut(Some(Direction::Down))),
+        ),
+        (
+            "hl.dsp.window.move({ out_of_group = true })",
+            group(G::MoveOut(None)),
+        ),
+        (
+            r#"hl.dsp.window.move({ out_of_group = "nowhere" })"#,
+            group(G::MoveOut(None)),
+        ),
+    ];
+    let text: String = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (dsp, _))| format!("hl.bind('SUPER + {}', {dsp})\n", (b'a' + i as u8) as char))
+        .collect();
+    let (config, _) = load(&text);
+    assert_errors(&config, &[]);
+    let expected: Vec<_> = cases.into_iter().map(|(_, action)| action).collect();
+    assert_eq!(actions(&config), expected);
+    let seen = notices(&config);
+    assert!(!seen.contains_key(NO_EFFECT), "{seen:?}");
+    assert!(!seen.contains_key(LEFT_OUT), "{seen:?}");
+    assert_eq!(config.deprecated(), ["hl.dsp.group.lock_active()"]);
+    for (dsp, error) in [
+        (
+            "hl.dsp.group.active()",
+            "hl.group.active: expected a table { index, window? }",
+        ),
+        (
+            "hl.dsp.group.active({})",
+            "hl.group.active: 'index' must be a number",
+        ),
+        (
+            r#"hl.dsp.group.active({ index = "x" })"#,
+            "hl.group.active: 'index' must be a number",
+        ),
+        (
+            r#"hl.dsp.window.move({ into_group = "top" })"#,
+            r#"hl.window.move: invalid into_group direction "top""#,
+        ),
+        (
+            "hl.dsp.window.move({ into_or_create_group = true })",
+            "hl.window.move: invalid into_or_create_group direction",
+        ),
+        (
+            "hl.dsp.window.move({ out_of_group = false })",
+            "hl.window.move: unrecognized arguments",
+        ),
+    ] {
+        let (config, _) = load(&format!("hl.bind('SUPER + a', {dsp})"));
+        assert_errors(&config, &[error, "hl.bind: expected a dispatcher"]);
+        assert!(actions(&config).is_empty(), "{dsp}");
+    }
+    let (config, _) = load(
+        r#"
+        hl.bind("SUPER + a", hl.dsp.group.toggle({ window = "class:x" }))
+        hl.bind("SUPER + b", hl.dsp.group.active({ index = 2, window = "class:x" }))
+        hl.bind("SUPER + c", hl.dsp.group.lock({ window = "class:x" }))
+        hl.bind("SUPER + d", hl.dsp.group.lock({ window = "class:x", all = true }))
+        "#,
+    );
+    assert_errors(&config, &[]);
+    assert_eq!(
+        actions(&config),
+        [command(Command::Group(G::Lock {
+            all: true,
+            toggle: Toggle::Toggle,
+        }))]
+    );
+    assert_eq!(
+        notices(&config)[LEFT_OUT].len(),
+        1,
+        "one notice for the kind"
+    );
+}
+
+#[test]
+fn window_rules_match_groups_and_take_the_group_effect() {
+    use meguri_core::window_rule::GroupRule;
+    let (config, _) = load(
+        r#"
+        hl.window_rule({ match = { group = true }, float = true })
+        hl.window_rule({ match = { class = "a" }, group = "set always lock" })
+        hl.window_rule({ match = { class = "b" }, group = "deny" })
+        hl.window_rule({ match = { class = "c" }, group = true })
+        "#,
+    );
+    assert_errors(
+        &config,
+        &["hl.window_rule: field 'group': expected a string"],
+    );
+    let notices = notices(&config);
+    assert!(!notices.contains_key(NO_EFFECT), "{notices:?}");
+    config.window_rules(|rules| {
+        assert_eq!(rules[0].rule.matcher.props(), [Prop::Group(true)]);
+        assert_eq!(
+            rules[1].rule.statics,
+            [Static::Group(GroupRule {
+                set: true,
+                set_always: true,
+                lock: true,
+                ..GroupRule::default()
+            })]
+        );
+        assert_eq!(
+            rules[2].rule.statics,
+            [Static::Group(GroupRule {
+                deny: true,
+                ..GroupRule::default()
+            })]
+        );
+        assert!(rules[3].rule.statics.is_empty());
+    });
+}
+
+fn grouped_state() -> Snapshot {
+    use meguri_core::{WindowId, Workspace};
+    let mut s = state();
+    let gid = meguri_core::GroupId(7);
+    for w in &mut s.windows {
+        if matches!(w.id.0, 1 | 4) {
+            w.group = Some(gid);
+        }
+    }
+    s.workspaces[0].group_count = 1;
+    s.groups = vec![crate::query::GroupInfo {
+        id: gid,
+        workspace: Some(Workspace::numbered(1)),
+        locked: false,
+        denied: false,
+        current_index: 0,
+        members: vec![WindowId(1), WindowId(4)],
+    }];
+    s
+}
+
+#[test]
+fn groups_are_read_as_hl_group_and_changed_through_it() {
+    use meguri_core::{GroupCommand as G, GroupId, WindowId};
+    let (config, host) = load_with(
+        r#"
+        local ws = hl.get_active_workspace()
+        assert(ws.groups == 1 and #ws:get_groups() == 1)
+        assert(hl.get_workspace(2).groups == 0 and #hl.get_workspace(2):get_groups() == 0)
+        local g = ws:get_groups()[1]
+        local w = ws:get_windows()
+        assert(w[1].address == "0x1" and w[2].address == "0x2" and w[3].address == "0x4")
+        assert(w[1].group == g and w[3].group == g and w[2].group == nil)
+        assert(tostring(g) == "HL.Group(0x7)")
+        assert(g.size == 2 and g.current_index == 1 and not g.locked and not g.denied)
+        assert(g.current == w[1] and #g.members == 2 and g.members[2] == w[3])
+        assert(g.bogus == nil)
+        g.size = 3
+        G, W = g, w
+        g:add(w[2])
+        g:add(w[2], 3)
+        g:add(w[1])
+        g:add(w[2], 4)
+        g:add(w[2], 1.5)
+        g:add("0x2")
+        g:remove(2)
+        g:remove(w[1])
+        g:remove(w[2])
+        g:remove(0)
+        g:remove({})
+        "#,
+        grouped_state(),
+    );
+    assert_errors(
+        &config,
+        &[
+            "attempt to modify read-only hl object",
+            "HL.Group:add: index out of range",
+            "HL.Group:add: index must be an integer",
+            "HL.Group:add: expected a window object",
+            "HL.Group:remove: window is not a group member",
+            "HL.Group:remove: index out of range",
+            "HL.Group:remove: expected a window object",
+        ],
+    );
+    let gid = GroupId(7);
+    assert_eq!(
+        *host.commands.borrow(),
+        [
+            Command::Group(G::AddToGroup {
+                group: gid,
+                window: WindowId(2),
+                index: None,
+            }),
+            Command::Group(G::AddToGroup {
+                group: gid,
+                window: WindowId(2),
+                index: Some(2),
+            }),
+            Command::Group(G::RemoveFromGroup {
+                group: gid,
+                window: WindowId(4),
+            }),
+            Command::Group(G::RemoveFromGroup {
+                group: gid,
+                window: WindowId(1),
+            }),
+        ]
+    );
+    *host.snapshot.borrow_mut() = Some(Arc::new(state()));
+    host.commands.borrow_mut().clear();
+    config
+        .eval(
+            r#"
+            assert(tostring(G) == "HL.Group(expired)" and G.size == nil and G.add == nil)
+            assert(W[1].group == nil and hl.get_active_workspace().groups == 0)
+            "#,
+        )
+        .unwrap();
+    assert!(host.commands.borrow().is_empty());
+}
+
+#[test]
+fn a_group_denied_takes_no_window_through_hl_group() {
+    let mut s = grouped_state();
+    s.groups[0].denied = true;
+    let (config, host) = load_with(
+        r#"
+        local ws = hl.get_active_workspace()
+        local g = ws:get_groups()[1]
+        assert(g.denied)
+        g:add(hl.get_active_window())
+        "#,
+        s,
+    );
+    assert_errors(&config, &["HL.Group:add: target group is denied"]);
+    assert!(host.commands.borrow().is_empty());
+}
+
+fn two_groups_state() -> Snapshot {
+    use meguri_core::{GroupId, WindowId, Workspace};
+    let mut s = grouped_state();
+    for w in &mut s.windows {
+        match w.id.0 {
+            3 => {
+                w.workspace = Some(Workspace::numbered(1));
+                w.monitor = Some(s.workspaces[0].monitor);
+                w.group = Some(GroupId(8));
+            }
+            4 => w.mapped = true,
+            _ => {}
+        }
+    }
+    s.workspaces[0].group_count = 2;
+    s.groups.push(crate::query::GroupInfo {
+        id: GroupId(8),
+        workspace: Some(Workspace::numbered(1)),
+        locked: false,
+        denied: false,
+        current_index: 0,
+        members: vec![WindowId(3)],
+    });
+    s
+}
+
+#[test]
+fn a_window_is_not_added_to_a_group_locked_nor_out_of_one() {
+    let adds = r#"
+        local ws = hl.get_active_workspace()
+        local g, h = ws:get_groups()[1], ws:get_groups()[2]
+        g:add(hl.get_window("address:0x2"))
+        g:add(hl.get_window("address:0x3"))
+    "#;
+    let refused = "HL.Group:add: window cannot be added to group";
+    let check = |s: Snapshot, errors: &[&str], added: &[u32]| {
+        let (config, host) = load_with(adds, s);
+        assert_errors(&config, errors);
+        let windows: Vec<u32> = host
+            .commands
+            .borrow()
+            .iter()
+            .map(|c| match c {
+                Command::Group(meguri_core::GroupCommand::AddToGroup { window, .. }) => window.0,
+                c => panic!("{c:?}"),
+            })
+            .collect();
+        assert_eq!(windows, added);
+    };
+    check(two_groups_state(), &[], &[2, 3]);
+
+    let mut target = two_groups_state();
+    target.groups[0].locked = true;
+    check(target, &[refused, refused], &[]);
+
+    let mut source = two_groups_state();
+    source.groups[1].locked = true;
+    check(source, &[refused], &[2]);
+
+    let mut every = two_groups_state();
+    every.global_group_lock = true;
+    check(every, &[refused, refused], &[]);
+
+    let mut ignored = two_groups_state();
+    ignored.global_group_lock = true;
+    ignored.groups[0].locked = true;
+    ignored.ignore_group_lock = true;
+    check(ignored, &[], &[2, 3]);
+
+    let mut denied = two_groups_state();
+    denied.windows[1].group_denied = true;
+    check(denied, &[refused], &[3]);
+}
+
+#[test]
+fn a_workspace_counts_each_group_as_one_window() {
+    let (config, _) = load_with(
+        r#"
+        local ws = hl.get_active_workspace()
+        assert(ws.windows == 3, ws.windows)
+        assert(#ws:get_windows() == 4)
+        assert(not ws.is_empty)
+        "#,
+        two_groups_state(),
+    );
+    assert_errors(&config, &[]);
 }

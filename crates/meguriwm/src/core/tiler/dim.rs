@@ -1,15 +1,19 @@
 //! What the decorations show after a batch ([`crate::decor`]): the dims of the
-//! special workspaces open and of the windows with `dim_around`, and where the
-//! notifications go.
+//! special workspaces open and of the windows with `dim_around`, the bars of the
+//! groups shown, and where the notifications go.
 
 use super::Tiler;
 use crate::decor::{
-    Scene,
+    GroupBarHitMap, Scene,
     dim::{Facts, Place, Stacked, plan},
+    groupbar::{GroupBarSpec, GroupBarTab},
 };
-use meguri_core::{Display, WindowId, Workspace, World, workspace::hidden};
+use meguri_core::{
+    Display, GroupBarConfig, Rect, WindowId, Workspace, World,
+    workspace::{display_at, hidden},
+};
 use meguri_sys::skylight::{self, ConnectionId};
-use std::collections::HashMap;
+use std::{cell::OnceCell, collections::HashMap};
 
 impl Tiler {
     /// `restack`: windows reordered, shown again or moved to another Space; the
@@ -20,12 +24,17 @@ impl Tiler {
         cid: ConnectionId,
         restack: &[WindowId],
     ) {
-        if self.decorations.is_none() || !world.is_synced() || self.stopping.is_some() {
+        if self.stopping.is_some() {
+            self.publish_groupbar_hits(GroupBarHitMap::default());
+            return;
+        }
+        if self.decorations.is_none() || !world.is_synced() {
             return;
         }
         let scene = self.scene(world, cid);
+        self.publish_groupbar_hits(self.groupbar_hits(world, &scene, cid));
         let focus = world.focused_toplevel();
-        let restacked = reorders(restack, self.decorated_focus, focus) && scene.dims();
+        let restacked = reorders(restack, self.decorated_focus, focus) && scene.has_overlays();
         self.decorated_focus = focus;
         if !restacked && self.decorated.as_ref() == Some(&scene) {
             return;
@@ -34,6 +43,112 @@ impl Tiler {
             decorations.show(scene.clone(), restacked);
         }
         self.decorated = Some(scene);
+    }
+
+    pub(super) fn groupbar_hits(
+        &self,
+        world: &World,
+        scene: &Scene,
+        cid: ConnectionId,
+    ) -> GroupBarHitMap {
+        // Front to back as WindowServer has them, asked for once a floating bar has
+        // a window of its level and sublevel over it. Connection 0 is none.
+        let depth = OnceCell::new();
+        let depth = || {
+            depth.get_or_init(|| {
+                if cid == 0 {
+                    return None;
+                }
+                let mut spaces: Vec<u64> = scene.groupbars.iter().filter_map(|b| b.space).collect();
+                spaces.sort_unstable();
+                spaces.dedup();
+                skylight::list_windows(cid, &spaces).map(|ids| {
+                    ids.into_iter()
+                        .enumerate()
+                        .map(|(i, wid)| (wid, i))
+                        .collect::<HashMap<u32, usize>>()
+                })
+            })
+        };
+        GroupBarHitMap::new(&scene.groupbars, &scene.groupbar_config, |bar| {
+            self.covering(world, bar, &depth)
+        })
+    }
+
+    pub(super) fn publish_groupbar_hits(&mut self, hits: GroupBarHitMap) {
+        if hits == self.groupbar_hits {
+            return;
+        }
+        *self
+            .handles
+            .groupbars
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hits.clone();
+        self.groupbar_hits = hits;
+    }
+
+    /// The frames of the windows in front of `bar` where they overlap it: those of a
+    /// higher level or sublevel, and with the same, the floating windows in front of
+    /// a tile, or those in front of the floating window it is over. The child
+    /// windows (popups, menus) count by their level.
+    fn covering<'a>(
+        &self,
+        world: &World,
+        bar: &GroupBarSpec,
+        depth: &dyn Fn() -> &'a Option<HashMap<u32, usize>>,
+    ) -> Vec<Rect> {
+        let tiling = &self.tiling;
+        let over_tile = tiling.is_tiled(bar.anchor);
+        let ours = (bar.level, bar.sublevel);
+        let windows = world
+            .windows()
+            .filter(|w| {
+                w.id != bar.anchor
+                    && w.on_screen
+                    && !w.minimized()
+                    && w.frame.intersects(&bar.frame)
+            })
+            .filter(|w| {
+                let at = (w.level, self.placer.sublevel(w.id));
+                at > ours
+                    || (at == ours
+                        && if over_tile {
+                            !tiling.is_tiled(w.id) && tiling.workspace_of(w.id).is_some()
+                        } else {
+                            self.in_front(world, w.id, bar.anchor, depth())
+                        })
+            })
+            .map(|w| w.frame);
+        let children = world
+            .children()
+            .filter(|c| c.on_screen && c.frame.intersects(&bar.frame) && (c.level, 0) > ours)
+            .map(|c| c.frame);
+        windows
+            .chain(children)
+            .map(|frame| frame.intersection(&bar.frame))
+            .collect()
+    }
+
+    /// Whether `a` shows in front of `b` of the same level and sublevel: as
+    /// WindowServer orders them (`depth`, front to back), or else the one focused,
+    /// or the one focused last.
+    fn in_front(
+        &self,
+        world: &World,
+        a: WindowId,
+        b: WindowId,
+        depth: &Option<HashMap<u32, usize>>,
+    ) -> bool {
+        if let Some(depth) = depth
+            && let (Some(da), Some(db)) = (depth.get(&a.0), depth.get(&b.0))
+        {
+            return da < db;
+        }
+        match world.focused_toplevel() {
+            Some(f) if f == b => false,
+            Some(f) if f == a => true,
+            _ => self.history.focused_after(a, b),
+        }
     }
 
     pub(super) fn scene(&self, world: &World, cid: ConnectionId) -> Scene {
@@ -141,12 +256,70 @@ impl Tiler {
                 scale: d.scale,
                 space: d.current_space.map(|s| s.0),
             });
+        let groupbars = self.groupbars(world, focused);
+        let groupbar_config = if groupbars.is_empty() {
+            GroupBarConfig::default()
+        } else {
+            tiling.config().group.groupbar.clone()
+        };
         Scene {
             displays: plan(dim, layered, &facts),
             hud,
             fade_in: dim.fade_in,
             fade_out: dim.fade_out,
+            groupbars,
+            groupbar_config,
         }
+    }
+
+    fn groupbars(&self, world: &World, focused: Option<WindowId>) -> Vec<GroupBarSpec> {
+        let tiling = &self.tiling;
+        tiling
+            .group_bars()
+            .iter()
+            .filter(|bar| !self.placer.shown_elsewhere(bar.current))
+            .filter_map(|bar| {
+                let g = tiling.group(bar.group_id)?;
+                let anchor = world.window(bar.current)?;
+                if anchor.minimized() || anchor.fullscreen() {
+                    return None;
+                }
+                let display = display_at(world.displays(), bar.rect)?;
+                Some(GroupBarSpec {
+                    group_id: g.id(),
+                    anchor: bar.current,
+                    frame: bar.rect,
+                    scale: display.scale,
+                    space: display.current_space.map(|s| s.0),
+                    level: anchor.level,
+                    sublevel: self.placer.sublevel(bar.current),
+                    locked: tiling.groups().is_locked(g.id(), false),
+                    focused: focused == Some(bar.current),
+                    tabs: g
+                        .members()
+                        .iter()
+                        .map(|&m| GroupBarTab {
+                            window: m,
+                            title: title(world, m),
+                            active: m == bar.current,
+                        })
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+}
+
+fn title(world: &World, id: WindowId) -> String {
+    let Some(w) = world.window(id) else {
+        return String::new();
+    };
+    match w.title.as_deref().filter(|t| !t.is_empty()) {
+        Some(t) => t.to_owned(),
+        None => world
+            .app(w.pid)
+            .map(|a| a.info.name.clone())
+            .unwrap_or_default(),
     }
 }
 

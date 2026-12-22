@@ -1,5 +1,5 @@
 //! Local mirror of MeguriWM's state, kept up to date from protocol v1 events
-//! (`docs/design/ipc.md` §6).
+//! (`docs/ipc.md` §6).
 //!
 //! The derived flags (`WorkspaceDto::shown` / `focused`, `MonitorDto::focused`,
 //! `WindowDto::focused`) are recomputed with the same rules the server uses

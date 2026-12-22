@@ -307,6 +307,9 @@ impl border::Placement for BorderView<'_> {
     fn peeks(&self, id: WindowId) -> bool {
         self.tiler.placer.peeks(id)
     }
+    fn border_kind(&self, id: WindowId) -> meguri_core::BorderKind {
+        self.tiler.tiling.border_kind(id)
+    }
 }
 
 fn layer(tiling: &Tiling, id: WindowId) -> Layer {

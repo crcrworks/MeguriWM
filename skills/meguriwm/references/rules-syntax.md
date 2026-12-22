@@ -25,7 +25,7 @@ The `workspace` field is a string matching one of these forms:
 |---|---|---|
 | Range | `r[A-B]` (`1 <= A <= B`) | Numbered workspaces in `[A, B]`. Never matches special workspaces. |
 | Special | `s[bool]` (`true`/`yes`/`on`/`1` or `false`/`no`/`off`/`0`) | Whether workspace is a special workspace. |
-| Window count | `w[<flags><N>]` or `w[<flags><A>-<B>]` | Counts managed windows on the workspace (including hidden workspaces; excluding minimized/hidden/other-Space). Flags (optional, no duplicates, `t` and `f` mutually exclusive): `t` = tiled only, `f` = floating only, `p` = pinned only (always floating, so `tp` = 0), `v` = visible (same as total here), `g` = groups (always 0). Note: single count `0` is allowed (`w[0]`), range `A-B` requires `1 <= A <= B`. |
+| Window count | `w[<flags><N>]` or `w[<flags><A>-<B>]` | Counts managed windows on the workspace (including hidden workspaces; excluding minimized/hidden/other-Space). Flags (optional, no duplicates, `t` and `f` mutually exclusive): `t` = tiled only, `f` = floating only, `p` = pinned only (always floating, so `tp` = 0), `v` = visible (same as total here), `g` = groups. Note: single count `0` is allowed (`w[0]`), range `A-B` requires `1 <= A <= B`. |
 | Monitor | `m[<selector>]` | Workspace's current monitor matches selector (`desc:<prefix>`, exact name, UUID, 0-based index, `current`, `l`/`r`/`u`/`d`, `+N`/`-N`). Relative/directional selectors are evaluated from the focused monitor. |
 | Name | `n[s:<prefix>]`, `n[e:<suffix>]`, `n[bool]` | Numbered workspace names are `"1"`..`"10"`; special workspace names are `"special:<name>"`. `n[s:special:]` matches all special workspaces. MeguriWM has no named regular workspaces, so `n[false]` is always true and `n[true]` is always false. |
 | Fullscreen | `f[-1\|0\|1\|2]` | MeguriWM does not manage native fullscreen windows, so `f[-1]` is always true and `f[0..2]` is always false. |
@@ -81,8 +81,9 @@ local rule = hl.window_rule({
   - `float`: bool (`true` for windows macOS marks non-resizable/panel/dialog on first manage; live for dynamic effects).
   - `pin`: bool (`false` on first manage; live for dynamic effects).
   - `focus`: bool (`false` on first manage; live for dynamic effects).
+  - `group`: bool (whether the window is in a group; `false` on first manage).
   - `workspace`: workspace filter string (same grammar as Section 1). Evaluated against the workspace the window would enter (before the rule's `workspace` effect) for static rules, or current workspace for dynamic effects.
-- **No-effect matchers (notice)**: `xwayland`, `content`, `xdg_tag`, `tag`, `group`, `modal`, `fullscreen`, `fullscreen_state_internal`, `fullscreen_state_client`, `namespace`.
+- **No-effect matchers (notice)**: `xwayland`, `content`, `xdg_tag`, `tag`, `modal`, `fullscreen`, `fullscreen_state_internal`, `fullscreen_state_client`, `namespace`.
 - Empty `match` table matches **nothing**.
 
 ### Effects
@@ -95,6 +96,7 @@ local rule = hl.window_rule({
 | `size` | Static (ExprVec2) | `"W H"` or `{ W, H }` (numbers or muParser expressions). Applies first, keeping top-left. `""` cancels earlier `size` |
 | `move` | Static (ExprVec2) | `"X Y"` or `{ X, Y }`. Origin `(0, 0)` is top-left of the monitor's **visible frame** (below menu bar / outside Dock). Runs after `size`. `""` cancels earlier `move`/`center` |
 | `center` | Static (bool) | Centers window within monitor's visible frame (after `size`). `false` cancels earlier `move`/`center` |
+| `group` | Static (string) | Hyprland's words, in any order: `set` (opens as a group of its own), `new` (`set` + `barred`), `lock`, `always` after `set` or `lock` (for the window's life), `barred` (does not join the focused group), `deny` (never joins one), `invade` (joins a locked group), `override`, `unset`. `group = true` is an error |
 | `scrolling_width` | Static (float or `""`) | Initial column width proportion on a scrolling workspace (clamped to `0.05..=1.0`); `""` cancels an earlier rule's `scrolling_width` |
 | `no_shadow` | Dynamic (bool) | `true` removes shadow; `false` keeps shadow (overrides workspace rule `no_shadow = true`, unless `decoration.shadow.enabled = false`) |
 | `dim_around` | Dynamic (bool) | `true` dims everything behind the matching window using `decoration.dim_around` opacity (never blurred); `false` overrides an earlier `dim_around = true` |

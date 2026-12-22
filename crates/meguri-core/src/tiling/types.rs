@@ -3,6 +3,7 @@
 
 use crate::event::{ActivationPolicy, AppInfo, DisplayId, Monitor, Pid, WindowId};
 use crate::geometry::{Point, Rect};
+use crate::group::{GroupCommand, GroupConfig};
 use crate::layout::{Direction, DwindleConfig, FiniteF64, Gaps, LayoutCommand, LayoutKind};
 pub use crate::monitor::MonitorRef;
 use crate::rule::{GapRule, LayoutRule, ShadowRule};
@@ -116,6 +117,7 @@ pub struct TilingConfig {
     /// transform): with `can_clip`, a column of a tape at rest peeking where its
     /// frame cannot be put is parked and shown at its place, cut to the display.
     pub can_transform: bool,
+    pub group: GroupConfig,
 }
 
 impl Default for TilingConfig {
@@ -135,6 +137,7 @@ impl Default for TilingConfig {
             layout_rules: Vec::new(),
             can_clip: true,
             can_transform: true,
+            group: GroupConfig::default(),
         }
     }
 }
@@ -227,6 +230,9 @@ pub enum Command {
     /// `hl.set_scrolling_offset`: the camera of that tape, in points from the left of
     /// its first column.
     SetScrollingOffset(FiniteF64),
+    /// Hyprland's group dispatchers. Those naming their group and window, and
+    /// `lockgroups`, need no subject.
+    Group(GroupCommand),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

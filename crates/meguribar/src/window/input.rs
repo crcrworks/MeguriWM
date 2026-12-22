@@ -1,4 +1,4 @@
-//! Pointer state that `BarRootView` drives (`docs/design/bar.md` §5.4).
+//! Pointer state that `BarRootView` drives (`docs/bar.md` §5.4).
 //!
 //! Pure Rust so hover and scroll behavior is testable without AppKit.
 

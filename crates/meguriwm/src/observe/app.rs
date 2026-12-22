@@ -34,6 +34,7 @@ enum Command {
     ReadFocus,
     Raise(WindowId),
     Resize(WindowId, Rect),
+    Close(WindowId),
     Stop,
 }
 
@@ -90,6 +91,11 @@ impl AppHandle {
     /// The window must already be at `frame`'s origin (moved by WindowServer).
     pub fn resize(&self, id: WindowId, frame: Rect) {
         self.mailbox.send(Command::Resize(id, frame));
+    }
+
+    /// Presses its close button (`AXCloseButton`), as a click on it does.
+    pub fn close(&self, id: WindowId) {
+        self.mailbox.send(Command::Close(id));
     }
 
     /// Does not wait: the thread may be blocked in an AX call for up to
@@ -228,13 +234,11 @@ impl AppThread {
         }
     }
 
-    fn attach(&mut self, element: Element) {
+    fn attach(&mut self, element: Element) -> Option<WindowId> {
         if self.windows.contains_key(&element) {
-            return;
+            return None;
         }
-        let Some(id) = element.window_id().map(WindowId) else {
-            return;
-        };
+        let id = element.window_id().map(WindowId)?;
         let _ = element.set_messaging_timeout(MESSAGING_TIMEOUT);
         let refcon = self.refcon();
         if let Some(observer) = &self.observer {
@@ -258,20 +262,23 @@ impl AppThread {
         }
         self.elements.insert(id, element.clone());
         self.windows.insert(element, id);
+        Some(id)
     }
 
     fn on_notification(&mut self, element: Element, name: &CFString) {
         if name == notification::window_created() {
-            self.attach(element);
+            if let Some(id) = self.attach(element) {
+                self.send(Event::WindowElementCreated(id));
+            }
         } else if name == notification::focused_window_changed() {
             let id = element.window_id().map(WindowId);
             self.send(Event::FocusedWindowChanged { pid: self.pid, id });
         } else if name == notification::element_destroyed() {
-            // Only bookkeeping: WindowServer reports the destruction to the core.
             if let Some(id) = self.windows.remove(&element)
                 && self.elements.get(&id) == Some(&element)
             {
                 self.elements.remove(&id);
+                self.send(Event::WindowElementDestroyed(id));
             }
         } else if name == notification::title_changed()
             && let Some(&id) = self.windows.get(&element)
@@ -287,11 +294,17 @@ impl AppThread {
         let mut resizes: Vec<(WindowId, Rect)> = Vec::new();
         let mut read_focus = false;
         let mut raise = None;
+        let mut close = Vec::new();
         for command in mailbox.take() {
             match command {
                 Command::Rescan => self.attach_all(),
                 Command::ReadFocus => read_focus = true,
                 Command::Raise(id) => raise = Some(id),
+                Command::Close(id) => {
+                    if !close.contains(&id) {
+                        close.push(id);
+                    }
+                }
                 Command::Resize(id, frame) => match resizes.iter_mut().find(|(w, _)| *w == id) {
                     Some(queued) => queued.1 = frame,
                     None => resizes.push((id, frame)),
@@ -322,6 +335,32 @@ impl AppThread {
         if !resizes.is_empty() {
             self.resize(&resizes);
         }
+        for id in close {
+            if self.close(id) == Err(AxError::INVALID_ELEMENT) {
+                self.forget_element(id);
+                let _ = self.close(id);
+            }
+        }
+    }
+
+    fn close(&mut self, id: WindowId) -> ax::Result<()> {
+        if !self.elements.contains_key(&id) {
+            self.attach_all();
+        }
+        let Some(element) = self.elements.get(&id) else {
+            warn(
+                self.pid,
+                format_args!("window {id}: no AX element to close"),
+            );
+            return Ok(());
+        };
+        let result = element.close();
+        if let Err(e) = result
+            && e != AxError::INVALID_ELEMENT
+        {
+            warn(self.pid, format_args!("window {id}: close: {e}"));
+        }
+        result
     }
 
     /// The app fits a new size below the origin it has cached and

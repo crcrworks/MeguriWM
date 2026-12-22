@@ -60,6 +60,7 @@ pub(crate) fn sample_workspace() -> WorkspaceDto {
         window_count: 3,
         last_window: Some(421),
         tiled_layout: "dwindle".into(),
+        group_count: 0,
     }
 }
 
@@ -68,7 +69,7 @@ pub(crate) fn sample_window() -> WindowDto {
         id: 421,
         pid: 8842,
         class: "com.mitchellh.ghostty".into(),
-        title: "nvim docs/design/ipc.md".into(),
+        title: "nvim docs/ipc.md".into(),
         frame: RectDto {
             x: 8.0,
             y: 78.0,
@@ -84,6 +85,7 @@ pub(crate) fn sample_window() -> WindowDto {
         fullscreen: false,
         focused: true,
         layout: None,
+        group: None,
     }
 }
 
@@ -114,6 +116,7 @@ pub(crate) fn sample_state() -> StateDto {
                 window_count: 0,
                 last_window: None,
                 tiled_layout: "dwindle".into(),
+                group_count: 0,
             },
         ],
         windows: vec![sample_window()],
@@ -472,7 +475,7 @@ fn dtos_round_trip() {
         &sample_window(),
         Some(json!({
             "id": 421, "pid": 8842, "class": "com.mitchellh.ghostty",
-            "title": "nvim docs/design/ipc.md",
+            "title": "nvim docs/ipc.md",
             "frame": {"x": 8.0, "y": 78.0, "w": 744.0, "h": 896.0},
             "workspace": "1", "monitor": UUID, "floating": false, "pinned": false,
             "mapped": true, "offscreen": false, "fullscreen": false, "focused": true

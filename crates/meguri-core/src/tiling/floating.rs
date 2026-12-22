@@ -333,13 +333,17 @@ impl Tiling {
         if !tiled {
             self.pinned.remove(&subject);
         }
+        self.choose_group_kind(world, subject, !tiled);
         Effect::Relayout
     }
 
     pub(super) fn set_pin(&mut self, subject: WindowId, toggle: Toggle) -> Effect {
         // Only a floating window qualifies, as in Hyprland; not a tile a move
         // carries, which floats only until it is let go.
-        if !self.floating.contains_key(&subject) || self.carried_tile() == Some(subject) {
+        if !self.floating.contains_key(&subject)
+            || self.carried_tile() == Some(subject)
+            || self.groups.is_grouped(subject)
+        {
             return Effect::None;
         }
         let pinned = self.pinned.contains(&subject);

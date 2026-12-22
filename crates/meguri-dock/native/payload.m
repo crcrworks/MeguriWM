@@ -101,8 +101,7 @@ typedef struct {
     // window shown at its bounds.
     void (*transaction_transform)(CFTypeRef tx, uint32_t wid, int, int, CGAffineTransform t);
     void (*transaction_order)(CFTypeRef tx, uint32_t wid, int order, uint32_t relative);
-    // WindowServer's own alpha of the window, apart from the one its app sets
-    // (`docs/research/poc-results.md`, 1-2).
+    // WindowServer's own alpha of the window, apart from the one its app sets.
     void (*transaction_system_alpha)(CFTypeRef tx, uint32_t wid, float alpha);
     void (*transaction_sublevel)(CFTypeRef tx, uint32_t wid, int sublevel);
     // Puts `child` into the ordering group of `parent`, above it (order 1). Not a
@@ -113,7 +112,7 @@ typedef struct {
     int (*clear_tags)(int cid, uint32_t wid, const uint64_t *tags, int size);
     // Global top-left-origin screen points, cut after the transform; NULL unclips (an
     // empty region hides the whole window). The other shape calls break another app's
-    // bounds or scale it (docs/design/non-stretch-resize.md, section 0).
+    // bounds or scale it.
     void (*global_clip)(CFTypeRef tx, uint32_t wid, CFTypeRef region);
     int (*region_rect)(const CGRect *rect, CFTypeRef *region);
     int (*region_rects)(const CGRect *rects, uint32_t count, CFTypeRef *region);

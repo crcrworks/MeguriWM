@@ -1,5 +1,4 @@
-//! Hyprland's tree of animations, where a leaf not set takes its parent's settings
-//! (`docs/research/hyprland-lua-config/options.md` §4).
+//! Hyprland's tree of animations, where a leaf not set takes its parent's settings.
 
 use meguri_core::{Animation, Bezier, Spring};
 use std::{collections::HashMap, time::Duration};

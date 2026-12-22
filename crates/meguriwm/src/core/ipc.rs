@@ -1,5 +1,5 @@
 //! What the core and the config thread tell the IPC server, on one FIFO: so that a
-//! state reply never overtakes the events before it (`docs/design/ipc.md` §2, §7.1).
+//! state reply never overtakes the events before it (`docs/ipc.md` §2, §7.1).
 
 use super::inbox::Action;
 use meguri_core::{Command, Effect, Tiling, World};
