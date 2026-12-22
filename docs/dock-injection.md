@@ -15,7 +15,7 @@ Dock ブリッジの注入、launchd エージェントの運用、障害時の�
 
 ## 注入の流れ
 
-1. macOS 26、SIP 無効、カーネル引数 `-arm64e_preview_abi`、競合 WM の不在を確認し、ログインユーザーの Dock の PID・UID・起動時刻を取得する。
+1. macOS 26 または 27（対応メジャーは Dock ブリッジの `SUPPORTED_MACOS` で管理）、SIP の無効化（`csrutil status` が `disabled`、または Custom Configuration で Debugging / NVRAM / Boot-arg Restrictions がすべて disabled）、カーネル引数 `-arm64e_preview_abi`、競合 WM の不在を確認し、ログインユーザーの Dock の PID・UID・起動時刻を取得する。
 2. 埋め込まれたヘルパーと dylib を `/tmp/meguriwm-<uid>/<build-id>/` に展開する（ディレクトリとヘルパーは `0700`、dylib は `0600`）。
 3. ユーザー単位の `inject.lock` を取得する。同一ビルドのサーバーが応答すれば再利用し、別ビルドが稼働中なら `--replace` 指定がない限りエラーとする。
 4. ヘルパーが Dock の実行ファイルパスと PID・UID・起動時刻を再検証し、`task_for_pid`、Mach スレッド生成、`pthread_create_from_mach_thread`、`dlopen`、`meguri_dock_start` の順に実行する。
