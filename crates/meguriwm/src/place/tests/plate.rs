@@ -1,4 +1,4 @@
-//! Background plates under clipped windows that grow (`docs/design/non-stretch-resize.md`):
+//! Background plates under clipped windows that grow:
 //! stretched only on the axes they grow on, and only until their plates are seen; their
 //! apps are resized once the windows are shown unstretched.
 

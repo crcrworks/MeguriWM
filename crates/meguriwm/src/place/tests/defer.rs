@@ -1,5 +1,5 @@
 //! Without motions, a pass that grows a window is held back until that window's plate
-//! is seen (`docs/design/non-stretch-resize.md`, 3.3): nothing changes on screen
+//! is seen: nothing changes on screen
 //! meanwhile, then the whole pass goes in one update, unstretched.
 
 use super::clip::{clipped_to, frame_at, onto, shift, still};

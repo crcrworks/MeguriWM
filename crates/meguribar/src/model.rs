@@ -1,4 +1,4 @@
-//! Shared data contracts across `meguribar` subsystems (`docs/design/bar.md`).
+//! Shared data contracts across `meguribar` subsystems (`docs/bar.md`).
 //!
 //! Everything here is pure Rust and `Send` so snapshots, geometry, input
 //! events, and provider updates cross thread boundaries cleanly without

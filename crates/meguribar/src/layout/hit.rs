@@ -1,4 +1,4 @@
-//! Flat hit-test map built after layout (`docs/design/bar.md` §5.4).
+//! Flat hit-test map built after layout (`docs/bar.md` §5.4).
 
 use crate::model::{ClickButton, InteractiveFlags, Rect};
 

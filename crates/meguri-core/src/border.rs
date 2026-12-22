@@ -306,6 +306,26 @@ pub struct Style {
     /// `None` when `borderangle` is off.
     pub angle: Option<BorderAngle>,
     pub glow: Glow,
+    /// `group.col.border_active` and the rest: of the members of a group.
+    pub group_active: Gradient,
+    pub group_inactive: Gradient,
+    pub group_locked_active: Gradient,
+    pub group_locked_inactive: Gradient,
+    /// `general.col.nogroup_border_active` and `nogroup_border`: of a window denied
+    /// from groups.
+    pub nogroup_active: Gradient,
+    pub nogroup_inactive: Gradient,
+}
+
+/// Which of the colours of a [`Style`] a window's border takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BorderKind {
+    #[default]
+    Normal,
+    Group,
+    /// In a group that takes no windows in (locked, or every group locked).
+    GroupLocked,
+    NoGroup,
 }
 
 impl Default for Style {
@@ -317,23 +337,39 @@ impl Default for Style {
             fade: Animation::default(),
             angle: None,
             glow: Glow::default(),
+            group_active: Gradient::solid(Color::argb(0x66ffff00)),
+            group_inactive: Gradient::solid(Color::argb(0x66777700)),
+            group_locked_active: Gradient::solid(Color::argb(0x66775500)),
+            group_locked_inactive: Gradient::solid(Color::argb(0x66ff5500)),
+            nogroup_active: Gradient::solid(Color::argb(0xffff00ff)),
+            nogroup_inactive: Gradient::solid(Color::argb(0xffffaaff)),
         }
     }
 }
 
 impl Style {
     pub fn look(&self, active: bool) -> Look {
-        if active {
-            Look {
-                border: self.active,
-                glow: self.glow.active,
-            }
+        self.look_for(BorderKind::Normal, active)
+    }
+
+    /// The glow is the same whatever the kind.
+    pub fn look_for(&self, kind: BorderKind, active: bool) -> Look {
+        let border = match (kind, active) {
+            (BorderKind::Normal, true) => self.active,
+            (BorderKind::Normal, false) => self.inactive,
+            (BorderKind::Group, true) => self.group_active,
+            (BorderKind::Group, false) => self.group_inactive,
+            (BorderKind::GroupLocked, true) => self.group_locked_active,
+            (BorderKind::GroupLocked, false) => self.group_locked_inactive,
+            (BorderKind::NoGroup, true) => self.nogroup_active,
+            (BorderKind::NoGroup, false) => self.nogroup_inactive,
+        };
+        let glow = if active {
+            self.glow.active
         } else {
-            Look {
-                border: self.inactive,
-                glow: self.glow.inactive,
-            }
-        }
+            self.glow.inactive
+        };
+        Look { border, glow }
     }
 }
 
@@ -590,6 +626,31 @@ mod tests {
         };
         assert_eq!(s.look(true).border, s.active);
         assert_eq!(s.look(false).glow, s.glow.inactive);
+    }
+
+    #[test]
+    fn each_kind_of_border_takes_its_own_colours() {
+        let s = Style::default();
+        assert_eq!(s.look_for(BorderKind::Normal, true), s.look(true));
+        assert_eq!(s.look_for(BorderKind::Group, true).border, s.group_active);
+        assert_eq!(
+            s.look_for(BorderKind::Group, false).border,
+            s.group_inactive
+        );
+        assert_eq!(
+            s.look_for(BorderKind::GroupLocked, true).border,
+            s.group_locked_active
+        );
+        assert_eq!(
+            s.look_for(BorderKind::GroupLocked, false).border,
+            s.group_locked_inactive
+        );
+        assert_eq!(
+            s.look_for(BorderKind::NoGroup, true).border,
+            s.nogroup_active
+        );
+        assert_eq!(s.look_for(BorderKind::NoGroup, false).glow, s.glow.inactive);
+        assert_eq!(s.nogroup_inactive.first(), Color::argb(0xffffaaff));
     }
 
     #[test]

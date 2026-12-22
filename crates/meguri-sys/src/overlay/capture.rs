@@ -1,13 +1,12 @@
 //! Window pictures as `IOSurface`s, and stand-ins that show one as their layer's
-//! contents (`docs/design/gpu-decorations.md`, phase 4).
+//! contents.
 //!
 //! [`super::capture`] already gets an `IOSurface` from WindowServer: it wraps it in a
 //! `CGImage`, which costs a copy each time a CPU overlay draws it (`CGContextDrawImage`)
 //! and each time [`super::Pixels::of`] reads it. Taken here as the surface itself
 //! ([`capture_iosurface`]), it goes into `CALayer.contents` as it is and is read in
 //! place ([`CapturedSurface::lock_bgra`]). The capture itself takes as long (about 7 ms
-//! for another app's window): both go through ScreenCaptureKit's proxy
-//! (`docs/research/calayer-overlays.md`).
+//! for another app's window): both go through ScreenCaptureKit's proxy.
 //!
 //! The proxy is private and resolved at run time: without it [`iossck_supported`] is
 //! false and [`super::capture`] stays.
@@ -85,8 +84,8 @@ fn proxying() -> Option<Proxying> {
                 c"SLSHWCaptureWindowListToIOSurfaceProxying".as_ptr(),
             )
         };
-        // SAFETY: the function of this signature (the disassembly of macOS 26.2,
-        // `docs/research/calayer-overlays.md`), when found.
+        // SAFETY: the function of this signature (the disassembly of macOS 26.2),
+        // when found.
         (!f.is_null()).then(|| unsafe { std::mem::transmute::<*mut c_void, Proxying>(f) })
     })
 }

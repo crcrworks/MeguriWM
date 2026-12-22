@@ -1,4 +1,4 @@
-//! The cameras of scrolling workspaces (`docs/design/scrolling-layout.md`, 3.5): one
+//! The cameras of scrolling workspaces: one
 //! scalar spring per workspace moves its whole tape, so its columns keep their spacing
 //! however often the camera is sent elsewhere. While it moves (or a swipe holds it),
 //! the frames show every window of the tape near the display where the camera has it,

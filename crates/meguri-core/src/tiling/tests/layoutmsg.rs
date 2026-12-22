@@ -322,7 +322,7 @@ fn a_session_of_version_2_takes_the_orientations_of_the_first_layout() {
     let text = t
         .session(&world)
         .write()
-        .replace("meguriwm-session 4", "meguriwm-session 2")
+        .replace("meguriwm-session 5", "meguriwm-session 2")
         .replace(" sh", " s")
         .replace(" sv", " s");
     assert!(text.contains("tree 1 s0.5 w1 s0.5 w2 w3\n"), "{text}");

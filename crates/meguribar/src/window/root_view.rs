@@ -1,5 +1,5 @@
 //! `BarRootView`: the single input entry point of a bar panel
-//! (`docs/design/bar.md` §5.4, `docs/research/bar-appkit-probe.md` §1, §6).
+//! (`docs/bar.md` §5.4).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

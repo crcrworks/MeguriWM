@@ -1,5 +1,5 @@
 //! `MeguriBarPanel`: the non-activating, never-key bar window
-//! (`docs/design/bar.md` §3.1, `docs/research/bar-appkit-probe.md` §1–§3).
+//! (`docs/bar.md` §3.1).
 
 use std::cell::Cell;
 

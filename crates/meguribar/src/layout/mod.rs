@@ -1,4 +1,4 @@
-//! Flexbox layout of a monitor's UI tree (`docs/design/bar.md` §4).
+//! Flexbox layout of a monitor's UI tree (`docs/bar.md` §4).
 //!
 //! `compute_layout` turns a [`MonitorRoot`] into panel-local frames, clip
 //! rects, and a [`HitMap`]. Text is measured through [`Measurer`] so tests use

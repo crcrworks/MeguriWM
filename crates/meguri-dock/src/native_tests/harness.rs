@@ -16,8 +16,7 @@ pub(super) fn me() -> i32 {
 }
 
 /// Not Dock: WindowServer applies none of its moves, transforms, sublevels or tags, so
-/// these tests check statuses; the effects are checked with Dock by `examples/` and
-/// `tools/fixture/shadow_e2e.py`.
+/// these tests check statuses; the effects are checked with Dock by `examples/`.
 pub(super) struct Host {
     pub(super) child: Child,
     pub(super) path: PathBuf,

@@ -1,4 +1,4 @@
-//! Resize drags shown clipped (`docs/design/non-stretch-resize.md`, 3.2): the windows
+//! Resize drags shown clipped: the windows
 //! follow the drag at their own sizes at once, their apps resize them where the drag
 //! pauses, and its end goes as a resize without motions does.
 

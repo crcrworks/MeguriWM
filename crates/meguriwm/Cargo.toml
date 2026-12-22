@@ -1,6 +1,6 @@
 [package]
 name = "meguriwm"
-description = "Performance-focused tiling window manager for macOS 26"
+description = "Performance-focused tiling window manager for macOS 26 and 27"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

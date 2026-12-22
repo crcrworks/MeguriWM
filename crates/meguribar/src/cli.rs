@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[command(
     name = "meguribar",
     version,
-    about = "Programmable native status bar for macOS 26, integrated with MeguriWM",
+    about = "Programmable native status bar for macOS 26 and 27, integrated with MeguriWM",
     after_help = "Without a subcommand, `meguribar` is `meguribar run`."
 )]
 pub struct Cli {

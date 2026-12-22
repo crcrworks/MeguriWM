@@ -6,7 +6,7 @@ use super::{CoreEvent, Observer, WorkspaceSeen};
 use crate::query::{FrontmostAppInfo, MonitorInfo, WindowInfo};
 use meguri_core::{Insets, Monitor, Rect, Tiling, Workspace, World};
 use meguri_ipc::{
-    AppActiveEvent, Event, FrontmostAppDto, InsetsDto, MonitorDto, MonitorEvent,
+    AppActiveEvent, Event, FrontmostAppDto, GroupDto, InsetsDto, MonitorDto, MonitorEvent,
     MonitorFocusedEvent, RectDto, SpecialActiveEvent, StateDto, WindowActiveEvent, WindowDto,
     WindowEvent, WindowFloatEvent, WindowFullscreenEvent, WindowMinimizeEvent, WindowMoveEvent,
     WindowPinEvent, WindowTitleEvent, WorkspaceActiveEvent, WorkspaceDto, WorkspaceKind,
@@ -75,6 +75,16 @@ impl Observer {
             fullscreen: info.fullscreen,
             focused: self.focused == Some(info.id),
             layout: info.layout.clone(),
+            group: info
+                .group
+                .and_then(|gid| self.groups.group(gid))
+                .map(|g| GroupDto {
+                    id: g.id().0,
+                    locked: self.groups.is_locked(g.id(), false),
+                    denied: g.is_denied(),
+                    current: g.current().0,
+                    members: g.members().iter().map(|w| w.0).collect(),
+                }),
         }
     }
 
@@ -137,6 +147,7 @@ impl Observer {
             window_count: seen.windows,
             last_window: seen.last_window.map(|id| id.0),
             tiled_layout: seen.tiled_layout.as_str().to_owned(),
+            group_count: seen.groups,
         }
     }
 

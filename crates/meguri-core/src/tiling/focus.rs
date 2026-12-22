@@ -47,7 +47,7 @@ impl Tiling {
             .filter(|&id| !self.focus_elsewhere(world, id))
     }
 
-    pub(super) fn focus_elsewhere(&self, world: &World, id: WindowId) -> bool {
+    pub fn focus_elsewhere(&self, world: &World, id: WindowId) -> bool {
         if self.settings.area.is_some() {
             return false;
         }
@@ -116,6 +116,9 @@ impl Tiling {
                 self.focus.last = Some(f);
             }
             if focused != self.focus.confirmed && self.carrying() != Some(f) && !pending && !quiet {
+                // A member of a group that did not show (Cmd-Tab, the Dock) shows in
+                // its group's place.
+                self.activate_member(world, f);
                 // A window of a numbered workspace focused closes the special one
                 // open over it, as in Hyprland; not a pinned one, which shows over
                 // it, nor with `fallthrough`.

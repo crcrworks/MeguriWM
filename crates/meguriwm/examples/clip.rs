@@ -1,8 +1,7 @@
 //! Can the Dock bridge show another app's window at its own size, cut to a rectangle
 //! of the screen (`Fit::Shift`, `Clip`), and give it back whole?
 //!
-//! The ten checks of the non-stretch resize design (docs/design/non-stretch-resize.md
-//! §4.1), numbered as there:
+//! The ten checks of the non-stretch resize design:
 //!
 //!  1. Shift (top-left and bottom-right anchors) with a clip: the transform Dock sets.
 //!  2. FILL: an axis smaller than the rectangle is stretched to it, never shrunk.
@@ -26,7 +25,7 @@
 //! fixture's window (unless `--no-click`), which takes focus from the app you are
 //! using. `--sigterm-dock` sends SIGTERM to the current Dock (its pid alone); launchd
 //! starts a new one without the bridge, so inject it again afterwards (`meguriwm dock
-//! inject`). Run it on a test display (`tools/fixture/with_virtual_display.py`), once
+//! inject`). Run it on a test display (`tools/with_virtual_display.py`), once
 //! at scale 1 and once at scale 2 for item 9. Needs the Dock bridge of this build and
 //! the screen recording permission for the pixels.
 //!

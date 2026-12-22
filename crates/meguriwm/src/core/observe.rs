@@ -138,6 +138,41 @@ impl Settling {
     }
 }
 
+/// After a click or a Command shortcut, when to read the visible windows again for
+/// one that began to minimize: WindowServer reports it only once the animation
+/// ends, but tags it at once. Three looks cover clicks, idle apps, and busy main threads.
+const MINIMIZE_CHECKS: [Duration; 3] = [
+    Duration::from_millis(20),
+    Duration::from_millis(60),
+    Duration::from_millis(130),
+];
+
+#[derive(Default)]
+pub(super) struct MinimizeProbe {
+    checks: [Option<Instant>; 3],
+}
+
+impl MinimizeProbe {
+    pub(super) fn arm(&mut self, now: Instant) {
+        self.checks = MINIMIZE_CHECKS.map(|after| Some(now + after));
+    }
+
+    pub(super) fn take_due(&mut self, now: Instant) -> bool {
+        let mut fired = false;
+        for check in &mut self.checks {
+            if check.is_some_and(|at| at <= now) {
+                *check = None;
+                fired = true;
+            }
+        }
+        fired
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.checks.iter().flatten().min().copied()
+    }
+}
+
 impl Core {
     pub(super) fn take_event(
         &mut self,
@@ -749,5 +784,30 @@ mod tests {
         assert!(settling.offer(t, &[], vec![display]).is_some());
         assert!(!settling.holding());
         assert_eq!(settling.deadline(), None);
+    }
+
+    #[test]
+    fn the_minimize_probe_looks_three_times_after_the_last_input() {
+        let ms = Duration::from_millis;
+        let t = Instant::now();
+        let mut probe = MinimizeProbe::default();
+        assert_eq!(probe.deadline(), None);
+        assert!(!probe.take_due(t + ms(200)));
+        probe.arm(t);
+        assert_eq!(probe.deadline(), Some(t + ms(20)));
+        assert!(!probe.take_due(t + ms(19)));
+        probe.arm(t + ms(10));
+        assert_eq!(probe.deadline(), Some(t + ms(30)));
+        assert!(!probe.take_due(t + ms(29)));
+        assert!(probe.take_due(t + ms(30)));
+        assert!(!probe.take_due(t + ms(30)), "done with");
+        assert_eq!(probe.deadline(), Some(t + ms(70)));
+        assert!(probe.take_due(t + ms(70)));
+        assert_eq!(probe.deadline(), Some(t + ms(140)));
+        assert!(probe.take_due(t + ms(140)));
+        assert_eq!(probe.deadline(), None);
+        probe.arm(t);
+        assert!(probe.take_due(t + ms(200)));
+        assert_eq!(probe.deadline(), None);
     }
 }

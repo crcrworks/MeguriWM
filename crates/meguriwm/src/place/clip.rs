@@ -1,4 +1,4 @@
-//! Resizes shown without scaling (`docs/design/non-stretch-resize.md`): a window whose
+//! Resizes shown without scaling: a window whose
 //! size changes is shown at its own size, translated against the sides that stay, and
 //! cut by WindowServer to the rectangle it is shown at. Its app is resized at once
 //! (once its stand-in is pictured), and the stand-in, shown the same way, covers it
@@ -16,8 +16,7 @@ pub(super) const FALLBACK_RADIUS: f64 = 9.0;
 /// Whether a shrinking window resized without motions waits for its stand-in to be
 /// seen, as one on its way does. Not yet: the stand-in shows 15 to 30 ms after the
 /// resize goes, and an app that is blank until it draws (kitty) shows so meanwhile;
-/// whether that is seen enough to wait 40 to 55 ms is to be counted
-/// (`docs/design/non-stretch-resize.md`, 5.2).
+/// whether that is seen enough to wait 40 to 55 ms is to be counted.
 pub(super) const UNMOVING_SHRINK_WAITS_FOR_STAND_IN: bool = false;
 
 /// How long a held window shown by its size is shown again at every frame once its

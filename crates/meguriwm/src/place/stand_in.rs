@@ -1,5 +1,4 @@
-//! Stand-ins: pictures of windows that cover them while their apps resize them
-//! (`docs/development/animation.md`).
+//! Stand-ins: pictures of windows that cover them while their apps resize them.
 
 use super::{Paints, Placer, clip::Episode, schedule::Order, show_at};
 use crate::cover::{Edges, Op, Paint, Reply};
@@ -11,7 +10,7 @@ use std::{
 };
 
 /// A stand-in just ordered in shows a few frames later: hiding its window sooner
-/// leaves a hole (`docs/development/animation.md`).
+/// leaves a hole.
 pub(super) const COVER_SETTLE: Duration = Duration::from_millis(50);
 /// A picture must be of the window as it is, not as a transform shows it
 /// ([`Op::Make`]). Also bounds a resize's wait for its stand-in: the stand-in
@@ -22,11 +21,11 @@ pub(super) const PICTURE_PATIENCE: Duration = Duration::from_millis(100);
 pub(super) const PAINT_PATIENCE: Duration = Duration::from_millis(200);
 /// A clipped stand-in is taken as seen this many display frames after the frame that
 /// brought it was answered: one never on screen before shows about 14 ms (2 frames at
-/// 144 Hz) after (`docs/development/animation.md`). A shrinking window on its way is
+/// 144 Hz) after. A shrinking window on its way is
 /// resized only then, as its app could otherwise leave a hole around it.
 ///
 /// Pooled CA plates (`cover.rs`) showed within 1 display frame (`0.026 ms` median,
-/// 5/5 reps) in the §5 #4 probe (`docs/design/gpu-decorations.md`), while CPU fallback
+/// 5/5 reps) in a probe of pooled plates, while CPU fallback
 /// plates can still take 2 frames; keep `SEEN_FRAMES = 2` until end-to-end latency
 /// tuning on real windows confirms 1 frame is safe on both paths.
 pub(super) const SEEN_FRAMES: u32 = 2;
@@ -36,12 +35,12 @@ pub(super) const CROSSFADE: Duration = Duration::from_millis(100);
 pub(super) const MIN_CROSSFADE: Duration = Duration::from_millis(14);
 /// How long a growing window's resize waits for its background plate to be seen,
 /// from when it was asked for (or a drag paused): past that, the window is resized
-/// stretched where it is smaller (`docs/design/non-stretch-resize.md`), which can show
+/// stretched where it is smaller, which can show
 /// its new content by the old factor for a frame.
 pub(super) const PLATE_PATIENCE: Duration = Duration::from_millis(100);
 
-/// A background plate: one colour, scaled under a clipped window to where it is shown
-/// (`docs/design/non-stretch-resize.md`), so that what the window does not reach yet
+/// A background plate: one colour, scaled under a clipped window to where it is shown,
+/// so that what the window does not reach yet
 /// is no hole, and the window need not be stretched there.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plate {

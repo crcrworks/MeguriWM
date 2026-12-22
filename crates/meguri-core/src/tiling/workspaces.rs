@@ -4,6 +4,7 @@
 use super::Tiling;
 use super::types::{Effect, Shift, Switch, Workspace, WorkspaceRef};
 use crate::event::{Monitor, WindowId};
+use crate::group::{Group, GroupId};
 use crate::workspace::{self, Special};
 use crate::world::World;
 
@@ -438,13 +439,13 @@ impl Tiling {
     pub(super) fn preferred(&self, world: &World, ws: Workspace) -> Option<WindowId> {
         self.recent
             .get(&ws)
-            .copied()
+            .map(|&id| self.groups.group_of(id).map_or(id, |g| g.current()))
             .filter(|&id| self.workspace_of(id) == Some(ws) && world.window(id).is_some())
             .or_else(|| self.trees.get(&ws).and_then(|t| t.first()))
             .or_else(|| {
                 self.floating
                     .iter()
-                    .find(|(_, w)| **w == ws)
+                    .find(|&(id, w)| *w == ws && !self.groups.is_hidden_member(*id))
                     .map(|(id, _)| *id)
             })
     }
@@ -488,7 +489,11 @@ impl Tiling {
             return Effect::None;
         }
         let home = self.move_home(world, to, monitor, follow);
-        if self.placed.contains_key(&subject) {
+        if let Some(gid) = self.group_to_join(to, subject) {
+            self.join_or_merge(world, subject, gid, None, follow);
+        } else if let Some(gid) = self.groups.group_of(subject).map(Group::id) {
+            self.move_group(world, gid, from, to, monitor, home);
+        } else if self.placed.contains_key(&subject) {
             self.remove_tile(world, from, subject);
             self.insert(world, to, subject, None, None);
         } else {
@@ -610,6 +615,7 @@ impl Tiling {
         }
         let across = self.focused != Some(m);
         self.focused = Some(m);
+        let shown_in_group = self.activate_member(world, id);
         self.recent.insert(ws, id);
         // Its tape shows it before its workspace slides in.
         let camera = self.focus_scrolling_window(id, crate::scrolling::FocusTrigger::Hard, world);
@@ -634,10 +640,63 @@ impl Tiling {
         }
         if switched {
             Effect::Switched(Some(id))
-        } else if camera {
+        } else if camera || shown_in_group {
             Effect::FocusAndRelayout(id)
         } else {
             Effect::Focus(id)
+        }
+    }
+
+    /// `group.group_on_movetoworkspace`: the group `id` goes into (with its own
+    /// group whole), as Hyprland's, when it is all that shows of `to` (one window
+    /// there, a group) and takes it.
+    fn group_to_join(&self, to: Workspace, id: WindowId) -> Option<GroupId> {
+        if !self.config.group.group_on_movetoworkspace
+            || self.groups.is_window_denied(id)
+            || !self.may_leave(id)
+        {
+            return None;
+        }
+        let mut showing = self
+            .windows_of(to)
+            .filter(|&w| !self.groups.is_hidden_member(w));
+        let (Some(only), None) = (showing.next(), showing.next()) else {
+            return None;
+        };
+        let gid = self.groups.group_of(only)?.id();
+        self.accepts(gid, false).then_some(gid)
+    }
+
+    /// The whole group `gid` (the window of `id` moved) from `from` to `to`: in the
+    /// order, lock and denial it has, the member showing in the layout of `to` or
+    /// floating there, the rest parked.
+    fn move_group(
+        &mut self,
+        world: &World,
+        gid: GroupId,
+        from: Workspace,
+        to: Workspace,
+        monitor: Monitor,
+        home: Monitor,
+    ) {
+        let Some(g) = self.groups.group(gid) else {
+            return;
+        };
+        let (members, current) = (g.members().to_vec(), g.current());
+        if self.placed.contains_key(&current) {
+            self.remove_tile(world, from, current);
+            self.placed.remove(&current);
+            for &m in members.iter().filter(|&&m| m != current) {
+                self.placed.insert(m, to);
+            }
+            self.insert(world, to, current, None, None);
+        } else {
+            for &m in &members {
+                self.floating.insert(m, to);
+            }
+            if home != monitor && self.is_shown(to) {
+                self.shift_window(world, current, monitor, home);
+            }
         }
     }
 }

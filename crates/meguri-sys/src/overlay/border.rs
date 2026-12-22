@@ -19,7 +19,7 @@
 //! Every change goes in one [`ca_transaction`]: a frame shows the old look or the new.
 //! None reshapes the window but [`CaBorder::reshape`], which lays out and sets the new
 //! look in the reshape's own transaction (60 s of reshapes at 380 per second slowed
-//! WindowServer down, `docs/design/gpu-decorations.md` §5). A turning gradient is
+//! WindowServer down). A turning gradient is
 //! animated by the render server, with nothing sent from here.
 
 use super::{CaOverlay, Overlays, ca_transaction};
@@ -1084,7 +1084,7 @@ fn remove_from_ordering_group() -> Option<RemoveFromOrderingGroup> {
 
 /// Takes `wid` out of the ordering group it went into with a window, if it is in one
 /// and WindowServer lets this connection: a pooled border made a child of another
-/// window followed that one, not the last (`docs/design/gpu-decorations.md` §6 #3),
+/// window followed that one, not the last,
 /// so this only tidies up. Resolved at run time; false when it is missing or refused.
 /// (`SLSRemoveWindowFromWindowOrderingGroup` is not in macOS 26.2.)
 pub fn detach_ordering_group(cid: ConnectionId, wid: u32) -> bool {

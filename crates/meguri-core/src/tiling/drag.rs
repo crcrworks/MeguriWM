@@ -687,6 +687,10 @@ impl Tiling {
         };
         let ws = self.workspace_at(world, m.id, frame).unwrap_or(home);
         self.drag.lifted = None;
+        if let Some(gid) = self.drop_group(m.id, m.at, m.tile) {
+            self.drop_into_group(world, m.id, gid);
+            return done;
+        }
         if m.tile && self.wants_tile(world, m.id) {
             self.floating.remove(&m.id);
             self.settle(Some(ws));

@@ -14,6 +14,9 @@ impl Tiling {
         subject: WindowId,
         dir: Direction,
     ) -> Effect {
+        if let Some(effect) = self.cycle_in_group(world, subject, dir) {
+            return effect;
+        }
         if let Some(effect) = self.scroll_focus_toward(world, subject, dir) {
             return effect;
         }
@@ -140,17 +143,22 @@ impl Tiling {
             return Effect::Relayout;
         }
         // A side on the edge of the layout area reaches the edge of the display, as
-        // Hyprland's box "ignoring reserved" stretches over the gaps and bars.
+        // Hyprland's box "ignoring reserved" stretches over the gaps and bars (a
+        // group's bar above it among them).
         let mut reach = frame;
         if let (Some(d), Some(area)) = (Self::display(world, home), self.area_of(world, home)) {
             let work = layout::inset(area, self.gaps_of(ws));
             let near = |a: f64, b: f64| (a - b).abs() <= self.settings.border + 1.0;
             let b = d.bounds;
+            let bar = self
+                .groups
+                .group_of(subject)
+                .map_or(0.0, |g| self.config.group.groupbar.reserved_height(g.len()));
             if near(frame.origin.x, work.origin.x) {
                 reach.size.width += reach.origin.x - b.origin.x;
                 reach.origin.x = b.origin.x;
             }
-            if near(frame.origin.y, work.origin.y) {
+            if near(frame.origin.y - bar, work.origin.y) {
                 reach.size.height += reach.origin.y - b.origin.y;
                 reach.origin.y = b.origin.y;
             }
@@ -256,6 +264,7 @@ impl Tiling {
             .filter(|t| {
                 Some(t.id) != subject
                     && !self.is_workspace_hidden(t.id)
+                    && !self.groups.is_hidden_member(t.id)
                     && self.is_tiled(t.id)
                     && allowed(t.id)
             })
@@ -274,7 +283,9 @@ impl Tiling {
                         && !self.is_tiled(w.id)
                         && !self.is_physically_parked(w.id)
                         && self.in_scope(world, w.pid)
-                        && matches!(world.manage(w.id), Some(Manage::Float(_)))
+                        && (self.floating.contains_key(&w.id)
+                            || matches!(world.manage(w.id), Some(Manage::Float(_))))
+                        && !self.groups.is_hidden_member(w.id)
                         && !hidden(w.frame, world.displays())
                         && allowed(w.id)
                 })
@@ -296,7 +307,11 @@ impl Tiling {
         let same_tree = self
             .targets
             .iter()
-            .filter(|t| t.id != subject && self.placed.get(&t.id) == Some(&ws))
+            .filter(|t| {
+                t.id != subject
+                    && self.placed.get(&t.id) == Some(&ws)
+                    && !self.groups.is_hidden_member(t.id)
+            })
             .map(|t| (t.id, t.frame));
         let Some(other) = neighbor(from, dir, same_tree) else {
             return Effect::None;

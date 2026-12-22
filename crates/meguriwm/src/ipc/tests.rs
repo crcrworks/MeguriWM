@@ -344,6 +344,7 @@ fn window(id: u32) -> WindowDto {
         fullscreen: false,
         focused: id == 1,
         layout: None,
+        group: None,
     }
 }
 
@@ -363,6 +364,7 @@ fn state(seq: u64, monitors: &[&str]) -> StateDto {
             window_count: 2,
             last_window: Some(1),
             tiled_layout: "dwindle".into(),
+            group_count: 0,
         }],
         windows: vec![window(1), window(2)],
         focused_window: Some(1),

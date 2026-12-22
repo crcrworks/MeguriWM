@@ -47,6 +47,9 @@ pub struct Window {
     pub parent: Option<WindowId>,
     pub tags: WindowTags,
     pub on_screen: bool,
+    /// AX destroyed the window's element: it is going away (or ordered out) and
+    /// WindowServer has not caught up yet. Cleared when it is shown or focused again.
+    pub closing: bool,
     /// The last successful WindowServer read did not return this window. A second
     /// consecutive absence removes it, so one inconsistent reply cannot drop it.
     pub(crate) absent: bool,
@@ -105,14 +108,16 @@ pub enum IgnoreReason {
     OnAllSpaces,
 }
 
-/// Only what it is attached to is kept, for [`World::focused_toplevel`], with its
-/// level and tags for the log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What it is attached to, for [`World::focused_toplevel`], and where it shows as
+/// it was read, for what it covers; its tags for the log.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Child {
     pub pid: Pid,
     pub parent: WindowId,
     pub level: i32,
     pub tags: WindowTags,
+    pub frame: Rect,
+    pub on_screen: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +149,8 @@ pub enum Change {
     WindowFrame(WindowId),
     WindowTitle(WindowId),
     WindowMinimized(WindowId),
+    /// The window began closing ([`Window::closing`]). Layout waits for WindowServer.
+    WindowClosing(WindowId),
     /// Level, parent, visibility or a tag that classification reads changed.
     WindowState(WindowId),
     Focus(Option<WindowId>),
@@ -160,7 +167,10 @@ impl Change {
     pub fn lays_out(&self) -> bool {
         !matches!(
             self,
-            Change::WindowTitle(_) | Change::AppObservationFailed(_) | Change::WindowSkipped { .. }
+            Change::WindowTitle(_)
+                | Change::WindowClosing(_)
+                | Change::AppObservationFailed(_)
+                | Change::WindowSkipped { .. }
         )
     }
 }
@@ -260,6 +270,10 @@ impl World {
         self.children.get(&id)
     }
 
+    pub fn children(&self) -> impl Iterator<Item = &Child> + '_ {
+        self.children.values()
+    }
+
     /// Whether the key window of the frontmost app is one not read yet: a window
     /// whose focus came before WindowServer's notice of it, as a popup's does. Until
     /// it is read, what it belongs to ([`World::focused_toplevel`]) is not known.
@@ -316,6 +330,17 @@ impl World {
     pub fn take_subscription(&mut self) -> Option<Vec<WindowId>> {
         std::mem::take(&mut self.subscription_changed)
             .then(|| self.windows.keys().copied().collect())
+    }
+
+    /// Reads every visible window again, to catch a minimize that WindowServer
+    /// sends no notice for until its animation ends.
+    pub fn refresh_visible(&mut self) {
+        self.dirty.extend(
+            self.windows
+                .values()
+                .filter(|w| w.on_screen && !w.minimized())
+                .map(|w| w.id),
+        );
     }
 
     pub fn manage(&self, id: WindowId) -> Option<Manage> {
@@ -414,7 +439,23 @@ impl World {
                     self.title_reads = true;
                 }
             }
+            Event::WindowElementCreated(id) => {
+                if let Some(w) = self.windows.get_mut(&id) {
+                    w.closing = false;
+                }
+            }
+            Event::WindowElementDestroyed(id) => {
+                if let Some(w) = self.windows.get_mut(&id)
+                    && !w.closing
+                {
+                    w.closing = true;
+                    changes.push(Change::WindowClosing(id));
+                }
+            }
             Event::FocusedWindowChanged { pid, id } => {
+                if let Some(w) = id.and_then(|id| self.windows.get_mut(&id)) {
+                    w.closing = false;
+                }
                 if let Some(app) = self.apps.get_mut(&pid) {
                     app.focused_window = id;
                     app.focus_confirmed = true;
@@ -449,7 +490,10 @@ impl World {
                 | ServerNotice::Reordered
                 | ServerNotice::OrderedIn
                 | ServerNotice::OrderedOut => {
-                    if self.windows.contains_key(&id) {
+                    if let Some(w) = self.windows.get_mut(&id) {
+                        if notice == ServerNotice::AddedToSpace {
+                            w.closing = false;
+                        }
                         self.dirty.insert(id);
                     }
                 }
@@ -529,6 +573,7 @@ impl World {
                         parent: s.parent,
                         tags: s.tags,
                         on_screen: s.on_screen,
+                        closing: false,
                         absent: false,
                     },
                 );
@@ -544,6 +589,8 @@ impl World {
                             parent,
                             level: s.level,
                             tags: s.tags,
+                            frame: s.bounds,
+                            on_screen: s.on_screen,
                         };
                         self.children.insert(s.id, child);
                         IgnoreReason::ChildWindow
@@ -568,6 +615,9 @@ impl World {
             || w.parent != s.parent
             || w.on_screen != s.on_screen
             || (w.tags.0 ^ s.tags.0) & WindowTags::STATE != 0;
+        if !w.on_screen && s.on_screen {
+            w.closing = false;
+        }
         w.frame = s.bounds;
         w.level = s.level;
         w.alpha = s.alpha;

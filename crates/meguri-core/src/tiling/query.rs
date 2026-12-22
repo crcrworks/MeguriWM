@@ -117,7 +117,9 @@ impl Tiling {
         out.extend(
             self.floating
                 .iter()
-                .filter(|&(id, &w)| w == ws && !self.pinned.contains(id))
+                .filter(|&(id, &w)| {
+                    w == ws && !self.pinned.contains(id) && !self.groups.is_hidden_member(*id)
+                })
                 .map(|(&id, _)| id),
         );
         let home = self.monitor_of(ws);
@@ -179,7 +181,7 @@ impl Tiling {
     }
 
     pub fn facts(&self, ws: Workspace) -> Facts<'_> {
-        Facts {
+        let mut facts = Facts {
             monitor: self.monitor_of(ws),
             screens: Screens {
                 displays: &self.laid,
@@ -193,7 +195,33 @@ impl Tiling {
                 .iter()
                 .filter(|&(id, &w)| w == ws && self.pinned.contains(id))
                 .count(),
+            ..Facts::empty(ws)
+        };
+        for g in self.groups.groups() {
+            for &m in g.members() {
+                let tiled = match (self.placed.get(&m), self.floating.get(&m)) {
+                    (Some(&w), _) if w == ws => true,
+                    (None, Some(&w)) if w == ws => false,
+                    _ => continue,
+                };
+                let count = if tiled {
+                    &mut facts.tiled
+                } else {
+                    &mut facts.floating
+                };
+                if m != g.current() {
+                    *count -= 1;
+                    continue;
+                }
+                facts.groups += 1;
+                if tiled {
+                    facts.tiled_groups += 1;
+                } else {
+                    facts.floating_groups += 1;
+                }
+            }
         }
+        facts
     }
 
     pub fn targets(&self) -> &[Target] {

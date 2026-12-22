@@ -2,7 +2,9 @@
 
 use super::userdata::DspUd;
 use super::*;
-use meguri_core::{LayoutCommand, LayoutMsgError, UnsupportedLayoutMsg, WorkspaceParse};
+use meguri_core::{
+    GroupCommand, LayoutCommand, LayoutMsgError, UnsupportedLayoutMsg, WorkspaceParse,
+};
 
 pub(super) type Factory = fn(&Lua, MultiValue) -> mlua::Result<Value>;
 
@@ -42,7 +44,7 @@ pub(super) const FACTORIES: [(&str, Option<Factory>); 53] = [
     ("window.bring_to_top", None),
     ("window.alter_zorder", None),
     ("window.set_prop", None),
-    ("window.deny_from_group", None),
+    ("window.deny_from_group", Some(window_deny_from_group)),
     ("window.drag", Some(window_drag)),
     ("window.resize", Some(window_resize)),
     ("workspace.rename", None),
@@ -51,13 +53,13 @@ pub(super) const FACTORIES: [(&str, Option<Factory>); 53] = [
     ("workspace.show", None),
     ("workspace.swap_monitors", Some(workspace_swap_monitors)),
     ("workspace.toggle_special", Some(workspace_toggle_special)),
-    ("group.toggle", None),
-    ("group.next", None),
-    ("group.prev", None),
-    ("group.active", None),
-    ("group.move_window", None),
-    ("group.lock", None),
-    ("group.lock_active", None),
+    ("group.toggle", Some(group_toggle)),
+    ("group.next", Some(group_next)),
+    ("group.prev", Some(group_prev)),
+    ("group.active", Some(group_active)),
+    ("group.move_window", Some(group_move_window)),
+    ("group.lock", Some(group_lock)),
+    ("group.lock_active", Some(group_lock_active)),
     ("cursor.move", None),
     ("cursor.move_to_corner", None),
 ];
@@ -340,10 +342,9 @@ fn window_move(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
         return unsupported(lua, WINDOW_SELECTORS, "move");
     }
     if has("direction") {
-        if truthy(&field(&t, "group_aware")) {
-            notice(lua, NO_EFFECT, "group_aware of hl.dsp.window.move");
-        }
+        let group_aware = truthy(&field(&t, "group_aware"));
         return match direction(&field(&t, "direction")) {
+            Some(d) if group_aware => group(lua, GroupCommand::MoveOrGroup(d), "move"),
             Some(d) => dispatcher(lua, Dsp::Command(Command::Move(d)), "move"),
             None => {
                 error(lua, "hl.window.move: invalid direction");
@@ -389,14 +390,152 @@ fn window_move(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
             }
         };
     }
-    if has("into_group") || has("into_or_create_group") || has("out_of_group") {
-        return unsupported(lua, "groups", "move");
+    for (key, make) in [
+        (
+            "into_group",
+            GroupCommand::MoveInto as fn(Direction) -> GroupCommand,
+        ),
+        ("into_or_create_group", GroupCommand::MoveIntoOrCreate),
+    ] {
+        if has(key) {
+            let v = field(&t, key);
+            return match direction(&v) {
+                Some(d) => group(lua, make(d), "move"),
+                None => {
+                    error(
+                        lua,
+                        format!(
+                            "hl.window.move: invalid {key} direction \"{}\"",
+                            string_of(&v).unwrap_or_default()
+                        ),
+                    );
+                    Ok(Value::Nil)
+                }
+            };
+        }
+    }
+    // As Hyprland's: a direction, or `true` (or a word that is no direction) for
+    // none.
+    match field(&t, "out_of_group") {
+        Value::Nil | Value::Boolean(false) => {}
+        Value::Boolean(true) => return group(lua, GroupCommand::MoveOut(None), "move"),
+        v => return group(lua, GroupCommand::MoveOut(direction(&v)), "move"),
     }
     error(
         lua,
         "hl.window.move: unrecognized arguments. Expected one of: direction, x+y(+relative), workspace, into_group, out_of_group",
     );
     Ok(Value::Nil)
+}
+
+fn group(lua: &Lua, cmd: GroupCommand, name: &'static str) -> mlua::Result<Value> {
+    dispatcher(lua, Dsp::Command(Command::Group(cmd)), name)
+}
+
+/// The `action` of the group dispatchers: `lockgroups` and `denywindowfromgroup`
+/// take `lock` / `set` and `unlock` / `unset` too.
+fn group_toggle_action(t: Option<&Table>) -> Toggle {
+    match t.and_then(|t| string_field(t, "action")).as_deref() {
+        Some("enable" | "on" | "set" | "lock") => Toggle::On,
+        Some("disable" | "off" | "unset" | "unlock") => Toggle::Off,
+        _ => Toggle::Toggle,
+    }
+}
+
+/// `hl.dsp.group.toggle`, `next` and `prev`: `{ window? }`.
+fn group_of_focused(
+    lua: &Lua,
+    args: &MultiValue,
+    name: &'static str,
+    cmd: GroupCommand,
+) -> mlua::Result<Value> {
+    if !at_most(lua, &format!("hl.group.{name}"), args, 1) {
+        return Ok(Value::Nil);
+    }
+    if table_arg(args).is_some_and(|t| !field(&t, "window").is_nil()) {
+        return unsupported(lua, WINDOW_SELECTORS, name);
+    }
+    group(lua, cmd, name)
+}
+
+fn group_toggle(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    group_of_focused(lua, &args, "toggle", GroupCommand::Toggle)
+}
+
+fn group_next(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    group_of_focused(lua, &args, "next", GroupCommand::Next)
+}
+
+fn group_prev(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    group_of_focused(lua, &args, "prev", GroupCommand::Prev)
+}
+
+/// `{ index, window? }`: from 1, 0 or less for the last.
+fn group_active(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.group.active", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let Some(t) = table_arg(&args) else {
+        error(lua, "hl.group.active: expected a table { index, window? }");
+        return Ok(Value::Nil);
+    };
+    let Some(index) = number_field(&t, "index").filter(|n| n.is_finite()) else {
+        error(lua, "hl.group.active: 'index' must be a number");
+        return Ok(Value::Nil);
+    };
+    if !field(&t, "window").is_nil() {
+        return unsupported(lua, WINDOW_SELECTORS, "active");
+    }
+    group(lua, GroupCommand::Active(index.trunc() as i64), "active")
+}
+
+fn group_move_window(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.group.move_window", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let forward = match table_arg(&args).map(|t| field(&t, "forward")) {
+        Some(Value::Boolean(b)) => b,
+        _ => true,
+    };
+    group(lua, GroupCommand::MoveWindow { forward }, "move_window")
+}
+
+/// `{ window?, all?, action? }`: `all` locks every group, so a window selector says
+/// nothing then.
+fn group_lock(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.group.lock", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let t = table_arg(&args);
+    let all = t.as_ref().is_some_and(|t| truthy(&field(t, "all")));
+    if !all && t.as_ref().is_some_and(|t| !field(t, "window").is_nil()) {
+        return unsupported(lua, WINDOW_SELECTORS, "lock");
+    }
+    let toggle = group_toggle_action(t.as_ref());
+    group(lua, GroupCommand::Lock { all, toggle }, "lock")
+}
+
+/// Deprecated in Hyprland for `group.lock`.
+fn group_lock_active(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.group.lock_active", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    st(lua).deprecated.insert("hl.dsp.group.lock_active()");
+    let toggle = group_toggle_action(table_arg(&args).as_ref());
+    group(
+        lua,
+        GroupCommand::Lock { all: false, toggle },
+        "lock_active",
+    )
+}
+
+/// Always of the focused window, as Hyprland's.
+fn window_deny_from_group(lua: &Lua, args: MultiValue) -> mlua::Result<Value> {
+    if !at_most(lua, "hl.window.deny_from_group", &args, 1) {
+        return Ok(Value::Nil);
+    }
+    let toggle = group_toggle_action(table_arg(&args).as_ref());
+    group(lua, GroupCommand::DenyFromGroup(toggle), "deny_from_group")
 }
 
 /// Without `workspace`, the one shown on the focused display, as Hyprland's

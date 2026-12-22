@@ -25,12 +25,13 @@ use inbox::{Input, Move, Source, Stamped};
 use ipc::{Dispatched, Waits};
 use meguri_core::{Change, Command, Pid, Style, WindowId, World};
 use meguri_sys::{
+    input::Click,
     overlay,
     skylight::ConnectionId,
     thread::{Qos, set_current_qos},
 };
 use objc2_core_foundation::{CFRunLoop, CFRunLoopTimer};
-use observe::{Backoff, Settling, Subscription};
+use observe::{Backoff, MinimizeProbe, Settling, Subscription};
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -59,6 +60,7 @@ struct Core {
     covers: Option<Covers>,
     clock: Option<Clock>,
     settling: Settling,
+    minimize_probe: MinimizeProbe,
     output: Box<dyn Output>,
     /// The commands of the waited IPC dispatches.
     waits: Waits,
@@ -78,6 +80,14 @@ struct Batch {
     queries: Vec<mpsc::Sender<Arc<Snapshot>>>,
     ipc_states: Vec<u64>,
     dispatched: Vec<Dispatched>,
+    clock: ClockUpdate,
+}
+
+#[derive(Default)]
+enum ClockUpdate {
+    #[default]
+    Unchanged,
+    Screen(Option<Screen>),
 }
 
 /// When a batch was taken, and of what.
@@ -150,6 +160,7 @@ fn run(
         spaces_warned: false,
         tiler,
         settling: Settling::default(),
+        minimize_probe: MinimizeProbe::default(),
         borders: None,
         covers: None,
         clock: None,
@@ -203,12 +214,7 @@ unsafe fn start_tiler(core: *mut Core, inbox: &Arc<Inbox>, startup: Startup) {
     }
     if tiler.placer.animates() {
         match startup.screen {
-            Some(screen) => {
-                // SAFETY: the core outlives the clock, and `tick` runs on its run loop.
-                this.clock = Some(objc2::rc::autoreleasepool(|_| unsafe {
-                    Clock::install(&screen, core.cast(), tick)
-                }));
-            }
+            Some(screen) => replace_clock(&mut this.clock, core, Some(screen)),
             None => {
                 eprintln!(
                     "meguriwm: no screen to take frames from; windows are placed without animations"
@@ -358,6 +364,7 @@ impl Core {
                 }
             }
             Input::DisplaysChanging => self.displays_changing(now, &mut batch.actions),
+            Input::RefreshClock(screen) => batch.clock = ClockUpdate::Screen(screen),
             Input::Drag(drag) => batch.drags.push(drag),
             Input::Pointer { at: to, under } => batch.moves.push((at, to, under)),
             Input::Configure(settings) => self.configure(*settings),
@@ -394,12 +401,21 @@ impl Core {
             }
             Input::Scroll(event) => self.scroll(event, &mut batch.actions),
             Input::Click(click) => {
+                if matches!(click, Click::Up { dragged: false, .. }) {
+                    self.minimize_probe.arm(now);
+                }
                 if let Some(tiler) = &mut self.tiler
                     && self.world.is_synced()
                 {
                     tiler.on_click(&self.world, self.cid, click);
                 }
             }
+            Input::CloseWindow(id) => {
+                if let Some(app) = self.world.window(id).and_then(|w| self.apps.get(&w.pid)) {
+                    app.close(id);
+                }
+            }
+            Input::CheckMinimized => self.minimize_probe.arm(now),
             Input::Bridge(reply) => self.bridge_reply(reply, &mut batch.actions),
             Input::Cover(reply) => self.cover_reply(reply),
             Input::Focused { id } => {
@@ -459,6 +475,10 @@ impl Core {
             tiler.expire(&self.world, begin, &mut batch.actions);
         }
         self.settle_displays(begin, &mut batch);
+        let check_minimized = self.minimize_probe.take_due(begin);
+        if check_minimized && self.world.is_synced() {
+            self.world.refresh_visible();
+        }
         let (listing, query) = self.read_windows(begin, &mut batch.changes);
         let commands = std::mem::take(&mut batch.commands);
         let drags = std::mem::take(&mut batch.drags);
@@ -480,6 +500,9 @@ impl Core {
                 tiler.follow_mouse(&self.world, &batch.moves, &mut batch.actions);
             }
             tiler.raise_in_apps(&self.apps);
+        }
+        if let ClockUpdate::Screen(screen) = std::mem::take(&mut batch.clock) {
+            self.refresh_clock(screen);
         }
         self.dress_windows(&batch);
         self.arm_retry(Instant::now());
@@ -607,8 +630,9 @@ impl Core {
             return;
         };
         let style = tiler.configure(settings);
+        let animates = tiler.placer.animates();
         if let (Some(borders), Some(style)) = (&mut self.borders, style) {
-            let fade = if self.clock.is_some() {
+            let fade = if animates {
                 style.fade
             } else {
                 meguri_core::Animation {
@@ -652,6 +676,7 @@ impl Core {
     fn has_pending_work(&self) -> bool {
         let now = Instant::now();
         self.settling.deadline().is_some_and(|at| at <= now)
+            || self.minimize_probe.deadline().is_some_and(|at| at <= now)
             || self.world.wants_listing()
             || self.world.has_pending_reads()
             || self.subscription.failed
@@ -692,6 +717,15 @@ impl Core {
         }
     }
 
+    fn refresh_clock(&mut self, screen: Option<Screen>) {
+        if !self.tiler.as_ref().is_some_and(|t| t.placer.animates()) {
+            return;
+        }
+        let core = (self as *mut Self).cast();
+        replace_clock(&mut self.clock, core, screen);
+        self.sync_clock();
+    }
+
     fn sync_clock(&self) {
         if let (Some(clock), Some(tiler)) = (&self.clock, &self.tiler) {
             clock.run(
@@ -714,6 +748,7 @@ impl Core {
             .and_then(|t| t.wake(now))
             .into_iter()
             .chain(self.settling.deadline())
+            .chain(self.minimize_probe.deadline())
             .min()
             .map(|at| at.saturating_duration_since(now));
         let frames = self
@@ -745,6 +780,17 @@ impl Core {
                 .is_some_and(|handle| handle.generation() == generation),
         }
     }
+}
+
+fn replace_clock(slot: &mut Option<Clock>, core: *mut Core, screen: Option<Screen>) {
+    objc2::rc::autoreleasepool(|_| {
+        *slot = None;
+        if let Some(screen) = screen {
+            // SAFETY: the core is leaked and never moves (`run`), so `core` outlives
+            // the clock, and `tick` runs on this thread's run loop.
+            *slot = Some(unsafe { Clock::install(&screen, core.cast(), tick) });
+        }
+    });
 }
 
 fn drain_or_abort(info: *mut c_void) {
