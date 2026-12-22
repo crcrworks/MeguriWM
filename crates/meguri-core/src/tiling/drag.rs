@@ -42,8 +42,8 @@ struct Resizing {
 struct Moving {
     id: WindowId,
     at: Point,
-    /// From the window's top-left corner: a tile at its centre (Hyprland's
-    /// `drag_center_window`), a floating window where it was pressed.
+    /// From the window's top-left corner to where it was pressed: kept under the
+    /// pointer while the window is carried.
     grab: Option<Point>,
     tile: bool,
 }
@@ -495,16 +495,9 @@ impl Tiling {
         };
         if m.grab.is_none() {
             let f = w.frame;
-            m.grab = Some(if m.tile {
-                Point {
-                    x: f.size.width / 2.0,
-                    y: f.size.height / 2.0,
-                }
-            } else {
-                Point {
-                    x: m.at.x - f.origin.x,
-                    y: m.at.y - f.origin.y,
-                }
+            m.grab = Some(Point {
+                x: m.at.x - f.origin.x,
+                y: m.at.y - f.origin.y,
             });
             if m.tile
                 && let Some(ws) = self.placed.remove(&id)
