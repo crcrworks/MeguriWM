@@ -47,6 +47,12 @@ impl Tiling {
             .find_map(|b| self.monitor_named(world, b.monitor))
     }
 
+    /// A rule binds `ws` to a display other than `m`, and that display is here to
+    /// take it: what `m` showed before it went away is not restored to it.
+    fn bound_elsewhere(&self, world: &World, ws: Workspace, m: Monitor) -> bool {
+        ws.number().is_some() && self.bound_monitor(world, ws).is_some_and(|o| o != m)
+    }
+
     pub(super) fn monitor_named(&self, world: &World, selector: MonitorRef) -> Option<Monitor> {
         let surfaces: Vec<&Display> = self.surfaces(world.displays()).map(|(d, _)| d).collect();
         monitor::monitor_named(&surfaces, selector)
@@ -130,13 +136,13 @@ impl Tiling {
                 .collect();
             for ws in back {
                 self.returns.remove(&ws);
-                if self.monitor_of(ws).is_some() {
+                if self.monitor_of(ws).is_some() && !self.bound_elsewhere(world, ws, m) {
                     self.move_workspace(world, ws, m, false);
                 }
             }
             if let Some(n) = self.remembered.remove(&m) {
                 let ws = Workspace::numbered(n);
-                if self.monitor_of(ws).is_some() {
+                if self.monitor_of(ws).is_some() && !self.bound_elsewhere(world, ws, m) {
                     self.move_workspace(world, ws, m, false);
                     self.show_on(ws, m, false);
                 }
