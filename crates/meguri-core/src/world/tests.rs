@@ -544,7 +544,7 @@ fn focus_follows_the_frontmost_app_and_its_confirmation() {
     );
     assert_eq!(
         focus(&mut w, 1, 10),
-        vec![Change::FocusConfirmed(WindowId(10))],
+        vec![Change::FocusConfirmed(Some(WindowId(10)))],
         "the same window, confirmed after activation"
     );
     assert!(w.focus_confirmed());
@@ -715,4 +715,44 @@ fn classification() {
         w.manage(WindowId(10)),
         Some(Manage::Ignore(IgnoreReason::NonRegularApp))
     );
+}
+
+#[test]
+fn focus_confirmation_for_untracked_or_none_windows_emits_layout_change() {
+    // Unchanged `None` -> `None` confirmation emits FocusConfirmed(None).
+    let mut w = World::new();
+    launch(&mut w, 1, false);
+    w.apply(Event::AppActivated(Pid(1)));
+    assert_eq!(
+        w.apply(Event::FocusedWindowChanged {
+            pid: Pid(1),
+            id: None,
+        }),
+        vec![Change::FocusConfirmed(None)]
+    );
+
+    // Unread focus read resolving as WindowSkipped across separate batches emits FocusConfirmed(None).
+    let mut w = World::new();
+    launch(&mut w, 1, false);
+    w.apply(Event::AppActivated(Pid(1)));
+    assert!(focus(&mut w, 1, 370).is_empty(), "370 is unread");
+    let reads = w.take_reads();
+    assert_eq!(reads.ids, vec![WindowId(370)]);
+    let changes = w.apply(read(vec![tagged(370, 0)]));
+    assert!(
+        changes.contains(&Change::FocusConfirmed(None)),
+        "skipped focus read should confirm None: {changes:?}"
+    );
+    assert!(changes.iter().any(Change::lays_out));
+
+    // Unread focus read resolving as ServerWindowsMissing across separate batches emits FocusConfirmed(None).
+    let mut w = World::new();
+    launch(&mut w, 1, false);
+    w.apply(Event::AppActivated(Pid(1)));
+    assert!(focus(&mut w, 1, 371).is_empty(), "371 is unread");
+    let reads = w.take_reads();
+    assert_eq!(reads.ids, vec![WindowId(371)]);
+    let changes = w.apply(Event::ServerWindowsMissing(vec![WindowId(371)]));
+    assert_eq!(changes, vec![Change::FocusConfirmed(None)]);
+    assert!(changes.iter().any(Change::lays_out));
 }
