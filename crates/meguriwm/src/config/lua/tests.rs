@@ -2100,6 +2100,36 @@ fn window_rules_match_groups_and_take_the_group_effect() {
     });
 }
 
+#[test]
+fn window_rules_warn_on_lua_pattern_escapes_in_regex_matchers() {
+    let (config, _) = load(
+        r#"
+        hl.window_rule({ match = { class = "^com%.apple%.finder$" }, float = true })
+        hl.window_rule({ match = { initial_class = "negative:^com%.apple%.Notes$" }, float = true })
+        hl.window_rule({ match = { title = "foo%-bar" }, float = true })
+        hl.window_rule({ match = { class = [[^com\.apple\.finder$]] }, float = true })
+        hl.window_rule({ match = { title = "100%$" }, float = true })
+        hl.window_rule({ match = { title = "50%.*" }, float = true })
+        hl.window_rule({ match = { title = "^[0-9]+%$" }, float = true })
+        hl.window_rule({ match = { title = [[^\d+%.*]] }, float = true })
+        hl.window_rule({ match = { title = [[^\d{1,3}%$]] }, float = true })
+        hl.window_rule({ match = { title = [[100\%\.]] }, float = true })
+        "#,
+    );
+    assert_errors(&config, &[]);
+    let seen = notices(&config);
+    assert_eq!(
+        seen.get(LUA_PATTERN)
+            .map(|s| s.iter().cloned().collect::<Vec<_>>()),
+        Some(vec![
+            r#"hl.window_rule class = "^com%.apple%.finder$""#.to_owned(),
+            r#"hl.window_rule initial_class = "negative:^com%.apple%.Notes$""#.to_owned(),
+            r#"hl.window_rule title = "foo%-bar""#.to_owned(),
+        ]),
+        "{seen:?}"
+    );
+}
+
 fn grouped_state() -> Snapshot {
     use meguri_core::{WindowId, Workspace};
     let mut s = state();

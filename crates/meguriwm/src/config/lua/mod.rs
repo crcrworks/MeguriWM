@@ -56,6 +56,7 @@ pub type Notices = BTreeMap<&'static str, BTreeSet<String>>;
 
 pub const NO_EFFECT: &str = "no effect in MeguriWM";
 pub const LEFT_OUT: &str = "not supported by MeguriWM, so their bindings are left out";
+pub const LUA_PATTERN: &str = "looks like a Lua pattern, but MeguriWM uses Rust regexes (use \\ instead of %, e.g. [[^com\\.apple\\.finder$]])";
 
 const EVENTS: [&str; 16] = [
     "hyprland.start",
