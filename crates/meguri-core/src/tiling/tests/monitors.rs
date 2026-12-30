@@ -618,6 +618,86 @@ fn the_focus_left_on_another_display_is_no_subject() {
 }
 
 #[test]
+fn a_display_that_wakes_does_not_take_a_bound_workspace_from_another() {
+    for waking in [
+        [upper_display(), lower_display()],
+        [lower_display(), upper_display()],
+    ] {
+        let mut world = world_on(vec![lower_display()]);
+        let mut t = tiling();
+        reconfigure(&mut t, |c| {
+            c.bindings = vec![
+                Binding {
+                    workspace: Workspace::numbered(1),
+                    monitor: MonitorRef::Desc(Label::new("Upper")),
+                    default: true,
+                },
+                Binding {
+                    workspace: Workspace::numbered(4),
+                    monitor: MonitorRef::Desc(Label::new("Lower")),
+                    default: true,
+                },
+            ]
+        });
+        open_at(&mut world, 1, Rect::new(100.0, 800.0, 300.0, 200.0));
+        settle(&mut t, &mut world);
+        t.command(&world, go(1), None);
+        assert_eq!(t.monitor_of(Workspace::numbered(1)), Some(lower()));
+        // The bound display comes while this one sleeps.
+        world.apply(Event::DisplaysChanged(vec![upper_display()]));
+        settle(&mut t, &mut world);
+        assert_eq!(t.monitor_of(Workspace::numbered(1)), Some(upper()));
+        assert_eq!(t.shown(upper()), Some(1));
+        // Waking again, it does not take the workspace it showed then back.
+        world.apply(Event::DisplaysChanged(waking.to_vec()));
+        settle(&mut t, &mut world);
+        assert_eq!(t.monitor_of(Workspace::numbered(1)), Some(upper()));
+        assert_eq!(t.shown(upper()), Some(1));
+        assert_eq!(t.shown(lower()), Some(4));
+        let session = saved(&t, &world);
+        assert_eq!(
+            session.homes,
+            [
+                (Workspace::numbered(1), upper()),
+                (Workspace::numbered(4), lower()),
+            ]
+        );
+        assert_eq!(session.remembered, []);
+        assert_eq!(session.returns, []);
+    }
+}
+
+#[test]
+fn a_bound_workspace_moved_by_hand_goes_back_when_the_displays_change() {
+    let (mut t, mut world) = two_displays();
+    reconfigure(&mut t, |c| {
+        c.bindings = vec![Binding {
+            workspace: Workspace::numbered(2),
+            monitor: MonitorRef::Desc(Label::new("Lower")),
+            default: false,
+        }]
+    });
+    t.update(&world);
+    t.command(
+        &world,
+        Command::MoveWorkspace {
+            workspace: Some(WorkspaceRef::Number(2)),
+            to: MonitorRef::Desc(Label::new("Upper")),
+        },
+        None,
+    );
+    assert_eq!(t.monitor_of(Workspace::numbered(2)), Some(upper()));
+    world.apply(Event::DisplaysChanged(vec![upper_display()]));
+    settle(&mut t, &mut world);
+    world.apply(Event::DisplaysChanged(vec![
+        upper_display(),
+        lower_display(),
+    ]));
+    settle(&mut t, &mut world);
+    assert_eq!(t.monitor_of(Workspace::numbered(2)), Some(lower()));
+}
+
+#[test]
 fn what_a_display_gone_showed_is_forgotten_once_it_is_no_more() {
     let (mut t, mut world) = two_displays();
     let to_four = silently(4);

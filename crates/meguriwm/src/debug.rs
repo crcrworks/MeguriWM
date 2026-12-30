@@ -292,9 +292,11 @@ impl Printer {
                 "focus {}",
                 id.map_or_else(|| "-".to_owned(), |id| self.window_label(world, id))
             ),
-            Change::FocusConfirmed(id) => {
-                write!(out, "focus-confirmed {}", self.window_label(world, *id))
-            }
+            Change::FocusConfirmed(id) => write!(
+                out,
+                "focus-confirmed {}",
+                id.map_or_else(|| "-".to_owned(), |id| self.window_label(world, id))
+            ),
             Change::Displays => {
                 out.push_str("displays");
                 for d in world.displays() {

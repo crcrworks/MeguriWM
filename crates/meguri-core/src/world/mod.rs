@@ -154,10 +154,11 @@ pub enum Change {
     /// Level, parent, visibility or a tag that classification reads changed.
     WindowState(WindowId),
     Focus(Option<WindowId>),
-    /// The frontmost app confirmed that its focused window is still the one it had
-    /// when last in front ([`World::focus_confirmed`]): focus did not change, but
-    /// what waited on the confirmation (closing a special workspace) can go on.
-    FocusConfirmed(WindowId),
+    /// The frontmost app confirmed its focused window (still the one it had when last
+    /// in front, or `None` when none is tracked) ([`World::focus_confirmed`]): focus
+    /// did not change, but what waited on the confirmation (closing a special
+    /// workspace, or falling back from an unmanaged window) can go on.
+    FocusConfirmed(Option<WindowId>),
     Displays,
     ActiveSpace,
     Synced,
@@ -194,6 +195,11 @@ pub struct World {
     /// again as something else or not found, or their parent or app goes.
     children: BTreeMap<WindowId, Child>,
     frontmost: Option<Pid>,
+    /// Incremented on every [`Event::AppActivated`].
+    activation: u64,
+    /// Focus confirmation arrived while the focused window was still unread; emit
+    /// [`Change::FocusConfirmed`] once that read resolves if focus is still unchanged.
+    focus_confirm_pending: bool,
     displays: Vec<Display>,
     initial_listed: bool,
     synced: bool,
@@ -231,6 +237,10 @@ impl World {
 
     pub fn frontmost(&self) -> Option<Pid> {
         self.frontmost
+    }
+
+    pub fn activation(&self) -> u64 {
+        self.activation
     }
 
     pub fn is_synced(&self) -> bool {
@@ -395,10 +405,13 @@ impl World {
                 self.children.retain(|_, c| c.pid != pid);
                 if self.frontmost == Some(pid) {
                     self.frontmost = None;
+                    self.focus_confirm_pending = false;
                 }
             }
             Event::AppActivated(pid) => {
                 self.frontmost = Some(pid);
+                self.activation = self.activation.wrapping_add(1);
+                self.focus_confirm_pending = false;
                 if let Some(app) = self.apps.get_mut(&pid) {
                     app.focus_confirmed = false;
                 }
@@ -533,13 +546,18 @@ impl World {
             }
         }
         let focus_after = self.focused_window();
+        let unread = focus_after.is_none() && self.focus_unread();
+        let newly_confirmed = !confirmed_before && self.focus_confirmed();
         if focus_after != focus_before {
+            self.focus_confirm_pending = false;
             changes.push(Change::Focus(focus_after));
-        } else if !confirmed_before
-            && self.focus_confirmed()
-            && let Some(id) = focus_after
-        {
-            changes.push(Change::FocusConfirmed(id));
+        } else if newly_confirmed || (self.focus_confirm_pending && self.focus_confirmed()) {
+            if unread {
+                self.focus_confirm_pending = true;
+            } else {
+                self.focus_confirm_pending = false;
+                changes.push(Change::FocusConfirmed(focus_after));
+            }
         }
         if !self.synced && self.initial_listed && !self.listing && self.candidates.is_empty() {
             self.synced = true;
