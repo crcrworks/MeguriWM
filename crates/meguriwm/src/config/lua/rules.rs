@@ -362,6 +362,74 @@ const NO_SUCH_MATCH: [&str; 9] = [
     "namespace",
 ];
 
+/// Whether the regex atom immediately before `chars[i]` looks numeric (a digit,
+/// `\d`, `[...]`, or one of those with a quantifier like `+`, `*`, `?`, `{...}`).
+fn numeric_atom_before(chars: &[char], i: usize) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let atom = match chars[i - 1] {
+        '+' | '*' | '?' => i.checked_sub(2),
+        '}' => (0..i - 1)
+            .rev()
+            .find(|&j| chars[j] == '{')
+            .and_then(|j| j.checked_sub(1)),
+        _ => Some(i - 1),
+    };
+    let Some(idx) = atom else {
+        return false;
+    };
+    chars[idx].is_ascii_digit()
+        || chars[idx] == ']'
+        || (chars[idx] == 'd' && idx > 0 && chars[idx - 1] == '\\')
+}
+
+/// Heuristic for a Lua pattern escape (`%.`, `%-`, `%+`, `%*`, `%?`, `%(`, `%)`,
+/// `%[`, `%]`, `%^`, `%$`) written where MeguriWM expects a Rust regular expression.
+/// Ignores regex-escaped `\%`, character classes `[...]`, and likely percentages
+/// such as `100%$`, `^[0-9]+%$`, or `^\d+%.*`.
+fn looks_like_lua_pattern(text: &str) -> bool {
+    let body = text.strip_prefix("negative:").unwrap_or(text);
+    let chars: Vec<char> = body.chars().collect();
+    let mut in_class = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if c == ']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if c == '%'
+            && let Some(&next) = chars.get(i + 1)
+            && matches!(
+                next,
+                '.' | '-' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '^' | '$'
+            )
+        {
+            let percentage_like = numeric_atom_before(&chars, i)
+                && (matches!(next, '?' | '$' | ')')
+                    || (next == '.' && matches!(chars.get(i + 2), Some('*' | '+' | '?'))));
+            if !percentage_like {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn match_prop(lua: &Lua, key: &str, text: &str) -> Option<Prop> {
     let pattern = |make: fn(Pattern) -> Prop| {
         let p = Pattern::new(text);
@@ -373,6 +441,8 @@ fn match_prop(lua: &Lua, key: &str, text: &str) -> Option<Prop> {
                     "hl.window_rule: invalid regex for '{key}': {text} (the rule never matches)"
                 ),
             );
+        } else if looks_like_lua_pattern(text) {
+            notice(lua, LUA_PATTERN, format!("hl.window_rule {key} = {text:?}"));
         }
         Some(make(p))
     };

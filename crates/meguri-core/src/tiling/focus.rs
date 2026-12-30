@@ -2,7 +2,7 @@
 
 use super::Tiling;
 use super::types::Workspace;
-use crate::event::WindowId;
+use crate::event::{Pid, WindowId};
 use crate::world::World;
 use std::collections::BTreeMap;
 
@@ -12,6 +12,11 @@ pub(super) struct FocusState {
     pub(super) seen: Option<WindowId>,
     /// The focused window at the last update its app confirmed.
     pub(super) confirmed: Option<WindowId>,
+    /// [`World::activation`] at the last update the frontmost app confirmed its focus.
+    pub(super) confirmed_activation: u64,
+    /// Most recently focused managed (non-pinned) window per app, used as a fallback
+    /// when an app activates onto an unmanaged window or no tracked window.
+    pub(super) app_recent: BTreeMap<Pid, WindowId>,
     /// Focus asked of the platform and not seen yet, oldest first.
     pub(super) asked: Vec<WindowId>,
     /// The last window focused that was not opened quietly.
@@ -67,6 +72,13 @@ impl Tiling {
     }
 
     pub(super) fn follow_focus(&mut self, world: &World, focused: Option<WindowId>) {
+        let (placed, floating, away) = (&self.placed, &self.floating, &self.away);
+        self.focus.app_recent.retain(|&pid, &mut id| {
+            world.window(id).is_some_and(|w| w.pid == pid)
+                && (placed.contains_key(&id)
+                    || floating.contains_key(&id)
+                    || away.contains_key(&id))
+        });
         // Right after an app is activated, its focused window is the one it had when
         // last in front, until the app reports or MeguriWM reads the new one: a
         // click on another window of it (or a focus asked for one) would otherwise
@@ -114,6 +126,9 @@ impl Tiling {
             };
             if !quiet {
                 self.focus.last = Some(f);
+                if !pinned && let Some(w) = world.window(f) {
+                    self.focus.app_recent.insert(w.pid, f);
+                }
             }
             if focused != self.focus.confirmed && self.carrying() != Some(f) && !pending && !quiet {
                 // A member of a group that did not show (Cmd-Tab, the Dock) shows in
@@ -148,6 +163,63 @@ impl Tiling {
                     self.focused = home;
                 }
             }
+        } else if confirmed
+            && !(focused.is_none() && world.focus_unread())
+            && self.carrying().is_none()
+            && let Some(frontmost) = world.frontmost()
+        {
+            // Focus landed on an unmanaged window (e.g. an ignored / on-all-spaces
+            // window) or no tracked window after an app activation (e.g. clicking the
+            // app's Dock icon). Fall back to the app's most recent managed workspace.
+            let activated = world.activation() != self.focus.confirmed_activation;
+            let moved_to_unmanaged = focused.is_some() && focused != self.focus.confirmed;
+            if activated || moved_to_unmanaged {
+                let pending = self
+                    .focus
+                    .asked
+                    .iter()
+                    .any(|&a| world.window(a).map(|w| w.pid) == Some(frontmost));
+                if !pending {
+                    let from_toplevel = world.focused_toplevel().filter(|&id| {
+                        self.workspace_of(id).is_some() && !self.focus.quiet.contains_key(&id)
+                    });
+                    let (fallback, focus_target) = match from_toplevel {
+                        // A child/popup of `id` already owns macOS focus: reveal its
+                        // workspace without focusing `id`, which would dismiss the popup.
+                        Some(id) => (Some(id), false),
+                        None => (self.fallback_window_of(world, frontmost), true),
+                    };
+                    if let Some(target) = fallback
+                        && let Some(ws) = self.workspace_of(target)
+                        && !self.pinned.contains(&target)
+                        && let Some(m) = self.monitor_of(ws)
+                    {
+                        let covered_by_special = ws.as_special().is_none()
+                            && !self.config.special.fallthrough
+                            && self.open_special(m).is_some();
+                        if !self.is_shown(ws) || covered_by_special {
+                            self.recent.insert(ws, target);
+                            self.activate_member(world, target);
+                            if covered_by_special && let Some(s) = self.open_special(m) {
+                                self.hide_special(m, s);
+                            }
+                            self.follow_scroll(world, target);
+                            if !self.is_shown(ws) {
+                                match ws {
+                                    Workspace::Number(_) => self.show_on(ws, m, true),
+                                    Workspace::Special(_) => {
+                                        self.open(world, ws, m);
+                                    }
+                                }
+                            }
+                            self.focused = Some(m);
+                            if focus_target {
+                                self.focus.next = Some(target);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if confirmed {
             // The focus went to another window managed here: windows opened quietly
@@ -162,6 +234,49 @@ impl Tiling {
                 self.focus.quiet.clear();
             }
             self.focus.confirmed = focused;
+            if !(focused.is_none() && world.focus_unread()) {
+                self.focus.confirmed_activation = world.activation();
+            }
         }
+    }
+
+    /// Most recently focused managed (non-pinned) window of `pid`, or another
+    /// managed (non-pinned) window of `pid` if none was recorded yet (preferring
+    /// one on a currently shown workspace, then one that is recent on its workspace).
+    fn fallback_window_of(&self, world: &World, pid: Pid) -> Option<WindowId> {
+        let managed = |id: WindowId| {
+            !self.pinned.contains(&id)
+                && !self.focus.quiet.contains_key(&id)
+                && self.workspace_of(id).is_some()
+                && world.window(id).is_some_and(|w| w.pid == pid)
+        };
+        if let Some(&id) = self.focus.app_recent.get(&pid)
+            && managed(id)
+        {
+            return Some(id);
+        }
+        let mut best: Option<(u8, WindowId)> = None;
+        for w in world.windows() {
+            if w.pid != pid || self.pinned.contains(&w.id) || self.focus.quiet.contains_key(&w.id) {
+                continue;
+            }
+            let Some(ws) = self.workspace_of(w.id) else {
+                continue;
+            };
+            let rank = if self.is_shown(ws) {
+                0
+            } else if self.recent.get(&ws) == Some(&w.id) {
+                1
+            } else {
+                2
+            };
+            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                best = Some((rank, w.id));
+                if rank == 0 {
+                    break;
+                }
+            }
+        }
+        best.map(|(_, id)| id)
     }
 }

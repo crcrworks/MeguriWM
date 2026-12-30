@@ -441,3 +441,296 @@ fn workspace_selectors_parse_as_hyprland_s() {
     assert_eq!(WorkspaceRef::number(11), Unsupported);
     assert!(matches!(WorkspaceRef::number(-1), Invalid(_)));
 }
+
+#[test]
+fn focusing_an_unmanaged_window_of_an_app_falls_back_to_its_recent_workspace() {
+    let mut world = world();
+    let mut t = tiling_both();
+    // App 10 has managed windows on ws 1 (id 1) and ws 2 (id 2), plus an ignored
+    // high-level window (id 370) that belongs to no workspace.
+    open(&mut world, 1, 10, STANDARD);
+    activate(&mut world, 10, Some(1));
+    t.update(&world);
+    t.command(&world, go(2), None);
+    t.update(&world);
+    open(&mut world, 2, 10, STANDARD);
+    activate(&mut world, 10, Some(2));
+    t.update(&world);
+    world.apply(Event::ServerWindows {
+        windows: vec![ServerWindow {
+            id: WindowId(370),
+            pid: Pid(10),
+            bounds: Rect::new(0.0, 0.0, 200.0, 100.0),
+            level: 25,
+            alpha: 1.0,
+            parent: None,
+            tags: WindowTags(STANDARD),
+            on_screen: true,
+            title: None,
+        }],
+        titles: false,
+    });
+    t.update(&world);
+    assert_eq!(t.workspace_of(WindowId(370)), None);
+
+    // Switch to ws 3 with App 20 focused.
+    t.command(&world, go(3), None);
+    t.update(&world);
+    open(&mut world, 3, 20, STANDARD);
+    activate(&mut world, 20, Some(3));
+    t.update(&world);
+    assert_eq!(shown(&t), 3);
+
+    // Clicking App 10 in the Dock activates it onto the unmanaged window 370:
+    // fall back to App 10's most recent managed workspace (ws 2) and focus window 2.
+    activate(&mut world, 10, Some(370));
+    t.update(&world);
+    assert_eq!(shown(&t), 2);
+    assert_eq!(t.take_focus(), Some(WindowId(2)));
+
+    // Switching away via keybind while 370 is still focused must not bounce back.
+    t.command(&world, go(3), None);
+    t.update(&world);
+    assert_eq!(shown(&t), 3);
+    assert_eq!(t.take_focus(), None);
+
+    // Activating App 10 again onto 370 falls back to ws 2 again.
+    activate(&mut world, 10, Some(370));
+    t.update(&world);
+    assert_eq!(shown(&t), 2);
+    assert_eq!(t.take_focus(), Some(WindowId(2)));
+}
+
+#[test]
+fn activating_an_app_with_no_tracked_focused_window_falls_back_to_its_workspace() {
+    let mut world = world();
+    let mut t = tiling_both();
+    open(&mut world, 1, 10, STANDARD);
+    activate(&mut world, 10, Some(1));
+    t.update(&world);
+
+    t.command(&world, go(3), None);
+    t.update(&world);
+    open(&mut world, 2, 20, STANDARD);
+    activate(&mut world, 20, Some(2));
+    t.update(&world);
+    assert_eq!(shown(&t), 3);
+
+    // App 10 activates and confirms focus = None (e.g. an untracked/skipped window).
+    world.apply(Event::AppActivated(Pid(10)));
+    t.update(&world);
+    assert_eq!(shown(&t), 3);
+    let changes = world.apply(Event::FocusedWindowChanged {
+        pid: Pid(10),
+        id: None,
+    });
+    assert!(changes.iter().any(crate::world::Change::lays_out));
+    t.update(&world);
+    assert_eq!(shown(&t), 1);
+    assert_eq!(t.take_focus(), Some(WindowId(1)));
+}
+
+#[test]
+fn unmanaged_window_focus_does_not_switch_when_recent_workspace_is_already_shown() {
+    let mut world = world();
+    let mut t = tiling();
+    open(&mut world, 1, 10, STANDARD);
+    activate(&mut world, 10, Some(1));
+    t.update(&world);
+    world.apply(Event::ServerWindows {
+        windows: vec![ServerWindow {
+            id: WindowId(370),
+            pid: Pid(10),
+            bounds: Rect::new(0.0, 0.0, 200.0, 100.0),
+            level: 25,
+            alpha: 1.0,
+            parent: None,
+            tags: WindowTags(STANDARD),
+            on_screen: true,
+            title: None,
+        }],
+        titles: false,
+    });
+    t.update(&world);
+
+    // Already on ws 1: focusing unmanaged window 370 keeps ws 1 and does not steal focus.
+    activate(&mut world, 10, Some(370));
+    t.update(&world);
+    assert_eq!(shown(&t), 1);
+    assert_eq!(t.take_focus(), None);
+}
+
+#[test]
+fn fallback_excludes_silent_pinned_and_pending_windows() {
+    // 1. Silent (quiet) window on a hidden workspace must not be revealed by fallback.
+    {
+        let mut w = world();
+        let mut t = tiling_both();
+        open(&mut w, 1, 20, STANDARD);
+        activate(&mut w, 20, Some(1));
+        t.update(&w);
+        reconfigure(&mut t, |c| c.window_rules = vec![to_workspace(5, true)]);
+        // App 10 opens window 4 silently on ws 5 while app 10 is in front, then confirms None.
+        activate(&mut w, 10, None);
+        open(&mut w, 4, 10, STANDARD);
+        t.update(&w);
+        assert_eq!(t.workspace_of(WindowId(4)), Some(Workspace::numbered(5)));
+        w.apply(Event::FocusedWindowChanged {
+            pid: Pid(10),
+            id: None,
+        });
+        t.update(&w);
+        assert_eq!(shown(&t), 1);
+        assert_eq!(t.take_focus(), None);
+    }
+
+    // 2. Pinned-only app does not switch workspaces on fallback.
+    {
+        let mut w = world();
+        let mut t = tiling_both();
+        open(&mut w, 1, 10, FIXED);
+        activate(&mut w, 10, Some(1));
+        t.update(&w);
+        t.command(&w, Command::Pin(Toggle::On), Some(WindowId(1)));
+        t.update(&w);
+        t.command(&w, go(3), None);
+        t.update(&w);
+        open(&mut w, 2, 20, STANDARD);
+        activate(&mut w, 20, Some(2));
+        t.update(&w);
+        w.apply(Event::AppActivated(Pid(10)));
+        w.apply(Event::FocusedWindowChanged {
+            pid: Pid(10),
+            id: None,
+        });
+        t.update(&w);
+        assert_eq!(shown(&t), 3);
+        assert_eq!(t.take_focus(), None);
+    }
+
+    // 3. Pending focus_asked for the same app suppresses fallback.
+    {
+        let mut w = world();
+        let mut t = tiling_both();
+        open(&mut w, 1, 10, STANDARD);
+        activate(&mut w, 10, Some(1));
+        t.update(&w);
+        t.command(&w, go(3), None);
+        t.update(&w);
+        open(&mut w, 2, 20, STANDARD);
+        activate(&mut w, 20, Some(2));
+        t.update(&w);
+        t.focus_asked(WindowId(1));
+        w.apply(Event::AppActivated(Pid(10)));
+        w.apply(Event::FocusedWindowChanged {
+            pid: Pid(10),
+            id: None,
+        });
+        t.update(&w);
+        assert_eq!(shown(&t), 3);
+        assert_eq!(t.take_focus(), None);
+    }
+}
+
+#[test]
+fn fallback_handles_popups_special_cover_and_grouped_windows() {
+    // 1. Focused child/popup reveals its parent's hidden workspace without stealing focus.
+    {
+        let mut w = world();
+        let mut t = tiling_both();
+        open(&mut w, 1, 10, STANDARD);
+        activate(&mut w, 10, Some(1));
+        t.update(&w);
+        t.command(&w, go(3), None);
+        t.update(&w);
+        open(&mut w, 2, 20, STANDARD);
+        activate(&mut w, 20, Some(2));
+        t.update(&w);
+        w.apply(Event::ServerWindows {
+            windows: vec![ServerWindow {
+                id: WindowId(11),
+                pid: Pid(10),
+                bounds: Rect::new(100.0, 100.0, 120.0, 80.0),
+                level: 3,
+                alpha: 1.0,
+                parent: Some(WindowId(1)),
+                tags: WindowTags(WindowTags::FLOATING),
+                on_screen: true,
+                title: None,
+            }],
+            titles: false,
+        });
+        activate(&mut w, 10, Some(11));
+        assert_eq!(w.focused_window(), None);
+        assert_eq!(w.focused_toplevel(), Some(WindowId(1)));
+        t.update(&w);
+        assert_eq!(shown(&t), 1);
+        assert_eq!(t.take_focus(), None, "must not steal focus from the popup");
+    }
+
+    // 2. Special workspace covering the target numbered workspace is closed on fallback.
+    {
+        let mut w = world();
+        let mut t = tiling_both();
+        open(&mut w, 1, 10, STANDARD);
+        activate(&mut w, 10, Some(1));
+        t.update(&w);
+        t.command(&w, Command::ToggleSpecial(magic()), None);
+        t.update(&w);
+        open(&mut w, 2, 20, STANDARD);
+        activate(&mut w, 20, Some(2));
+        t.update(&w);
+        assert_eq!(t.open_special(main()), Some(magic()));
+        w.apply(Event::AppActivated(Pid(10)));
+        w.apply(Event::FocusedWindowChanged {
+            pid: Pid(10),
+            id: None,
+        });
+        t.update(&w);
+        assert_eq!(t.open_special(main()), None);
+        assert_eq!(t.take_focus(), Some(WindowId(1)));
+    }
+
+    // 3. Falling back to a hidden member of a group activates that member.
+    {
+        let mut w = world();
+        let mut t = tiling_both();
+        open(&mut w, 1, 10, STANDARD);
+        activate(&mut w, 10, Some(1));
+        t.update(&w);
+        t.command(&w, Command::Group(GroupCommand::Toggle), Some(WindowId(1)));
+        t.update(&w);
+        open(&mut w, 2, 20, STANDARD);
+        activate(&mut w, 20, Some(2));
+        t.update(&w);
+        // Window 2 auto-joins window 1's group; make window 2 the active member so 1 is hidden.
+        let gid = t.group_of(WindowId(1)).expect("grouped").id();
+        t.command(
+            &w,
+            Command::Group(GroupCommand::SwitchMember {
+                group: gid,
+                index: 1,
+            }),
+            None,
+        );
+        t.update(&w);
+        assert_eq!(
+            t.group_of(WindowId(1)).map(|g| g.current()),
+            Some(WindowId(2))
+        );
+        t.command(&w, go(3), None);
+        t.update(&w);
+        w.apply(Event::AppActivated(Pid(10)));
+        w.apply(Event::FocusedWindowChanged {
+            pid: Pid(10),
+            id: None,
+        });
+        t.update(&w);
+        assert_eq!(shown(&t), 1);
+        assert_eq!(t.take_focus(), Some(WindowId(1)));
+        assert_eq!(
+            t.group_of(WindowId(1)).map(|g| g.current()),
+            Some(WindowId(1))
+        );
+    }
+}
