@@ -7,7 +7,7 @@ use meguri_core::{
     ActivationPolicy, AppInfo, Display, DisplayId, Event, Monitor, Pid, Rect, SpaceId,
 };
 use meguri_sys::{
-    display,
+    display, process,
     skylight::{self, ConnectionId},
 };
 use objc2::{MainThreadMarker, rc::Retained, runtime::ProtocolObject};
@@ -35,9 +35,13 @@ use std::{
 type Token = Retained<ProtocolObject<dyn NSObjectProtocol>>;
 
 /// Only regular apps are observed; one that becomes regular later is picked up when
-/// it is activated.
+/// it is activated. Helpers are not observed as apps: their activation is attributed
+/// to the regular app they belong to.
 #[derive(Default)]
 struct Reported(HashSet<i32>);
+
+/// How far up a helper's process ancestry to look for its regular app.
+const MAX_ANCESTORS: usize = 16;
 
 pub fn run(mtm: MainThreadMarker, cid: ConnectionId, inbox: Arc<Inbox>) -> ! {
     let app = NSApplication::sharedApplication(mtm);
@@ -226,8 +230,53 @@ fn report_launch(
 }
 
 fn activate(app: &NSRunningApplication, inbox: &Inbox, reported: &RefCell<Reported>) {
-    report_launch(app, false, inbox, reported);
-    inbox.event(Event::AppActivated(Pid(app.processIdentifier())));
+    let mut pid = Pid(app.processIdentifier());
+    if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
+        report_launch(app, false, inbox, reported);
+    } else if let Some(owner) = regular_owner_of(pid) {
+        // An accessory helper (Steam Helper) is the front process when one of its
+        // windows is clicked, while its regular parent owns the app and its scope.
+        if let Some(parent) = NSRunningApplication::runningApplicationWithProcessIdentifier(owner.0)
+        {
+            report_launch(&parent, false, inbox, reported);
+        }
+        pid = owner;
+    }
+    inbox.event(Event::AppActivated(pid));
+}
+
+fn regular_owner_of(pid: Pid) -> Option<Pid> {
+    regular_owner(
+        pid,
+        |pid| process::parent_pid(pid.0).map(Pid),
+        |pid| {
+            NSRunningApplication::runningApplicationWithProcessIdentifier(pid.0)
+                .is_some_and(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
+        },
+    )
+}
+
+/// The nearest regular ancestor of a non-regular process, if any.
+fn regular_owner(
+    pid: Pid,
+    mut parent: impl FnMut(Pid) -> Option<Pid>,
+    mut is_regular: impl FnMut(Pid) -> bool,
+) -> Option<Pid> {
+    let mut seen = Vec::with_capacity(MAX_ANCESTORS);
+    let mut at = pid;
+    for _ in 0..MAX_ANCESTORS {
+        let next = parent(at)?;
+        // Pid 1 (launchd) and 0 are no app, and a cycle must not loop.
+        if next.0 <= 1 || next == at || seen.contains(&next) {
+            return None;
+        }
+        seen.push(next);
+        if is_regular(next) {
+            return Some(next);
+        }
+        at = next;
+    }
+    None
 }
 
 /// Displays in global top-left coordinates. The visible area comes from `NSScreen`
@@ -282,4 +331,50 @@ fn displays(mtm: MainThreadMarker, cid: ConnectionId) -> Vec<Display> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn owner(pid: i32, chain: &[(i32, i32)], regular: &[i32]) -> Option<Pid> {
+        regular_owner(
+            Pid(pid),
+            |p| {
+                chain
+                    .iter()
+                    .find(|(child, _)| *child == p.0)
+                    .map(|(_, parent)| Pid(*parent))
+            },
+            |p| regular.contains(&p.0),
+        )
+    }
+
+    #[test]
+    fn a_helpers_activation_belongs_to_its_regular_parent() {
+        // Steam Helper -> steam_osx (Regular).
+        assert_eq!(owner(84722, &[(84722, 84709)], &[84709]), Some(Pid(84709)));
+    }
+
+    #[test]
+    fn a_helper_under_another_helper_walks_up_to_the_regular_app() {
+        assert_eq!(
+            owner(30, &[(30, 20), (20, 10), (10, 1)], &[10],),
+            Some(Pid(10))
+        );
+    }
+
+    #[test]
+    fn a_non_regular_app_with_no_regular_ancestor_stays_itself() {
+        // A launcher, or a process launchd started: not part of any regular app.
+        assert_eq!(owner(30, &[(30, 1)], &[10]), None);
+        assert_eq!(owner(30, &[(30, 20), (20, 1)], &[10]), None);
+        assert_eq!(owner(30, &[], &[10]), None);
+    }
+
+    #[test]
+    fn a_cycle_in_process_parents_ends_the_search() {
+        assert_eq!(owner(30, &[(30, 20), (20, 30)], &[]), None);
+        assert_eq!(owner(30, &[(30, 30)], &[30]), None);
+    }
 }
