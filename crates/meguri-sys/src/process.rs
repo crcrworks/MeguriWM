@@ -24,6 +24,30 @@ unsafe extern "C" {
 /// `kCPSUserGenerated`: the switch counts as the user's.
 const USER_GENERATED: u32 = 0x200;
 
+/// The parent process's pid, from the kernel's BSD process info.
+pub fn parent_pid(pid: i32) -> Option<i32> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: `info` is a valid buffer of exactly the size given, and `proc_pidinfo`
+    // writes at most that many bytes.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
+    }
+    // SAFETY: the exact-size return means the whole struct was filled in.
+    let info = unsafe { info.assume_init() };
+    let ppid = info.pbi_ppid as i32;
+    (ppid > 0 && ppid != pid).then_some(ppid)
+}
+
 pub fn focus_window(pid: i32, wid: u32) -> Result<(), String> {
     let mut psn = ProcessSerialNumber::default();
     // SAFETY: valid out-pointer.
@@ -53,4 +77,14 @@ pub fn focus_window(pid: i32, wid: u32) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parent_pid_reads_the_process_that_spawned_this_one() {
+        // SAFETY: `getppid` has no preconditions.
+        let parent = unsafe { libc::getppid() };
+        assert_eq!(super::parent_pid(std::process::id() as i32), Some(parent));
+    }
 }
